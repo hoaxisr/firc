@@ -1,12 +1,15 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include "unit.h"
+#include "dsy-files.h"
 #include "dsy-stage.h"
 #include "dsy-hello.h"
 #include "../src/desync/dsyhello.h"
@@ -51,6 +54,16 @@ void *__wrap_realloc(void *p, size_t n) {
     return __real_realloc(p, n);
 }
 
+static const char *said(const struct dsy_user *u) {
+    static char out[DSY_NOTES_MAX * 100];
+    size_t at = 0;
+    out[0] = 0;
+    for (int i = 0; i < DSY_NOTES_MAX && u->notes[i].code; i++)
+        at += (size_t)snprintf(out + at, sizeof out - at, "%s%s%s%s", i ? "; " : "", u->notes[i].code, u->notes[i].arg[0] ? " " : "",
+                               u->notes[i].arg);
+    return out;
+}
+
 static uint64_t fnv(const char *s) {
     uint64_t h = 0xcbf29ce484222325ULL;
     for (; *s; s++) {
@@ -63,6 +76,66 @@ static uint64_t fnv(const char *s) {
 static int parse(const char *text, struct dsy_user *u) {
     memset(u, 0xa5, sizeof *u);
     return dsy_user_parse(text, u);
+}
+
+static struct dsy_cand cand[DSY_SPLIT_MAX + 1];
+static size_t ncand;
+
+static int split(const char *text) {
+    dsy_cand_free(cand, ncand);
+    memset(cand, 0xa5, sizeof cand);
+    return dsy_user_split(text, cand, DSY_SPLIT_MAX, &ncand);
+}
+
+static int holds(const char *what, const char *text, size_t n) {
+    char name[120];
+    int r = split(text);
+    snprintf(name, sizeof name, "%s: split", what);
+    check(name, 0, r);
+    snprintf(name, sizeof name, "%s: candidates", what);
+    check(name, (long)n, (long)ncand);
+    if (!r && ncand == n) return 1;
+    if (r) printf("     %s\n", cand[0].u.why);
+    return 0;
+}
+
+static void state(const char *what, size_t k, enum dsy_cand_state want, const char *code, const char *arg) {
+    char name[120];
+    if (k >= ncand) return;
+    snprintf(name, sizeof name, "%s: %zu state", what, k + 1);
+    check(name, want, cand[k].state);
+    snprintf(name, sizeof name, "%s: %zu code", what, k + 1);
+    check_str(name, code, cand[k].u.code);
+    snprintf(name, sizeof name, "%s: %zu arg", what, k + 1);
+    check_str(name, arg, cand[k].u.arg);
+    if (want != DSY_CAND_OK) {
+        snprintf(name, sizeof name, "%s: %zu holds no strategy", what, k + 1);
+        check(name, 1, !cand[k].u.prof.nstages && !cand[k].u.ident && cand[k].u.why[0]);
+    }
+    snprintf(name, sizeof name, "%s: %zu number", what, k + 1);
+    check(name, (long)k + 1, cand[k].number);
+}
+
+static void shape(const char *what, const struct dsy_user *u, const char *want) {
+    static const char *const kinds[] = {"?", "fake", "multisplit", "multidisorder", "hostfakesplit", "fakedsplit", "fakeddisorder", "tcpseg", "drop"};
+    char got[600] = "";
+    size_t k = 0;
+    for (int i = 0; i < u->prof.nstages; i++) {
+        const struct dsy_stage *t = &u->prof.stage[i];
+        k += (size_t)snprintf(got + k, sizeof got - k, "%s%s %s", i ? "; " : "", kinds[t->kind], t->pos[0] ? t->pos : t->blob);
+    }
+    check_str(what, want, got);
+}
+
+static void taken(const char *what, const char *text, const char *want) {
+    char name[120];
+    size_t ok = 0, at = 0;
+    split(text);
+    for (size_t k = 0; k < ncand; k++)
+        if (cand[k].state == DSY_CAND_OK && !ok++) at = k;
+    snprintf(name, sizeof name, "%s: one to take", what);
+    check(name, 1, (long)ok);
+    if (ok) shape(what, &cand[at].u, want);
 }
 
 static void every_golden_row_is_sane(void) {
@@ -136,41 +209,30 @@ static void parse_stage_is_exported(void) {
     check_str("stage seqovl", "3", s.seqovl);
 }
 
-static void a_skipped_section_does_not_name_its_skipped_stages(void) {
-    struct dsy_user u;
-    check("l7 section with a skipped payload stage", 0,
-          parse("--filter-l7=http --payload=http_req --lua-desync=multisplit:pos=5 --new --filter-l7=tls "
-                "--lua-desync=multisplit:pos=2",
-                &u));
-    check_str("l7 section noted without its stage", "section 1 skipped", u.note);
-}
-
-static void forum_paste_takes_the_tls_section(void) {
-    struct dsy_user u;
-    int r = parse("--filter-udp=443 --payload=quic_initial --lua-desync=fake:blob=fake_default_tls:repeats=6 --new "
-                  "--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello "
-                  "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:repeats=1 --lua-desync=multisplit:pos=1,midsld",
-                  &u);
-    check("forum paste accepted", 0, r);
-    check("forum paste stages", 2, u.prof.nstages);
-    check("forum s0 kind", DSY_FAKE, u.prof.stage[0].kind);
-    check("forum s0 ts", -1000, u.prof.stage[0].tcp_ts);
-    check("forum s0 repeats", 1, u.prof.stage[0].repeats);
-    check("forum s1 kind", DSY_MULTISPLIT, u.prof.stage[1].kind);
-    check_str("forum s1 pos", "1,midsld", u.prof.stage[1].pos);
-    check_str("forum note is the udp section alone", "udp section skipped", u.note);
-    check_str("forum why empty", "", u.why);
-    check_u64("forum ident is the profile's", dsy_profile_ident(&u.prof), u.ident);
-    check("forum number 0", 0, u.prof.number);
+static void forum_paste_gives_a_quic_and_a_tls_candidate(void) {
     struct dsy_profile g;
+    if (!holds("forum paste",
+               "--filter-udp=443 --payload=quic_initial --lua-desync=fake:blob=fake_default_tls:repeats=6 --new "
+               "--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello "
+               "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:repeats=1 --lua-desync=multisplit:pos=1,midsld",
+               2))
+        return;
+    state("forum paste", 0, DSY_CAND_QUIC, "quic_later", "");
+    state("forum paste", 1, DSY_CAND_OK, "", "");
+    shape("forum paste: stages", &cand[1].u, "fake fake_default_tls; multisplit 1,midsld");
+    check("forum s0 ts", -1000, cand[1].u.prof.stage[0].tcp_ts);
+    check("forum s0 repeats", 1, cand[1].u.prof.stage[0].repeats);
+    check_str("forum note", "", said(&cand[1].u));
+    check_str("forum why empty", "", cand[1].u.why);
+    check("forum number 0", 0, cand[1].u.prof.number);
     dsy_golden(1, &g);
-    check_u64("forum paste is golden 1", dsy_profile_ident(&g), u.ident);
+    check_u64("forum paste is golden 1", dsy_profile_ident(&g), cand[1].u.ident);
 }
 
 static void plain_line_has_an_empty_note(void) {
     struct dsy_user u;
     check("plain line accepted", 0, parse("--lua-desync=multisplit:pos=1,midsld", &u));
-    check_str("plain line note", "", u.note);
+    check_str("plain line note", "", said(&u));
     check("plain line one stage", 1, u.prof.nstages);
 }
 
@@ -178,14 +240,14 @@ static void quoting_crlf_and_continuations(void) {
     struct dsy_user u;
     check("quoted crlf continuation", 0, parse("\"--lua-desync=multisplit:pos=1,midsld\" \\\r\n", &u));
     check_str("quoted crlf pos", "1,midsld", u.prof.stage[0].pos);
-    check_str("quoted crlf note", "", u.note);
+    check_str("quoted crlf note", "", said(&u));
     check("continuation between stages", 0,
           parse("--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000 \\\r\n  '--lua-desync=multisplit:pos=1,midsld'\r\n", &u));
     check("continuation stages", 2, u.prof.nstages);
     check_str("continuation s1 pos", "1,midsld", u.prof.stage[1].pos);
     check("whole line in double quotes", 0, parse("\"--filter-tcp=443 --lua-desync=multisplit:pos=2,midsld\"", &u));
     check_str("whole line pos", "2,midsld", u.prof.stage[0].pos);
-    check_str("whole line note", "", u.note);
+    check_str("whole line note", "", said(&u));
     check("whole line in single quotes", 0, parse("'--qnum=1 --lua-desync=multisplit:pos=3'", &u));
     check_str("single whole line pos", "3", u.prof.stage[0].pos);
     check("quote mid token", 0, parse("--lua-desync=\"multisplit:pos=1,midsld\"", &u));
@@ -197,7 +259,7 @@ static void quoting_crlf_and_continuations(void) {
                 "--lua-desync=fake:blob=public_tls_pattern:tcp_ts=-1000 --lua-desync=multisplit:pos=1\"", &u));
     check_str("whole quoted line sni", "x.com", u.prof.stage[0].sni);
     check("whole quoted line with a lone quote", 0, parse("\"--comment='a b --lua-desync=multisplit:pos=1\"", &u));
-    check_has("lone quote option named", "--comment ignored", u.note);
+    check_str("lone quote option named", "ignored --comment; ignored b", said(&u));
     check_str("lone quote pos", "1", u.prof.stage[0].pos);
     check("unclosed quote refused", -1, parse("\"--lua-desync=multisplit:pos=1", &u));
     check_has("unclosed quote why", "quote", u.why);
@@ -212,7 +274,7 @@ static void quoted_lua_init_keeps_the_sni(void) {
     check("init accepted", 0, parse(text, &u));
     check_str("init sni", "x.com", u.prof.stage[0].sni);
     check_str("init blob", "fake_default_tls", u.prof.stage[0].blob);
-    check_str("init note", "", u.note);
+    check_str("init note", "", said(&u));
     snprintf(text, sizeof text, "--lua-init=@zapret-lib.lua %s --lua-desync=fake:blob=public_tls_pattern:tcp_ts=-1000:repeats=1 --lua-desync=multisplit:pos=1", init_line);
     check("init after a lib init", 0, parse(text, &u));
     check_str("init after lib sni", "x.com", u.prof.stage[0].sni);
@@ -253,32 +315,20 @@ static void same_struct_same_ident(void) {
 static void hostlist_is_applied_to_every_name(void) {
     struct dsy_user u;
     check("hostlist accepted", 0, parse("--hostlist=/x.txt --lua-desync=multisplit:pos=1", &u));
-    check_has("hostlist note", "every name", u.note);
-    check_has("hostlist note names it", "--hostlist", u.note);
+    check_str("hostlist note", "every_name --hostlist", said(&u));
     check("ipset accepted", 0, parse("--ipset=/y.txt --lua-desync=multisplit:pos=1", &u));
-    check_has("ipset note", "every name", u.note);
+    check_str("ipset note", "every_name --ipset", said(&u));
 }
 
-static void second_tls_section_is_reported(void) {
+static void the_protocol_filter_is_read(void) {
     struct dsy_user u;
-    check("two tcp sections", 0,
-          parse("--filter-tcp=443 --lua-desync=multisplit:pos=1,midsld --new --filter-tcp=443 --lua-desync=multisplit:pos=2", &u));
-    check_str("first section taken", "1,midsld", u.prof.stage[0].pos);
-    check_has("second section noted", "section 2 skipped", u.note);
-    check("http section first", 0,
-          parse("--filter-tcp=80 --filter-l7=http --lua-desync=multisplit:pos=5 --new --filter-l7=tls --lua-desync=multisplit:pos=2", &u));
-    check_str("tls section after http", "2", u.prof.stage[0].pos);
-    check_has("http section noted", "section 1 skipped", u.note);
-    check("http payload first", 0,
-          parse("--filter-tcp=80 --payload=http_req --lua-desync=multisplit:pos=5 --new --payload=tls_client_hello,http_req --lua-desync=multisplit:pos=2", &u));
-    check_str("tls payload after http", "2", u.prof.stage[0].pos);
     check("payload all taken", 0, parse("--payload=all --lua-desync=multisplit:pos=4", &u));
     check_str("payload all pos", "4", u.prof.stage[0].pos);
     check("l7 list with tls taken", 0, parse("--filter-l7=http,tls --lua-desync=multisplit:pos=6", &u));
     check_str("l7 list pos", "6", u.prof.stage[0].pos);
     check("l7 tlsx is not tls", -1, parse("--filter-l7=tlsx --lua-desync=multisplit:pos=6", &u));
     check("udp only refused", -1, parse("--filter-udp=443 --lua-desync=fake:blob=fake_default_tls:repeats=6", &u));
-    check_has("udp only why", "tls", u.why);
+    check_str("udp only code", "quic_later", u.code);
 }
 
 static void payload_filters_the_stages_after_it(void) {
@@ -294,8 +344,7 @@ static void payload_filters_the_stages_after_it(void) {
     check("manual s0 md5", 1, u.prof.stage[0].tcp_md5);
     check("manual s1 kind", DSY_MULTIDISORDER, u.prof.stage[1].kind);
     check_str("manual s1 pos", "1,midsld", u.prof.stage[1].pos);
-    check_has("manual stage 3 named", "stage 3 skipped: payload http_req", u.note);
-    check_has("manual stage 4 named", "stage 4 skipped: payload http_req", u.note);
+    check_str("two stages left out for one reason are named once", "first_only -s34228; skip_payload http_req", said(&u));
     check("http stage before the tls one", 0,
           parse("--payload=http_req --lua-desync=multisplit:pos=2:nodrop --payload=tls_client_hello "
                 "--lua-desync=multisplit:pos=1,midsld",
@@ -303,39 +352,38 @@ static void payload_filters_the_stages_after_it(void) {
     check("http stage left out", 1, u.prof.nstages);
     check_str("tls stage kept", "1,midsld", u.prof.stage[0].pos);
     check("tls stage not nodrop", 0, u.prof.stage[0].nodrop);
-    check_has("http stage named", "stage 1 skipped: payload http_req", u.note);
+    check_str("http stage named", "skip_payload http_req", said(&u));
     check("one stage alone", 0, parse("--lua-desync=multisplit:pos=1,midsld", &one));
     check_u64("same strategy as the tls stage alone", one.ident, u.ident);
     check("payload after the last stage", 0, parse("--lua-desync=multisplit:pos=3 --payload=http_req", &u));
     check_str("payload after the last stage pos", "3", u.prof.stage[0].pos);
     check("known holds tls", 0, parse("--payload=known --lua-desync=multisplit:pos=4", &u));
     check_str("known pos", "4", u.prof.stage[0].pos);
-    check("new profile resets the payload", 0,
-          parse("--filter-tcp=80 --payload=http_req --lua-desync=multisplit:pos=5 --new --lua-desync=multisplit:pos=2", &u));
-    check_str("new profile stage taken", "2", u.prof.stage[0].pos);
-    check_str("new profile first section named", "section 1 skipped", u.note);
-    check("only http stages refused", -1, parse("--payload=http_req,quic_initial --lua-desync=multisplit:pos=5", &u));
-    check_str("only http stages why", "section 1 takes the tls traffic and changes nothing in the hello", u.why);
+    taken("new profile resets the payload", "--filter-tcp=80 --payload=http_req --lua-desync=multisplit:pos=5 --new --lua-desync=multisplit:pos=2",
+          "multisplit 2");
+    check("only http stages refused", -1, parse("--payload=http_req,stun --lua-desync=multisplit:pos=5", &u));
+    check_str("only http stages why", "no stage acts on the tls hello", u.why);
+    check_str("only http stages code", "http", u.code);
+    check_str("only http stages arg", "--payload=http_req,stun", u.arg);
 }
 
 static void daemon_options_are_ignored_and_named(void) {
     struct dsy_user u;
     check("daemon options accepted", 0, parse("nfqws2 --qnum=200 --fwmark=0x40000000 --lua-desync=multisplit:pos=1,midsld", &u));
-    check_has("nfqws2 named", "nfqws2 ignored", u.note);
-    check_has("qnum named", "--qnum ignored", u.note);
-    check_has("fwmark named", "--fwmark ignored", u.note);
+    check_str("each is named", "ignored nfqws2; ignored --qnum; ignored --fwmark", said(&u));
     check_str("daemon options pos", "1,midsld", u.prof.stage[0].pos);
     static const char *const many[] = {
         "--pidfile", "--user", "--uid", "--ctrack-timeouts", "--ctrack-disable", "--payload-disable", "--server", "--ipcache-lifetime",
         "--ipcache-hostname", "--fastpath-workaround", "--reasm-disable", "--writable", "--lua-gc", "--name", "--cookie", "--filter-ssid",
-        "--filter-mark", "--in-range", "--wf-tcp-out", "--wf-raw-part"};
+        "--filter-mark", "--wf-tcp-in", "--wf-tcp-out", "--wf-raw-part"};
     char text[4096];
     size_t k = 0;
     for (int i = 0; i < 100; i++) k += (size_t)snprintf(text + k, sizeof text - k, "%s=1 ", many[i % 20]);
     snprintf(text + k, sizeof text - k, "--lua-desync=multisplit:pos=1");
     check("many ignored options accepted", 0, parse(text, &u));
-    check("note bounded", 1, strlen(u.note) < sizeof u.note);
-    check_has("note starts with the first", "--pidfile ignored; --user ignored; ", u.note);
+    check_str("the first seven and the number of the others",
+              "ignored --pidfile; ignored --user; ignored --uid; ignored --ctrack-timeouts; ignored --ctrack-disable; "
+              "ignored --payload-disable; ignored --server; more 13", said(&u));
 }
 
 static void refused(const char *what, const char *text, const char *token) {
@@ -351,10 +399,7 @@ static void refused(const char *what, const char *text, const char *token) {
 
 static void tcp_filter_must_hold_443(void) {
     struct dsy_user u;
-    check("port 80 section skipped", 0,
-          parse("--filter-tcp=80 --lua-desync=multisplit:pos=5 --new --filter-tcp=443 --lua-desync=multisplit:pos=2", &u));
-    check_str("443 section taken", "2", u.prof.stage[0].pos);
-    check_has("port 80 noted", "section 1 skipped", u.note);
+    taken("443 section taken", "--filter-tcp=80 --lua-desync=multisplit:pos=5 --new --filter-tcp=443 --lua-desync=multisplit:pos=2", "multisplit 2");
     check("list holding 443", 0, parse("--filter-tcp=80,443 --lua-desync=multisplit:pos=3", &u));
     check_str("list pos", "3", u.prof.stage[0].pos);
     check("range holding 443", 0, parse("--filter-tcp=400-500 --lua-desync=multisplit:pos=4", &u));
@@ -363,24 +408,24 @@ static void tcp_filter_must_hold_443(void) {
     check_str("star pos", "6", u.prof.stage[0].pos);
     check("negated 80 holds 443", 0, parse("--filter-tcp=~80 --lua-desync=multisplit:pos=7", &u));
     check_str("negated pos", "7", u.prof.stage[0].pos);
-    check("negated 443 holds nothing", -1, parse("--filter-tcp=~443 --lua-desync=multisplit:pos=7", &u));
-    check("80 then negated 443 holds nothing", -1, parse("--filter-tcp=80,~443 --lua-desync=multisplit:pos=7", &u));
+    check("every port but 443 is taken", 0, parse("--filter-tcp=~443 --lua-desync=multisplit:pos=7", &u));
+    check("80 then every port but 443 is taken", 0, parse("--filter-tcp=80,~443 --lua-desync=multisplit:pos=7", &u));
     check("negated 80 then 443 holds", 0, parse("--filter-tcp=~80,443 --lua-desync=multisplit:pos=8", &u));
     check_str("negated 80 then 443 pos", "8", u.prof.stage[0].pos);
     check("80 then star holds", 0, parse("--filter-tcp=80,* --lua-desync=multisplit:pos=9", &u));
     check_str("80 then star pos", "9", u.prof.stage[0].pos);
     check("negated range holds 443", 0, parse("--filter-tcp=~1-100 --lua-desync=multisplit:pos=2", &u));
-    check("negated range around 443", -1, parse("--filter-tcp=~400-500 --lua-desync=multisplit:pos=2", &u));
+    check("negated range around 443 is taken", 0, parse("--filter-tcp=~400-500 --lua-desync=multisplit:pos=2", &u));
     check("port zero holds nothing", -1, parse("--filter-tcp=0 --lua-desync=multisplit:pos=5", &u));
     check("negated zero holds nothing", -1, parse("--filter-tcp=~0 --lua-desync=multisplit:pos=5", &u));
     check("zero then 443 holds", 0, parse("--filter-tcp=0,443 --lua-desync=multisplit:pos=3", &u));
     check("repeated filters are ored", 0, parse("--filter-tcp=80 --filter-tcp=443 --lua-desync=multisplit:pos=3", &u));
     check_str("repeated filters pos", "3", u.prof.stage[0].pos);
-    check("repeated filters none hold", -1, parse("--filter-tcp=80 --filter-tcp=8443 --lua-desync=multisplit:pos=3", &u));
+    check("repeated filters with 8443 are taken", 0, parse("--filter-tcp=80 --filter-tcp=8443 --lua-desync=multisplit:pos=3", &u));
     check("port 80 alone", -1, parse("--filter-tcp=80 --lua-desync=multisplit:pos=5", &u));
-    check_str("port 80 alone why", "no tls section", u.why);
-    check("range below 443", -1, parse("--filter-tcp=80-442 --lua-desync=multisplit:pos=5", &u));
-    check("range above 443", -1, parse("--filter-tcp=444-500 --lua-desync=multisplit:pos=5", &u));
+    check_str("port 80 alone why", "for http", u.why);
+    check("range below 443 is taken", 0, parse("--filter-tcp=80-442 --lua-desync=multisplit:pos=5", &u));
+    check("range above 443 is taken", 0, parse("--filter-tcp=444-500 --lua-desync=multisplit:pos=5", &u));
     refused("letters in port list", "--filter-tcp=80,abc --lua-desync=multisplit:pos=5", "--filter-tcp=80,abc");
     refused("empty port list", "--filter-tcp= --lua-desync=multisplit:pos=5", "--filter-tcp=");
     refused("empty list item", "--filter-tcp=80,,443 --lua-desync=multisplit:pos=5", "--filter-tcp=80,,443");
@@ -431,7 +476,7 @@ static void every_stage_is_kept(void) {
     check("eight stages: the count", 8, u.prof.nstages);
     check_str("eight stages: the last", "8", u.prof.stage[7].pos);
     snprintf(text + n, sizeof text - n, "--lua-desync=multisplit:pos=9");
-    refused("ninth_stage_is_refused", text, "9 stages, at most 8");
+    refused("ninth_stage_is_refused", text, "more than 8 stages");
 }
 
 static void an_unfooled_decoy_is_allowed_behind_the_hello(void) {
@@ -618,7 +663,7 @@ static void a_long_payload_list_is_read_whole(void) {
             "--payload=http_req");
     refused("no empty in it",
             "--payload=http_req,http_reply,quic_initial,stun,discord_ip_discovery,wireguard_initiation --lua-desync=multisplit:pos=2",
-            "section 1 takes the tls traffic");
+            "for quic");
     refused("a cut word is no empty",
             "--payload=http_req,http_reply,quic_initial,stun,dht,empty_ack --lua-desync=multisplit:pos=2",
             "unknown name empty_ack");
@@ -630,12 +675,9 @@ static void own_flow_stages(void) {
             "stage 1: --payload=empty is not supported");
     refused("payload empty alone", "--payload=http_req,empty --lua-desync=multisplit:pos=2", "--payload=http_req,empty");
     check("empty beside the hello", 0, parse("--payload=empty,tls_client_hello --lua-desync=multisplit:pos=2", &u));
-    check("empty in a udp section", 0,
-          parse("--filter-udp=443 --payload=empty --lua-desync=multisplit:pos=2 --new --lua-desync=multisplit:pos=1", &u));
-    check("empty in a port 80 section", 0,
-          parse("--filter-tcp=80 --payload=empty --lua-desync=multisplit:pos=2 --new --lua-desync=multisplit:pos=1", &u));
-    check("empty after the section taken", 0,
-          parse("--lua-desync=multisplit:pos=1 --new --payload=empty --lua-desync=multisplit:pos=2", &u));
+    taken("empty in a udp section", "--filter-udp=443 --payload=empty --lua-desync=multisplit:pos=2 --new --lua-desync=multisplit:pos=1", "multisplit 1");
+    taken("empty in a port 80 section", "--filter-tcp=80 --payload=empty --lua-desync=multisplit:pos=2 --new --lua-desync=multisplit:pos=1", "multisplit 1");
+    taken("empty after the section taken", "--lua-desync=multisplit:pos=1 --new --payload=empty --lua-desync=multisplit:pos=2", "multisplit 1");
 }
 
 static void numeric_position_cuts_any_longer_hello(void) {
@@ -649,7 +691,6 @@ static void numeric_position_cuts_any_longer_hello(void) {
 
 static void allocation_failure_is_reported(void) {
     static const char text[] = "nfqws2 --hostlist=/x.txt \"--lua-init=public_tls_pattern=assert(tls_mod(fake_default_tls,'sni=x.com'),'e')\" "
-                               "--filter-udp=443 --lua-desync=fake:blob=fake_default_tls:repeats=6 --new "
                                "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000 --lua-desync=multisplit:pos=1,midsld";
     struct dsy_user u;
     struct dsy_profile g;
@@ -700,6 +741,11 @@ static struct dsy_user parsed(const char *what, const char *text) {
     return u;
 }
 
+static const char *noted(const char *text) {
+    struct dsy_user u = parsed(text, text);
+    return said(&u);
+}
+
 static void blob_files_are_found_by_base_name(void) {
     static const char *const where[] = {"@/opt/etc/nfqws2/blobs/tls_clienthello_vk_com.bin", "@tls_clienthello_vk_com.bin",
                                         "@/opt/zapret2/files/fake/tls_clienthello_vk_com.bin", "@../x/tls_clienthello_vk_com"};
@@ -709,7 +755,7 @@ static void blob_files_are_found_by_base_name(void) {
         snprintf(text, sizeof text, "--blob=vk:%s --lua-desync=fake:blob=vk:tcp_md5" SPLIT, where[i]);
         u = parsed(where[i], text);
         check_str("blob_files_are_found_by_base_name", "tls_clienthello_vk_com", u.prof.stage[0].blob);
-        check_str("a shipped file is not needed", "", u.need);
+        check_str("a shipped file is not needed", "", u.code);
     }
 }
 
@@ -718,27 +764,232 @@ static void a_file_not_shipped_is_named(void) {
     refused("a_file_not_shipped_is_named", "--blob=my:@/opt/x/my_tls.bin --lua-desync=fake:blob=my:tcp_md5" SPLIT,
             "stage 1: needs the file my_tls.bin");
     parse("--blob=my:@/opt/x/my_tls.bin --lua-desync=fake:blob=my:tcp_md5" SPLIT, &u);
-    check_str("the field holds the bare file name", "my_tls.bin", u.need);
+    check_str("a file not shipped: code", "file", u.code);
+    check_str("the field holds the bare file name", "my_tls.bin", u.arg);
     parse("--lua-desync=fake:blob=tls_max:tcp_md5" SPLIT, &u);
-    check_str("a name without a definition", "tls_max", u.need);
+    check_str("a name without a definition", "tls_max", u.arg);
     check_str("a name without a definition: why", "stage 1: needs the file tls_max", u.why);
     parse("--lua-desync=fake:blob=0x0:tcp_md5" SPLIT, &u);
-    check_str("other refusals leave the field empty", "", u.need);
+    check_str("another refusal has another code", "value", u.code);
     parse("--blob=my:@/x/my.bin --lua-desync=multisplit:pos=1:seqovl=5:seqovl_pattern=my", &u);
-    check_str("a pattern needs its file too", "my.bin", u.need);
+    check_str("a pattern needs its file too", "my.bin", u.arg);
     parse("--blob=my:@/x/my.bin --lua-desync=multidisorder:pos=1:seqovl=#my", &u);
-    check_str("a length needs its file too", "my.bin", u.need);
+    check_str("a length needs its file too", "my.bin", u.arg);
     u = parsed("a definition nobody uses needs nothing", "--blob=my:@/x/my.bin --lua-desync=multisplit:pos=1");
     refused("a definition without a value", "--blob=my --lua-desync=multisplit:pos=1", "--blob=my");
+}
+
+#define GOOGLE "--blob=x:@/opt/etc/nfqws2/tls_clienthello_google_com.bin "
+#define OWN_FAKE "--lua-desync=fake:blob=x:tcp_md5" SPLIT
+
+static void file_is_found_by_the_base_name_of_its_path(void) {
+    char dir[32];
+    struct dsy_user u;
+    files_make(dir);
+    files_put(dir, "tls_clienthello_google_com.bin", dsy_hello_rutracker, sizeof dsy_hello_rutracker);
+    refused("before the file is there", GOOGLE OWN_FAKE, "stage 1: needs the file tls_clienthello_google_com.bin");
+    dsy_files_from(dir);
+    u = parsed("unix path", GOOGLE OWN_FAKE);
+    check_str("the stage plays the file", "tls_clienthello_google_com.bin", u.prof.stage[0].blob);
+    u = parsed("windows path", "--blob=x:@C:\\x\\tls_clienthello_google_com.bin " OWN_FAKE);
+    check_str("windows path: the same file", "tls_clienthello_google_com.bin", u.prof.stage[0].blob);
+    refused("the alias is no file", "--lua-desync=fake:blob=x:tcp_md5" SPLIT, "stage 1: needs the file x");
+    check("split", 0, split(GOOGLE OWN_FAKE));
+    check("a candidate that can run", DSY_CAND_OK, cand[0].state);
+    files_drop(dir);
+    dsy_files_from(dir);
+    check("split without the file", 0, split(GOOGLE OWN_FAKE));
+    check("a candidate that needs a file", DSY_CAND_FILE, cand[0].state);
+    check_str("the file it needs", "tls_clienthello_google_com.bin", cand[0].u.arg);
+    dsy_files_from(NULL);
+}
+
+static uint64_t ident_of(const char *text) {
+    struct dsy_user u;
+    return parse(text, &u) ? 0 : u.ident;
+}
+
+static void refusal_of(const char *what, const char *text, const char *code, const char *arg, const char *why) {
+    struct dsy_user u;
+    check(what, -1, parse(text, &u));
+    check_str(what, code, u.code);
+    check_str(what, arg, u.arg);
+    check_str(what, why, u.why);
+}
+
+static void file_that_is_there_and_unfit_says_why(void) {
+    static uint8_t big[8193];
+    char dir[32];
+    files_make(dir);
+    files_put(dir, "big.bin", big, sizeof big);
+    files_put(dir, "empty.bin", big, 0);
+    check("symlink", 0, symlink("big.bin", files_path(dir, "link.bin")));
+    dsy_files_from(dir);
+    refusal_of("8193 bytes", "--blob=x:@/a/big.bin " OWN_FAKE, "file", "big.bin", "stage 1: the file big.bin is over 8192 bytes");
+    refusal_of("no bytes", "--blob=x:@/a/empty.bin " OWN_FAKE, "file", "empty.bin", "stage 1: the file empty.bin is empty");
+    refusal_of("a symlink", "--blob=x:@/a/link.bin " OWN_FAKE, "file", "link.bin",
+               "stage 1: the file link.bin is not a regular file");
+    refusal_of("no file", "--blob=x:@/a/none.bin " OWN_FAKE, "file", "none.bin", "stage 1: needs the file none.bin");
+    files_drop(dir);
+    dsy_files_from(NULL);
+}
+
+static void file_that_cannot_be_read_is_not_missing(void) {
+    static const char *const where[] = {
+        "--blob=x:@/a/own.bin " OWN_FAKE,
+        "--blob=x:@/a/own.bin --lua-desync=fake:blob=x:optional:tcp_md5" SPLIT,
+        "--blob=x:@/a/own.bin --lua-desync=multisplit:pos=1:seqovl=5:seqovl_pattern=x",
+        "--blob=x:@/a/own.bin --lua-desync=multisplit:pos=1:seqovl=5:seqovl_pattern=x:optional",
+        "--blob=x:@/a/own.bin --lua-desync=fakedsplit:pos=1:pattern=x:tcp_md5",
+        "--blob=x:@/a/own.bin --lua-desync=multisplit:pos=1:seqovl=#x",
+        "--blob=x:@/a/own.bin \"--lua-init=y=tls_mod(x,'rnd')\" --lua-desync=fake:blob=y:tcp_md5" SPLIT,
+    };
+    char dir[32], file[64];
+    files_make(dir);
+    files_put(dir, "own.bin", "abc", 3);
+    snprintf(file, sizeof file, "%s/own.bin", dir);
+    dsy_files_from(file);
+    for (size_t i = 0; i < sizeof where / sizeof *where; i++) {
+        struct dsy_user u;
+        check(where[i], -1, parse(where[i], &u));
+        check_str(where[i], "io", u.code);
+        check_str(where[i], "own.bin", u.arg);
+        check_has(where[i], "could not read the file own.bin: Not a directory", u.why);
+    }
+    check("split", 0, split(where[0]));
+    check("a candidate that cannot be judged", DSY_CAND_REFUSED, cand[0].state);
+    files_drop(dir);
+    dsy_files_from(NULL);
+}
+
+static void file_without_memory_for_it_is_not_missing(void) {
+    static const char *const where[] = {
+        "--blob=x:@/a/own.bin " OWN_FAKE,
+        "--blob=x:@/a/own.bin --lua-desync=fake:blob=x:optional:tcp_md5" SPLIT,
+        "--blob=x:@/a/own.bin --lua-desync=multisplit:pos=1:seqovl=5:seqovl_pattern=x",
+        "--blob=x:@/a/own.bin --lua-desync=fakedsplit:pos=1:pattern=x:tcp_md5",
+        "--blob=x:@/a/own.bin --lua-desync=multisplit:pos=1:seqovl=#x",
+        "--blob=x:@/a/own.bin \"--lua-init=y=tls_mod(x,'rnd')\" --lua-desync=fake:blob=y:tcp_md5" SPLIT,
+        "--lua-desync=fake:blob=own.bin:tcp_md5" SPLIT,
+    };
+    char dir[32];
+    files_make(dir);
+    files_put(dir, "own.bin", "abc", 3);
+    for (size_t i = 0; i < sizeof where / sizeof *where; i++) {
+        struct dsy_user u;
+        uint64_t ident;
+        int wrong = 0, r;
+        long k;
+        dsy_files_from(dir);
+        ident = ident_of(where[i]);
+        check(where[i], 1, ident != 0);
+        for (k = 0;; k++) {
+            dsy_files_from(dir);
+            allocs = 0;
+            fail_at = k;
+            r = dsy_user_parse(where[i], &u);
+            fail_at = -1;
+            if (allocs <= k) break;
+            wrong += r == -1 || (!r && u.ident != ident);
+        }
+        check(where[i], 0, wrong);
+    }
+    files_drop(dir);
+    dsy_files_from(NULL);
+}
+
+static void name_alone_is_found_too(void) {
+    char dir[32];
+    struct dsy_user u;
+    files_make(dir);
+    files_put(dir, "tls_max", "abc", 3);
+    dsy_files_from(dir);
+    u = parsed("a name alone", "--lua-desync=fake:blob=tls_max:tcp_md5" SPLIT);
+    check_str("a name alone", "tls_max", u.prof.stage[0].blob);
+    u = parsed("its length", "--lua-desync=multisplit:pos=10:seqovl=#tls_max:seqovl_pattern=tls_max");
+    check_str("its length", "3", u.prof.stage[0].seqovl);
+    check_str("its bytes as the fill", "tls_max", u.prof.stage[0].pattern);
+    u = parsed("a shipped file by its full name", "--lua-desync=fake:blob=tls_clienthello_vk_com.bin:tcp_md5" SPLIT);
+    check_str("a shipped file by its full name", "tls_clienthello_vk_com", u.prof.stage[0].blob);
+    files_drop(dir);
+    dsy_files_from(NULL);
+}
+
+static void alias_lives_only_in_its_paste(void) {
+    char dir[32];
+    uint64_t a, b;
+    files_make(dir);
+    files_put(dir, "one.bin", "abc", 3);
+    files_put(dir, "two.bin", "abd", 3);
+    files_put(dir, "three.bin", "abc", 3);
+    dsy_files_from(dir);
+    a = ident_of("--blob=x:@one.bin " OWN_FAKE);
+    b = ident_of("--blob=x:@two.bin " OWN_FAKE);
+    check("both run", 1, a && b);
+    check("one alias, two files, two strategies", 1, a != b);
+    check_u64("two aliases, equal bytes, one strategy", a, ident_of("--blob=y:@three.bin --lua-desync=fake:blob=y:tcp_md5" SPLIT));
+    files_drop(dir);
+    dsy_files_from(NULL);
+}
+
+static void ident_changes_with_one_byte_of_the_file(void) {
+    static uint8_t bytes[8192];
+    char dir[32];
+    uint64_t was;
+    files_make(dir);
+    memset(bytes, 'a', sizeof bytes);
+    files_put(dir, "own.bin", bytes, sizeof bytes);
+    dsy_files_from(dir);
+    was = ident_of("--blob=x:@own.bin " OWN_FAKE);
+    check("a file of 8192 bytes runs", 1, was != 0);
+    bytes[sizeof bytes - 1] ^= 1;
+    files_put(dir, "own.bin", bytes, sizeof bytes);
+    check_u64("until the next start it is the file as read", was, ident_of("--blob=x:@own.bin " OWN_FAKE));
+    dsy_files_from(dir);
+    check("then it is another strategy", 1, ident_of("--blob=x:@own.bin " OWN_FAKE) != was && ident_of("--blob=x:@own.bin " OWN_FAKE));
+    files_drop(dir);
+    dsy_files_from(NULL);
+}
+
+static void shipped_bytes_under_an_own_name_are_the_shipped_strategy(void) {
+    uint8_t more[sizeof dsy_fake_default_tls + 1] = {0};
+    char dir[32];
+    files_make(dir);
+    memcpy(more, dsy_fake_default_tls, sizeof dsy_fake_default_tls);
+    files_put(dir, "more.bin", more, sizeof more);
+    files_put(dir, "own.bin", dsy_fake_default_tls, sizeof dsy_fake_default_tls);
+    files_put(dir, "vk.bin", dsy_blob_find("tls_clienthello_vk_com")->b, 517);
+    dsy_files_from(dir);
+    check_u64("the default hello", ident_of("--lua-desync=fake:blob=fake_default_tls:tcp_md5" SPLIT), ident_of("--blob=x:@own.bin " OWN_FAKE));
+    check("the default hello and a byte is another", 1, ident_of("--blob=x:@more.bin " OWN_FAKE) != ident_of("--blob=x:@own.bin " OWN_FAKE));
+    check_u64("another", ident_of("--lua-desync=fake:blob=tls_clienthello_vk_com:tcp_md5" SPLIT), ident_of("--blob=x:@vk.bin " OWN_FAKE));
+    files_drop(dir);
+    dsy_files_from(NULL);
+}
+
+static void file_that_cannot_be_uploaded_is_not_asked_for(void) {
+    struct dsy_user u;
+    refused("a name with a blank", "'--blob=x:@/x/my hello.bin' " OWN_FAKE,
+            "stage 1: my hello.bin: a file name is 1 to 64 of A-Z a-z 0-9 . _ - and does not start with .");
+    parse("'--blob=x:@/x/my hello.bin' " OWN_FAKE, &u);
+    check_str("a name with a blank: code", "value", u.code);
+    check_str("a name with a blank: arg", "my hello.bin", u.arg);
+    parse("--blob=x:@/x/.bin " OWN_FAKE, &u);
+    check_str("a hidden file: code", "value", u.code);
+    refusal_of("the name of the client's hello", "--blob=x:@/x/reasm_data " OWN_FAKE, "value", "reasm_data",
+               "stage 1: reasm_data: this name means the client's own hello, a file cannot have it");
+    refusal_of("a name like bytes in hex", "--blob=x:@/x/0x16.bin " OWN_FAKE, "value", "0x16.bin",
+               "stage 1: 0x16.bin: a name that begins with 0x means bytes in hex, a file cannot have it");
+    u = parsed("nobody uses it", "'--blob=x:@/x/my hello.bin' --lua-desync=multisplit:pos=1");
 }
 
 static void optional_blob_skips_its_stage(void) {
     struct dsy_user u = parsed("optional blob", "--lua-desync=fake:blob=tls_max:optional:tcp_md5" SPLIT);
     check("optional blob: stages", 1, u.prof.nstages);
-    check_str("optional blob: note", "stage 1 skipped: no blob tls_max", u.note);
+    check_str("optional blob: note", "skip_blob tls_max", said(&u));
     u = parsed("optional pattern", "--lua-desync=multisplit:pos=1:seqovl=5:seqovl_pattern=tls_max:optional");
     check_str("optional pattern: zeros", "", u.prof.stage[0].pattern);
-    check_str("optional pattern: note", "stage 1: no blob tls_max, zeros in its place", u.note);
+    check_str("optional pattern: note", "zero_blob tls_max", said(&u));
 }
 
 static void hex_blobs(void) {
@@ -803,7 +1054,7 @@ static void free_lua_is_refused_by_name(void) {
     refused("free luaexec", "--lua-desync=luaexec:code=desync.x=1 --lua-desync=multisplit:pos=1", "stage 1: Lua code is not run: desync.x=1");
     refused("lua behind a known call", "\"--lua-init=a=tls_mod(fake_default_tls,'rnd');b()\" --lua-desync=multisplit:pos=1", "Lua code is not run");
     u = parsed("a script of one's own", "--lua-init=@/opt/my.lua --lua-init=@/opt/zapret-antidpi.lua --lua-desync=multisplit:pos=1");
-    check_str("a script of one's own: note", "--lua-init=my.lua ignored", u.note);
+    check_str("a script of one's own: note", "init_ignored my.lua", said(&u));
 }
 
 static void stage_payload_argument_and_negation(void) {
@@ -811,7 +1062,7 @@ static void stage_payload_argument_and_negation(void) {
     check("payload=~http_req acts on the hello", 2, u.prof.nstages);
     u = parsed("payload=~tls_client_hello", "--lua-desync=fake:blob=stun:tcp_md5:payload=~tls_client_hello,empty" SPLIT);
     check("payload=~tls_client_hello does not", 1, u.prof.nstages);
-    check_str("payload=~tls_client_hello: note", "stage 1 skipped: payload ~tls_client_hello,empty", u.note);
+    check_str("payload=~tls_client_hello: note", "skip_payload ~tls_client_hello,empty", said(&u));
     u = parsed("payload=http_req", "--lua-desync=fake:blob=stun:tcp_md5:payload=http_req" SPLIT);
     check("payload=http_req does not", 1, u.prof.nstages);
     refused("payload=empty", "--lua-desync=fake:blob=stun:tcp_md5:payload=empty" SPLIT, "payload=empty");
@@ -831,32 +1082,32 @@ static void odd_options_are_read(void) {
         struct dsy_odd want;
         const char *canon, *note;
     } row[] = {
-        {"badsum", {.badsum = 1}, ":badsum", "badsum: some large sites take the decoy for data"},
-        {"badsum=0", {.badsum = 1}, ":badsum", "badsum: some large sites take the decoy for data"},
+        {"badsum", {.badsum = 1}, ":badsum", "badsum"},
+        {"badsum=0", {.badsum = 1}, ":badsum", "badsum"},
         {"tcp_ack=-66000", {.ack = -66000}, ":tcp_ack=-66000", ""},
         {"tcp_ack=+5", {.ack = 5}, ":tcp_ack=5", ""},
         {"tcp_flags_unset=ACK", {.unset = 0x10}, ":tcp_flags_unset=16", ""},
-        {"tcp_flags_set=SYN", {.set = 2}, ":tcp_flags_set=2", "tcp_flags_set=SYN: some large sites reset the connection"},
+        {"tcp_flags_set=SYN", {.set = 2}, ":tcp_flags_set=2", "syn"},
         {"tcp_flags_set=syn,Fin,,push,urg,ece,cwr:tcp_flags_unset=psh,rst", {.set = 0xeb, .unset = 0x0c},
-         ":tcp_flags_set=235:tcp_flags_unset=12", "tcp_flags_set=SYN: some large sites reset the connection"},
-        {"ip_ttl=4", {.ttl = 4}, ":ip_ttl=4", "ip_ttl=4: only for a server farther away than that"},
+         ":tcp_flags_set=235:tcp_flags_unset=12", "syn"},
+        {"ip_ttl=4", {.ttl = 4}, ":ip_ttl=4", "ttl 4"},
         {"ip_ttl=4:tcp_md5", {.ttl = 4}, ":ip_ttl=4", ""},
         {"ip_ttl=255:tcp_md5", {.ttl = 255}, ":ip_ttl=255", ""},
         {"tcp_ack=-1:tcp_flags_set=PSH:tcp_md5", {.ack = -1, .set = 8}, ":tcp_ack=-1:tcp_flags_set=8", ""},
         {"ip_ttl=4:badsum", {.badsum = 1, .ttl = 4}, ":badsum:ip_ttl=4",
-         "badsum: some large sites take the decoy for data; ip_ttl=4: only for a server farther away than that"},
+         "badsum; ttl 4"},
         {"ip_ttl=4:tcp_seq=1000000", {.ttl = 4}, ":ip_ttl=4", ""},
         {"badsum:tcp_ts=-600000", {.badsum = 1}, ":badsum", ""},
         {"badsum:tcp_md5", {.badsum = 1}, ":badsum", ""},
         {"badsum:tcp_ack=-66000", {.badsum = 1, .ack = -66000}, ":badsum:tcp_ack=-66000", ""},
         {"badsum:tcp_seq=1000000", {.badsum = 1}, ":badsum", ""},
-        {"ip_ttl=70:badsum", {.badsum = 1, .ttl = 70}, ":badsum:ip_ttl=70", "badsum: some large sites take the decoy for data"},
+        {"ip_ttl=70:badsum", {.badsum = 1, .ttl = 70}, ":badsum:ip_ttl=70", "badsum"},
         {"ip_ttl=63:badsum", {.badsum = 1, .ttl = 63}, ":badsum:ip_ttl=63",
-         "badsum: some large sites take the decoy for data; ip_ttl=63: only for a server farther away than that"},
+         "badsum; ttl 63"},
         {"tcp_seq=5000:tcp_ack=-66000", {.ack = -66000}, ":tcp_ack=-66000", ""},
         {"tcp_ts=-1:tcp_flags_unset=ACK", {.unset = 0x10}, ":tcp_flags_unset=16", ""},
         {"tcp_ts=100000:tcp_flags_unset=ACK:tcp_flags_set=SYN", {.set = 2, .unset = 0x10}, ":tcp_flags_set=2:tcp_flags_unset=16",
-         "tcp_flags_set=SYN: some large sites reset the connection"},
+         "syn"},
         {"tcp_md5:tcp_flags_set=URG", {.set = 0x20}, ":tcp_flags_set=32", ""},
     };
     uint64_t id[sizeof row / sizeof *row];
@@ -872,7 +1123,7 @@ static void odd_options_are_read(void) {
         check(w, 1, got->ack == row[i].want.ack && got->badsum == row[i].want.badsum && got->set == row[i].want.set &&
               got->unset == row[i].want.unset && got->ttl == row[i].want.ttl);
         snprintf(w, sizeof w, "%s: its note", row[i].arg);
-        check_str(w, row[i].note, u.note);
+        check_str(w, row[i].note, said(&u));
         dsy_stage_canon(&u.prof.stage[0], canon, sizeof canon);
         snprintf(w, sizeof w, "%s: its text", row[i].arg);
         check_has(w, row[i].canon, canon);
@@ -928,9 +1179,9 @@ static void odd_options_that_do_not_help_are_refused(void) {
     parsed("tcp_ack after a part of the hello, the timestamp moved", "--lua-desync=hostfakesplit:tcp_ack=-66000:tcp_ts_up");
     u = parsed("badsum with a tcp_ack the server may take", "--lua-desync=hostfakesplit:badsum:ip_ttl=4:tcp_ack=-66000");
     check_str("badsum with a tcp_ack the server may take: note",
-              "badsum: some large sites take the decoy for data; ip_ttl=4: only for a server farther away than that", u.note);
+              "badsum; ttl 4", said(&u));
     u = parsed("badsum with a tcp_ack the server drops", "--lua-desync=hostfakesplit:badsum:ip_ttl=4:tcp_ack=-66000:tcp_ts_up");
-    check_str("badsum with a tcp_ack the server drops: note", "", u.note);
+    check_str("badsum with a tcp_ack the server drops: note", "", said(&u));
     parsed("tcp_ack ahead of every part", "--lua-desync=fakeddisorder:pos=midsld:tcp_ack=-66000");
     refused("tcp_ack between the parts", "--lua-desync=fakedsplit:pos=midsld:tcp_ack=-66000", "add tcp_ts_up");
     refused("a fill beside a decoy the server reads", "--lua-desync=fakedsplit:pos=5:seqovl=4:tcp_ack=-1", "stage 1: tcp_ack=-1: so small");
@@ -943,9 +1194,9 @@ static void odd_options_that_do_not_help_are_refused(void) {
     refused("a split copy of the hello with URG", "--lua-desync=multisplit:blob=reasm_data:pos=host+1:tcp_flags_set=URG",
             "stage 1: tcp_flags_set=URG: the server");
     u = parsed("badsum in the second stage", "--lua-desync=fake:blob=fake_default_tls:tcp_md5 " DECOY "badsum" SPLIT);
-    check_str("badsum in the second stage: note", "badsum: some large sites take the decoy for data", u.note);
+    check_str("badsum in the second stage: note", "badsum", said(&u));
     parse("--lua-desync=hostfakesplit:blob=fake_default_tls:badsum", &u);
-    check_str("a refused strategy carries no note of its decoy", "", u.note);
+    check_str("a refused strategy carries no note of its decoy", "", said(&u));
     parsed("FIN without ACK", DECOY "tcp_flags_set=FIN:tcp_flags_unset=ACK" SPLIT);
 }
 
@@ -974,7 +1225,7 @@ static void odd_fields_of_a_piece_are_read(void) {
 
 static void an_argument_nobody_reads_is_noted(void) {
     struct dsy_user u = parsed("midhost on multisplit", "--lua-desync=multisplit:pos=1:midhost=midsld");
-    check_str("an_argument_nobody_reads_is_noted", "stage 1: midhost has no effect", u.note);
+    check_str("an_argument_nobody_reads_is_noted", "no_effect midhost", said(&u));
 }
 
 static void drop_without_coverage_is_refused(void) {
@@ -983,14 +1234,14 @@ static void drop_without_coverage_is_refused(void) {
     refused("drop_without_coverage_is_refused: a part", "--lua-desync=tcpseg:pos=0,1 --lua-desync=drop", "never sent");
     refused("drop_without_coverage_is_refused: fooled", "--lua-desync=tcpseg:pos=0,-1:tcp_md5 --lua-desync=drop", "never sent");
     u = parsed("the whole hello and drop", "--lua-desync=tcpseg:pos=0,-1:seqovl=1 --lua-desync=drop:payload=tls_client_hello:dir=any");
-    check_str("the whole hello and drop: note", "", u.note);
+    check_str("the whole hello and drop: note", "", said(&u));
     refused("drop of what comes in", "--lua-desync=drop:dir=in", "dir=in");
 }
 
 static void split_shapes_are_read(void) {
     struct dsy_user u = parsed("first of a list", "--lua-desync=fakedsplit:pos=1,midsld:tcp_md5");
     check_str("first of a list: kept", "1", u.prof.stage[0].pos);
-    check_str("first of a list: note", "stage 1: pos=1,midsld: only the first marker counts", u.note);
+    check_str("first of a list: note", "one_marker pos=1,midsld", said(&u));
     u = parsed("two_hundred_sixty_repeats", "--lua-desync=tcpseg:pos=0,1:repeats=260");
     check("two_hundred_sixty_repeats", 260, u.prof.stage[0].repeats);
     refused("a list zapret2 cannot read", "--lua-desync=fakedsplit:pos=midsld,1:tcp_md5", "pos=midsld,1");
@@ -1000,7 +1251,7 @@ static void split_shapes_are_read(void) {
     refused("unfooled fake parts", "--lua-desync=fakedsplit:pos=1", "needs tcp_ts, tcp_seq or tcp_md5");
     refused("midhost of an unknown marker", "--lua-desync=hostfakesplit:midhost=mid:tcp_md5", "midhost=mid");
     parse("--lua-desync=fakedsplit:pattern=my:tcp_md5", &u);
-    check_str("a pattern of fake parts needs its file", "my", u.need);
+    check_str("a pattern of fake parts needs its file", "my", u.arg);
     parsed("no fake part needs no fooling", "--lua-desync=fakeddisorder:pos=1:nofake1:nofake2:nofake3:nofake4");
 }
 
@@ -1077,7 +1328,7 @@ static void one_quoted_line_is_split_at_options_only(void) {
     u = parsed("the same inside a quoted line", "\"--lua-init=pat=assert(tls_mod(fake_default_tls,'sni=a.com'),'a long text') "
                "--lua-desync=fake:blob=pat:tcp_md5" SPLIT "\"");
     check_str("the same inside a quoted line: name", "a.com", u.prof.stage[0].sni);
-    check_str("the same inside a quoted line: note", "", u.note);
+    check_str("the same inside a quoted line: note", "", said(&u));
 }
 
 static void options_are_read_the_way_getopt_reads_them(void) {
@@ -1085,11 +1336,10 @@ static void options_are_read_the_way_getopt_reads_them(void) {
         "--filter-tcp 443 --payload tls_client_hello --lua-desync multisplit:pos=2",
         "-filter-tcp=443 -payload=tls_client_hello -lua-desync=multisplit:pos=2",
         "-filter-tcp 443 -lua-desync multisplit:pos=2",
-        "--qnum 200 --filter-tcp 80 --lua-desync fake:blob=stun --new --filter-l7 tls --lua-desync multisplit:pos=2",
         "\"--filter-tcp 443 --lua-desync multisplit:pos=2\"",
         "\"-filter-tcp=443 -lua-desync=multisplit:pos=2\"",
-        "\"-filter-tcp=80 -lua-desync=multisplit:pos=5 -new --lua-init=a=assert(tls_mod(fake_default_tls,'rnd'),'x -text') -lua-desync=multisplit:pos=2\"",
-        "--filter-tcp=80 --lua-desync=multisplit:pos=5 --new=youtube --lua-desync=multisplit:pos=2",
+        "\"-filter-tcp=80 -new --lua-init=a=assert(tls_mod(fake_default_tls,'rnd'),'x -text') -lua-desync=multisplit:pos=2\"",
+        "--filter-tcp=80 --new=youtube --lua-desync=multisplit:pos=2",
         "--lua-desync=multisplit:pos=2 -- --lua-desync=multisplit:pos=5",
     };
     struct dsy_user u;
@@ -1099,7 +1349,7 @@ static void options_are_read_the_way_getopt_reads_them(void) {
         check_str("options_are_read_the_way_getopt_reads_them: pos", "2", u.prof.stage[0].pos);
     }
     u = parsed("a separate value of an ignored option", "-qnum 200 --hostlist /x.txt --lua-desync=multisplit:pos=2 -- tail");
-    check_str("a separate value of an ignored option: note", "--hostlist: applies to every name; -qnum ignored; everything after -- ignored", u.note);
+    check_str("a separate value of an ignored option: note", "every_name --hostlist; ignored -qnum; rest_ignored", said(&u));
     u = parsed("separate blob and init", "--blob z:0x00ff \"--lua-init\" \"pat=assert(tls_mod(fake_default_tls,'sni=a.com'),'a --text')\" "
                "--lua-desync fake:blob=z:tcp_md5 --lua-desync fake:blob=pat:tcp_md5" SPLIT);
     check_str("separate blob", "0x00ff", u.prof.stage[0].blob);
@@ -1108,32 +1358,52 @@ static void options_are_read_the_way_getopt_reads_them(void) {
     refused("a value nobody expects", "--skip=1 --lua-desync=multisplit:pos=2", "--skip=1 takes no value");
 }
 
-static void sections_nfqws2_never_runs(void) {
-    static const char *const first[] = {"--skip", "--template", "--template=tpl", "--filter-l3=ipv6", "--filter-l7=http", "--filter-l7=unknown",
-                                        "--filter-l7=tls --filter-l7=http", "--filter-udp=443", "--filter-icmp=8", "--filter-ipp=50"};
+static void a_section_for_other_traffic_is_no_tls_strategy(void) {
+    static const struct {
+        const char *filter;
+        enum dsy_cand_state state;
+        const char *code, *arg;
+    } other[] = {{"--filter-l3=ipv6", DSY_CAND_REFUSED, "argument", "--filter-l3=ipv6"},
+                 {"--filter-l7=http", DSY_CAND_REFUSED, "http", "--filter-l7=http"},
+                 {"--filter-l7=unknown", DSY_CAND_REFUSED, "no_tls", "--filter-l7=unknown"},
+                 {"--filter-l7=tls --filter-l7=http", DSY_CAND_REFUSED, "http", "--filter-l7=http"},
+                 {"--filter-udp=443", DSY_CAND_QUIC, "quic_later", ""},
+                 {"--filter-l7=quic", DSY_CAND_QUIC, "quic_later", ""},
+                 {"--filter-udp=443 --filter-l7=stun", DSY_CAND_REFUSED, "argument", "--filter-udp=443"},
+                 {"--filter-udp 5000", DSY_CAND_REFUSED, "argument", "--filter-udp=5000"},
+                 {"--filter-icmp=8", DSY_CAND_REFUSED, "argument", "--filter-icmp=8"},
+                 {"--filter-ipp=50", DSY_CAND_REFUSED, "argument", "--filter-ipp=50"},
+                 {"--filter-tcp=0", DSY_CAND_REFUSED, "no_tls", "--filter-tcp=0"}};
     static const char *const ours[] = {"--filter-l3=ipv4", "--filter-l3=ipv6 --filter-l3=ipv4", "--filter-l3=ipv4 --filter-l3=ipv6", "--filter-l3=ipv4,ipv6", "--filter-l7=all",
                                        "--filter-l7=known", "--filter-l7=http --filter-l7=tls", "--filter-l7=http,all",
                                        "--filter-udp=443 --filter-tcp=443", "--filter-icmp=8 --filter-tcp=443"};
+    static const char *const idle[] = {"--skip", "--template", "--template=tpl"};
     char text[200];
     struct dsy_user u;
-    for (size_t i = 0; i < sizeof first / sizeof *first; i++) {
-        snprintf(text, sizeof text, "%s --hostlist=/x --lua-desync=multisplit:pos=5 --new --lua-desync=multisplit:pos=2", first[i]);
-        u = parsed(first[i], text);
-        check_str("sections_nfqws2_never_runs", "2", u.prof.stage[0].pos);
-        check_has("sections_nfqws2_never_runs: note", "section", u.note);
-        check("a section not run says nothing of its names", 1, strstr(u.note, "every name") == NULL);
+    for (size_t i = 0; i < sizeof other / sizeof *other; i++) {
+        snprintf(text, sizeof text, "%s --hostlist=/x --lua-desync=multisplit:pos=5 --new --lua-desync=multisplit:pos=2", other[i].filter);
+        if (!holds(other[i].filter, text, 2)) continue;
+        state(other[i].filter, 0, other[i].state, other[i].code, other[i].arg);
+        shape("a_section_for_other_traffic_is_no_tls_strategy", &cand[1].u, "multisplit 2");
+        check_str("a_section_for_other_traffic_is_no_tls_strategy: note", "", said(&cand[1].u));
     }
     for (size_t i = 0; i < sizeof ours / sizeof *ours; i++) {
-        snprintf(text, sizeof text, "%s --lua-desync=multisplit:pos=5 --new --lua-desync=multisplit:pos=2", ours[i]);
-        u = parsed(ours[i], text);
-        check_str("a section that holds tls over ipv4", "5", u.prof.stage[0].pos);
+        snprintf(text, sizeof text, "%s --lua-desync=multisplit:pos=5", ours[i]);
+        shape("a section that holds tls over ipv4", &(struct dsy_user){.prof = parsed(ours[i], text).prof}, "multisplit 5");
     }
+    for (size_t i = 0; i < sizeof idle / sizeof *idle; i++) {
+        snprintf(text, sizeof text, "%s --hostlist=/x --lua-desync=oob:urp=1 --new --lua-desync=multisplit:pos=2", idle[i]);
+        u = parsed(idle[i], text);
+        shape("a section nfqws2 never runs is no candidate", &u, "multisplit 2");
+        check_str("a section nfqws2 never runs is no candidate: note", "section_skipped 1", said(&u));
+    }
+    if (holds("a section nfqws2 never runs beside two", "--skip --lua-desync=oob --new --lua-desync=multisplit:pos=1 --new --lua-desync=multisplit:pos=2", 2))
+        check_str("a section nfqws2 never runs beside two: note", "", said(&cand[1].u));
     u = parsed("skip ends with its section", "--skip --lua-desync=oob:urp=1 --new --lua-desync=multisplit:pos=2 --new --skip --payload=empty --lua-desync=x");
-    check("skip ends with its section: stages", 1, u.prof.nstages);
+    shape("skip ends with its section: stages", &u, "multisplit 2");
     refused("import", "--template=t --lua-desync=multisplit:pos=5 --new --import=t", "--import=t is not supported");
     refused("import beside a stage", "--import t --lua-desync=multisplit:pos=2", "--import=t is not supported");
-    parsed("import where it does not matter", "--lua-desync=multisplit:pos=2 --new --import=t --lua-desync=multisplit:pos=5");
-    parsed("import for udp", "--filter-udp=443 --import=t --new --lua-desync=multisplit:pos=2");
+    taken("import in another section", "--lua-desync=multisplit:pos=2 --new --import=t --lua-desync=multisplit:pos=5", "multisplit 2");
 }
 
 static void words_nfqws2_does_not_know_stop_it(void) {
@@ -1165,22 +1435,19 @@ static void out_range_decides_whether_a_stage_runs(void) {
         snprintf(text, sizeof text, "--payload=tls_client_hello '--out-range=%s' --lua-desync=multisplit:pos=5 --out-range=a" SPLIT, never[i]);
         u = parsed(never[i], text);
         check("out_range_decides_whether_a_stage_runs: not on the hello", 1, u.prof.nstages);
-        snprintf(note, sizeof note, "stage 1 skipped: --out-range=%s", never[i]);
-        check_str("out_range_decides_whether_a_stage_runs: note", note, u.note);
+        snprintf(note, sizeof note, "skip_range %s", never[i]);
+        check_str("out_range_decides_whether_a_stage_runs: note", note, said(&u));
     }
     for (size_t i = 0; i < sizeof runs / sizeof *runs; i++) {
         snprintf(text, sizeof text, "'--out-range=%s' --lua-desync=multisplit:pos=5", runs[i]);
         u = parsed(runs[i], text);
-        snprintf(note, sizeof note, "--out-range=%s: only the hello is changed", runs[i]);
-        check_str("a range that holds the hello", note, u.note);
+        snprintf(note, sizeof note, "first_only %s", runs[i]);
+        check_str("a range that holds the hello", note, said(&u));
     }
     u = parsed("a stage of empty packets that never runs", "--payload=empty --out-range=x --lua-desync=multisplit:pos=5 --out-range=a --payload=all" SPLIT);
     check("a stage of empty packets that never runs: stages", 1, u.prof.nstages);
-    u = parsed("the range of a section not run", "--filter-udp=443 --out-range=-d5 --lua-desync=fake:blob=stun --new --lua-desync=multisplit:pos=1");
-    check_str("the range of a section not run: note", "udp section skipped", u.note);
-    check_str("the whole range needs no note", "", parsed("the whole range", "--out-range=a --lua-desync=multisplit:pos=5").note);
-    u = parsed("a new section resets the range", "--filter-tcp=80 --out-range=x --lua-desync=multisplit:pos=5 --new --lua-desync=multisplit:pos=2");
-    check_str("a new section resets the range", "2", u.prof.stage[0].pos);
+    check_str("the whole range needs no note", "", noted("--out-range=a --lua-desync=multisplit:pos=5"));
+    taken("a new section resets the range", "--filter-tcp=80 --out-range=x --lua-desync=multisplit:pos=5 --new --lua-desync=multisplit:pos=2", "multisplit 2");
     refused("a stage run before the hello", "'--out-range=<s1' --lua-desync=multisplit:pos=5 --out-range=a" SPLIT,
             "stage 1: --out-range=<s1 is not supported");
     refused("one byte short of the smallest hello", "--out-range=-b249 --lua-desync=multisplit:pos=5 --out-range=a" SPLIT, "stage 1: --out-range=-b249 is not supported");
@@ -1203,7 +1470,7 @@ static void as_many_blobs_as_the_text_holds(void) {
     k -= 1;
     snprintf(text + k, sizeof text - k, " \"--lua-init=pat=tls_mod(fake_default_tls,'rnd')\" --lua-desync=fake:blob=pat:tcp_md5" SPLIT);
     u = parsed("a random blob after 300 names", text);
-    check("a random blob after 300 names: no place shared", 0, u.prof.stage[0].share);
+    check("a random blob after 300 names: its place", 301, u.prof.stage[0].share);
 }
 
 static void a_blob_is_defined_once(void) {
@@ -1241,7 +1508,7 @@ static void only_stages_that_act_are_counted(void) {
     u = parsed("only_stages_that_act_are_counted", text);
     check("only_stages_that_act_are_counted: stages", 8, u.prof.nstages);
     snprintf(text + k, sizeof text - k, "--lua-desync=multisplit:pos=9");
-    refused("the ninth that acts", text, "9 stages, at most 8");
+    refused("the ninth that acts", text, "more than 8 stages");
 }
 
 static void a_refusal_counts_the_stages_as_written(void) {
@@ -1282,23 +1549,9 @@ static void double_quotes_in_tls_mod(void) {
     check_str("double quotes in tls_mod: length", "668", u.prof.stage[0].seqovl);
 }
 
-static void the_first_section_that_matches_is_the_only_one(void) {
-    static const char why[] = "section 1 takes the tls traffic and changes nothing in the hello";
-    refused("nothing for the hello in it", "--filter-tcp=443 --payload=http_req --lua-desync=multisplit:pos=9 --new --filter-tcp=443" SPLIT, why);
-    refused("no stage in it", "--filter-tcp=443 --new --filter-tcp=443" SPLIT, why);
-    refused("nothing in it", "--qnum=200 --new" SPLIT, why);
-    refused("no packet for its stages", "--filter-tcp=443 --out-range=x --lua-desync=multisplit:pos=9 --new --filter-tcp=443" SPLIT, why);
-    refused("the second that is reached", "--filter-tcp=80 --lua-desync=multisplit:pos=9 --new --filter-l7=tls --new" SPLIT,
-            "section 2 takes the tls traffic and changes nothing in the hello");
-    refused("no stage at all", "--filter-tcp=443", "no --lua-desync=");
-    refused("no section for tls", "--filter-tcp=80 --lua-desync=multisplit:pos=9", "no tls section");
-    parsed("an empty one after it", "--lua-desync=multisplit:pos=1 --new --filter-tcp=443 --new");
-    check_str("ports add up", "5", parsed("ports add up", "--filter-tcp=443 --filter-tcp=80 --lua-desync=multisplit:pos=5 --new" SPLIT).prof.stage[0].pos);
-}
-
 static void an_option_may_be_cut_short(void) {
     static const char *const same[] = {"--lua-des=multisplit:pos=2", "--lua-d multisplit:pos=2", "-lua-des=multisplit:pos=2",
-                                       "--filter-t=80 --lua-desync=multisplit:pos=5 --ne --lua-desync=multisplit:pos=2",
+                                       "--filter-t=80 --ne --lua-desync=multisplit:pos=2",
                                        "--ski --lua-desync=multisplit:pos=5 --ne=a --lua-desync=multisplit:pos=2",
                                        "\"--filter-t=443 --lua-des=multisplit:pos=2\"", "--wf-tcp-out=443 --lua-desync=multisplit:pos=2",
                                        "--hostlist-auto=/x --lua-desync=multisplit:pos=2"};
@@ -1306,8 +1559,8 @@ static void an_option_may_be_cut_short(void) {
     refused("the start of two", "--payl=http_req --lua-desync=multisplit:pos=5", "--payl=http_req: the start of several options");
     refused("the start of many", "-f=1 --lua-desync=multisplit:pos=5", "-f=1: the start of several options");
     refused("not an option", "--payloads=all --lua-desync=multisplit:pos=5", "--payloads=all: not an option of nfqws2");
-    refused("not an option in a section not run", "--filter-tcp=80 --dpi-desync=fake --lua-desync=multisplit:pos=5 --new" SPLIT,
-            "--dpi-desync=fake: not an option of nfqws2");
+    taken("not an option in another section", "--filter-tcp=80 --payloads=all --lua-desync=multisplit:pos=5 --new" SPLIT, "multisplit 1");
+    refused("not an option without a stage", "--filter-tcp=443 --payloads=all", "--payloads=all: not an option of nfqws2");
     refused("an option of another system cut short", "--wf-tcp-o=443 --lua-desync=multisplit:pos=5", "--wf-tcp-o=443: not an option of nfqws2");
     refused("no value for daemon", "--daemon=1 --lua-desync=multisplit:pos=5", "--daemon=1 takes no value");
 }
@@ -1349,13 +1602,13 @@ static void stages_that_share_a_random_blob_are_not_two(void) {
 static void a_comment_in_quotes_is_no_option(void) {
     struct dsy_user u = parsed("a comment in quotes", "\"--lua-init=pat=tls_mod(fake_default_tls,'sni=a.com') -- it is\" --lua-desync=fake:blob=pat:tcp_md5" SPLIT);
     check_str("a_comment_in_quotes_is_no_option", "a.com", u.prof.stage[0].sni);
-    check_str("a_comment_in_quotes_is_no_option: note", "", u.note);
+    check_str("a_comment_in_quotes_is_no_option: note", "", said(&u));
     u = parsed("a comment without a space", "\"--lua-init=pat=tls_mod(fake_default_tls,'sni=a.com') --was=1 -x\" --lua-desync=fake:blob=pat:tcp_md5" SPLIT);
-    check_str("a comment without a space: note", "", u.note);
+    check_str("a comment without a space: note", "", said(&u));
     u = parsed("a comment inside a quoted line", "\"--lua-init pat=tls_mod(fake_default_tls,'sni=a.com') -- it is --lua-desync=fake:blob=pat:tcp_md5" SPLIT "\"");
     check("a comment inside a quoted line: stages", 2, u.prof.nstages);
     u = parsed("the end of options in a quoted line", "\"--lua-desync=multisplit:pos=1 -- tail\"");
-    check_str("the end of options in a quoted line: note", "everything after -- ignored", u.note);
+    check_str("the end of options in a quoted line: note", "rest_ignored", said(&u));
 }
 
 static void a_backslash_in_double_quotes(void) {
@@ -1396,6 +1649,76 @@ static void values_that_mean_something_else_are_refused(void) {
             "stage 1: seqovl=1449: its fill would reach the server as data");
 }
 
+static void every_note_has_its_code(void) {
+#define PLAIN "--lua-desync=multisplit:pos=1"
+    static const struct {
+        const char *text, *want;
+    } row[] = {
+        {"--ipset=/y.txt " PLAIN, "every_name --ipset"},
+        {"--filter-tcp=8443 " PLAIN, "any_port 8443"},
+        {"--lua-desync=circular:fails=2 " PLAIN ":strategy=1", "auto circular:fails=2"},
+        {"--in-range=a --lua-desync=circular --in-range=x " PLAIN ":strategy=1", "auto --in-range=a; auto circular"},
+        {PLAIN ":strategy=1 --lua-desync=multisplit:pos=2:strategy=2", "split_numbers"},
+        {"--ipset=/y " PLAIN ":strategy=1 --lua-desync=multisplit:pos=2:strategy=2", "split_numbers; every_name --ipset"},
+        {"--payload=http_req --lua-desync=circular --payload=all --lua-desync=circular " PLAIN ":strategy=1", "other_packets circular; auto circular"},
+        {"--lua-desync=circular " PLAIN ":strategy=1 --lua-desync=multisplit:pos=9", "auto circular; never_runs multisplit:pos=9"},
+        {"--out-range=-d10 " PLAIN, "first_only -d10"},
+        {"--payload=http_req --lua-desync=multisplit:pos=2 --payload=all " PLAIN, "skip_payload http_req"},
+        {"--lua-desync=multisplit:pos=2:payload=http_req " PLAIN, "skip_payload http_req"},
+        {"--out-range=x --lua-desync=multisplit:pos=2 --out-range=a " PLAIN, "skip_range x"},
+        {"--lua-desync=fake:blob=none.bin:optional:tcp_md5 " PLAIN, "skip_blob none.bin"},
+        {PLAIN ":seqovl=5:seqovl_pattern=none.bin:optional", "zero_blob none.bin"},
+        {"--lua-init=@/opt/my.lua " PLAIN, "init_ignored my.lua"},
+        {"--lua-desync=fakedsplit:pos=2,5:tcp_md5", "one_marker pos=2,5"},
+        {PLAIN ":midhost=midsld", "no_effect midhost"},
+        {"nfqws2 --qnum=200 " PLAIN, "ignored nfqws2; ignored --qnum"},
+        {PLAIN " -- tail", "rest_ignored"},
+        {"--skip --lua-desync=drop --new " PLAIN, "section_skipped 1"},
+        {"--lua-desync=fake:blob=stun:tcp_md5:tcp_flags_set=SYN " PLAIN, "syn"},
+        {"--lua-desync=fake:blob=stun:badsum " PLAIN, "badsum"},
+        {"--lua-desync=fake:blob=stun:ip_ttl=4 " PLAIN, "ttl 4"},
+    };
+    char text[200], want[200];
+    int first, minor;
+    for (size_t i = 0; i < sizeof row / sizeof *row; i++) {
+        check(row[i].text, 0, split(row[i].text));
+        check_str(row[i].text, row[i].want, said(&cand[0].u));
+        first = strstr("syn badsum ttl", cand[0].u.notes[0].code) != NULL;
+        if (strncmp(row[i].text, "--skip", 6)) {
+            snprintf(text, sizeof text, first ? "--ipset=/y %s" : "--lua-desync=fake:blob=stun:badsum %s", row[i].text);
+            snprintf(want, sizeof want, first ? "%s; every_name --ipset" : "badsum; %s", row[i].want);
+            check(text, 0, split(text));
+            check_str(text, want, said(&cand[0].u));
+            check(row[i].text, 0, split(row[i].text));
+        }
+        if (ncand > 1 || strstr(row[i].text, " -- ")) continue;
+        minor = strstr("ignored one_marker no_effect section_skipped", cand[0].u.notes[0].code) != NULL;
+        snprintf(text, sizeof text, minor ? "%s --payload=http_req --lua-desync=drop" : "--skip --lua-desync=drop --new %s", row[i].text);
+        snprintf(want, sizeof want, minor ? "skip_payload http_req; %s" : "%s; section_skipped 1", row[i].want);
+        check(text, 0, split(text));
+        check_str(text, want, said(&cand[0].u));
+    }
+}
+
+static void what_is_said_twice_is_counted_once(void) {
+    static const char *const ten[] = {"uid", "user", "name", "port", "chdir", "debug", "cookie", "writable", "lua-gc", "comment"};
+    static const char late[] = "--hostlist=/x --uid=2 --lua-gc=3 " PLAIN;
+    char text[4000];
+    size_t k = 0;
+    struct dsy_user u;
+    for (int i = 0; i < 100; i++) k += (size_t)snprintf(text + k, sizeof text - k, "--%s=%d ", ten[i % 10], i);
+    snprintf(text + k, sizeof text - k, "%s", late);
+    u = parsed("what_is_said_twice_is_counted_once", text);
+    check_str("what_is_said_twice_is_counted_once",
+              "every_name --hostlist; ignored --uid; ignored --user; ignored --name; ignored --port; ignored --chdir; ignored --debug; more 4", said(&u));
+    k = 0;
+    for (int i = 0; i < 300; i++) k += (size_t)snprintf(text + k, sizeof text - k, "word%d ", i);
+    snprintf(text + k, sizeof text - k, PLAIN);
+    u = parsed("300 words", text);
+    check_str("nine words", "ignored a; ignored b; ignored c; ignored d; ignored e; ignored f; ignored g; more 2", noted("a b c d e f g h i " PLAIN));
+    check_str("300 words", "ignored word0; ignored word1; ignored word2; ignored word3; ignored word4; ignored word5; ignored word6; more 293", said(&u));
+}
+
 static void notes_that_matter_come_first(void) {
     char text[2000];
     size_t k = 0;
@@ -1404,23 +1727,36 @@ static void notes_that_matter_come_first(void) {
                                         "hostlist-auto-fail-threshold", "hostlist-auto-fail-time", "hostlist-auto-retrans-threshold",
                                         "hostlist-auto-retrans-maxseq", "hostlist-auto-incoming-maxseq"};
     static const char *const other[] = {"pidfile", "user", "uid", "ctrack-timeouts", "server", "ipcache-lifetime", "writable", "lua-gc", "name", "cookie",
-                                        "filter-ssid", "filter-mark", "in-range", "wf-raw", "wf-save", "applist", "port", "chdir", "debug", "comment"};
+                                        "filter-ssid", "filter-mark", "wf-l3", "wf-raw", "wf-save", "applist", "port", "chdir", "debug", "comment"};
     for (int i = 0; i < 20; i++) k += (size_t)snprintf(text + k, sizeof text - k, "--%s=x ", other[i]);
     snprintf(text + k, sizeof text - k, "--hostlist=/x --hostlist=/y --payload=http_req --lua-desync=multisplit:pos=2 "
              "--payload=all --lua-desync=multisplit:pos=1");
     u = parsed("notes_that_matter_come_first", text);
-    check("notes_that_matter_come_first", 0,
-          strncmp(u.note, "--hostlist: applies to every name; stage 1 skipped: payload http_req; --pidfile ignored; ", 89));
-    check_has("the notes left out are counted", "; --writable ignored; --lua-gc ignored; and 12 more", u.note);
-    k = 0;
-    for (int i = 0; i < 9; i++) k += (size_t)snprintf(text + k, sizeof text - k, "--%s=x ", lists[i]);
-    snprintf(text + k, sizeof text - k, "--filter-udp=443 --lua-desync=fake:blob=stun --new --lua-desync=multisplit:pos=1");
-    check_str("notes of a section not run are not counted", "udp section skipped", parsed("notes of a section not run", text).note);
+    check_str("notes_that_matter_come_first",
+              "every_name --hostlist; skip_payload http_req; ignored --pidfile; ignored --user; ignored --uid; "
+              "ignored --ctrack-timeouts; ignored --server; more 15", said(&u));
     k = 0;
     for (int i = 0; i < 9; i++) k += (size_t)snprintf(text + k, sizeof text - k, "--%s=x ", lists[i]);
     snprintf(text + k, sizeof text - k, "--qnum=1 --lua-desync=multisplit:pos=1");
     u = parsed("over a buffer of those that matter", text);
-    check_has("over a buffer of those that matter: count", "; --hostlist-auto-fail-threshold: applies to every name; and 5 more", u.note);
+    check_str("nine of those that matter",
+              "every_name --hostlist-domains; every_name --hostlist-exclude; every_name --hostlist-exclude-domains; "
+              "every_name --hostlist-auto; every_name --hostlist-auto-fail-threshold; every_name --hostlist-auto-fail-time; "
+              "every_name --hostlist-auto-retrans-threshold; more 3", said(&u));
+    k = 0;
+    for (int i = 0; i < 8; i++) k += (size_t)snprintf(text + k, sizeof text - k, "--%s=x ", lists[i]);
+    snprintf(text + k, sizeof text - k, "--lua-desync=fake:blob=stun:badsum --lua-desync=fake:blob=stun:ip_ttl=3 --lua-desync=multisplit:pos=1");
+    u = parsed("what can break a site after eight others", text);
+    check_str("what can break a site stands before eight others",
+              "badsum; ttl 3; every_name --hostlist-domains; every_name --hostlist-exclude; every_name --hostlist-exclude-domains; "
+              "every_name --hostlist-auto; every_name --hostlist-auto-fail-threshold; more 3", said(&u));
+    k = 0;
+    for (int i = 0; i < 8; i++) k += (size_t)snprintf(text + k, sizeof text - k, "--%s=x ", other[i]);
+    snprintf(text + k, sizeof text - k, "--lua-desync=multisplit:pos=1");
+    u = parsed("eight fit", text);
+    check_str("eight are told whole",
+              "ignored --pidfile; ignored --user; ignored --uid; ignored --ctrack-timeouts; ignored --server; "
+              "ignored --ipcache-lifetime; ignored --writable; ignored --lua-gc", said(&u));
 }
 
 static int whole_text(const char *s) {
@@ -1446,9 +1782,30 @@ static void a_character_is_not_cut(void) {
     for (size_t i = 0; i < sizeof text / sizeof *text; i++) {
         struct dsy_user u;
         parse(text[i], &u);
-        check("a_character_is_not_cut: something is said", 1, u.note[0] || u.why[0]);
+        check("a_character_is_not_cut: something is said", 1, said(&u)[0] || u.why[0]);
         check("a_character_is_not_cut: reason", 1, whole_text(u.why));
-        check("a_character_is_not_cut: note", 1, whole_text(u.note));
+        check("a_character_is_not_cut: note", 1, whole_text(said(&u)));
+    }
+    check("an argument is cut at a character", 70,
+          (long)strlen(parsed("35 letters fit in 71 bytes", "\"" YA32 YA32 "\" --lua-desync=multisplit:pos=1").notes[0].arg));
+}
+
+static void bytes_that_are_no_character_are_not_told(void) {
+    static const struct { const char *text, *note; } row[] = {
+        {"\xed\xa0\x80z --lua-desync=multisplit:pos=1", "ignored z"},
+        {"\xf4\x90\x80\x80y --lua-desync=multisplit:pos=1", "ignored y"},
+        {"\xe0\x80\x80x --lua-desync=multisplit:pos=1", "ignored x"},
+        {"\xf0\x80\x80\x80w --lua-desync=multisplit:pos=1", "ignored w"},
+        {"\xed\x9f\xbf --lua-desync=multisplit:pos=1", "ignored \xed\x9f\xbf"},
+        {"\xf4\x8f\xbf\xbf --lua-desync=multisplit:pos=1", "ignored \xf4\x8f\xbf\xbf"},
+        {"\xe0\xa0\x80 --lua-desync=multisplit:pos=1", "ignored \xe0\xa0\x80"},
+        {"\xf0\x90\x80\x80 --lua-desync=multisplit:pos=1", "ignored \xf0\x90\x80\x80"},
+        {"\xed\xa0\x80 --lua-desync=multisplit:pos=1", ""},
+        {"--lua-init=@a/b/ --lua-desync=multisplit:pos=1", ""},
+    };
+    for (size_t i = 0; i < sizeof row / sizeof *row; i++) {
+        struct dsy_user u = parsed("bytes_that_are_no_character_are_not_told", row[i].text);
+        check_str("bytes_that_are_no_character_are_not_told", row[i].note, said(&u));
     }
 }
 
@@ -1645,6 +2002,77 @@ static void scan_skips_a_silver_duplicate(void) {
     if (system(path) != 0) check("cleanup", 0, -1);
 }
 
+static void scan_rows_count_past_the_limit_and_name_the_long_text(void) {
+    char dir[] = "/tmp/dsyuserXXXXXX";
+    char names[1][33], path[300], text[64];
+    struct dsy_user_files f;
+    char *big = malloc(16386);
+    if (!mkdtemp(dir) || !big) {
+        check("mkdtemp", 0, -1);
+        free(big);
+        return;
+    }
+    memset(big, ' ', 16385);
+    big[16385] = 0;
+    for (int i = 0; i < 3; i++) {
+        char name[8];
+        snprintf(name, sizeof name, "s%d", i);
+        snprintf(text, sizeof text, "--lua-desync=multisplit:pos=1,%d", 71 + i);
+        put(dir, name, text);
+    }
+    put(dir, "t-long", big);
+    free(big);
+    dsy_user_scan_files(dir, names, NULL, 1, &f);
+    check("rows of the limit case", 4, (long)f.n);
+    if (f.n == 4) {
+        check_str("first past the limit", "room", f.v[1].code);
+        check_str("is one too many", "1", f.v[1].arg);
+        check_str("second past the limit", "room", f.v[2].code);
+        check_str("is two too many", "2", f.v[2].arg);
+        check_str("a long file", "text_long", f.v[3].code);
+        check_str("a long file names the limit", "16384", f.v[3].arg);
+        check_str("a long file in words", "text over the limit of 16384 bytes", f.v[3].why);
+    }
+    dsy_user_files_free(&f);
+    snprintf(path, sizeof path, "rm -rf '%s'", dir);
+    if (system(path) != 0) check("cleanup", 0, -1);
+}
+
+static void scan_rows_tell_the_files_they_ask_for(void) {
+    static const struct {
+        const char *name, *text;
+        unsigned uses;
+    } t[] = {
+        {"a", "--lua-desync=multisplit:pos=1,71", 0},
+        {"b", "--lua-desync=fake:blob=two.bin:tcp_md5 --lua-desync=multisplit:pos=2", 4},
+        {"c", "--blob=x:@one.bin --blob=y:@two.bin --lua-desync=fake:blob=x:tcp_md5 --lua-desync=multisplit:seqovl=5:seqovl_pattern=y:pos=9", 6},
+        {"d", "--lua-desync=fake:blob=bad.bin:tcp_md5 --lua-desync=multisplit:pos=2", 1},
+        {"f", "--lua-desync=fake:blob=one.bin:tcp_md5 --lua-desync=fake:blob=gone.bin:tcp_md5 --lua-desync=multisplit:pos=3", 2},
+        {"g", "--lua-desync=fake:blob=tls_clienthello_vk_com:tcp_md5 --lua-desync=multisplit:pos=2", 0},
+    };
+    char dir[] = "/tmp/dsyuserXXXXXX", blobs[32], names[8][33];
+    struct dsy_user_files f;
+    if (!mkdtemp(dir)) {
+        check("mkdtemp", 0, -1);
+        return;
+    }
+    files_make(blobs);
+    files_put(blobs, "bad.bin", "", 0);
+    files_put(blobs, "one.bin", "1", 1);
+    files_put(blobs, "two.bin", "2", 1);
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) put(dir, t[i].name, t[i].text);
+    dsy_files_from(blobs);
+    dsy_blob_find("bad.bin");
+    dsy_user_scan_files(dir, names, NULL, 8, &f);
+    check("a row for each", sizeof t / sizeof *t, (long)f.n);
+    for (size_t i = 0; i < f.n && i < sizeof t / sizeof *t; i++) check(t[i].text, t[i].uses, f.v[i].uses);
+    dsy_user_files_free(&f);
+    dsy_files_from(NULL);
+    files_drop(blobs);
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) unlink(files_path(dir, t[i].name));
+    rmdir(dir);
+}
+
 static void scan_files_reports_every_verdict(void) {
     char dir[] = "/tmp/dsyuserXXXXXX";
     char names[3][33];
@@ -1663,14 +2091,23 @@ static void scan_files_reports_every_verdict(void) {
     put(dir, "f-ok", "--lua-desync=multisplit:pos=1,73");
     put(dir, "g-late", "--lua-desync=multisplit:pos=1,74");
     put(dir, "H", "--lua-desync=multisplit:pos=1,75");
+    snprintf(path, sizeof path, "%s/n-zero", dir);
+    {
+        static const char zero[] = "--lua-desync=multisplit:pos=1,78\0--lua-desync=oob";
+        FILE *z = fopen(path, "w");
+        if (z) {
+            fwrite(zero, 1, sizeof zero - 1, z);
+            fclose(z);
+        }
+    }
     put(dir, ".hidden", "--lua-desync=multisplit:pos=1,76");
     snprintf(path, sizeof path, "%s/z-link", dir);
     if (symlink("/etc/hostname", path)) check("symlink", 0, -1);
     memset(names, 0, sizeof names);
     size_t n = dsy_user_scan_files(dir, names, NULL, 3, &f);
     check("files count of valid", 3, (long)n);
-    check("files rows without dotfile", 9, (long)f.n);
-    if (f.n == 9) {
+    check("files rows without dotfile", 10, (long)f.n);
+    if (f.n == 10) {
         check_str("row 0 name", "H", f.v[0].name);
         check("row 0 refused by name", -1, f.v[0].index);
         check_str("row 0 text kept", "--lua-desync=multisplit:pos=1,75", f.v[0].text);
@@ -1686,9 +2123,18 @@ static void scan_files_reports_every_verdict(void) {
         check("row 6 valid index", 2, f.v[6].index);
         check_str("row 7 name", "g-late", f.v[7].name);
         check_str("row 7 reason", "over the limit of 3", f.v[7].why);
-        check_str("row 8 name", "z-link", f.v[8].name);
-        check_str("row 8 reason", "not a regular file", f.v[8].why);
-        check("row 8 no text", 1, f.v[8].text == NULL);
+        check_str("a file with a zero byte: name", "n-zero", f.v[8].name);
+        check_str("a file with a zero byte: reason", "a zero byte in the text", f.v[8].why);
+        check_str("row 9 name", "z-link", f.v[9].name);
+        check_str("row 9 reason", "not a regular file", f.v[9].why);
+        check("row 9 no text", 1, f.v[9].text == NULL);
+        static const char *const codes[][2] = {{"name", "H"},          {"", ""},     {"function", "oob"}, {"same", "golden:1"},
+                                               {"same", "user:a-ok"},  {"", ""},     {"", ""},            {"room", "1"},
+                                               {"other", ""},          {"other", ""}};
+        for (int i = 0; i < 10; i++) {
+            check_str("row code", codes[i][0], f.v[i].code);
+            check_str("row arg", codes[i][1], f.v[i].arg);
+        }
     }
     dsy_user_files_free(&f);
     check("files freed", 0, (long)f.n);
@@ -1713,20 +2159,1189 @@ static void scan_files_reports_every_verdict(void) {
     if (system(path) != 0) check("cleanup", 0, -1);
 }
 
+static const char mockup[] = "--filter-tcp=443 --filter-l7=tls --hostlist=/opt/etc/nfqws2/user.list\n"
+                             "--lua-desync=fake:blob=tls_google:tcp_md5:repeats=6 --lua-desync=multisplit:pos=1,midsld\n"
+                             "--new\n"
+                             "--lua-desync=fake:blob=tls_sochi:badsum --lua-desync=multidisorder:pos=2\n";
+
+static char *slurp(const char *path) {
+    FILE *f = fopen(path, "r");
+    char *text = NULL;
+    long n;
+    if (!f) return NULL;
+    if (!fseek(f, 0, SEEK_END) && (n = ftell(f)) >= 0 && !fseek(f, 0, SEEK_SET) && (text = malloc((size_t)n + 1)))
+        text[fread(text, 1, (size_t)n, f)] = 0;
+    fclose(f);
+    return text;
+}
+
+static char *paste_named(const char *name) {
+    char head[60], *text = slurp("tests/dsy-pastes.txt"), *at, *end;
+    snprintf(head, sizeof head, "=== %s\n", name);
+    at = text ? strstr(text, head) : NULL;
+    if (!at) {
+        check(name, 0, -1);
+        free(text);
+        return NULL;
+    }
+    at += strlen(head);
+    end = strstr(at, "\n=== ");
+    if (end) end[1] = 0;
+    memmove(text, at, strlen(at) + 1);
+    return text;
+}
+
+static void new_gives_one_candidate_per_tls_section(void) {
+    char *text = paste_named("mockup");
+    if (!text) return;
+    check_str("the mockup's paste is in the file", mockup, text);
+    if (holds("new_gives_one_candidate_per_tls_section", text, 2)) {
+        state("mockup", 0, DSY_CAND_FILE, "file", "tls_google");
+        state("mockup", 1, DSY_CAND_FILE, "file", "tls_sochi");
+        check_str("the first section's text",
+                  "--filter-tcp=443 --filter-l7=tls --hostlist=/opt/etc/nfqws2/user.list\n"
+                  "--lua-desync=fake:blob=tls_google:tcp_md5:repeats=6 --lua-desync=multisplit:pos=1,midsld",
+                  cand[0].text);
+        check_str("the second section's text", "--lua-desync=fake:blob=tls_sochi:badsum --lua-desync=multidisorder:pos=2", cand[1].text);
+    }
+    free(text);
+}
+
+static void circular_gives_one_per_number(void) {
+    static const char *const want[] = {"fake stun2; fake tls_clienthello2; multisplit 1", "fake tls_clienthello; multisplit 1", "",
+                                       "fake 0x00000000; multisplit 1,midsld", "hostfakesplit ; hostfakesplit "};
+    char *text = paste_named("nfqws2-keenetic");
+    if (!text) return;
+    if (holds("circular_gives_one_per_number", text, 5))
+        for (size_t k = 0; k < 5; k++) {
+            if (k == 2) state("stock", k, DSY_CAND_REFUSED, "breaks", "tcp_seq=10000");
+            else state("stock", k, DSY_CAND_OK, "", "");
+            shape("stock: stages", &cand[k].u, want[k]);
+            check("no other number in the text", 1, !strstr(cand[k].text, k ? "strategy=1" : "strategy=2") && !strstr(cand[k].text, "circular"));
+        }
+    free(text);
+    text = paste_named("zapret2 circular");
+    if (!text) return;
+    if (holds("the manual's circular", text, 2)) {
+        shape("the manual's circular: 1", &cand[0].u, "fake fake_default_tls");
+        shape("the manual's circular: 2", &cand[1].u, "multidisorder 2");
+        check_str("the rotation is named", "badsum; first_only -s34228; auto --in-range=-s5556; auto circular; skip_payload http_req", said(&cand[0].u));
+    }
+    free(text);
+}
+
+static void learn_is_read_like_circular(void) {
+    uint64_t id[5] = {0};
+    char *text = paste_named("nfqws2-keenetic"), *at;
+    if (!text) return;
+    if (!split(text) && ncand == 5)
+        for (size_t k = 0; k < 5; k++) id[k] = cand[k].u.ident;
+    at = strstr(text, "circular:");
+    check("the stock rotation is found", 1, at != NULL);
+    if (at) {
+        memcpy(at, "learn:x=:", 9);
+        if (holds("learn_is_read_like_circular", text, 5))
+            for (size_t k = 0; k < 5; k++) check_u64("learn_is_read_like_circular", id[k], cand[k].u.ident);
+    }
+    free(text);
+    text = paste_named("learn");
+    if (!text) return;
+    if (holds("a learn paste", text, 2)) {
+        shape("a learn paste: 1", &cand[0].u, "fake stun; multisplit 1");
+        shape("a learn paste: 2", &cand[1].u, "fake stun; multidisorder midsld");
+        check_str("a learn paste: note", "auto learn:fails=2", said(&cand[1].u));
+    }
+    free(text);
+}
+
+static void unnumbered_before_circular_runs_in_all(void) {
+    static const char text[] = "--lua-desync=fake:blob=stun:tcp_md5 --lua-desync=circular --lua-desync=multisplit:pos=3:strategy=1 "
+                               "--lua-desync=multisplit:pos=9 --lua-desync=multidisorder:pos=4:strategy=2:final";
+    if (!holds("unnumbered_before_circular_runs_in_all", text, 2)) return;
+    shape("unnumbered_before_circular_runs_in_all: 1", &cand[0].u, "fake stun; multisplit 3");
+    shape("unnumbered_before_circular_runs_in_all: 2", &cand[1].u, "fake stun; multidisorder 4");
+    check_str("unnumbered_after_is_left_out: text", "--lua-desync=fake:blob=stun:tcp_md5 --lua-desync=multidisorder:pos=4:strategy=2:final", cand[1].text);
+    check_str("unnumbered_after_is_left_out: note", "auto circular; never_runs multisplit:pos=9", said(&cand[1].u));
+}
+
+static void numbers_without_a_rotation(void) {
+    struct dsy_user u;
+    if (holds("numbers_without_a_rotation", "--lua-desync=multisplit:pos=1:strategy=2 --lua-desync=fake:blob=stun:tcp_md5 --lua-desync=multisplit:pos=2:strategy=7", 2)) {
+        shape("numbers_without_a_rotation: 2", &cand[0].u, "multisplit 1; fake stun");
+        shape("numbers_without_a_rotation: 7", &cand[1].u, "fake stun; multisplit 2");
+        check_str("numbers_without_a_rotation: note", "split_numbers", said(&cand[1].u));
+    }
+    u = parsed("one number is one strategy", "--lua-desync=fake:blob=stun:tcp_md5 --lua-desync=multisplit:pos=2:strategy=7");
+    shape("one number is one strategy: stages", &u, "fake stun; multisplit 2");
+    check_str("one number is one strategy: note", "", said(&u));
+}
+
+static void gap_and_bad_numbers(void) {
+    static const struct { const char *text, *code, *arg; } row[] = {
+        {"--lua-desync=circular --lua-desync=multisplit:pos=1:strategy=1 --lua-desync=multisplit:pos=2:strategy=3", "gap", "2"},
+        {"--lua-desync=circular --lua-desync=multisplit:pos=1:strategy=2", "gap", "1"},
+        {"--lua-desync=circular --lua-desync=multisplit:pos=1", "gap", "1"},
+        {"--lua-desync=circular --lua-desync=multisplit:pos=1:strategy=65", "number", "strategy=65"},
+        {"--lua-desync=circular --lua-desync=multisplit:pos=1:strategy=0", "number", "strategy=0"},
+        {"--lua-desync=circular --lua-desync=multisplit:pos=1:strategy=-1", "number", "strategy=-1"},
+        {"--lua-desync=circular --lua-desync=multisplit:pos=1:strategy=4294967297", "number", "strategy=4294967297"},
+        {"--lua-desync=circular --lua-desync=multisplit:pos=1:strategy", "number", "strategy="},
+        {"--lua-desync=multisplit:pos=1:strategy=x", "number", "strategy=x"},
+        {"--lua-desync=multisplit:pos=1:strategy=1a", "number", "strategy=1a"},
+    };
+    char text[4000];
+    size_t n = 0;
+    for (size_t i = 0; i < sizeof row / sizeof *row; i++)
+        if (holds("gap_and_bad_numbers", row[i].text, 1)) state(row[i].text, 0, DSY_CAND_REFUSED, row[i].code, row[i].arg);
+    n += (size_t)snprintf(text, sizeof text, "--lua-desync=circular");
+    for (int i = 64; i; i--) n += (size_t)snprintf(text + n, sizeof text - n, " --lua-desync=multisplit:pos=%d:strategy=%d", i, i);
+    if (holds("sixty-four numbers, the last first", text, 64)) shape("sixty-four numbers: the last", &cand[63].u, "multisplit 64");
+}
+
+static void one_strategy_keeps_its_bytes(void) {
+    static const char text[] = "\xef\xbb\xbf# mine\r\nNFQWS_ARGS=\"--qnum=200  --blob=unused:0x00\r\n\t--lua-desync=multisplit:pos=1\" \r\n\r\n";
+    if (!holds("one_strategy_keeps_its_bytes", text, 1)) return;
+    state("one_strategy_keeps_its_bytes", 0, DSY_CAND_OK, "", "");
+    check_str("one_strategy_keeps_its_bytes: text", text, cand[0].text);
+    if (holds("a refused one keeps them too", "  --lua-desync=oob:urp=1 # x\n", 1)) check_str("a refused one keeps them too: text", "  --lua-desync=oob:urp=1 # x\n", cand[0].text);
+}
+
+static size_t same_after_a_cut(const char *what, const char *text) {
+    size_t bad = 0;
+    for (size_t k = 0; k < ncand; k++) {
+        struct dsy_user u;
+        int r = parse(cand[k].text, &u), same;
+        if (cand[k].state == DSY_CAND_OK) same = !r && u.ident == cand[k].u.ident;
+        else same = !strcmp(cand[k].u.code, "same") ? !r : r == -1 && !strcmp(u.code, cand[k].u.code) && !strcmp(u.arg, cand[k].u.arg);
+        if (same) continue;
+        bad++;
+        printf("     %s, %zu of\n%s\n     cut as\n%s\n     %s %s %s, was %s %s\n", what, k + 1, text, cand[k].text, u.code, u.arg, u.why, cand[k].u.code,
+               cand[k].u.arg);
+    }
+    return bad;
+}
+
+static void every_excerpt_parses_to_the_same_ident(void) {
+    static const char *const names[] = {"nfqws2-keenetic", "mockup", "zapret2 circular", "learn", "zapret2 winws2"};
+    char *all = slurp("tests/dsy-vectors.txt"), *save = NULL, dir[32];
+    size_t rows = 0, bad = 0;
+    int nfile;
+    files_make(dir);
+    if (all) files_of_vectors(dir, all, &nfile);
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        char *text = paste_named(names[i]);
+        if (!text) continue;
+        check(names[i], 0, split(text));
+        check("every_excerpt_parses_to_the_same_ident: pastes", 0, (long)same_after_a_cut(names[i], text));
+        free(text);
+    }
+    check("the vectors are read", 1, all != NULL);
+    dsy_files_from(dir);
+    for (char *line = all ? strtok_r(all, "\n", &save) : NULL; line; line = strtok_r(NULL, "\n", &save)) {
+        char *text = line, *two;
+        struct dsy_user u;
+        if (strncmp(line, "strategy ", 9)) continue;
+        for (int i = 0; i < 3; i++) text = strchr(text, ' ') + 1;
+        rows++;
+        two = malloc(strlen(text) + 80);
+        if (!two) break;
+        for (int conf = 0; conf < 1 + !strchr(text, '"'); conf++) {
+            sprintf(two, conf ? "NFQWS_ARGS=\"%s --new --lua-desync=multisplit:pos=777\"" : "%s --new --lua-desync=multisplit:pos=777", text);
+            if (parse(text, &u) || split(two) || ncand != 2 || cand[0].state != DSY_CAND_OK || cand[0].u.ident != u.ident || !strcmp(cand[0].text, two)) {
+                bad++;
+                printf("     not cut: %s\n", two);
+            } else {
+                bad += same_after_a_cut("vector", two);
+            }
+        }
+        free(two);
+    }
+    free(all);
+    dsy_files_from(NULL);
+    files_drop(dir);
+    check("every_excerpt_parses_to_the_same_ident: vectors", 0, (long)bad);
+    check("every_excerpt_parses_to_the_same_ident: enough of them", 1, rows > 300);
+}
+
+static void excerpt_keeps_the_blob_lines_its_stages_use(void) {
+    if (holds("excerpt_keeps_the_blob_lines_its_stages_use",
+              "--qnum=200 --blob=a:0x0102 --blob=b:0x03 --blob=c:0x04 --filter-tcp=443 --payload=http_req --payload=all --lua-desync=fake:blob=b:tcp_md5 "
+              "--lua-desync=multisplit:pos=1:seqovl=5:seqovl_pattern=c --out-range=-d3 --new --lua-desync=fake:blob=a:tcp_md5 --lua-desync=multidisorder:pos=2:seqovl=#d "
+              "--blob=d:0x0506",
+              2)) {
+        check_str("excerpt: b and c",
+                  "--blob=b:0x03 --blob=c:0x04 --filter-tcp=443 --payload=all --lua-desync=fake:blob=b:tcp_md5 "
+                  "--lua-desync=multisplit:pos=1:seqovl=5:seqovl_pattern=c",
+                  cand[0].text);
+        check_str("excerpt: a and d", "--blob=a:0x0102 --lua-desync=fake:blob=a:tcp_md5 --lua-desync=multidisorder:pos=2:seqovl=#d --blob=d:0x0506", cand[1].text);
+    }
+    if (holds("excerpt: a blob made of a blob",
+              "--blob h:@x/tls_clienthello.bin --blob=z:0x00 '--lua-init=p=tls_mod(h,\"sni=a.com\")' --lua-init=n=1 --lua-desync=fakedsplit:pattern=p:tcp_md5 --new "
+              "\"--lua-desync=luaexec:code=desync.q=tls_mod(p,'rnd',desync.reasm_data)\" --lua-desync=fake:blob=q:tcp_md5" SPLIT,
+              2)) {
+        check_str("excerpt: a blob made of a blob",
+                  "--blob h:@x/tls_clienthello.bin '--lua-init=p=tls_mod(h,\"sni=a.com\")' --lua-desync=fakedsplit:pattern=p:tcp_md5", cand[0].text);
+        check_str("excerpt: a blob made in a stage",
+                  "--blob h:@x/tls_clienthello.bin '--lua-init=p=tls_mod(h,\"sni=a.com\")' "
+                  "\"--lua-desync=luaexec:code=desync.q=tls_mod(p,'rnd',desync.reasm_data)\" --lua-desync=fake:blob=q:tcp_md5" SPLIT,
+                  cand[1].text);
+    }
+    if (holds("excerpt out of a conf value",
+              "A=\"--lua-init=p=assert(tls_mod(fake_default_tls,'sni=a.com'),'a b') --lua-desync=fake:blob=p:tcp_md5\"\nB='" SPLIT "'", 2))
+        check_str("excerpt out of a conf value: quoted anew", "\"--lua-init=p=assert(tls_mod(fake_default_tls,'sni=a.com'),'a b')\" --lua-desync=fake:blob=p:tcp_md5",
+                  cand[0].text);
+}
+
+static void a_backslash_at_a_token_end_joins_nothing(void) {
+    if (!holds("a_backslash_at_a_token_end_joins_nothing", "--hostlist=C:\\x\\ \n--lua-desync=multisplit:pos=1\n--new --lua-desync=multisplit:pos=2", 2)) return;
+    check_str("a_backslash_at_a_token_end_joins_nothing", "--hostlist=C:\\x\\ --lua-desync=multisplit:pos=1", cand[0].text);
+}
+
+static void a_rotation_with_a_number_is_no_stage(void) {
+    if (!holds("a_rotation_with_a_number_is_no_stage", "--lua-desync=circular:strategy=1 --lua-desync=multisplit:pos=1:strategy=1", 1)) return;
+    state("a_rotation_with_a_number_is_no_stage", 0, DSY_CAND_OK, "", "");
+}
+
+static void a_shared_blob_past_300_definitions_keeps_its_ident(void) {
+    static const char use[] = "--lua-desync=fake:blob=r:tcp_md5 --lua-desync=fake:blob=r:tcp_md5" SPLIT;
+    char text[9000];
+    size_t k = 0;
+    for (int i = 0; i < 300; i++) k += (size_t)snprintf(text + k, sizeof text - k, "--blob=b%d:0x00 ", i);
+    snprintf(text + k, sizeof text - k, "'--lua-init=r=tls_mod(fake_default_tls,\"rnd\")' %s --new --lua-desync=multisplit:pos=2", use);
+    if (!holds("a_shared_blob_past_300_definitions_keeps_its_ident", text, 2)) return;
+    snprintf(text, sizeof text, "'--lua-init=r=tls_mod(fake_default_tls,\"rnd\")' %s", use);
+    check_str("a shared blob past 300 definitions: text", text, cand[0].text);
+    check_u64("a_shared_blob_past_300_definitions_keeps_its_ident", parsed("the same alone", text).ident, cand[0].u.ident);
+}
+
+static void line_starting_with_hash_is_a_comment(void) {
+    struct dsy_user u = parsed("line_starting_with_hash_is_a_comment",
+                               "# --lua-desync=oob \"\n--lua-desync=fake:blob=stun:tcp_md5 \\\n  \t# 'two\n--lua-desync=multisplit:pos=1 # --new --tail\n");
+    shape("line_starting_with_hash_is_a_comment: stages", &u, "fake stun; multisplit 1");
+    u = parsed("a comment inside a quoted value", "ARGS=\"--lua-desync=fake:blob=stun:tcp_md5\n # it's \"x\"\n --lua-desync=multisplit:pos=1\"");
+    shape("a comment inside a quoted value: stages", &u, "fake stun; multisplit 1");
+    u = parsed("hash_inside_a_value_stays", "\"--lua-init=pat=tls_mod(fake_default_tls,'sni=a.com')\" --lua-desync=multisplit:pos=1:seqovl=#pat:seqovl_pattern=pat");
+    check_str("hash_inside_a_value_stays", "668", u.prof.stage[0].seqovl);
+    parse("--lua-desync=multisplit:pos=1:seqovl=5:seqovl_pattern=#pat", &u);
+    check_str("hash_inside_a_value_stays: arg", "seqovl_pattern=#pat", u.arg);
+}
+
+static const char typed_form[] = "--filter-tcp=443 --lua-desync=fake:blob=stun:tcp_md5 --lua-desync=multisplit:pos=1,midsld";
+
+static void conf_quotes_and_backslashes(void) {
+    static const char *const forms[] = {
+        "NFQWS_ARGS=\"--filter-tcp=443 \\\n  --lua-desync=fake:blob=stun:tcp_md5 \\\n  --lua-desync=multisplit:pos=1,midsld\"\n",
+        "NFQWS_ARGS='--filter-tcp=443 --lua-desync=fake:blob=stun:tcp_md5 --lua-desync=multisplit:pos=1,midsld'",
+        "LOG_LEVEL=0\nMODE=\"--hostlist=/x\"\nNFQWS_ARGS=\"$MODE --filter-tcp=443 --lua-desync=fake:blob=stun:tcp_md5 --lua-desync=multisplit:pos=1,midsld\"\nE=\"\"\n",
+        "--filter-tcp=443 --lua-desync=fake:blob=stun:tcp_md5 --lua-desync=multi\\\nsplit:pos=1,midsld",
+        "--filter-tcp=443 --lua-desync=fake:blob=stun:tcp_md5 --lua-desync=multisplit:pos=1,mid\\\\\nsld",
+        "--filter-tcp=443 ^\r\n --lua-desync=fake:blob=stun:tcp_md5 ^\r\n --lua-desync=multisplit:pos=1,midsld",
+    };
+    uint64_t want = parsed("the typed form", typed_form).ident;
+    for (size_t i = 0; i < sizeof forms / sizeof *forms; i++) {
+        struct dsy_user u;
+        if (i == 4) {
+            refused("two backslashes at a line's end leave none", forms[i], "sld");
+            continue;
+        }
+        u = parsed(forms[i], forms[i]);
+        check_u64("conf_quotes_and_backslashes", want, u.ident);
+    }
+    if (holds("each conf value is a section of its own", "A=\"--filter-udp=443 --lua-desync=fake:blob=stun\"\nB=\"--payload\"\nC=\"--lua-desync=multisplit:pos=3\"", 2)) {
+        state("each conf value is a section of its own", 0, DSY_CAND_QUIC, "quic_later", "");
+        shape("each conf value is a section of its own", &cand[1].u, "multisplit 3");
+    }
+}
+
+static void crlf_nbsp_and_long_dash(void) {
+    static const char *const forms[] = {
+        "\xe2\x80\x94" "filter-tcp=443 \xe2\x80\x94lua-desync=fake:blob=stun:tcp_md5 \xe2\x80\x93lua-desync=multisplit:pos=1,midsld",
+        "--filter-tcp=443\xc2\xa0--lua-desync=fake:blob=stun:tcp_md5\xc2\xa0\xc2\xa0--lua-desync=multisplit:pos=1,midsld\xc2\xa0",
+        "--filter-tcp=443\r\n--lua-desync=fake:blob=stun:tcp_md5\r\n--lua-desync=multisplit:pos=1,midsld\r\n",
+        "\xef\xbb\xbf\"\xe2\x80\x94" "filter-tcp=443 \xe2\x80\x94lua-desync=fake:blob=stun:tcp_md5 \xe2\x80\x94lua-desync=multisplit:pos=1,midsld\"",
+    };
+    uint64_t want = parsed("the typed form", typed_form).ident;
+    for (size_t i = 0; i < sizeof forms / sizeof *forms; i++) check_u64("crlf_nbsp_and_long_dash", want, parsed(forms[i], forms[i]).ident);
+    if (holds("a long dash before new", "--lua-desync=multisplit:pos=1 \xe2\x80\x93new \xe2\x80\x94lua-desync=multisplit:pos=2", 2)) {
+        shape("a long dash before new: 2", &cand[1].u, "multisplit 2");
+        check("its text parses again", 0, (long)same_after_a_cut("long dash", ""));
+    }
+    refused("a dash inside a value stays", "--lua-desync=multisplit:pos=1\xe2\x80\x93midsld", "pos=1\xe2\x80\x93midsld is not supported");
+}
+
+static void an_open_quote_refuses_the_paste(void) {
+    static const char *const open[] = {"--lua-desync=multisplit:pos=1 --new --lua-desync='multisplit:pos=2", "A=\"--lua-desync=multisplit:pos=1", "\"", "'", "a\"b'"};
+    for (size_t i = 0; i < sizeof open / sizeof *open; i++) {
+        check(open[i], -1, split(open[i]));
+        check("an_open_quote_refuses_the_paste: one row", 1, (long)ncand);
+        check_str("an_open_quote_refuses_the_paste", "other", cand[0].u.code);
+        check_has("an_open_quote_refuses_the_paste: why", "unclosed", cand[0].u.why);
+        check("an_open_quote_refuses_the_paste: no text", 1, cand[0].text == NULL && cand[0].state == DSY_CAND_REFUSED);
+    }
+}
+
+static void nothing_to_split(void) {
+    static const struct { const char *text, *code, *arg; } row[] = {
+        {"--filter-tcp=443 --dpi-desync=fake,multidisorder --dpi-desync-split-pos=1", "nfqws1", "--dpi-desync"},
+        {"NFQWS_ARGS=\"--filter-tcp=443 --dpi-desync=fake\"", "nfqws1", "--dpi-desync"},
+        {"", "no_tls", ""},
+        {"just some words", "no_tls", ""},
+        {"--skip --lua-desync=multisplit:pos=1", "no_tls", ""},
+        {"--filter-tcp=443 --fielter=1", "argument", "--fielter"},
+        {"--filter-tcp=x", "value", "--filter-tcp=x"},
+        {"--lua-desync", "value", "--lua-desync"},
+    };
+    for (size_t i = 0; i < sizeof row / sizeof *row; i++) {
+        check(row[i].text, -1, split(row[i].text));
+        check("nothing_to_split: one row", 1, (long)ncand);
+        check_str("nothing_to_split: code", row[i].code, cand[0].u.code);
+        check_str("nothing_to_split: arg", row[i].arg, cand[0].u.arg);
+        check("nothing_to_split: why", 1, cand[0].u.why[0] != 0);
+    }
+    check("no text at all", -1, split(NULL));
+    check("no place at all", -1, dsy_user_split("--lua-desync=multisplit:pos=1", cand, 0, &ncand));
+    check("no place at all: rows", 0, (long)ncand);
+    if (holds("nfqws1_is_named beside nfqws2", "--lua-desync=multisplit:pos=1 --new --dpi-desync=fake", 2)) state("nfqws1_is_named", 1, DSY_CAND_REFUSED, "nfqws1", "--dpi-desync");
+}
+
+static void ports_of_a_section(void) {
+    if (holds("port_8443_is_taken_with_a_note", "--filter-tcp=8443,2053 --lua-desync=multisplit:pos=1", 1)) {
+        state("port_8443_is_taken_with_a_note", 0, DSY_CAND_OK, "", "");
+        check_str("port_8443_is_taken_with_a_note", "any_port 8443,2053", said(&cand[0].u));
+    }
+    if (holds("port_80_is_http", "--filter-tcp=80 --lua-desync=multisplit:pos=1", 1)) state("port_80_is_http", 0, DSY_CAND_REFUSED, "http", "--filter-tcp=80");
+    check_str("443 among others needs no note", "", noted("--filter-tcp=8443,443 --lua-desync=multisplit:pos=1"));
+    if (holds("udp_443_section_is_quic", "--filter-udp=443 --filter-l7=quic --payload=quic_initial --lua-desync=fake:blob=quic_initial:repeats=11", 1))
+        state("udp_443_section_is_quic", 0, DSY_CAND_QUIC, "quic_later", "");
+    if (holds("udp_443_rotation", "--filter-udp=443 --lua-desync=circular --lua-desync=fake:blob=stun:strategy=1 --lua-desync=send:ipfrag:strategy=2 --lua-desync=drop:strategy=2", 2)) {
+        state("udp_443_rotation", 1, DSY_CAND_QUIC, "quic_later", "");
+        check_str("udp_443_rotation: text", "--filter-udp=443 --lua-desync=send:ipfrag:strategy=2 --lua-desync=drop:strategy=2", cand[1].text);
+    }
+    if (holds("udp_stun_is_refused", "--filter-udp=3478 --filter-l7=stun --lua-desync=fake:blob=stun", 1))
+        state("udp_stun_is_refused", 0, DSY_CAND_REFUSED, "argument", "--filter-udp=3478");
+}
+
+static void every_code_names_its_token(void) {
+    static const struct { const char *text, *code, *arg; } row[] = {
+        {"--lua-desync=synack_split:mode=syn" SPLIT, "incoming", "synack_split"},
+        {"--lua-desync=wsize:wsize=1" SPLIT, "incoming", "wsize"},
+        {"--lua-desync=drop:dir=in" SPLIT, "incoming", "dir=in"},
+        {"--in-range=-s5556 --lua-desync=drop --in-range=x" SPLIT, "incoming", "--in-range=-s5556"},
+        {"--in-range=a --payload=tls_server_hello --lua-desync=fake:blob=stun:dir=any --payload=all --in-range=x" SPLIT, "incoming", "--in-range=a"},
+        {"--lua-desync=syndata:blob=stun" SPLIT, "handshake", "syndata"},
+        {"--lua-desync=wssize:wsize=1:scale=6" SPLIT, "handshake", "wssize"},
+        {"--lua-desync=synack" SPLIT, "handshake", "synack"},
+        {"--payload=empty --lua-desync=fake:blob=stun --payload=all" SPLIT, "handshake", "--payload=empty"},
+        {"--lua-desync=fake:blob=stun:payload=empty" SPLIT, "handshake", "payload=empty"},
+        {"'--out-range=<s1' --lua-desync=fake:blob=stun --out-range=a" SPLIT, "handshake", "--out-range=<s1"},
+        {"--lua-desync=oob:urp=midsld" SPLIT, "function", "oob"},
+        {"--lua-desync=" SPLIT, "function", "--lua-desync="},
+        {"--lua-desync=luaexec:code=desync.x=1" SPLIT, "function", "luaexec"},
+        {"--lua-desync=fake:blob=stun:tcp_md5:ip_autottl=-2,3-20" SPLIT, "argument", "ip_autottl"},
+        {"--lua-desync=fake:blob=stun:fool=my_fool" SPLIT, "argument", "fool"},
+        {"--lua-desync=fake:blob=stun:ipfrag" SPLIT, "argument", "ipfrag"},
+        {"--payloads=x" SPLIT, "argument", "--payloads"},
+        {"--payl=x" SPLIT, "argument", "--payl"},
+        {"--import=t" SPLIT, "argument", "--import"},
+        {"\"--lua-init=os.execute('x')\"" SPLIT, "argument", "--lua-init"},
+        {"--lua-desync=fake:blob=my:tcp_md5" SPLIT, "file", "my"},
+        {"--blob=my:@/opt/x/my_tls.bin --lua-desync=fake:blob=my:tcp_md5" SPLIT, "file", "my_tls.bin"},
+        {"--blob=my:@C:\\x\\my_tls.bin --lua-desync=fake:blob=my:tcp_md5" SPLIT, "file", "my_tls.bin"},
+        {"--dpi-desync=fake" SPLIT, "nfqws1", "--dpi-desync"},
+        {"--lua-desync=fake:blob=fake_default_tls:tcp_seq=10000" SPLIT, "breaks", "tcp_seq=10000"},
+        {"--lua-desync=fake:blob=stun" SPLIT, "breaks", "blob=stun"},
+        {"--lua-desync=fake:blob=stun:tcp_md5:tcp_flags_set=RST" SPLIT, "breaks", "tcp_flags_set=RST"},
+        {"--lua-desync=fake:blob=stun:tcp_ts=5" SPLIT, "breaks", "tcp_ts=5"},
+        {"--lua-desync=fake:blob=stun:ip_ttl=64" SPLIT, "breaks", "ip_ttl=64"},
+        {"--lua-desync=fake:blob=stun:tcp_ack=5:tcp_flags_set=PSH --lua-desync=multisplit:pos=1:badsum", "breaks", "badsum"},
+        {"--lua-desync=drop", "breaks", "drop"},
+        {"--lua-desync=multisplit:blob=stun:pos=2:tcp_md5", "breaks", "nodrop"},
+        {"--lua-desync=tcpseg:pos=100,-1:seqovl=150", "breaks", "seqovl=150"},
+        {"--payload=tls_server_hello --lua-desync=multisplit:pos=1", "no_tls", "--payload=tls_server_hello"},
+        {"--lua-desync=multisplit:pos=1:payload=stun", "no_tls", "payload=stun"},
+        {"--out-range=x --lua-desync=multisplit:pos=1", "no_tls", "--out-range=x"},
+        {"--payload=quic_initial --lua-desync=fake:blob=stun", "quic_later", "--payload=quic_initial"},
+        {"--payload=http_req --lua-desync=fake:blob=stun", "http", "--payload=http_req"},
+        {"--lua-desync=fake:blob=stun:payload=http_req", "http", "payload=http_req"},
+        {"--lua-desync=circular --lua-desync=multisplit:strategy=2", "gap", "1"},
+        {"--lua-desync=circular --lua-desync=multisplit:strategy=65", "number", "strategy=65"},
+        {SPLIT SPLIT SPLIT SPLIT SPLIT SPLIT SPLIT SPLIT SPLIT, "stages", "8"},
+        {"--lua-desync=fake:tcp_md5:blob=0x000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f" SPLIT,
+         "hex_long", "0x00010203040506"},
+        {"--lua-desync=multisplit:pos=here", "value", "pos=here"},
+        {"--lua-desync=fake:blob=stun:tcp_md5:repeats=0" SPLIT, "value", "repeats=0"},
+        {"--lua-desync=multisplit:pos=midsld+9999", "value", "pos=midsld+9999"},
+        {"--lua-desync=fake:tcp_md5" SPLIT, "value", "blob="},
+        {"--blob=x --lua-desync=multisplit:pos=1", "value", "--blob=x"},
+        {"--in-range=q --lua-desync=multisplit:pos=1", "value", "--in-range=q"},
+        {"--payload=what --lua-desync=multisplit:pos=1", "value", "--payload=what"},
+        {"\"--lua-desync=luaexec:code=desync.x=tls_mod(fake_default_tls,'rnd'):code=desync.y=tls_mod(fake_default_tls,'rnd')\"" SPLIT, "value", "code"},
+        {"--lua-desync=multisplit:pos=1:repeats=151", "other", ""},
+    };
+    static const char *const all[] = {"incoming", "handshake", "function", "argument", "file",   "nfqws1", "breaks",   "no_tls", "quic_later",
+                                      "http",     "gap",       "number",   "stages",   "hex_long", "value",  "text_long", "other", "same", "several"};
+    size_t used = 0;
+    for (size_t i = 0; i < sizeof row / sizeof *row; i++) {
+        enum dsy_cand_state want = !strcmp(row[i].code, "file") ? DSY_CAND_FILE : !strcmp(row[i].code, "quic_later") ? DSY_CAND_QUIC : DSY_CAND_REFUSED;
+        struct dsy_user u;
+        if (holds(row[i].text, row[i].text, 1)) state(row[i].text, 0, want, row[i].code, row[i].arg);
+        check(row[i].text, -1, parse(row[i].text, &u));
+        check_str("the same code alone", row[i].code, u.code);
+        check_str("the same arg alone", row[i].arg, u.arg);
+    }
+    for (size_t k = 0; k < sizeof all / sizeof *all; k++)
+        for (size_t i = 0; i < sizeof row / sizeof *row; i++)
+            if (!strcmp(row[i].code, all[k])) {
+                used++;
+                break;
+            }
+    check("every code but text_long, same and several is in the table", 16, (long)used);
+}
+
+static void a_stage_that_never_sees_an_answer_is_no_incoming(void) {
+    shape("a stage of outgoing packets alone", &(struct dsy_user){.prof = parsed("in-range over a split", "--in-range=a --lua-desync=multisplit:pos=1").prof}, "multisplit 1");
+    shape("a drop of the hello alone", &(struct dsy_user){.prof = parsed("in-range over a hello", "--in-range=a --payload=tls_client_hello --lua-desync=tcpseg:pos=0,-1:seqovl=1 --lua-desync=drop").prof},
+          "tcpseg 0,-1; drop ");
+}
+
+static void one_stage_refuses_its_candidate_alone(void) {
+    if (!holds("one_stage_refuses_its_candidate_alone", "--lua-desync=multisplit:pos=1 --new --lua-desync=wssize:wsize=1 --lua-desync=multisplit:pos=2 --new --lua-desync=multisplit:pos=3", 3)) return;
+    state("one_stage_refuses_its_candidate_alone", 0, DSY_CAND_OK, "", "");
+    state("one_stage_refuses_its_candidate_alone", 1, DSY_CAND_REFUSED, "handshake", "wssize");
+    check_str("one_stage_refuses_its_candidate_alone: text", "--lua-desync=wssize:wsize=1 --lua-desync=multisplit:pos=2", cand[1].text);
+    state("one_stage_refuses_its_candidate_alone", 2, DSY_CAND_OK, "", "");
+}
+
+static void a_bad_definition_refuses_every_tls_candidate(void) {
+    if (!holds("a_bad_definition_refuses_every_tls_candidate",
+               "--blob=a:0x0 --blob=b:0x00 --blob=c:0xz --lua-desync=multisplit:pos=1 --new --filter-udp=443 --lua-desync=fake:blob=stun --new "
+               "--lua-desync=fake:blob=b:tcp_md5" SPLIT,
+               3))
+        return;
+    state("a_bad_definition_refuses_every_tls_candidate", 0, DSY_CAND_REFUSED, "value", "0x0");
+    state("a_bad_definition_refuses_every_tls_candidate", 1, DSY_CAND_QUIC, "quic_later", "");
+    state("a_bad_definition_refuses_every_tls_candidate", 2, DSY_CAND_REFUSED, "value", "0x0");
+    check_str("a_bad_definition_refuses_every_tls_candidate: it is in the text", "--blob=a:0x0 --lua-desync=multisplit:pos=1", cand[0].text);
+    check_str("a_bad_definition_refuses_every_tls_candidate: so are those after it",
+              "--blob=a:0x0 --blob=b:0x00 --lua-desync=fake:blob=b:tcp_md5" SPLIT, cand[2].text);
+}
+
+static void equal_candidate_is_same(void) {
+    if (!holds("equal_candidate_is_same",
+               "--lua-desync=multisplit:pos=1 --new --hostlist=/x --lua-desync=multisplit:pos=1 --new --lua-desync=oob --new --lua-desync=multisplit:pos=2 --new "
+               "--lua-desync=multisplit:pos=2:strategy=3",
+               5))
+        return;
+    state("equal_candidate_is_same", 0, DSY_CAND_OK, "", "");
+    state("equal_candidate_is_same", 1, DSY_CAND_REFUSED, "same", "1");
+    state("equal_candidate_is_same", 3, DSY_CAND_OK, "", "");
+    state("equal_candidate_is_same", 4, DSY_CAND_REFUSED, "same", "4");
+}
+
+static void several_are_refused_as_one_strategy(void) {
+    struct dsy_user u;
+    refused("several_are_refused_as_one_strategy", "--lua-desync=multisplit:pos=1 --new --lua-desync=multisplit:pos=2 --new --lua-desync=oob",
+            "holds 3 strategies, add it in the WebUI");
+    parse("--lua-desync=multisplit:pos=1 --new --lua-desync=multisplit:pos=2", &u);
+    check_str("several_are_refused_as_one_strategy: code", "several", u.code);
+    check_str("several_are_refused_as_one_strategy: arg", "2", u.arg);
+}
+
+static void untouched_from(const char *what, size_t from) {
+    static struct dsy_cand fresh;
+    int bad = 0;
+    memset(&fresh, 0xa5, sizeof fresh);
+    for (size_t k = from; k <= DSY_SPLIT_MAX; k++) bad += memcmp(&cand[k], &fresh, sizeof fresh) != 0;
+    check(what, 0, bad);
+}
+
+static void candidate_129_is_an_error(void) {
+    char text[8000];
+    size_t k = 0;
+    for (int i = 1; i <= 128; i++) k += (size_t)snprintf(text + k, sizeof text - k, "%s--lua-desync=multisplit:pos=%d", i > 1 ? " --new " : "", i);
+    if (holds("128 candidates", text, 128)) shape("128 candidates: the last", &cand[127].u, "multisplit 128");
+    untouched_from("128 candidates: nothing written past them", 128);
+    snprintf(text + k, sizeof text - k, " --new --lua-desync=multisplit:pos=129");
+    check("candidate_129_is_an_error", -1, split(text));
+    check("candidate_129_is_an_error: one row", 1, (long)ncand);
+    check_str("candidate_129_is_an_error: code", "text_long", cand[0].u.code);
+    check_str("candidate_129_is_an_error: arg", "128", cand[0].u.arg);
+    untouched_from("candidate_129_is_an_error: nothing written past the row", 1);
+    dsy_cand_free(cand, ncand);
+    memset(cand, 0xa5, sizeof cand);
+    check("three for two places", -1, dsy_user_split("--lua-desync=drop --new --lua-desync=drop --new --lua-desync=drop", cand, 2, &ncand));
+    check_str("three for two places: code", "text_long", cand[0].u.code);
+    untouched_from("three for two places: nothing written past the row", 1);
+}
+
+static void paste_over_64k_is_an_error(void) {
+    static const char stage[] = "--lua-desync=multisplit:pos=1", long_list[] = "--hostlist-domains=";
+    static char text[DSY_PASTE_MAX + 2];
+    struct dsy_user u;
+    memset(text, ' ', sizeof text);
+    memcpy(text + DSY_PASTE_MAX - (sizeof stage - 1), stage, sizeof stage);
+    if (holds("a token that ends at 64 KB", text, 1)) {
+        shape("a token that ends at 64 KB", &cand[0].u, "multisplit 1");
+        check_str("a text over 16 KB is cut", stage, cand[0].text);
+    }
+    memset(text, ' ', sizeof text);
+    memcpy(text + DSY_PASTE_MAX + 1 - (sizeof stage - 1), stage, sizeof stage);
+    check("paste_over_64k_is_an_error", -1, split(text));
+    check_str("paste_over_64k_is_an_error: code", "text_long", cand[0].u.code);
+    check_str("paste_over_64k_is_an_error: arg", "65536", cand[0].u.arg);
+    untouched_from("paste_over_64k_is_an_error: nothing written past the row", 1);
+    check("paste_over_64k_is_an_error: one strategy", -1, parse(text, &u));
+    memset(text, 'a', sizeof text);
+    memcpy(text, stage, sizeof stage - 1);
+    text[sizeof stage - 1] = ' ';
+    memcpy(text + sizeof stage, long_list, sizeof long_list - 1);
+    text[DSY_USER_TEXT_MAX] = 0;
+    if (holds("16 KB in one strategy", text, 1)) check("16 KB in one strategy: kept whole", DSY_USER_TEXT_MAX, (long)strlen(cand[0].text));
+    text[DSY_USER_TEXT_MAX] = 'a';
+    text[DSY_USER_TEXT_MAX + 1] = 0;
+    if (holds("a strategy over 16 KB", text, 1)) state("a strategy over 16 KB", 0, DSY_CAND_REFUSED, "text_long", "16384");
+}
+
+static void split_under_a_failed_allocation(void) {
+    static const char *const texts[] = {
+        "--blob=a:0x0102 \"--lua-init=p=tls_mod(fake_default_tls,'rnd')\" --lua-desync=fake:blob=p:tcp_md5 --lua-desync=multidisorder:pos=1:seqovl=#a --new "
+        "A=\"--filter-udp=443 --lua-desync=fake:blob=stun\" --new --lua-desync=oob --new --lua-desync=multisplit:pos=2",
+        "--lua-desync=multisplit:pos=2"};
+    static const size_t want[] = {4, 1};
+    static const long places[] = {12, 7};
+    for (size_t t = 0; t < 2; t++) {
+        long k;
+        int wrong = 0;
+        for (k = 0;; k++) {
+            int r;
+            allocs = 0;
+            fail_at = k;
+            r = split(texts[t]);
+            fail_at = -1;
+            if (allocs <= k) break;
+            wrong += r != -2 || ncand != 1 || strcmp(cand[0].u.why, "out of memory") || cand[0].text;
+        }
+        check("split_under_a_failed_allocation", 0, wrong);
+        check("split_under_a_failed_allocation: every place was tried", 1, k >= places[t]);
+        check("split without a failure", (long)want[t], (long)ncand);
+    }
+}
+
+static size_t print(char *out, const char *form, ...) __attribute__((format(printf, 2, 3)));
+
+static size_t print(char *out, const char *form, ...) {
+    va_list ap;
+    int n;
+    va_start(ap, form);
+    n = vsprintf(out, form, ap);
+    va_end(ap);
+    return (size_t)n;
+}
+
+static size_t times(char *out, size_t n, const char *piece) {
+    size_t len = strlen(piece);
+    for (size_t i = 0; i < n; i++) memcpy(out + i * len, piece, len);
+    out[n * len] = 0;
+    return n * len;
+}
+
+static size_t rotation(char *out, const char *stage) {
+    size_t n = print(out, " --lua-desync=circular");
+    for (int i = 1; i <= 64; i++) n += print(out + n, " --lua-desync=%s:strategy=%d", stage, i);
+    return n;
+}
+
+static void too_much(const char *what, const char *text, const char *limit) {
+    struct timespec from, to;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &from);
+    check(what, -1, split(text));
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &to);
+    check("too much to read: under 3 s of processor time", 1, to.tv_sec - from.tv_sec < 3);
+    check("too much to read: one row", 1, (long)ncand);
+    check_str("too much to read: code", "text_long", cand[0].u.code);
+    check_str("too much to read: arg", limit, cand[0].u.arg);
+    check("too much to read: no text", 1, !cand[0].text);
+}
+
+static void a_paste_that_takes_a_minute_is_refused(void) {
+    static char text[DSY_PASTE_MAX + 1];
+    size_t n = print(text, "'--lua-init=");
+    n += times(text + n, 14000, "a=1;");
+    n += print(text + n, "'");
+    n += rotation(text + n, "fake:blob=a:tcp_md5");
+    n += print(text + n, " --new");
+    rotation(text + n, "fake:blob=a:tcp_md5");
+    too_much("14000 assignments and 128 candidates", text, "512");
+    n = print(text, "'--lua-init=");
+    n += times(text + n, 7000, "a=1;");
+    n += print(text + n, "' --lua-desync=luaexec:code=");
+    n += times(text + n, 14500, "b,");
+    n += rotation(text + n, "drop");
+    n += print(text + n, " --new");
+    rotation(text + n, "drop");
+    too_much("a code of 14500 words", text, "512");
+    n = print(text, "'--lua-init=");
+    n += times(text + n, 6000, "a=1;");
+    n += print(text + n, "'");
+    for (int i = 0; i < 63; i++) {
+        n += print(text + n, " --lua-desync=fake");
+        n += times(text + n, 57, ":blob=b");
+    }
+    rotation(text + n, "drop");
+    too_much("3600 names of blobs", text, "512");
+}
+
+static void at_most_512_definitions(void) {
+    static char text[20000];
+    size_t n = 0;
+    for (int i = 0; i < 512; i++) n += print(text + n, "%s=1;", i ? "a" : "'--lua-init=a");
+    n += print(text + n, "'");
+    print(text + n, " \"--lua-desync=luaexec:code=desync.q=tls_mod(fake_default_tls,'rnd',desync.reasm_data)\" --lua-desync=fake:blob=q:tcp_md5" SPLIT);
+    if (holds("512 definitions and one in a stage", text, 1)) state("512 definitions and one in a stage", 0, DSY_CAND_OK, "", "");
+    print(text + n, " --lua-init=b=1" SPLIT);
+    too_much("at_most_512_definitions", text, "512");
+    n = 0;
+    for (int i = 0; i < 513; i++) n += print(text + n, "--blob=b%d:0x00 ", i);
+    print(text + n, SPLIT);
+    too_much("513 blobs", text, "512");
+}
+
+static void at_most_8192_words(void) {
+    static char text[3 * 8192 + 100];
+    size_t n = times(text, 8191, "a ");
+    print(text + n, SPLIT);
+    if (holds("8192 words", text, 1)) state("8192 words", 0, DSY_CAND_OK, "", "");
+    n = times(text, 8192, "a ");
+    print(text + n, SPLIT);
+    too_much("at_most_8192_words", text, "8192");
+    n = print(text, "'--lua-init=a=1 ");
+    n += times(text + n, 8192, "-x ");
+    print(text + n, "'" SPLIT);
+    too_much("8193 words of one init", text, "8192");
+}
+
+static void at_most_32768_parameters_in_all_candidates(void) {
+    static char text[8000];
+    size_t n = print(text, "--lua-desync=fake:blob=stun:tcp_md5");
+    n += times(text + n, 512 - 4, ":a");
+    rotation(text + n, "multisplit:pos=1");
+    if (holds("510 shared parameters and 2 of its own", text, 64)) state("510 shared parameters and 2 of its own", 0, DSY_CAND_OK, "", "");
+    n += print(text + n, ":a");
+    rotation(text + n, "multisplit:pos=1");
+    too_much("at_most_32768_parameters_in_all_candidates", text, "32768");
+}
+
+static void every_definition_read_is_counted(void) {
+    static const struct { const char *what; int names; const char *piece; size_t times; const char *line; int lines; } row[] = {
+        {"a name of the program 3200 times over 500 names", 500, "--blob=stun:0x00 ", 3200, "\n--lua-desync=drop --lua-desync=x", 64},
+        {"a taken name read by 127 lines", 250, "--blob=a0:0x00 ", 500, "\n--blob=my:0x01 --lua-desync=drop --lua-desync=x", 127},
+        {"half a byte read by 127 lines", 0, "--blob=z:0x0 ", 500, "\n--blob=my:0x01 --lua-desync=drop --lua-desync=x", 127},
+        {"a file not there read by 127 lines", 0, "--blob=x:@missing.bin ", 500, "\n--blob=my:0x01 --lua-desync=drop --lua-desync=x", 127},
+        {"500 names read by 127 lines", 500, "", 0, "\n--lua-init=q=1 --lua-desync=drop --lua-desync=x", 127},
+        {"lua that is not run read by 127 lines", 0, "--lua-init=a.b=1 ", 500, "\n--lua-init=q=1 --lua-desync=drop --lua-desync=x", 127},
+        {"a long lua read by 127 lines", 0, "--lua-init=x+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1 ", 100, "\n--blob=my:0x01 --lua-desync=drop --lua-desync=x", 127},
+    };
+    static char text[DSY_PASTE_MAX + 1];
+    size_t n;
+    for (size_t i = 0; i < sizeof row / sizeof *row; i++) {
+        n = 0;
+        for (int k = 0; k < row[i].names; k++) n += print(text + n, "--blob=a%d:0x00 ", k);
+        n += times(text + n, row[i].times, row[i].piece);
+        times(text + n, (size_t)row[i].lines, row[i].line);
+        too_much(row[i].what, text, "32768");
+    }
+    n = print(text, "--blob=a:0x");
+    n += times(text + n, 15000, "00");
+    times(text + n, 127, "\n--blob=my:0x01 --lua-desync=drop --lua-desync=x");
+    too_much("a blob of 15000 bytes read by 127 lines", text, "32768");
+    n = print(text, "'--lua-init=");
+    n += times(text + n, 300, "a=1;");
+    n += print(text + n, "'");
+    times(text + n, 127, "\n--blob=my:0x01 --lua-desync=drop --lua-desync=x");
+    too_much("300 names of one lua read by 127 lines", text, "32768");
+    n = 0;
+    for (int k = 0; k < 40; k++) n += print(text + n, "--blob=a%d:@file%d.bin ", k, k);
+    times(text + n, 120, "\n--blob=my:0x01 --lua-desync=drop --lua-desync=x");
+    holds("40 names read by 120 lines", text, 120);
+    for (int k = 40; k < 500; k++) n += print(text + n, "--blob=a%d:@file%d.bin ", k, k);
+    times(text + n, 128, "\n--lua-desync=drop --lua-desync=x");
+    holds("500 names read once for 128 lines", text, 128);
+}
+
+static void a_rotation_of_another_payload_is_not_the_tls_one(void) {
+    static const char http[] = "--payload=http_req --lua-desync=circular --lua-desync=fake:blob=fake_default_http:tcp_md5:strategy=1";
+    char text[600];
+    struct dsy_user u;
+    snprintf(text, sizeof text, "%s --payload=tls_client_hello --lua-desync=fake:blob=stun:tcp_md5 --lua-desync=circular "
+             "--lua-desync=multisplit:pos=1:strategy=1 --lua-desync=multisplit:pos=3:strategy=2", http);
+    if (holds("two rotations, one for each payload", text, 2)) {
+        shape("two rotations: 1", &cand[0].u, "fake stun; multisplit 1");
+        shape("two rotations: 2", &cand[1].u, "fake stun; multisplit 3");
+        check_str("two rotations: note", "other_packets circular; auto circular; skip_payload http_req", said(&cand[1].u));
+        check("two rotations: read again", 0, (long)same_after_a_cut("two rotations", text));
+    }
+    snprintf(text, sizeof text, "%s --lua-desync=multisplit:pos=2:strategy=2 --payload=tls_client_hello --lua-desync=fake:blob=stun:tcp_md5" SPLIT, http);
+    u = parsed("a rotation of http alone", text);
+    shape("a rotation of http alone", &u, "fake stun; multisplit 1");
+    check_str("a rotation of http alone: note",
+              "other_packets circular; skip_payload http_req", said(&u));
+    snprintf(text, sizeof text, "%s --lua-desync=multisplit:pos=2:strategy=4 --payload=tls_client_hello --lua-desync=fake:blob=stun:tcp_md5:strategy=1 "
+             "--lua-desync=multisplit:pos=1:strategy=2 --new --lua-desync=multisplit:pos=9", http);
+    if (holds("numbers no rotation reads", text, 2)) {
+        shape("numbers no rotation reads", &cand[0].u, "fake stun; multisplit 1");
+        check("numbers no rotation reads: read again", 0, (long)same_after_a_cut("numbers no rotation reads", text));
+    }
+    u = parsed("a rotation out of range", "--out-range=x --lua-desync=circular --out-range=a --lua-desync=multisplit:pos=1:strategy=2");
+    shape("a rotation out of range", &u, "multisplit 1");
+}
+
+static void learn_without_a_tls_number_plays_everything(void) {
+    static const char text[] = "--lua-desync=learn --payload=http_req --lua-desync=multisplit:pos=3:strategy=1 --lua-desync=multisplit:pos=3:strategy=2 "
+                               "--payload=tls_client_hello --lua-desync=multisplit:pos=1 --new --lua-desync=multisplit:pos=9";
+    if (holds("learn_without_a_tls_number_plays_everything", text, 2)) {
+        shape("learn_without_a_tls_number_plays_everything", &cand[0].u, "multisplit 1");
+        check("learn without a tls number: read again", 0, (long)same_after_a_cut("learn", text));
+    }
+    if (holds("numbers ahead of learn", "--lua-desync=fake:blob=stun:tcp_md5:strategy=1 --lua-desync=multisplit:pos=1:strategy=2 --lua-desync=learn --payload=http_req "
+              "--lua-desync=multisplit:pos=3:strategy=1 --new --lua-desync=drop", 2)) {
+        shape("numbers ahead of learn", &cand[0].u, "fake stun; multisplit 1");
+        check_str("numbers ahead of learn: text", "--lua-desync=fake:blob=stun:tcp_md5 --lua-desync=multisplit:pos=1 --lua-desync=learn --payload=http_req "
+                  "--lua-desync=multisplit:pos=3:strategy=1", cand[0].text);
+        check_str("numbers ahead of learn: note", "auto learn; skip_payload http_req", said(&cand[0].u));
+    }
+    if (holds("circular does not", "--lua-desync=circular --payload=http_req --lua-desync=multisplit:pos=3:strategy=1 --payload=tls_client_hello" SPLIT, 1))
+        state("circular does not", 0, DSY_CAND_REFUSED, "http", "--payload=http_req");
+    if (holds("learn with a gap", "--lua-desync=learn --payload=http_req --lua-desync=multisplit:pos=3:strategy=2 --payload=tls_client_hello" SPLIT, 1))
+        state("learn with a gap", 0, DSY_CAND_REFUSED, "gap", "1");
+}
+
+static void learn_drops_no_number_in_silence(void) {
+    if (holds("a number learn never sends", "--lua-desync=learn --payload=empty --lua-desync=multisplit:pos=3:strategy=1 --payload=tls_client_hello" SPLIT, 1))
+        state("a number learn never sends", 0, DSY_CAND_REFUSED, "handshake", "--payload=empty");
+    if (holds("only numbers of http", "--lua-desync=learn --payload=http_req --lua-desync=multisplit:pos=3:strategy=1 --new" SPLIT, 2)) {
+        state("only numbers of http", 0, DSY_CAND_REFUSED, "http", "--payload=http_req");
+        check_str("only numbers of http: text", "--lua-desync=learn --payload=http_req --lua-desync=multisplit:pos=3:strategy=1", cand[0].text);
+        state("only numbers of http", 1, DSY_CAND_OK, "", "");
+    }
+}
+
+static void a_number_ahead_of_the_rotation_runs_in_all(void) {
+    static const char text[] = "'--lua-desync=fake:strategy=3:blob=stun:tcp_md5:strategy=x' --lua-desync=circular --lua-desync=multisplit:pos=3:strategy=1 "
+                               "--lua-desync=multisplit:pos=4:strategy=2";
+    if (!holds("a_number_ahead_of_the_rotation_runs_in_all", text, 2)) return;
+    shape("a_number_ahead_of_the_rotation_runs_in_all: 1", &cand[0].u, "fake stun; multisplit 3");
+    shape("a_number_ahead_of_the_rotation_runs_in_all: 2", &cand[1].u, "fake stun; multisplit 4");
+    check_str("a number ahead of the rotation: text", "--lua-desync=fake:blob=stun:tcp_md5 --lua-desync=multisplit:pos=4:strategy=2", cand[1].text);
+    check("a number ahead of the rotation: read again", 0, (long)same_after_a_cut("a number ahead", text));
+}
+
+static void only_the_number_leaves_its_stage(void) {
+    if (holds("a name that starts like it", "--lua-desync=fake:strategyx=1:blob=stun:tcp_md5:strategy=1 --lua-desync=circular --lua-desync=multisplit:pos=3:strategy=1 --new --lua-desync=drop", 2))
+        check_str("only_the_number_leaves_its_stage", "--lua-desync=fake:strategyx=1:blob=stun:tcp_md5 --lua-desync=multisplit:pos=3:strategy=1", cand[0].text);
+    if (holds("a function of that name", "--lua-desync=strategy:strategy=1 --lua-desync=circular --lua-desync=multisplit:pos=3:strategy=1", 1))
+        state("a function of that name", 0, DSY_CAND_REFUSED, "function", "strategy");
+}
+
+static void a_taken_name_is_shown_with_its_first_owner(void) {
+    if (!holds("a_taken_name", "--blob=x:0x00 --lua-desync=multisplit:pos=1 --new --blob=x:0x01 --lua-desync=multisplit:pos=2", 2)) return;
+    state("a_taken_name", 1, DSY_CAND_REFUSED, "value", "--blob=x");
+    check_str("a_taken_name_is_shown_with_its_first_owner", "--blob=x:0x00 --blob=x:0x01 --lua-desync=multisplit:pos=2", cand[1].text);
+}
+
+static void notes_stay_with_their_section(void) {
+    if (holds("notes_stay_with_their_section", "--hostlist=/x --lua-desync=multisplit:pos=1 --new --lua-desync=multisplit:pos=2", 2)) {
+        check_str("notes_stay_with_their_section: 1", "every_name --hostlist", said(&cand[0].u));
+        check_str("notes_stay_with_their_section: 2", "", said(&cand[1].u));
+    }
+    check_str("an empty section has no number", "section_skipped 1", noted("A=\"--skip --lua-desync=drop\"\nB=\"--lua-desync=multisplit:pos=1\""));
+}
+
+static void other_ways_to_set_a_variable(void) {
+    if (holds("a value added to", "NFQWS_ARGS+=\" --new --lua-desync=multisplit:pos=1\"\nA=\"--lua-desync=multisplit:pos=2\"", 2)) {
+        shape("a value added to: 1", &cand[0].u, "multisplit 1");
+        shape("a value added to: 2", &cand[1].u, "multisplit 2");
+    }
+    if (holds("a semicolon after a value", "NFQWS_ARGS=\"--filter-tcp=443 --lua-desync=multisplit:pos=1\"; B=1; A='--lua-desync=multisplit:pos=2';C=\"--lua-desync=multisplit:pos=3\"", 3)) {
+        shape("a semicolon after a value: 1", &cand[0].u, "multisplit 1");
+        shape("a semicolon after a value: 3", &cand[2].u, "multisplit 3");
+    }
+    refused("a semicolon in a stage stays", "--lua-desync=\"multisplit:pos=1\";x", "pos=1;x");
+}
+
+static void quic_behind_both_port_filters(void) {
+    if (holds("quic_behind_both_port_filters", "--filter-tcp=443 --filter-udp=443 --filter-l7=quic --lua-desync=fake:blob=stun", 1))
+        state("quic_behind_both_port_filters", 0, DSY_CAND_QUIC, "quic_later", "");
+    if (holds("tls and quic behind both", "--filter-tcp=443 --filter-udp=443 --filter-l7=tls,quic --lua-desync=multisplit:pos=1", 1))
+        state("tls and quic behind both", 0, DSY_CAND_OK, "", "");
+    if (holds("quic of another udp port", "--filter-tcp=443 --filter-udp=50000 --filter-l7=quic --lua-desync=fake:blob=stun", 1))
+        state("quic of another udp port", 0, DSY_CAND_REFUSED, "no_tls", "--filter-l7=quic");
+}
+
+static void an_apostrophe_in_a_comment_opens_nothing(void) {
+    struct dsy_user u = parsed("a comment behind a stage", "--filter-tcp=443 --lua-desync=multisplit:pos=1 # don't touch");
+    shape("an_apostrophe_in_a_comment_opens_nothing", &u, "multisplit 1");
+    u = parsed("quotes on the lines after it", "--lua-desync=fake:blob=stun:tcp_md5 #don't \"x\n'--lua-desync=multisplit:pos=1' # it's \"x");
+    shape("quotes on the lines after it", &u, "fake stun; multisplit 1");
+    u = parsed("a quote over two lines after it", "--lua-desync=fake:blob=stun:tcp_md5 # x\n'--lua-desync=multisplit:pos=1\n--filter-tcp=443'");
+    shape("a quote over two lines after it", &u, "fake stun; multisplit 1");
+    check("an apostrophe ahead of an option opens a quote", -1, split("it's\ndon't --lua-desync=multisplit:pos=1"));
+    check("a hash inside a word is no comment", -1, split("--lua-desync=multisplit:pos=1:seqovl=#a 'b"));
+}
+
+static void every_state_keeps_to_16_kb(void) {
+    static const char *const stages[] = {"--lua-desync=multisplit:pos=1", "--lua-desync=fake:blob=my:tcp_md5", "--filter-udp=443 --lua-desync=fake:blob=stun"};
+    static const enum dsy_cand_state want[] = {DSY_CAND_OK, DSY_CAND_FILE, DSY_CAND_QUIC};
+    static char text[2 * DSY_USER_TEXT_MAX];
+    for (size_t i = 0; i < 3; i++) {
+        size_t n = print(text, "%s --hostlist-domains=", stages[i]);
+        memset(text + n, 'a', DSY_USER_TEXT_MAX - n);
+        strcpy(text + DSY_USER_TEXT_MAX, " --new --lua-desync=drop");
+        if (holds("a text of 16 KB", text, 2)) {
+            check("a text of 16 KB: state", want[i], cand[0].state);
+            check("a text of 16 KB: whole", DSY_USER_TEXT_MAX, (long)strlen(cand[0].text));
+        }
+        strcpy(text + DSY_USER_TEXT_MAX, "a --new --lua-desync=drop");
+        if (!holds("every_state_keeps_to_16_kb", text, 2)) continue;
+        state("every_state_keeps_to_16_kb", 0, DSY_CAND_REFUSED, "text_long", "16384");
+        check_str("every_state_keeps_to_16_kb: text", stages[i], cand[0].text);
+        text[DSY_USER_TEXT_MAX + 1] = 0;
+        refused("16 KB and a byte alone", text, "text over the limit of 16384 bytes");
+    }
+}
+
+static void a_refused_text_is_cut_at_1_kb(void) {
+    static const char stage[] = "--lua-desync=oob:urp=1";
+    char text[3000], word[1100];
+    size_t n = 0;
+    for (int i = 0; i < 20; i++) n += print(text + n, "--hostlist=/%.*s ", 87, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    print(text + n, "%s --new --lua-desync=multisplit:pos=1", stage);
+    if (holds("twenty words of 99 bytes", text, 2)) {
+        state("twenty words of 99 bytes", 0, DSY_CAND_REFUSED, "function", "oob");
+        check("a_refused_text_is_cut_at_1_kb: ten of them", 10 * 100 - 1, (long)strlen(cand[0].text));
+        check("a_refused_text_is_cut_at_1_kb: the first ones", 0, strncmp(cand[0].text, text, 999));
+    }
+    print(text + n, "%s", stage);
+    if (holds("a lone one", text, 1)) check("a lone one: ten of them", 999, (long)strlen(cand[0].text));
+    for (size_t over = 0; over < 2; over++) {
+        memset(word, 'a', sizeof word);
+        memcpy(word, "--hostlist=", 11);
+        word[1024 - sizeof stage + over] = 0;
+        print(text, "%s %s --new --lua-desync=multisplit:pos=1", stage, word);
+        if (holds("1024 bytes", text, 2)) check("1024 bytes are kept, 1025 are not", over ? sizeof stage - 1 : 1024, (long)strlen(cand[0].text));
+    }
+}
+
+#define FILTERS_10(n) " --filter-tcp=" #n "0 --filter-tcp=" #n "1 --filter-tcp=" #n "2 --filter-tcp=" #n "3 --filter-tcp=" #n "4" \
+                      " --filter-tcp=" #n "5 --filter-tcp=" #n "6 --filter-tcp=" #n "7 --filter-tcp=" #n "8 --filter-tcp=" #n "9"
+#define FILTERS_100(n) FILTERS_10(n##0) FILTERS_10(n##1) FILTERS_10(n##2) FILTERS_10(n##3) FILTERS_10(n##4) \
+                       FILTERS_10(n##5) FILTERS_10(n##6) FILTERS_10(n##7) FILTERS_10(n##8) FILTERS_10(n##9)
+
+static void a_line_of_two_stages_is_a_strategy(void) {
+    static const struct { const char *what, *text, *first; size_t n; } row[] = {
+        {"two and two", "--lua-desync=fake:blob=stun:tcp_md5" SPLIT "\n--lua-desync=fake:blob=stun:tcp_md5 --lua-desync=multisplit:pos=2", "fake stun; multisplit 1", 2},
+        {"a line of one among them", "--lua-desync=multisplit:pos=3\n\n--lua-desync=fake:blob=stun:tcp_md5" SPLIT "\n--lua-desync=fake:blob=stun:tcp_md5 --lua-desync=multisplit:pos=2\n", "multisplit 3", 3},
+        {"bare stages line by line", "--lua-desync=fake:blob=stun:tcp_md5\n--lua-desync=fake:blob=stun1:tcp_md5\n--lua-desync=multisplit:pos=1", "fake stun; fake stun1; multisplit 1", 1},
+        {"one line of two", "--lua-desync=fake:blob=stun:tcp_md5\n--lua-desync=fake:blob=stun1:tcp_md5" SPLIT, "fake stun; fake stun1; multisplit 1", 1},
+        {"one payload on each line", "--payload=tls_client_hello --lua-desync=multisplit:pos=1\n--payload=tls_client_hello --lua-desync=multisplit:pos=2", "multisplit 1", 2},
+        {"one port on each line", "--filter-tcp=443 --lua-desync=multisplit:pos=1\n--filter-tcp=443 --lua-desync=multisplit:pos=2", "multisplit 1", 2},
+        {"two payloads", "--payload=tls_client_hello --lua-desync=fake:blob=stun:tcp_md5\n--payload=all --lua-desync=multisplit:pos=2", "fake stun; multisplit 2", 1},
+        {"the same words, another option", "--filter-tcp=443 --lua-desync=fake:blob=stun:tcp_md5\n--filter-udp=443 --lua-desync=multisplit:pos=2", "fake stun; multisplit 2", 1},
+        {"a line without a stage", "--filter-tcp=443\n--lua-desync=fake:blob=stun:tcp_md5" SPLIT "\n--lua-desync=fake:blob=stun1:tcp_md5 --lua-desync=multisplit:pos=2",
+         "fake stun; multisplit 1; fake stun1; multisplit 2", 1},
+        {"names above the lines", "1. first\n--lua-desync=fake:blob=stun:tcp_md5" SPLIT "\n2. second:\n  --lua-desync=fake:blob=stun1:tcp_md5" SPLIT, "fake stun; multisplit 1", 2},
+        {"quoted lines", "'--lua-desync=fake:blob=stun:tcp_md5" SPLIT "'\n\"--lua-desync=fake:blob=stun1:tcp_md5" SPLIT "\"", "fake stun; multisplit 1", 2},
+        {"a backslash goes on", "--lua-desync=fake:blob=stun:tcp_md5" SPLIT " \\\n--lua-desync=fake:blob=stun1:tcp_md5 --lua-desync=multisplit:pos=2",
+         "fake stun; multisplit 1; fake stun1; multisplit 2", 1},
+        {"a backslash and a blank go on", "--lua-desync=fake:blob=stun:tcp_md5" SPLIT " \\ \n--lua-desync=fake:blob=stun1:tcp_md5 --lua-desync=multisplit:pos=2",
+         "fake stun; multisplit 1; fake stun1; multisplit 2", 1},
+        {"a backslash ahead of the second stage", "--filter-l7=tls --lua-desync=fake:blob=stun:tcp_md5:strategy=2 \\ \n" SPLIT ":strategy=2 --lua-desync=drop:strategy=3 --filter-l7=tls",
+         "fake stun; multisplit 1", 2},
+        {"a conf value is one", "A=\"--lua-desync=fake:blob=stun:tcp_md5" SPLIT "\n--lua-desync=fake:blob=stun1:tcp_md5 --lua-desync=multisplit:pos=2\"",
+         "fake stun; multisplit 1; fake stun1; multisplit 2", 1},
+        {"new divides, lines do not", "--lua-desync=fake:blob=stun:tcp_md5" SPLIT "\n--lua-desync=fake:blob=stun1:tcp_md5 --lua-desync=multisplit:pos=2\n--new\n--lua-desync=multisplit:pos=9",
+         "fake stun; multisplit 1; fake stun1; multisplit 2", 2},
+        {"a rotation is one", "--lua-desync=fake:blob=stun:tcp_md5 --lua-desync=circular\n--lua-desync=fake:blob=stun1:tcp_md5:strategy=1 --lua-desync=multisplit:pos=2:strategy=1",
+         "fake stun; fake stun1; multisplit 2", 1},
+        {"a filter ahead of a wrapped one", "--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=stun:tcp_md5" SPLIT
+         "\n--lua-desync=fake:blob=stun1:tcp_md5 --lua-desync=multisplit:pos=2", "fake stun; multisplit 1; fake stun1; multisplit 2", 1},
+        {"a filter on the last line alone", "--lua-desync=fake:blob=stun:tcp_md5" SPLIT "\n--payload=tls_client_hello --lua-desync=fake:blob=stun1:tcp_md5 --lua-desync=multisplit:pos=2",
+         "fake stun; multisplit 1; fake stun1; multisplit 2", 1},
+        {"a filter on two lines of three", "--filter-tcp=443 --lua-desync=multisplit:pos=1\n--filter-tcp=443 --lua-desync=multisplit:pos=2\n--lua-desync=drop:payload=http_req",
+         "multisplit 1; multisplit 2", 1},
+        {"one hundred filters compared", FILTERS_100(1) " --filter-tcp=443 --lua-desync=multisplit:pos=1\n" FILTERS_100(2) " --filter-tcp=443 --lua-desync=multisplit:pos=2",
+         "multisplit 1", 2},
+        {"lines in backticks", "`--lua-desync=fake:blob=stun:tcp_md5" SPLIT "`\n- `--lua-desync=fake:blob=stun1:tcp_md5" SPLIT "`", "fake stun; multisplit 1", 2},
+        {"a block in backticks", "```sh\n--lua-desync=fake:blob=stun:tcp_md5\n" SPLIT "\n```", "fake stun; multisplit 1", 1},
+        {"a stage in backticks", "use `--lua-desync=multisplit:pos=1`", "multisplit 1", 1},
+        {"an apostrophe in a name", "A) don't use\n--lua-desync=fake:blob=stun:tcp_md5" SPLIT "\nB) \xd0\xb1'\xd1\x94\n--lua-desync=fake:blob=stun1:tcp_md5" SPLIT,
+         "fake stun; multisplit 1", 2},
+        {"names above lines with a filter", "1. first\n--filter-tcp=443 --lua-desync=multisplit:pos=1\n2. second\n--filter-tcp=443 --lua-desync=multisplit:pos=2", "multisplit 1", 2},
+        {"a value on a line of its own", "--payload\ntls'_client_hello'" SPLIT "\n--payload\ntls'_client_hello'\n" SPLIT, "multisplit 1; multisplit 1", 1},
+        {"dashes in quotes", "\"-\"\"-\"payload=tls'_client_hello'\n" SPLIT, "multisplit 1", 1},
+        {"a conf value opened at a line's end", "it's\nA='\n--lua-desync=multisplit:pos=1\n'", "multisplit 1", 1},
+        {"a quote opened under a name", "it's\n'--lua-desync=fake:blob=stun:tcp_md5\n--lua-desync=multisplit:pos=1'", "fake stun; multisplit 1", 1},
+        {"a line that goes on in a list", "--lua-desync=fake:blob=stun:tcp_md5 --lua-desync=fake:blob=stun1:tcp_md5 \\ \n--lua-desync=multisplit:pos=1 --lua-desync=multisplit:pos=2\n"
+         "--lua-desync=fake:blob=stun:tcp_md5" SPLIT, "fake stun; fake stun1; multisplit 1; multisplit 2", 2},
+    };
+    for (size_t i = 0; i < sizeof row / sizeof *row; i++) {
+        if (!holds(row[i].what, row[i].text, row[i].n)) continue;
+        shape(row[i].what, &cand[0].u, row[i].first);
+        check("a line of two stages: read again", 0, (long)same_after_a_cut(row[i].what, row[i].text));
+    }
+}
+
+static void lines_past_65536_comparisons_are_one_text(void) {
+    static char text[30000];
+    size_t n = 0;
+    for (int line = 0; line < 2; line++) {
+        for (int i = 0; i < 400; i++) n += print(text + n, "--filter-tcp=%d ", 1000 * (line + 1) + i);
+        n += print(text + n, "--filter-tcp=443 --lua-desync=multisplit:pos=%d\n", line + 1);
+    }
+    if (holds("lines_past_65536_comparisons_are_one_text", text, 1)) shape("lines_past_65536_comparisons_are_one_text", &cand[0].u, "multisplit 1; multisplit 2");
+}
+
+static void a_line_of_definitions_is_for_all_lines(void) {
+    static const char lines[] = "--lua-desync=fake:blob=my:tcp_md5 --lua-desync=multisplit:pos=1\n--lua-desync=fake:blob=my:tcp_md5 --lua-desync=multisplit:pos=2";
+    char text[400];
+    snprintf(text, sizeof text, "--blob=my:0x0102 '--lua-init=q=tls_mod(fake_default_tls,\"rnd\")'\n%s", lines);
+    if (holds("definitions ahead of the lines", text, 2)) {
+        shape("definitions ahead of the lines: 1", &cand[0].u, "fake 0x0102; multisplit 1");
+        shape("definitions ahead of the lines: 2", &cand[1].u, "fake 0x0102; multisplit 2");
+        check_str("definitions ahead of the lines: text", "--blob=my:0x0102\n--lua-desync=fake:blob=my:tcp_md5 --lua-desync=multisplit:pos=2", cand[1].text);
+        check("definitions ahead of the lines: read again", 0, (long)same_after_a_cut("definitions ahead", text));
+    }
+    snprintf(text, sizeof text, "%s\n--blob=my:0x0102\n", lines);
+    if (holds("definitions behind the lines", text, 2)) shape("definitions behind the lines", &cand[0].u, "fake 0x0102; multisplit 1");
+    snprintf(text, sizeof text, "--blob=my:0x0102 --blob=my:0x03\n%s", lines);
+    if (holds("a bad line of definitions", text, 2)) {
+        state("a bad line of definitions", 0, DSY_CAND_REFUSED, "value", "--blob=my");
+        state("a bad line of definitions", 1, DSY_CAND_REFUSED, "value", "--blob=my");
+    }
+}
+
+static void a_definition_in_a_line_is_for_that_line(void) {
+    static const char use[] = "--lua-desync=fake:blob=my:tcp_md5 --lua-desync=multisplit:pos=1";
+    char text[600];
+    snprintf(text, sizeof text, "--blob=my:0x0102 %s\n--blob=my:0x0102 %s --lua-desync=drop:payload=http_req\n--blob=my:0x0304 %s", use, use, use);
+    if (holds("one name on each line", text, 3)) {
+        shape("one name on each line: 1", &cand[0].u, "fake 0x0102; multisplit 1");
+        state("one name on each line", 1, DSY_CAND_REFUSED, "same", "1");
+        shape("one name on each line: 3", &cand[2].u, "fake 0x0304; multisplit 1");
+        check("one name on each line: read again", 0, (long)same_after_a_cut("one name on each line", text));
+    }
+    snprintf(text, sizeof text, "%s\n--blob=my:0x0102 %s\n%s", use, use, use);
+    if (holds("a name of another line", text, 3)) {
+        state("a name of another line", 0, DSY_CAND_FILE, "file", "my");
+        state("a name of another line", 1, DSY_CAND_OK, "", "");
+        state("a name of another line", 2, DSY_CAND_FILE, "file", "my");
+    }
+    snprintf(text, sizeof text, "--blob=my:0x0102\n--blob=my:0x0304 --lua-init=@x.lua %s\n%s", use, use);
+    if (holds("a name of all lines taken by one", text, 2)) {
+        state("a name of all lines taken by one", 0, DSY_CAND_REFUSED, "value", "--blob=my");
+        state("a name of all lines taken by one", 1, DSY_CAND_OK, "", "");
+        check_str("a name of all lines taken by one: note", "", said(&cand[1].u));
+    }
+    snprintf(text, sizeof text, "\"--lua-init=q=tls_mod(my,'sni=a.com')\"\n%s\n--blob=my:0x0102 %s", use, use);
+    if (holds("a name of one line in an init of all", text, 2)) {
+        state("a name of one line in an init of all", 0, DSY_CAND_FILE, "file", "my");
+        state("a name of one line in an init of all", 1, DSY_CAND_OK, "", "");
+    }
+}
+
+static void a_name_made_by_a_stage_ends_with_its_strategy(void) {
+    if (!holds("a_name_made_by_a_stage_ends_with_its_strategy",
+               "'--lua-desync=luaexec:code=desync.q=tls_mod(fake_default_tls,\"rnd\",desync.reasm_data)' --lua-desync=fake:blob=q:tcp_md5 --lua-desync=multisplit:pos=1 "
+               "--new --lua-desync=fake:blob=q:tcp_md5 --lua-desync=multisplit:pos=2", 2)) return;
+    state("a_name_made_by_a_stage_ends_with_its_strategy", 0, DSY_CAND_OK, "", "");
+    state("a_name_made_by_a_stage_ends_with_its_strategy", 1, DSY_CAND_FILE, "file", "q");
+}
+
+static void a_copy_of_the_hello_with_a_new_random_is_data(void) {
+    static const struct { const char *stage, *arg; } row[] = {
+        {"fake:blob=reasm_data:tls_mod=rnd", "blob=reasm_data"},
+        {"fake:blob=reasm_data:tls_mod=rnd,dupsid", "blob=reasm_data"},
+        {"fake:blob=reasm_data:tls_mod=rnd:ip_ttl=64", "ip_ttl=64"},
+        {"fakedsplit:pos=20:pattern=q:ip_ttl=64", "ip_ttl=64"},
+        {"tcpseg:pos=20,-1:seqovl=20:seqovl_pattern=q", "seqovl=20"},
+    };
+    struct dsy_user u;
+    char text[300];
+    for (size_t i = 0; i < sizeof row / sizeof *row; i++) {
+        snprintf(text, sizeof text, "\"--lua-init=q=tls_mod(reasm_data,'rnd')\" --lua-desync=%s" SPLIT, row[i].stage);
+        if (holds(row[i].stage, text, 1)) state(row[i].stage, 0, DSY_CAND_REFUSED, "breaks", row[i].arg);
+    }
+    u = parsed("a new random of badsum", "--lua-desync=fake:blob=reasm_data:tls_mod=rnd:badsum" SPLIT);
+    check_str("a new random of badsum: note", "badsum", said(&u));
+    u = parsed("a new random of low ttl", "--lua-desync=fake:blob=reasm_data:tls_mod=rnd:ip_ttl=4" SPLIT);
+    check_str("a new random of low ttl: note", "ttl 4", said(&u));
+    u = parsed("the hello itself", "--lua-desync=fake:blob=reasm_data" SPLIT);
+    check_str("the hello itself: note", "", said(&u));
+}
+
+static void the_catalogue_line_by_line(void) {
+    char *text = paste_named("nfqws2-strategies"), *line, *end;
+    int text_wrong = 0, state_wrong = 0, ok = 0;
+    if (!text) return;
+    if (holds("the_catalogue_line_by_line", text, 105)) {
+        line = text;
+        for (size_t k = 0; k < 105; k++, line = end + 1) {
+            struct dsy_user u;
+            int r;
+            end = strchr(line, '\n');
+            *end = 0;
+            r = parse(line, &u);
+            text_wrong += strcmp(line, cand[k].text) != 0;
+            ok += !r;
+            state_wrong += r ? strcmp(u.code, cand[k].u.code) != 0 : cand[k].state != DSY_CAND_OK || u.ident != cand[k].u.ident;
+        }
+    }
+    check("the_catalogue_line_by_line: each text is its line", 0, text_wrong);
+    check("the_catalogue_line_by_line: each reads as its line alone", 0, state_wrong);
+    check("the_catalogue_line_by_line: most of them play", 1, ok > 80);
+    free(text);
+}
+
+static void more_sections_than_places(void) {
+    static char text[DSY_PASTE_MAX + 1];
+    struct dsy_cand many[1];
+    size_t n;
+    times(text, 2700, "--lua-desync=drop --new ");
+    check("2700 sections", -1, split(text));
+    check_str("2700 sections: arg", "128", cand[0].u.arg);
+    times(text, 129, "--lua-desync=drop --new ");
+    dsy_cand_free(cand, ncand);
+    memset(cand, 0xa5, sizeof cand);
+    check("a cap over 128", -1, dsy_user_split(text, cand, 200, &ncand));
+    check_str("a cap over 128: arg", "128", cand[0].u.arg);
+    check("no place at all", -1, dsy_user_split(text, many, 0, &n));
+    check("no place at all: no row", 0, (long)n);
+}
+
+static void an_excerpt_keeps_what_its_stages_need(void) {
+    if (holds("ranges in force", "--out-range=x --lua-desync=multisplit:pos=9 --out-range=a --in-range=x --lua-desync=multisplit:pos=1 --out-range=x --new --lua-desync=drop", 2))
+        check_str("ranges in force", "--out-range=x --lua-desync=multisplit:pos=9 --out-range=a --in-range=x --lua-desync=multisplit:pos=1", cand[0].text);
+    if (holds("both quotes in a conf value", "A=\"--lua-init=p=assert(tls_mod(fake_default_tls,'sni=a.com'),\\\"x\\\") --lua-desync=fake:blob=p:tcp_md5\" B='" SPLIT "'", 2)) {
+        check_str("both quotes in a conf value", "\"--lua-init=p=assert(tls_mod(fake_default_tls,'sni=a.com'),\\\"x\\\")\" --lua-desync=fake:blob=p:tcp_md5", cand[0].text);
+        check("both quotes in a conf value: read again", 0, (long)same_after_a_cut("both quotes", ""));
+    }
+    if (holds("one name of an init of two", "--blob=h:@x/tls_clienthello.bin '--lua-init=p=tls_mod(h,\"rnd\");r=tls_mod(fake_default_tls,\"rnd\")' --lua-desync=fake:blob=r:tcp_md5" SPLIT " --new --lua-desync=drop", 2))
+        check_str("one name of an init of two", "--blob=h:@x/tls_clienthello.bin '--lua-init=p=tls_mod(h,\"rnd\");r=tls_mod(fake_default_tls,\"rnd\")' --lua-desync=fake:blob=r:tcp_md5" SPLIT,
+                  cand[0].text);
+    if (holds("the other name of it", "--blob=h:@x/tls_clienthello.bin '--lua-init=p=tls_mod(h,\"rnd\");r=tls_mod(fake_default_tls,\"rnd\")' --lua-desync=fake:blob=p:tcp_md5" SPLIT " --new --lua-desync=drop", 2))
+        check_str("the other name of it", "--blob=h:@x/tls_clienthello.bin '--lua-init=p=tls_mod(h,\"rnd\");r=tls_mod(fake_default_tls,\"rnd\")' --lua-desync=fake:blob=p:tcp_md5" SPLIT,
+                  cand[0].text);
+    if (holds("a negative length", "--blob=b:0x0102 --lua-desync=multidisorder:pos=5:seqovl=-#b --new --lua-desync=drop", 2))
+        check_str("a negative length", "--blob=b:0x0102 --lua-desync=multidisorder:pos=5:seqovl=-#b", cand[0].text);
+    if (holds("a word of a code is no blob", "--blob=rnd:0x00 \"--lua-desync=luaexec:code=desync.q=tls_mod(fake_default_tls,'rnd',desync.reasm_data)\" --lua-desync=fake:blob=q:tcp_md5" SPLIT " --new --lua-desync=drop", 2))
+        check_str("a word of a code is no blob", "\"--lua-desync=luaexec:code=desync.q=tls_mod(fake_default_tls,'rnd',desync.reasm_data)\" --lua-desync=fake:blob=q:tcp_md5" SPLIT, cand[0].text);
+    if (holds("a gap beside another section", "--lua-desync=circular --lua-desync=multisplit:pos=1:strategy=1 --lua-desync=multisplit:pos=2 --lua-desync=multisplit:pos=3:strategy=3 --payload=all --new --lua-desync=drop", 2)) {
+        state("a gap beside another section", 0, DSY_CAND_REFUSED, "gap", "2");
+        check_str("a gap beside another section", "--lua-desync=circular --lua-desync=multisplit:pos=1:strategy=1 --lua-desync=multisplit:pos=2 --lua-desync=multisplit:pos=3:strategy=3 --payload=all",
+                  cand[0].text);
+    }
+}
+
+static void every_answer_a_stage_would_take_is_incoming(void) {
+    static const char *const lists[] = {"all", "known", "unknown", "empty", "tls_server_hello", "http_reply", "stun,http_reply"};
+    for (size_t i = 0; i < sizeof lists / sizeof *lists; i++) {
+        char text[200];
+        struct dsy_user u;
+        snprintf(text, sizeof text, "--in-range=a --payload=%s --lua-desync=drop --in-range=x --payload=all" SPLIT, lists[i]);
+        parse(text, &u);
+        check_str(lists[i], "incoming", u.code);
+    }
+}
+
+static void a_value_ends_what_two_dashes_began(void) {
+    struct dsy_user u = parsed("a_value_ends_what_two_dashes_began", "A=\"--qnum=1 -- x\"\nB=\"--lua-desync=multisplit:pos=1\"");
+    shape("a_value_ends_what_two_dashes_began", &u, "multisplit 1");
+}
+
+static void the_farthest_ttl_is_noted(void) {
+    struct dsy_user u = parsed("two decoys of low ttl", "--lua-desync=fake:blob=stun:ip_ttl=3 --lua-desync=fake:blob=stun1:ip_ttl=5 --lua-desync=fake:blob=stun2:ip_ttl=9:tcp_md5" SPLIT);
+    check_str("the_farthest_ttl_is_noted", "ttl 5", said(&u));
+    u = parsed("one of badsum, one of low ttl", "--lua-desync=fake:blob=stun:badsum:ip_ttl=70 --lua-desync=fake:blob=stun1:ip_ttl=3" SPLIT);
+    check_str("one of badsum, one of low ttl", "badsum; ttl 3", said(&u));
+}
+
+static void a_hello_takes_300_packets(void) {
+    struct dsy_user u;
+    check("a_hello_takes_300_packets: 2 parts 150 times", 0, parse("--lua-desync=multisplit:pos=1:repeats=150", &u));
+    refused("a_hello_takes_300_packets: 151 times", "--lua-desync=multisplit:pos=1:repeats=151", "more than 300 packets");
+}
+
 int main(void) {
+    new_gives_one_candidate_per_tls_section();
+    circular_gives_one_per_number();
+    learn_is_read_like_circular();
+    unnumbered_before_circular_runs_in_all();
+    numbers_without_a_rotation();
+    gap_and_bad_numbers();
+    one_strategy_keeps_its_bytes();
+    every_excerpt_parses_to_the_same_ident();
+    excerpt_keeps_the_blob_lines_its_stages_use();
+    a_backslash_at_a_token_end_joins_nothing();
+    a_rotation_with_a_number_is_no_stage();
+    a_shared_blob_past_300_definitions_keeps_its_ident();
+    line_starting_with_hash_is_a_comment();
+    conf_quotes_and_backslashes();
+    crlf_nbsp_and_long_dash();
+    an_open_quote_refuses_the_paste();
+    nothing_to_split();
+    ports_of_a_section();
+    every_code_names_its_token();
+    a_stage_that_never_sees_an_answer_is_no_incoming();
+    one_stage_refuses_its_candidate_alone();
+    a_bad_definition_refuses_every_tls_candidate();
+    equal_candidate_is_same();
+    several_are_refused_as_one_strategy();
+    candidate_129_is_an_error();
+    paste_over_64k_is_an_error();
+    split_under_a_failed_allocation();
+    a_paste_that_takes_a_minute_is_refused();
+    at_most_512_definitions();
+    at_most_8192_words();
+    at_most_32768_parameters_in_all_candidates();
+    every_definition_read_is_counted();
+    a_rotation_of_another_payload_is_not_the_tls_one();
+    learn_without_a_tls_number_plays_everything();
+    learn_drops_no_number_in_silence();
+    a_number_ahead_of_the_rotation_runs_in_all();
+    only_the_number_leaves_its_stage();
+    a_taken_name_is_shown_with_its_first_owner();
+    notes_stay_with_their_section();
+    other_ways_to_set_a_variable();
+    quic_behind_both_port_filters();
+    an_apostrophe_in_a_comment_opens_nothing();
+    every_state_keeps_to_16_kb();
+    a_refused_text_is_cut_at_1_kb();
+    a_line_of_two_stages_is_a_strategy();
+    lines_past_65536_comparisons_are_one_text();
+    a_line_of_definitions_is_for_all_lines();
+    a_definition_in_a_line_is_for_that_line();
+    a_name_made_by_a_stage_ends_with_its_strategy();
+    a_copy_of_the_hello_with_a_new_random_is_data();
+    the_catalogue_line_by_line();
+    more_sections_than_places();
+    an_excerpt_keeps_what_its_stages_need();
+    every_answer_a_stage_would_take_is_incoming();
+    a_value_ends_what_two_dashes_began();
+    a_hello_takes_300_packets();
+    the_farthest_ttl_is_noted();
     every_golden_row_is_sane();
+    scan_rows_tell_the_files_they_ask_for();
     scan_files_reports_every_verdict();
+    scan_rows_count_past_the_limit_and_name_the_long_text();
     canon_text_is_fixed();
     ident_is_fnv_over_joined_canon();
     parse_stage_is_exported();
-    forum_paste_takes_the_tls_section();
-    a_skipped_section_does_not_name_its_skipped_stages();
+    forum_paste_gives_a_quic_and_a_tls_candidate();
     plain_line_has_an_empty_note();
     quoting_crlf_and_continuations();
     quoted_lua_init_keeps_the_sni();
     same_struct_same_ident();
     hostlist_is_applied_to_every_name();
-    second_tls_section_is_reported();
+    the_protocol_filter_is_read();
     payload_filters_the_stages_after_it();
     tcp_filter_must_hold_443();
     daemon_options_are_ignored_and_named();
@@ -1764,11 +3379,20 @@ int main(void) {
     split_shapes_are_read();
     identity_follows_the_content();
     ident_of_shipped_blobs_on_disk();
+    file_is_found_by_the_base_name_of_its_path();
+    file_that_is_there_and_unfit_says_why();
+    file_that_cannot_be_read_is_not_missing();
+    file_without_memory_for_it_is_not_missing();
+    name_alone_is_found_too();
+    alias_lives_only_in_its_paste();
+    ident_changes_with_one_byte_of_the_file();
+    shipped_bytes_under_an_own_name_are_the_shipped_strategy();
+    file_that_cannot_be_uploaded_is_not_asked_for();
     every_new_argument_is_in_the_identity();
     every_shape_argument_is_in_the_identity();
     one_quoted_line_is_split_at_options_only();
     options_are_read_the_way_getopt_reads_them();
-    sections_nfqws2_never_runs();
+    a_section_for_other_traffic_is_no_tls_strategy();
     words_nfqws2_does_not_know_stop_it();
     out_range_decides_whether_a_stage_runs();
     as_many_blobs_as_the_text_holds();
@@ -1777,19 +3401,22 @@ int main(void) {
     a_refusal_counts_the_stages_as_written();
     what_no_test_held_is_refused_by_name();
     double_quotes_in_tls_mod();
-    the_first_section_that_matches_is_the_only_one();
     an_option_may_be_cut_short();
     stages_that_share_a_random_blob_are_not_two();
     a_comment_in_quotes_is_no_option();
     a_backslash_in_double_quotes();
     values_that_mean_something_else_are_refused();
+    every_note_has_its_code();
+    what_is_said_twice_is_counted_once();
     notes_that_matter_come_first();
     a_character_is_not_cut();
+    bytes_that_are_no_character_are_not_told();
     one_blob_two_spellings_one_identity();
     a_decoy_kept_under_a_failed_allocation();
     a_length_under_a_failed_allocation_is_no_refusal();
     names();
     scan_takes_the_first_32_valid();
     scan_skips_a_silver_duplicate();
+    dsy_cand_free(cand, ncand);
     return unit_done("dsyusermatch");
 }

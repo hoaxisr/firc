@@ -47,7 +47,7 @@ LIB_SRC       := src/lib/atomicfile.c src/lib/osrand.c src/lib/tscratch.c src/li
 REGDOMAIN_SRC := ../backend-c/src/autolist/regdomain.c
 # The one file that sees wolfSSL headers: built with the library's own flags.
 CRYPTO_SRC    := src/lib/scrypto.c
-DESYNC_PROD   := src/desync/dsydial.c src/desync/dsymem.c src/desync/dsycat.c src/desync/dsydsm.c src/desync/dsyflow.c src/desync/dsyframe.c src/desync/dsyplan.c src/desync/dsyhello.c src/desync/dsystage.c src/desync/dsygolden.c src/desync/dsyuser.c src/desync/dsystrat.c src/desync/dsypin.c src/desync/dsyblob.c src/desync/dsyblobs.c src/desync/dsyquic.c src/desync/dsyqhdr.c src/desync/dsyqgold.c src/desync/dsyqplay.c src/desync/dsylprobe.c src/desync/dsylearn.c
+DESYNC_PROD   := src/desync/dsydial.c src/desync/dsymem.c src/desync/dsycat.c src/desync/dsydsm.c src/desync/dsyflow.c src/desync/dsyframe.c src/desync/dsyplan.c src/desync/dsyhello.c src/desync/dsystage.c src/desync/dsygolden.c src/desync/dsyuser.c src/desync/dsystrat.c src/desync/dsypin.c src/desync/dsyblob.c src/desync/dsyblobs.c src/desync/dsyquic.c src/desync/dsyqhdr.c src/desync/dsyqgold.c src/desync/dsyqplay.c src/desync/dsylprobe.c src/desync/dsytry.c src/desync/dsylearn.c src/desync/dsycheck.c src/desync/dsyfind.c src/desync/dsyfindcat.c
 SRC           := src/main.c src/opts.c src/ctlnodes.c src/ctlinb.c src/tunnel/urlcheck.c src/tunnel/bwtest.c $(TUNNEL_SRC) $(VLESS_SRC) $(TRANSPORT_SRC) $(TLS_SRC) $(LIB_SRC) $(DESYNC_PROD) $(REGDOMAIN_SRC)
 HDR           := $(wildcard src/*/*.h src/proto/*/*.h)
 
@@ -176,15 +176,15 @@ TW_FLAGS  = $(shell cat $(TW_LIB).cflags 2>/dev/null)
 
 SCRATCH_SRC := src/lib/tscratch.c
 
-DESYNC_TESTS := dsyhellomatch dsyblobmatch dsygoldenmatch dsyusermatch dsysilverlist dsystratmatch dsyplanmatch dsymemmatch dsycatmatch dsyframematch dsyflowmatch dsyconfmatch dsyplay dsymempre dsylearnmatch
+DESYNC_TESTS := dsyhellomatch dsyblobmatch dsygoldenmatch dsyusermatch dsydescmatch dsysilverlist dsystratmatch dsyplanmatch dsymemmatch dsycatmatch dsyframematch dsyflowmatch dsyconfmatch dsyplay dsymempre dsylearnmatch dsycheckmatch dsyfindmatch
 $(DESYNC_TESTS:%=$(T)/%): $(wildcard src/desync/*.h)
 DESYNC_SRC := src/desync/dsyhello.c src/desync/dsyblob.c src/desync/dsyblobs.c src/desync/dsystage.c src/desync/dsygolden.c src/desync/dsyuser.c src/desync/dsystrat.c src/desync/dsyplan.c src/desync/dsyframe.c src/desync/dsyflow.c
 
 FMLINK_SRC := src/proto/transport/fmlink.c src/proto/transport/fmask.c src/proto/transport/fmfrag.c src/proto/transport/fmhc.c src/lib/osrand.c \
               src/proto/transport/fmsd.c src/proto/transport/fmsdtab.c src/lib/gorand.c
 
-UNIT := h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlnopinsmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyusermatch dsystratmatch dsypinmatch dsyplanmatch dsyframematch dsyflowmatch dsyconfmatch regdommatch dsymemmatch dsycatmatch dsydsmmatch svcurlmatch urlcheckmatch optsmatch bwmemmatch
-CRYPTO_TESTS := scryptomatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch probematch ckmatch probetgtmatch xconnmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch qinitmatch dsyqplaymatch dsylearnmatch tlsiomatch svciomatch svcsharedmatch bwtestmatch
+UNIT := h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlnopinsmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyusermatch dsydescmatch dsystratmatch dsypinmatch dsyplanmatch dsyframematch dsyflowmatch dsyconfmatch regdommatch dsymemmatch dsycatmatch dsydsmmatch svcurlmatch urlcheckmatch optsmatch bwmemmatch
+CRYPTO_TESTS := scryptomatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch probematch ckmatch probetgtmatch xconnmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch qinitmatch dsyqplaymatch dsylearnmatch dsycheckmatch dsyfindmatch tlsiomatch svciomatch svcsharedmatch bwtestmatch
 
 test: unit-test crypto-test $(O)/tunvless
 	sh tests/tlssize.sh $(O)/tunvless
@@ -302,7 +302,7 @@ $(T)/grpcmatch: tests/grpcmatch.c tests/trvenc-stub.c src/proto/transport/trgrpc
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -Wl,--wrap=calloc -o $@ tests/grpcmatch.c tests/trvenc-stub.c $(GRPC_TEST_SRC) $(T_FMCRYPTO) -lpthread
 
-$(T)/ctlmatch: tests/ctlmatch.c src/control.c src/control.h src/lib/ckcode.c src/lib/ckcode.h
+$(T)/ctlmatch: tests/ctlmatch.c src/control.c src/control.h src/lib/ckcode.c src/lib/ckcode.h src/desync/dsymem.h
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/ctlmatch.c src/control.c src/lib/ckcode.c -lpthread
 
@@ -342,25 +342,29 @@ $(T)/dsyhellomatch: tests/dsyhellomatch.c tests/dsy-hello.h src/desync/dsyhello.
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/dsyhellomatch.c $(DESYNC_SRC) src/lib/osrand.c
 
-$(T)/dsyblobmatch: tests/dsyblobmatch.c tests/dsy-hello.h src/desync/dsyhello.h src/desync/dsyblob.h $(DESYNC_SRC) tests/unit.h
+$(T)/dsyblobmatch: tests/dsyblobmatch.c tests/dsy-files.h tests/dsy-hello.h src/desync/dsyhello.h src/desync/dsyblob.h $(DESYNC_SRC) tests/unit.h
 	@mkdir -p $(T)
-	$(CC) $(T_CFLAGS) -o $@ tests/dsyblobmatch.c $(DESYNC_SRC) src/lib/osrand.c
+	$(CC) $(T_CFLAGS) -Wl,--wrap=read,--wrap=readdir,--wrap=strdup -o $@ tests/dsyblobmatch.c $(DESYNC_SRC) src/lib/osrand.c
 
 $(T)/dsygoldenmatch: tests/dsygoldenmatch.c src/desync/dsygolden.h $(DESYNC_SRC) tests/unit.h
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/dsygoldenmatch.c $(DESYNC_SRC) src/lib/osrand.c
 
-$(T)/dsyusermatch: tests/dsyusermatch.c tests/dsy-hello.h src/desync/dsyuser.h src/desync/dsygolden.h src/desync/dsyblob.h $(DESYNC_SRC) src/lib/osrand.c tests/unit.h
+$(T)/dsyusermatch: tests/dsyusermatch.c tests/dsy-files.h tests/dsy-hello.h src/desync/dsyuser.h src/desync/dsygolden.h src/desync/dsyblob.h $(DESYNC_SRC) src/lib/osrand.c tests/unit.h
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -Wl,--wrap=malloc,--wrap=realloc -o $@ tests/dsyusermatch.c $(DESYNC_SRC) src/lib/osrand.c
+
+$(T)/dsydescmatch: tests/dsydescmatch.c tests/dsy-files.h src/desync/dsydesc.c src/desync/dsydesc.h src/desync/dsyqgold.c src/desync/dsyqgold.h src/desync/dsyuser.h $(DESYNC_SRC) src/lib/osrand.c tests/unit.h
+	@mkdir -p $(T)
+	$(CC) $(T_CFLAGS) -o $@ tests/dsydescmatch.c src/desync/dsydesc.c src/desync/dsyqgold.c $(DESYNC_SRC) src/lib/osrand.c
 
 $(T)/dsysilverlist: tests/dsysilverlist.c src/desync/dsyuser.h $(DESYNC_SRC)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/dsysilverlist.c $(DESYNC_SRC) src/lib/osrand.c
 
-$(T)/dsystratmatch: tests/dsystratmatch.c src/desync/dsystrat.h src/desync/dsyuser.h $(DESYNC_SRC) src/lib/osrand.c tests/unit.h
+$(T)/dsystratmatch: tests/dsystratmatch.c tests/dsy-files.h src/desync/dsystrat.h src/desync/dsyuser.h $(DESYNC_SRC) src/lib/osrand.c tests/unit.h
 	@mkdir -p $(T)
-	$(CC) $(T_CFLAGS) -o $@ tests/dsystratmatch.c $(DESYNC_SRC) src/lib/osrand.c
+	$(CC) $(T_CFLAGS) -Wl,--wrap=read,--wrap=readdir -o $@ tests/dsystratmatch.c $(DESYNC_SRC) src/lib/osrand.c
 
 $(T)/dsypinmatch: tests/dsypinmatch.c src/desync/dsypin.c src/desync/dsypin.h src/ctlframe.c src/ctlframe.h src/desync/dsystrat.h src/desync/dsymem.h tests/unit.h
 	@mkdir -p $(T)
@@ -394,7 +398,7 @@ $(T)/dsyflowmatch: tests/dsyflowmatch.c tests/dsy-hello.h src/desync/dsyflow.h s
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) $(foreach f,setsockopt __setsockopt64 getsockopt __getsockopt64 getsockname getpeername socket close sendto write,-Wl,--wrap=$(f)) -o $@ tests/dsyflowmatch.c $(DESYNC_SRC)
 
-$(T)/dsyconfmatch: tests/dsyconfmatch.c src/desync/dsyframe.h src/desync/dsyplan.h src/desync/dsyuser.h $(DESYNC_SRC) tests/unit.h
+$(T)/dsyconfmatch: tests/dsyconfmatch.c tests/dsy-files.h src/desync/dsyframe.h src/desync/dsyplan.h src/desync/dsyuser.h $(DESYNC_SRC) tests/unit.h
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/dsyconfmatch.c $(DESYNC_SRC)
 
@@ -560,9 +564,14 @@ DSYQ_SRC := src/desync/dsyquic.c src/desync/dsyqhdr.c src/desync/dsyhello.c src/
 $(T)/dsyqplaymatch: tests/dsyqplaymatch.c tests/unit.h $(DSYQ_SRC) src/desync/dsyquic.h src/desync/dsyhello.h src/desync/dsyblob.h src/desync/dsyqgold.h src/desync/dsyqplay.h $(T)/scrypto.o
 	$(CC) $(T_CFLAGS) -o $@ tests/dsyqplaymatch.c $(DSYQ_SRC) $(T_CRYPTO)
 
-DSYL_SRC := src/desync/dsylearn.c src/desync/dsylprobe.c src/desync/dsyquic.c src/desync/dsyqhdr.c src/desync/dsyqplay.c src/desync/dsymem.c src/lib/atomicfile.c src/desync/dsycat.c src/desync/dsyqgold.c $(DESYNC_SRC) src/proto/transport/sockmark.c src/proto/tls/reality.c $(REGDOMAIN_SRC)
-$(T)/dsylearnmatch: tests/dsylearnmatch.c tests/unit.h $(DSYL_SRC) src/desync/dsylearn.h src/desync/dsylprobe.h src/desync/dsyquic.h src/desync/dsymem.h src/proto/tls/reality.h $(T)/scrypto.o
-	$(CC) $(T_CFLAGS) -o $@ tests/dsylearnmatch.c $(DSYL_SRC) $(T_CRYPTO) -lm
+DSYL_SRC := src/desync/dsylearn.c src/desync/dsytry.c src/desync/dsylprobe.c src/desync/dsyquic.c src/desync/dsyqhdr.c src/desync/dsyqplay.c src/desync/dsymem.c src/lib/atomicfile.c src/desync/dsycat.c src/desync/dsyqgold.c $(DESYNC_SRC) src/proto/transport/sockmark.c src/proto/tls/reality.c src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/roots.c $(filter-out src/lib/osrand.c,$(FMLINK_SRC)) $(SCRATCH_SRC) $(REGDOMAIN_SRC)
+
+DSYC_SRC := src/desync/dsycheck.c src/desync/dsyfind.c src/desync/dsyfindcat.c $(DSYL_SRC)
+$(T)/dsycheckmatch $(T)/dsyfindmatch: $(T)/%: tests/%.c tests/unit.h src/desync/dsycheck.h src/desync/dsyfind.h $(DSYC_SRC) src/desync/dsylearn.h src/desync/dsytry.h $(T)/scrypto.o $(T)/certzip.o $(HDR)
+	$(CC) $(T_CFLAGS) -o $@ $< $(DSYC_SRC) $(T_CERTZIP) $(T_CRYPTO) -lm
+
+$(T)/dsylearnmatch: tests/dsylearnmatch.c tests/unit.h $(DSYL_SRC) src/desync/dsylearn.h src/desync/dsylprobe.h src/desync/dsyquic.h src/desync/dsymem.h src/proto/tls/reality.h tests/certgen.h $(T)/certgen.o $(T)/scrypto.o $(T)/certzip.o $(HDR)
+	$(CC) $(T_CFLAGS) $(TW_FLAGS) -o $@ tests/dsylearnmatch.c $(DSYL_SRC) $(T)/certgen.o $(T_CERTZIP) $(T_CRYPTO) -lm
 
 $(T)/hellofreeze: tests/hellofreeze.c tests/chello-frozen.h tests/chello-frozen-pq.h tests/chello-frozen-firefox.h src/proto/tls/reality.c src/proto/tls/reality.h src/lib/scrypto.h $(T)/scrypto.o
 	$(CC) $(T_CFLAGS) -o $@ tests/hellofreeze.c $(T_CRYPTO)
@@ -692,6 +701,7 @@ e2e: $(O)/tunvless $(T)/dsyplay $(T)/dsymempre
 	TUNVLESS=$(O)/tunvless sh tests/control.sh
 	TUNVLESS=$(O)/tunvless DSYMEMPRE=$(T)/dsymempre sh tests/desync-dial.sh
 	TUNVLESS=$(O)/tunvless DSYMEMPRE=$(T)/dsymempre sh tests/desync-fallback.sh
+	TUNVLESS=$(O)/tunvless sh tests/desync-check.sh
 	TUNVLESS=$(O)/tunvless sh tests/tlsrss.sh
 	sh tests/run-tun-gso.sh
 	DSYPLAY=$(T)/dsyplay sh tests/desync-tcp.sh

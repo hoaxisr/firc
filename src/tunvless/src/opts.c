@@ -65,8 +65,12 @@ static int finish_bw(struct opts *g, char *why, size_t n) {
 }
 
 int opts_finish(struct opts *g, char *why, size_t n) {
+    if (g->desync_check)
+        return g->args_n || g->not_for_check ? fail(why, n, "--desync-check takes --desync-blobs, --desync-strategies and --mark only") : 0;
     if (g->fallback_mark_set && !g->desync) return fail(why, n, "--desync-fallback-mark needs --desync");
     if (g->desync_strategies && !g->desync) return fail(why, n, "--desync-strategies needs --desync");
+    if (g->desync_blobs && !g->desync)
+        return fail(why, n, "--desync-blobs needs --desync or --desync-check");
     if (g->fallback_mark_set && !g->fallback_mark) return fail(why, n, "--desync-fallback-mark must not be 0");
     if (g->check_status_set && !g->check_urls_n) return fail(why, n, "--check-status needs --check-url");
     if (finish_bw(g, why, n)) return 2;

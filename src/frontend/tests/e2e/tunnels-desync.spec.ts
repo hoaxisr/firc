@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 
+import { MockStrategies } from "../../dev/strategies";
 import { answerConfirm } from "./pages/confirm";
 import { state, stubDaemon, tunnel, TunnelsPage, type Daemon } from "./pages/TunnelsPage";
 
@@ -216,6 +217,110 @@ test.describe("Desync tunnels", () => {
     await expect(rows.nth(0)).toContainText("12345");
     await expect(rows.nth(0)).toContainText("67890");
   });
+
+  for (const width of [1100, 901, 900, 720, 701, 700, 375, 320]) {
+    test(`nothing in a desync tunnel or its strategies scrolls sideways at ${width} px`, async ({
+      page,
+    }) => {
+      await page.addInitScript(() =>
+        localStorage.setItem("locale", JSON.stringify({ value: "ru" })),
+      );
+      await page.setViewportSize({ width, height: 900 });
+      const long = `${"a".repeat(52)}.example`;
+      const mine = "x".repeat(32);
+      const quic = { proto: "quic" };
+      const list = [
+        row("youtube.com", "golden:34", 12345, 67890),
+        row(long, `user:${mine}`, 14, 1, quic),
+        row(`b${long}`, "golden:34", 99999, 99999),
+        row(`c${long}`, "quic:23", 6, 2, quic),
+        row(`d${long}`, "none", 0, 25, { ...quic, via: "fallback", learning: true }),
+        row(`e${long}`, "none", 0, 25, { ...quic, closed: true }),
+        row("other.example", "quic:20", 1, 0, quic),
+      ];
+      await stubDaemon(page, {
+        tunnels: [
+          desyncTunnel("d", "opkgtun12", {
+            description: "d".repeat(64),
+            desyncFallback: "a",
+            routerPolicies: true,
+          }),
+          tunnel("a", "tunvless1", { description: "w".repeat(64) }),
+        ],
+        states: [
+          state("d", "opkgtun12", {
+            desyncKeys: list.length,
+            fallback: { target: "a", up: false },
+          }),
+          state("a", "tunvless1"),
+        ],
+      });
+      const seen = await memory(page, list);
+      seen.groups = [
+        { id: "000000a1", name: "g".repeat(64), keys: list.slice(0, 6).map((r) => r.key) },
+        { id: "000000a2", name: "Other", keys: ["other.example"] },
+      ];
+      const mock = new MockStrategies({
+        own: [
+          {
+            name: mine,
+            text: `--lua-desync=fake:blob=tls_clienthello_www_google_com:tcp_md5 --lua-desync=multisplit:pos=1,host+1,midsld,endhost-1,1220`,
+            stats: { tried: 12, won: 12, names: [long, `b${long}`, `c${long}`] },
+          },
+        ],
+        files: [{ name: `${"f".repeat(60)}.bin`, size: 517, at: 1790000000 }],
+        now: () => 1790000000,
+      });
+      await page.route(/\/strategies(\?.*)?$/, (route) =>
+        route.fulfill({ json: mock.rows([], true) }),
+      );
+      await page.route(/\/strategy-files(\?.*)?$/, (route) =>
+        route.fulfill({ json: mock.listFiles() }),
+      );
+      await page.goto("/");
+      const menu = page.getByRole("button", { name: "Open menu" });
+      if (await menu.isVisible()) await menu.click();
+      await page.getByRole("tab", { name: "Туннели" }).click();
+      const tunnels = new TunnelsPage(page);
+      const card = tunnels.card("d");
+      await card.getByRole("button", { name: "Развернуть", exact: true }).click();
+      await tunnels.stillAfterAnimation("d");
+      await page.addStyleTag({ content: "* { transition: none !important; }" });
+      await expect(card.locator(".group-toggle")).toHaveCount(2);
+      for (const fold of await card.locator(".group-toggle").all()) await fold.click();
+      const block = page.locator("[data-strategies]");
+      for (const name of [/^Встроенные для сайтов/, /^Встроенные для QUIC/, /^Файлы/, mine]) {
+        await block.getByRole("button", { name }).first().click();
+      }
+      await block.locator('[data-strategy-row="golden:34"] summary').click();
+      const rows = card.locator("[data-desync-row]");
+      await expect(rows).toHaveCount(list.length);
+      await expect(rows.nth(1).locator(".how")).toContainText("поддельное приветствие");
+      const wide = await page.evaluate(() =>
+        [
+          document.documentElement,
+          ...document.querySelectorAll("[data-tunnel=d], [data-strategies]"),
+        ]
+          .flatMap((root) => [root, ...(root.matches("html") ? [] : root.querySelectorAll("*"))])
+          .filter((el) => el.clientWidth > 0 && !el.closest("input, .said, .unseen"))
+          .filter((el) => el.scrollWidth > el.clientWidth)
+          .map((el) => `${el.tagName}.${el.className} ${el.scrollWidth} > ${el.clientWidth}`),
+      );
+      expect(wide).toEqual([]);
+      const lines = (cell: string) =>
+        rows
+          .nth(0)
+          .locator(cell)
+          .evaluateAll((all) =>
+            all.map((el) => {
+              const text = document.createRange();
+              text.selectNodeContents(el);
+              return new Set([...text.getClientRects()].map((box) => Math.round(box.top))).size;
+            }),
+          );
+      expect(await lines(".key, .num, .ago")).toEqual([1, 1, 1, 1]);
+    });
+  }
 
   test("strategy memory folds routing groups independently and keeps the open group across polls", async ({
     page,

@@ -8,6 +8,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+#include <sys/timerfd.h>
 #include <sys/wait.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
@@ -17,6 +18,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <wolfssl/wolfcrypt/settings.h>
+#include <wolfssl/ssl.h>
+
+#include "certgen.h"
 #include "unit.h"
 #include "../src/desync/dsyflow.h"
 #include "../src/desync/dsylearn.h"
@@ -25,6 +30,7 @@
 #include "../src/desync/dsymem.h"
 #include "../src/desync/dsygolden.h"
 #include "../src/desync/dsystrat.h"
+#include "../src/desync/dsytry.h"
 #include "sockmark.h"
 
 struct ext {
@@ -64,9 +70,10 @@ static const struct ext *find_ext(const struct ext *e, int n, uint16_t type) {
 }
 
 static void tls_probe_has_no_psk_no_early_data_no_ticket(void) {
-    uint8_t h[4096];
-    size_t n = 0;
-    check("tls_probe: builds", 0, dsyl_tls_hello("blocked.example.com", h, sizeof h, &n));
+    static struct dsyl_hello p;
+    check("tls_probe: builds", 0, dsyl_tls_hello("blocked.example.com", &p));
+    const uint8_t *h = p.b;
+    size_t n = p.n;
     check("tls_probe: at least 1700 bytes", 1, n >= 1700);
     check("tls_probe: one record holds the whole hello", (long)n, 5 + ((long)h[3] << 8 | h[4]));
     struct ext e[64];
@@ -88,15 +95,14 @@ static void tls_probe_has_no_psk_no_early_data_no_ticket(void) {
         check("tls_probe: sni is a host_name", 0, s->body[2]);
         check_mem("tls_probe: sni is the name", name, s->body + 5, strlen(name));
     }
-    uint8_t small[512];
-    check("tls_probe: a small buffer fails", -1, dsyl_tls_hello("blocked.example.com", small, sizeof small, &n));
 }
 
 static void two_probes_differ_in_random_and_keys(void) {
-    uint8_t a[4096], b[4096];
-    size_t na = 0, nb = 0;
-    check("two_probes: first builds", 0, dsyl_tls_hello("x.test", a, sizeof a, &na));
-    check("two_probes: second builds", 0, dsyl_tls_hello("x.test", b, sizeof b, &nb));
+    static struct dsyl_hello pa, pb;
+    check("two_probes: first builds", 0, dsyl_tls_hello("x.test", &pa));
+    check("two_probes: second builds", 0, dsyl_tls_hello("x.test", &pb));
+    const uint8_t *a = pa.b, *b = pb.b;
+    size_t na = pa.n, nb = pb.n;
     check("two_probes: randoms differ", 1, memcmp(a + 11, b + 11, 32) != 0);
     check("two_probes: session ids differ", 1, memcmp(a + 44, b + 44, 32) != 0);
     struct ext ea[64], eb[64];
@@ -144,6 +150,298 @@ static void tls_verdict_reads_serverhello_alert_and_short(void) {
     check_str("tls_verdict: a wrong major version is bad", "bad", r);
 }
 
+static uint64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static void sleep_ms(int ms) {
+    struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
+}
+
+enum { HEARS_US, HEARS_ANOTHER_HOST, HEARS_ANOTHER_HELLO };
+
+struct peer {
+    int fd, group, mishear, hold, delay_ms;
+    const char *suite;
+    long after;
+    size_t piece, cut, records, told, first, sent, n, at;
+    const uint8_t *raw;
+    size_t raw_n;
+    uint8_t in[8192];
+};
+
+static uint8_t g_cert[2048], g_key[512];
+static size_t g_cert_n, g_key_n;
+
+static int make_cert(void) {
+    struct tcg_key *k = tcg_key_new();
+    int rc = k && tcg_issue(k, "x.test", NULL, 0, k, NULL, 0, g_cert, sizeof g_cert, &g_cert_n) == 0 &&
+                     tcg_key_der(k, g_key, sizeof g_key, &g_key_n) == 0
+                 ? 0
+                 : -1;
+    tcg_key_free(k);
+    return rc;
+}
+
+static void hear(struct peer *p) {
+    while (p->n < 5 || p->n < 5u + (size_t)(p->in[3] << 8 | p->in[4])) {
+        ssize_t r = recv(p->fd, p->in + p->n, sizeof p->in - p->n, 0);
+        if (r <= 0) return;
+        p->n += (size_t)r;
+    }
+    if (p->mishear == HEARS_ANOTHER_HOST) {
+        struct ext e[64];
+        const struct ext *sni = find_ext(e, exts_of(p->in, p->n, e, 64), 0x0000);
+        if (sni) p->in[sni->body + 5 - p->in] ^= 1;
+    }
+    if (p->mishear == HEARS_ANOTHER_HELLO) {
+        struct dsyl_hello *o = malloc(sizeof *o);
+        if (o && dsyl_tls_hello("other.test", o) == 0) {
+            memcpy(o->b + 44, p->in + 44, 32);
+            memcpy(p->in, o->b, o->n);
+            p->n = o->n;
+        }
+        dsyl_hello_free(o);
+    }
+}
+
+static int peer_recv(WOLFSSL *s, char *b, int n, void *u) {
+    (void)s;
+    struct peer *p = u;
+    size_t k = p->n - p->at < (size_t)n ? p->n - p->at : (size_t)n;
+    memcpy(b, p->in + p->at, k);
+    p->at += k;
+    if (k) return (int)k;
+    ssize_t r = recv(p->fd, b, (size_t)n, 0);
+    return r > 0 ? (int)r : WOLFSSL_CBIO_ERR_CONN_CLOSE;
+}
+
+static int put(struct peer *p, const char *b, size_t n) {
+    size_t step = p->piece ? p->piece : n;
+    for (size_t o = 0; o < n; o += step) {
+        size_t k = n - o < step ? n - o : step;
+        if (send(p->fd, b + o, k, MSG_NOSIGNAL) != (ssize_t)k) return -1;
+        if (p->piece) usleep(50);
+    }
+    return 0;
+}
+
+static size_t record_at(const char *b) { return 5 + ((size_t)(uint8_t)b[3] << 8 | (uint8_t)b[4]); }
+
+static size_t whole_records(struct peer *p, const char *b, size_t n) {
+    size_t at = 0;
+    for (; at < n && p->told < p->records; p->told++) at += record_at(b + at);
+    return at;
+}
+
+static int put_cut(struct peer *p, const char *b) {
+    size_t n = record_at(b);
+    for (size_t at = 5; at < n; at += p->cut) {
+        size_t k = n - at < p->cut ? n - at : p->cut;
+        char head[5] = {b[0], b[1], b[2], (char)(k >> 8), (char)k};
+        if (put(p, head, 5) != 0 || put(p, b + at, k) != 0) return -1;
+    }
+    return 0;
+}
+
+static int peer_send(WOLFSSL *s, char *b, int n, void *u) {
+    (void)s;
+    struct peer *p = u;
+    char c[64];
+    size_t done = 0;
+    if (!p->first) {
+        p->first = record_at(b);
+        if (p->cut && put_cut(p, b) != 0) return WOLFSSL_CBIO_ERR_CONN_CLOSE;
+        done = p->cut ? p->first : 0;
+    }
+    size_t may = p->after < 0 || p->sent + (size_t)n <= p->first + (size_t)p->after ? (size_t)n : p->first + (size_t)p->after - p->sent;
+    if (p->records) may = whole_records(p, b, (size_t)n);
+    if (put(p, b + done, may - done) != 0) return WOLFSSL_CBIO_ERR_CONN_CLOSE;
+    p->sent += may;
+    if (may == (size_t)n) return n;
+    while (p->hold && recv(p->fd, c, sizeof c, 0) > 0) {}
+    return WOLFSSL_CBIO_ERR_CONN_CLOSE;
+}
+
+static void serve(struct peer *p) {
+    WOLFSSL_CTX *ctx = wolfSSL_CTX_new(wolfTLSv1_3_server_method());
+    WOLFSSL *ssl = NULL;
+    if (!ctx || wolfSSL_CTX_use_certificate_buffer(ctx, g_cert, (long)g_cert_n, WOLFSSL_FILETYPE_ASN1) != WOLFSSL_SUCCESS ||
+        wolfSSL_CTX_use_PrivateKey_buffer(ctx, g_key, (long)g_key_n, WOLFSSL_FILETYPE_ASN1) != WOLFSSL_SUCCESS)
+        goto out;
+    wolfSSL_CTX_SetIORecv(ctx, peer_recv);
+    wolfSSL_CTX_SetIOSend(ctx, peer_send);
+    if (!(ssl = wolfSSL_new(ctx))) goto out;
+    wolfSSL_SetIOReadCtx(ssl, p);
+    wolfSSL_SetIOWriteCtx(ssl, p);
+    if (p->group && wolfSSL_set_groups(ssl, &p->group, 1) != WOLFSSL_SUCCESS) goto out;
+    if (p->suite && wolfSSL_set_cipher_list(ssl, p->suite) != WOLFSSL_SUCCESS) goto out;
+    wolfSSL_accept(ssl);
+out:
+    wolfSSL_free(ssl);
+    wolfSSL_CTX_free(ctx);
+}
+
+static void *peer_main(void *arg) {
+    struct peer *p = arg;
+    char c[64];
+    hear(p);
+    sleep_ms(p->delay_ms);
+    if (p->raw) {
+        send(p->fd, p->raw, p->raw_n, MSG_NOSIGNAL);
+        while (recv(p->fd, c, sizeof c, 0) > 0) {}
+    } else {
+        serve(p);
+    }
+    shutdown(p->fd, SHUT_RDWR);
+    return NULL;
+}
+
+static struct dsy_profile g_played;
+
+struct reply {
+    int v;
+    const char *why;
+    uint64_t ms;
+    size_t first;
+};
+
+static struct reply reply_of(struct peer p, int stop_ms) {
+    struct reply r = {-9, "", 0, 0};
+    struct dsyl_hello *h = malloc(sizeof *h);
+    struct itimerspec at = {.it_value = {stop_ms / 1000, stop_ms % 1000 * 1000000L}};
+    int sv[2], stop = timerfd_create(CLOCK_MONOTONIC, 0);
+    pthread_t t;
+    timerfd_settime(stop, 0, &at, NULL);
+    if (!h || dsyl_tls_hello("x.test", h) != 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return r;
+    fcntl(sv[0], F_SETFL, O_NONBLOCK);
+    p.fd = sv[1];
+    pthread_create(&t, NULL, peer_main, &p);
+    uint64_t t0 = mono_ms();
+    if (dsyt_send_all(stop, sv[0], h->b, h->n) == 0) r.v = dsyt_reply(stop, sv[0], h, g_played.nstages ? &g_played : NULL, &r.why);
+    r.ms = mono_ms() - t0;
+    close(sv[0]);
+    pthread_join(t, NULL);
+    r.first = p.first;
+    close(sv[1]);
+    close(stop);
+    dsyl_hello_free(h);
+    return r;
+}
+
+static void a_server_that_heard_us_wins(void) {
+    static const struct {
+        const char *what, *suite;
+        int group;
+    } t[] = {
+        {"heard_us: X25519MLKEM768, AES-128", "TLS13-AES128-GCM-SHA256", WOLFSSL_X25519MLKEM768},
+        {"heard_us: X25519MLKEM768, AES-256", "TLS13-AES256-GCM-SHA384", WOLFSSL_X25519MLKEM768},
+        {"heard_us: X25519MLKEM768, ChaCha20", "TLS13-CHACHA20-POLY1305-SHA256", WOLFSSL_X25519MLKEM768},
+        {"heard_us: X25519, AES-128", "TLS13-AES128-GCM-SHA256", WOLFSSL_ECC_X25519},
+        {"heard_us: X25519, AES-256", "TLS13-AES256-GCM-SHA384", WOLFSSL_ECC_X25519},
+        {"heard_us: X25519, ChaCha20", "TLS13-CHACHA20-POLY1305-SHA256", WOLFSSL_ECC_X25519},
+    };
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+        struct reply r = reply_of((struct peer){.suite = t[i].suite, .group = t[i].group, .after = -1}, 0);
+        check(t[i].what, 1, r.v);
+        check("heard_us: the hybrid answer is the long one", t[i].group == WOLFSSL_X25519MLKEM768, r.first > 1000);
+    }
+    check("heard_us: a flight in pieces of one byte", 1, reply_of((struct peer){.after = -1, .piece = 1}, 0).v);
+    check("heard_us: a ServerHello in records of 100 bytes", 1, reply_of((struct peer){.after = -1, .cut = 100}, 0).v);
+    struct reply r = reply_of((struct peer){.after = -1, .records = 3, .hold = 1}, 0);
+    check("heard_us: one encrypted record is enough", 1, r.v);
+    check("heard_us: nothing is waited for after it", 1, r.ms < 2000);
+}
+
+static void a_server_that_heard_a_decoy_loses(void) {
+    static const int group[] = {WOLFSSL_X25519MLKEM768, WOLFSSL_ECC_X25519};
+    for (int i = 0; i < 2; i++) {
+        struct reply r = reply_of((struct peer){.group = group[i], .after = -1, .mishear = HEARS_ANOTHER_HOST}, 0);
+        check("heard_a_decoy: our hello with another host", -1, r.v);
+        check_str("heard_a_decoy: our hello with another host, the reason", "decoy", r.why);
+        r = reply_of((struct peer){.group = group[i], .after = -1, .mishear = HEARS_ANOTHER_HELLO}, 0);
+        check("heard_a_decoy: another hello with our session id", -1, r.v);
+        check_str("heard_a_decoy: another hello with our session id, the reason", "decoy", r.why);
+    }
+}
+
+static void a_server_hello_alone_loses(void) {
+    static const long after[] = {0, 6, 20};
+    for (int i = 0; i < 3; i++) {
+        struct reply r = reply_of((struct peer){.after = after[i]}, 0);
+        check("server_hello_alone: then closed", -1, r.v);
+        check_str("server_hello_alone: then closed, the reason", "rst", r.why);
+    }
+    struct reply r = reply_of((struct peer){.after = 20, .hold = 1, .delay_ms = 1500}, 0);
+    check("server_hello_alone: then silent", -1, r.v);
+    check_str("server_hello_alone: then silent, the reason", "silent", r.why);
+    check("server_hello_alone: 5 s for all of it", 1, r.ms >= 4900 && r.ms < 6000);
+    r = reply_of((struct peer){.after = 20, .hold = 1}, 300);
+    check("server_hello_alone: a stop ends the wait", -2, r.v);
+    check("server_hello_alone: a stop ends it at once", 1, r.ms >= 290 && r.ms < 2000);
+}
+
+enum { TLS12_N = 80 };
+
+static const uint8_t *tls12_answer(void) {
+    static uint8_t old[TLS12_N] = {0x16, 0x03, 0x03, 0x00, 0x4b, 0x02, 0x00, 0x00, 0x47, 0x03, 0x03};
+    old[43] = 32;
+    old[76] = 0xc0;
+    old[77] = 0x2f;
+    return old;
+}
+
+static void what_cannot_be_proved_wins_as_before(void) {
+    struct reply r = reply_of((struct peer){.raw = tls12_answer(), .raw_n = TLS12_N}, 0);
+    check("not_provable: TLS 1.2", 1, r.v);
+    check("not_provable: TLS 1.2 waits for nothing more", 1, r.ms < 2000);
+    r = reply_of((struct peer){.group = WOLFSSL_ECC_SECP256R1, .after = -1}, 0);
+    check("not_provable: a hello retry request", 1, r.v);
+    check("not_provable: a hello retry request is short", 1, r.first > 0 && r.first < 200);
+}
+
+static void plays(const char *text) {
+    struct dsy_user u;
+    memset(&g_played, 0, sizeof g_played);
+    if (!text) return;
+    check("unproven: the strategy parses", 0, dsy_user_parse(text, &u));
+    g_played = u.prof;
+}
+
+static void no_proof_and_a_decoy_that_may_arrive_loses(void) {
+    static const struct {
+        const char *text;
+        int wins;
+    } t[] = {
+        {"--lua-desync=fake:blob=fake_default_tls:ip_ttl=4", 0},
+        {"--lua-desync=fake:blob=fake_default_tls:badsum", 0},
+        {"--lua-desync=hostfakesplit:ip_ttl=4", 0},
+        {"--lua-desync=multisplit:pos=2 --lua-desync=fake:blob=fake_default_tls:ip_ttl=4", 0},
+        {"--lua-desync=fake:blob=fake_default_tls:ip_ttl=4:tcp_md5", 1},
+        {"--lua-desync=fake:blob=fake_default_tls:ip_ttl=4:tcp_ts=-1000", 1},
+        {"--lua-desync=fake:blob=fake_default_tls:tcp_md5", 1},
+        {"--lua-desync=hostfakesplit:midhost=midsld:ip_ttl=4", 0},
+        {"--lua-desync=hostfakesplit:nofake1:midhost=midsld:ip_ttl=4", 0},
+        {"--lua-desync=fake:blob=fake_default_tls:badsum:tcp_seq=-100", 0},
+        {"--lua-desync=fake:blob=fake_default_tls:badsum:tcp_seq=-10000", 1},
+        {"--lua-desync=fake:blob=fake_default_tls:ip_ttl=4:tcp_seq=1000000", 1},
+        {"--lua-desync=multisplit:pos=2", 1},
+    };
+    static const int group[] = {WOLFSSL_ECC_SECP256R1, WOLFSSL_ECC_X25519};
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+        plays(t[i].text);
+        struct reply r = reply_of((struct peer){.raw = tls12_answer(), .raw_n = TLS12_N}, 0);
+        check(t[i].text, t[i].wins ? 1 : -1, r.v);
+        if (!t[i].wins) check_str("unproven: the reason", "unproven", r.why);
+        check("unproven: a retry request goes the same way", t[i].wins ? 1 : -1, reply_of((struct peer){.group = group[0], .after = -1}, 0).v);
+        check("unproven: a proved answer wins with any strategy", 1, reply_of((struct peer){.group = group[1], .after = -1}, 0).v);
+    }
+    plays(NULL);
+}
+
 struct onstack {
     int rc;
     size_t n;
@@ -151,8 +449,9 @@ struct onstack {
 
 static void *build_on_stack(void *arg) {
     struct onstack *o = arg;
-    uint8_t h[4096];
-    o->rc = dsyl_tls_hello("stack.test", h, sizeof h, &o->n);
+    struct dsyl_hello h;
+    o->rc = dsyl_tls_hello("stack.test", &h);
+    o->n = h.n;
     return NULL;
 }
 
@@ -524,20 +823,9 @@ static uint16_t closed_port(void) {
     return ntohs(a.sin_port);
 }
 
-static uint64_t mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
 #define WAITS 1200
 
 static uint64_t wall_s(void) { return (uint64_t)time(NULL); }
-
-static void sleep_ms(int ms) {
-    struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
-    nanosleep(&ts, NULL);
-}
 
 static int wait_ended(const char *name) {
     bool learning = true;
@@ -604,28 +892,25 @@ static void backoff_resets_on_epoch_clear_and_fallback_down(void) {
 
 static pthread_mutex_t g_gmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_gcv = PTHREAD_COND_INITIALIZER;
-static int g_gate_open, g_held;
+static int g_gate_open, g_held, g_accepted;
+
+static int g_mishear, g_old_tls;
 
 static void *answer(void *arg) {
-    int c = (int)(intptr_t)arg;
-    uint8_t buf[8192];
-    size_t got = 0;
-    while (got < 5 || (got < 5u + (size_t)(buf[3] << 8 | buf[4]) && got < sizeof buf)) {
-        ssize_t r = recv(c, buf + got, sizeof buf - got, 0);
-        if (r <= 0) break;
-        got += (size_t)r;
-    }
+    struct peer p = {.fd = (int)(intptr_t)arg, .after = -1, .mishear = __atomic_load_n(&g_mishear, __ATOMIC_SEQ_CST)};
+    hear(&p);
     pthread_mutex_lock(&g_gmu);
     g_held++;
     pthread_cond_broadcast(&g_gcv);
     while (!g_gate_open) pthread_cond_wait(&g_gcv, &g_gmu);
     pthread_mutex_unlock(&g_gmu);
-    uint8_t sh[80] = {0x16, 0x03, 0x03, 0x00, 0x4b, 0x02, 0x00, 0x00, 0x47, 0x03, 0x03};
-    memcpy(sh + 43, buf + 43, 33);
-    sh[76] = 0x13;
-    send(c, sh, sizeof sh, MSG_NOSIGNAL);
-    sleep_ms(100);
-    close(c);
+    if (__atomic_load_n(&g_old_tls, __ATOMIC_SEQ_CST)) {
+        send(p.fd, tls12_answer(), TLS12_N, MSG_NOSIGNAL);
+        while (recv(p.fd, p.in, sizeof p.in, 0) > 0) {}
+    } else {
+        serve(&p);
+    }
+    close(p.fd);
     return NULL;
 }
 
@@ -634,6 +919,7 @@ static void *listener(void *arg) {
     for (;;) {
         int c = accept(s, NULL, NULL);
         if (c < 0) return NULL;
+        __atomic_add_fetch(&g_accepted, 1, __ATOMIC_SEQ_CST);
         pthread_t t;
         pthread_create(&t, NULL, answer, (void *)(intptr_t)c);
         pthread_detach(t);
@@ -1058,13 +1344,12 @@ static int bounded_play_child(void) {
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
         if (w < 0) return 3;
     }
-    uint8_t hello[4096];
-    size_t hn = 0;
-    if (dsyl_tls_hello("full.test", hello, sizeof hello, &hn) != 0) return 4;
+    static struct dsyl_hello hello;
+    if (dsyl_tls_hello("full.test", &hello) != 0) return 4;
     struct dsy_profile prof;
     if (dsy_golden(1, &prof) != 0) return 5;
     uint64_t t0 = mono_ms();
-    int rc = dsyl_play_bounded(c, 0, dsy_clock(c), hello, hn, &prof);
+    int rc = dsyl_play_bounded(c, 0, dsy_clock(c), hello.b, hello.n, &prof);
     uint64_t took = mono_ms() - t0;
     printf("     bounded play: rc %d after %llu ms\n", rc, (unsigned long long)took);
     if (rc != -1) return 6;
@@ -1101,7 +1386,7 @@ static int row_of(struct dsy_mem *m, const char *name, struct dsy_top *out) {
     return 0;
 }
 
-static int user_slot_child(const char *text, int last, int wins) {
+static int load_alone(const char *text) {
     if (unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0) return 77;
     if (lo_up() != 0) return 77;
     alarm(120);
@@ -1116,7 +1401,14 @@ static int user_slot_child(const char *text, int last, int wins) {
     int loaded = dsystrat_load_dir(dir);
     unlink(path);
     rmdir(dir);
-    if (loaded != 1) return 4;
+    return loaded == 1 ? 0 : 4;
+}
+
+enum { SLOT_62_CHANGED = 10 };
+
+static int user_slot_child(const char *text, int last, int wins) {
+    int rc = load_alone(text);
+    if (rc) return rc;
     int s;
     uint16_t port = start_listener(&s);
     gate(1);
@@ -1137,15 +1429,113 @@ static int user_slot_child(const char *text, int last, int wins) {
     if (t.id != last) return 7;
     if ((int)t.wins != wins) return 8;
     if (t.losses != 0) return 9;
-    if (last != 62 && before != after) return 10;
+    if (last != 62 && before != after) return SLOT_62_CHANGED;
     return 0;
 }
 
-static void user_slot(const char *what, const char *text, int last, int wins) {
+static int unproven_child(const char *text, int last, int wins) {
+    __atomic_store_n(&g_old_tls, 1, __ATOMIC_SEQ_CST);
+    int rc = user_slot_child(text, last, wins);
+    return rc == SLOT_62_CHANGED ? 0 : rc ? rc : 20;
+}
+
+static int save(const char *dir, const char *name, const char *text) {
+    char path[300];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+    fputs(text, f);
+    return fclose(f);
+}
+
+static int skipped_strategy_child(void) {
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0) return 77;
+    if (lo_up() != 0) return 77;
+    alarm(120);
+    char dir[] = "/tmp/dsylearnXXXXXX";
+    if (!mkdtemp(dir)) return 3;
+    if (save(dir, "a", "--lua-desync=multisplit:pos=1:repeats=150") != 0 || save(dir, "b", "--lua-desync=multisplit:pos=7") != 0) return 3;
+    int loaded = dsystrat_load_dir(dir), port, s;
+    for (const char *n = "ab"; *n; n++) {
+        char path[300];
+        snprintf(path, sizeof path, "%s/%c", dir, *n);
+        unlink(path);
+    }
+    rmdir(dir);
+    if (loaded != 2) return 4;
+    port = start_listener(&s);
+    gate(1);
+    struct dsy_mem *m = dsymem_new(64);
+    dsymem_record_learn(m, DSY_TCP, "us.test", 63, 1, 6000, "ok", wall_s(), 0);
+    dsymem_record_learn(m, DSY_TCP, "us.test", 62, 1, 6000, "ok", wall_s(), 0);
+    dsymem_record_learn(m, DSY_TCP, "us.test", 62, 1, 6000, "ok", wall_s(), 0);
+    uint8_t order[DSY_MEM_MAX];
+    if (dsymem_sweep(m, DSY_TCP, "us.test", DSY_MEM_MAX - 1, order, DSY_MEM_MAX, wall_s()) < 2) return 5;
+    if (order[0] != 62 || order[1] != 63) return 6;
+    if (dsylearn_start(m, 0) != 0) return 7;
+    if (dsylearn_submit(DSY_TCP, "us.test", LO, (uint16_t)port, mono_ms()) != 1) return 7;
+    struct dsy_top t;
+    memset(&t, 0, sizeof t);
+    for (int i = 0; i < WAITS && !(row_of(m, "us.test", &t) && t.id == 63 && t.wins == 2); i++) sleep_ms(50);
+    dsylearn_stop();
+    dsymem_free(m);
+    stop_listener(s);
+    if (t.id != 63 || t.wins != 2) return 8;
+    if (__atomic_load_n(&g_accepted, __ATOMIC_SEQ_CST) != 1) return 9;
+    return 0;
+}
+
+static void in_a_child(const char *what, int (*body)(void)) {
     fflush(stdout);
     pid_t pid = fork();
     if (pid == 0) {
-        int rc = user_slot_child(text, last, wins);
+        int rc = body();
+        fflush(stdout);
+        _exit(rc);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 77) {
+        printf("%-62s skipped (no user namespace)\n", what);
+        return;
+    }
+    check(what, 0, WIFEXITED(st) ? WEXITSTATUS(st) : 100 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0));
+}
+
+static void skipped_strategy_reuses_the_connection(void) {
+    __atomic_store_n(&g_accepted, 0, __ATOMIC_SEQ_CST);
+    in_a_child("skipped_strategy_reuses_the_connection", skipped_strategy_child);
+}
+
+static int skipped_lead_child(const char *text, int last, int wins) {
+    int rc = load_alone(text);
+    if (rc) return rc;
+    int s;
+    uint16_t port = start_listener(&s);
+    gate(1);
+    struct dsy_mem *m = dsymem_new(64);
+    uint8_t order[DSY_MEM_MAX];
+    dsymem_record_learn(m, DSY_TCP, "us.test", 0, 0, 5, "silent", wall_s(), 1);
+    dsymem_rank(m, DSY_TCP, "new.test", order, DSY_MEM_MAX, wall_s());
+    if (order[0] != 0 || order[1] != 62) return 5;
+    if (dsylearn_start(m, 0) != 0) return 5;
+    if (dsylearn_submit(DSY_TCP, "us.test", LO, port, mono_ms()) != 1) return 6;
+    struct dsy_top t;
+    memset(&t, 0, sizeof t);
+    for (int i = 0; i < WAITS && !(row_of(m, "us.test", &t) && t.id == last && (int)t.wins == wins); i++) sleep_ms(50);
+    dsylearn_stop();
+    dsymem_rank(m, DSY_TCP, "new.test", order, DSY_MEM_MAX, wall_s());
+    dsymem_free(m);
+    stop_listener(s);
+    if (t.id != last || (int)t.wins != wins) return 7;
+    return order[0] == last ? 0 : 8;
+}
+
+static void user_slot(const char *what, int (*child)(const char *, int, int), const char *text, int last, int wins) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int rc = child(text, last, wins);
         fflush(stdout);
         _exit(rc);
     }
@@ -1159,16 +1549,43 @@ static void user_slot(const char *what, const char *text, int last, int wins) {
 }
 
 static void learner_plays_a_user_slot(void) {
-    user_slot("user_slot: the sweep plays slot 62 first and it wins again", "--lua-desync=multisplit:pos=7", 62, 2);
-    user_slot("user_slot: a decoy older than the connect is played", "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000 --lua-desync=multisplit:pos=7", 62, 2);
-    user_slot("overflow_is_a_skip_not_a_loss: the learner goes on to the plain hello", "--lua-desync=multisplit:pos=1:repeats=150", 0, 1);
-    user_slot("user_slot: a strategy skipped for this hello records no loss", "--lua-desync=multidisorder:pos=-1:seqovl=600", 0, 1);
+    user_slot("user_slot: the sweep plays slot 62 first and it wins again", user_slot_child, "--lua-desync=multisplit:pos=7", 62, 2);
+    user_slot("user_slot: a decoy older than the connect is played", user_slot_child, "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000 --lua-desync=multisplit:pos=7", 62, 2);
+    user_slot("overflow_is_a_skip_not_a_loss: the learner goes on to the plain hello", user_slot_child, "--lua-desync=multisplit:pos=1:repeats=150", 0, 1);
+    user_slot("user_slot: a strategy skipped for this hello records no loss", user_slot_child, "--lua-desync=multidisorder:pos=-1:seqovl=600", 0, 1);
+    user_slot("user_slot: a win without a proof is a loss when the decoy may arrive", unproven_child, "--lua-desync=fake:blob=fake_default_tls:badsum --lua-desync=multisplit:pos=7", 0, 1);
+    user_slot("user_slot: a strategy the sweep skipped no longer leads", skipped_lead_child, "--lua-desync=multisplit:pos=1:repeats=150", 1, 1);
+}
+
+static void the_learner_takes_no_answer_to_a_decoy(void) {
+    int s;
+    uint16_t port = start_listener(&s);
+    struct dsy_mem *m = dsymem_new(64);
+    struct dsy_top t;
+    memset(&t, 0, sizeof t);
+    __atomic_store_n(&g_mishear, HEARS_ANOTHER_HOST, __ATOMIC_SEQ_CST);
+    gate(1);
+    check("learner_decoy: the learner starts", 0, dsylearn_start(m, 0));
+    check("learner_decoy: queued", 1, dsylearn_submit(DSY_TCP, "fooled.test", LO, port, mono_ms()));
+    for (int i = 0; i < WAITS && !(row_of(m, "fooled.test", &t) && t.losses + t.wins >= 1); i++) sleep_ms(20);
+    dsylearn_stop();
+    check("learner_decoy: it loses", 1, t.losses >= 1);
+    check("learner_decoy: it never wins", 0, (long)t.wins);
+    __atomic_store_n(&g_mishear, HEARS_US, __ATOMIC_SEQ_CST);
+    dsymem_free(m);
+    stop_listener(s);
 }
 
 int main(void) {
+    if (make_cert() != 0) return 1;
     tls_probe_has_no_psk_no_early_data_no_ticket();
     two_probes_differ_in_random_and_keys();
     tls_verdict_reads_serverhello_alert_and_short();
+    a_server_that_heard_us_wins();
+    a_server_that_heard_a_decoy_loses();
+    a_server_hello_alone_loses();
+    what_cannot_be_proved_wins_as_before();
+    no_proof_and_a_decoy_that_may_arrive_loses();
     probe_builds_on_a_128k_stack();
     probe_initials_open_and_reassemble_to_the_hello();
     probe_tp_carry_the_scid_and_session_id_is_empty();
@@ -1198,5 +1615,7 @@ int main(void) {
     card_rows_after_overflow_add_the_recent_rows();
     card_takes_learner_changes_before_memory();
     learner_plays_a_user_slot();
+    skipped_strategy_reuses_the_connection();
+    the_learner_takes_no_answer_to_a_decoy();
     return unit_done("dsylearnmatch");
 }

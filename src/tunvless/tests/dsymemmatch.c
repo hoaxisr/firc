@@ -17,6 +17,7 @@
 #define QUIC_SLOTS 25
 #include "../src/desync/dsymem.h"
 #include "../src/desync/dsyqgold.h"
+#include "../src/desync/dsystrat.h"
 #include "dsymem-stage3.h"
 
 static void checkf(const char *what, double want, double got) {
@@ -2211,6 +2212,304 @@ static void fb_silent_never_evicts(void) {
     dsymem_free(m);
 }
 
+static void users(int n) {
+    char dir[] = "/tmp/dsymemXXXXXX";
+    char path[64];
+    dsystrat_load_dir(NULL);
+    if (n == 0) return;
+    if (!mkdtemp(dir)) {
+        check("mkdtemp", 0, -1);
+        return;
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass) check("own strategies loaded", n, dsystrat_load_dir(dir));
+        for (int i = 0; i < n; i++) {
+            snprintf(path, sizeof path, "%s/u%02d", dir, i);
+            FILE *f = pass ? NULL : fopen(path, "w");
+            if (f) {
+                fprintf(f, "--lua-desync=multisplit:pos=%d", 7 + i);
+                fclose(f);
+            }
+            if (pass) unlink(path);
+        }
+    }
+    rmdir(dir);
+}
+
+static void check_rank(const char *what, struct dsy_mem *m, const char *sni, const uint8_t *want, int n, uint64_t t) {
+    uint8_t order[DSY_MEM_MAX] = {0};
+    dsymem_rank(m, DSY_TCP, sni, order, DSY_MEM_MAX, t);
+    check_mem(what, want, order, (size_t)n);
+}
+
+static void untried_user_slot_goes_before_global_winners(void) {
+    users(2);
+    struct dsy_mem *m = dsymem_new(0);
+    check_rank("own first: an empty memory", m, "new.org", (uint8_t[]){0, 62, 63, 1, 2}, 5, 10);
+    feed(m, "won.org", 7, 1, 0, 10);
+    check_rank("own first: before the global winner", m, "new.org", (uint8_t[]){0, 62, 63, 7, 1, 2}, 6, 10);
+    uint8_t order[DSY_MEM_MAX];
+    check("own first: every slot is ranked", 64, dsymem_rank(m, DSY_TCP, "new.org", order, DSY_MEM_MAX, 10));
+    check("own first: the learner sweeps every slot", 64, dsymem_sweep(m, DSY_TCP, "new.org", 93, order, DSY_MEM_MAX, 10));
+    check_mem("own first: the learner takes the same order", ((uint8_t[]){0, 62, 63, 7, 1, 2}), order, 6);
+    feed(m, "won.org", 0, 1, 0, 10);
+    feed(m, "won.org", 0, 0, 0, 10);
+    feed(m, "won.org", 0, 0, 0, 10);
+    check_rank("own first: the plain hello stays ahead with a bad global score", m, "new.org",
+               (uint8_t[]){0, 62, 63, 7, 1, 2}, 6, 10);
+    feed(m, "new.org", 0, 0, 0, 11);
+    check_rank("own first: a plain hello lost here is no longer ahead", m, "new.org", (uint8_t[]){62, 63, 7, 1, 2}, 5, 11);
+    check("own first: quic has no own slots", 25, dsymem_rank(m, DSY_QUIC, "new.org", order, DSY_MEM_MAX, 11));
+    check_mem("own first: quic order is as it was", ((uint8_t[]){0, 1, 2, 3}), order, 4);
+    dsymem_free(m);
+    users(0);
+}
+
+static void name_that_has_a_winner_keeps_it_first(void) {
+    users(2);
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "a.org", 7, 1, 0, 10);
+    feed(m, "b.org", 9, 1, 0, 10);
+    feed(m, "b.org", 9, 1, 0, 10);
+    check_rank("winner first: its own, then plain, own, global", m, "a.org", (uint8_t[]){7, 0, 62, 63, 9, 1}, 6, 10);
+    for (int i = 0; i < 3; i++) feed(m, "a.org", 7, 0, 0, 11);
+    check_rank("winner first: also with one win of four", m, "a.org", (uint8_t[]){7, 0, 62, 63, 9, 1}, 6, 11);
+    feed(m, "c.org", 62, 1, 0, 12);
+    check_rank("winner first: an own strategy that won", m, "c.org", (uint8_t[]){62, 0, 63, 9}, 4, 12);
+    dsymem_free(m);
+    users(0);
+}
+
+static void user_slot_with_any_result_is_ranked_by_score(void) {
+    users(2);
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "won.org", 7, 1, 0, 10);
+    feed(m, "dead.org", 62, 0, 0, 10);
+    check_rank("by score: one loss on another name ends the lead", m, "new.org", (uint8_t[]){0, 63, 7, 1, 2}, 5, 10);
+    uint8_t order[DSY_MEM_MAX];
+    dsymem_rank(m, DSY_TCP, "new.org", order, DSY_MEM_MAX, 10);
+    check("by score: it stands in id order among the unknown", 62, order[63]);
+    feed(m, "dead.org", 63, 0, 0, 10);
+    check_rank("by score: with none untried the global winner leads again", m, "new.org", (uint8_t[]){7, 0, 1, 2}, 4, 10);
+    feed(m, "good.org", 63, 1, 0, 10);
+    feed(m, "good.org", 63, 1, 0, 10);
+    check_rank("by score: two wins elsewhere put it above one", m, "new.org", (uint8_t[]){63, 7, 0, 1}, 4, 10);
+    dsymem_rank(m, DSY_TCP, "dead.org", order, DSY_MEM_MAX, 10);
+    check("by score: lost here, it goes last", 63, order[63]);
+    dsymem_free(m);
+    users(0);
+}
+
+static void a_skipped_user_slot_no_longer_leads(void) {
+    users(2);
+    struct dsy_mem *m = dsymem_new(0);
+    static struct dsy_own o;
+    uint8_t order[DSY_MEM_MAX];
+    dsymem_epoch_token(m, "wan1");
+    feed(m, "won.org", 7, 1, 0, 100);
+    dsymem_skipped(m, 62, 100);
+    check_rank("skipped: the other own strategy still leads", m, "new.org", (uint8_t[]){0, 63, 7, 1, 2}, 5, 100);
+    dsymem_skipped(m, 63, 100);
+    check_rank("skipped: with none left the global winner leads", m, "new.org", (uint8_t[]){7, 0, 1, 2}, 4, 100);
+    dsymem_sweep(m, DSY_TCP, "new.org", 93, order, DSY_MEM_MAX, 100);
+    check_mem("skipped: the learner tries the global winner before them", ((uint8_t[]){0, 7, 1, 2}), order, 4);
+    dsymem_owns(m, 62, 1, &o, 100);
+    check("skipped: it is not a try", 0, (long)(o.tried + o.won));
+    dsymem_skipped(m, 62, 50);
+    dsymem_skipped(m, 7, 100);
+    feed(m, "won.org", 7, 1, 0, 80000);
+    check_rank("skipped: for a day", m, "new.org", (uint8_t[]){7, 0, 1, 2}, 4, 100 + 86400);
+    check_rank("skipped: not longer", m, "new.org", (uint8_t[]){0, 62, 63, 7, 1}, 5, 100 + 86401);
+    dsymem_epoch_token(m, "wan2");
+    check_rank("skipped: they lead on another route", m, "new.org", (uint8_t[]){0, 62, 63, 1}, 4, 100);
+    dsymem_free(m);
+    users(0);
+}
+
+static void own_leads_until_a_result_or_a_skip(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    check("own leads: nothing known", 1, dsymem_own_leads(m, "new.org", 62, 100));
+    check("own leads: a built-in one never does", 0, dsymem_own_leads(m, "new.org", 61, 100));
+    check("own leads: not for a flow without a name", 0, dsymem_own_leads(m, "", 62, 100));
+    feed(m, "dead.org", 62, 0, 0, 100);
+    check("own leads: not after a result", 0, dsymem_own_leads(m, "new.org", 62, 100));
+    dsymem_skipped(m, 63, 100);
+    check("own leads: not after a skip", 0, dsymem_own_leads(m, "new.org", 63, 100));
+    check("own leads: again after a day", 1, dsymem_own_leads(m, "new.org", 63, 100 + 86401));
+    dsymem_free(m);
+}
+
+static void a_user_slot_is_untried_again_when_its_results_are_gone(void) {
+    users(1);
+    tmp_path();
+    const uint8_t first[] = {0, 62, 1}, tried[] = {0, 1, 2};
+    struct dsy_mem *m = dsymem_new(0);
+    dsymem_epoch_token(m, "wan1");
+    feed(m, "dead.org", 62, 0, 0, 100);
+    check_rank("untried again: not while the result lives", m, "new.org", tried, 3, 100 + 86400);
+    check_rank("untried again: after a day", m, "new.org", first, 3, 100 + 86401);
+    dsymem_epoch_token(m, "wan2");
+    check_rank("untried again: on another route", m, "new.org", first, 3, 100);
+    dsymem_epoch_token(m, "wan1");
+    check_rank("untried again: not back on the first route", m, "new.org", tried, 3, 100);
+    struct dsy_mem *r = dsymem_new(0);
+    uint64_t ident[63];
+    for (int i = 0; i < 63; i++) ident[i] = dsystrat_ident(i);
+    dsymem_set_idents(m, ident, 63);
+    check("untried again: saved with its identity", 0, dsymem_save_due(m, tpath, 1, 100, 1));
+    dsymem_set_idents(r, ident, 63);
+    check("untried again: loaded", 0, dsymem_load(r, tpath, 100));
+    check_rank("untried again: not after a restart", r, "new.org", tried, 3, 100);
+    dsymem_clear(m);
+    check_rank("untried again: after a clear", m, "new.org", first, 3, 100);
+    feed(m, "dead.org", 62, 0, 0, 100);
+    feed(m, "gone.org", 62, 0, 0, 50);
+    dsymem_epoch_token(m, "wan2");
+    dsymem_epoch_token(m, "wan1");
+    check_rank("untried again: the latest result counts", m, "new.org", tried, 3, 50 + 86401);
+    dsymem_clear(m);
+    feed(m, "dead.org", 62, 0, 0, 100);
+    feed(m, "gone.org", 62, 0, 0, 50);
+    check_rank("untried again: an older result does not hide a later one", m, "new.org", tried, 3, 50 + 86401);
+    dsymem_clear(m);
+    dsymem_record_learn(m, DSY_TCP, "dead.org", 62, 0, 0, "silent", 100, 0);
+    check_rank("untried again: not after a loss of the learner", m, "new.org", tried, 3, 100);
+    dsymem_clear(m);
+    feed(m, "won.org", 62, 1, 0, 100);
+    feed(m, "won.org", 7, 1, 0, 80000);
+    feed(m, "won.org", 7, 1, 0, 80000);
+    check_rank("untried again: not while a shared score holds its win", m, "new.org", (uint8_t[]){7, 62, 0, 1}, 4, 90000);
+    dsymem_free(m);
+    dsymem_free(r);
+    unlink(tpath);
+    users(0);
+}
+
+static void won_counts_a_win_that_no_longer_leads(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    static struct dsy_own o;
+    feed(m, "a.com", 62, 1, 0, 10);
+    for (int i = 0; i < 4; i++) feed(m, "a.com", 62, 0, 0, 11);
+    for (int i = 0; i < 4; i++) feed(m, "a.com", 7, 1, 0, 12);
+    feed(m, "b.com", 62, 0, 0, 13);
+    feed(m, "c.com", 7, 1, 0, 14);
+    feed(m, "d.com", 62, 1, 0, 15);
+    feed(m, "e.com", 63, 1, 0, 16);
+    qfeed(m, "q.com", 3, 1, 17);
+    dsymem_owns(m, 62, 1, &o, 20);
+    check("own stats: tried on three names", 3, (long)o.tried);
+    check("own stats: won on two", 2, (long)o.won);
+    check("own stats: two names", 2, o.nnames);
+    check_str("own stats: the latest first", "d.com", o.names[0]);
+    check_str("own stats: a win that no longer leads", "a.com", o.names[1]);
+    feed(m, "a.com", 7, 1, 0, 18);
+    dsymem_owns(m, 62, 1, &o, 20);
+    check_str("own stats: a name used again moves up", "a.com", o.names[0]);
+    static struct dsy_own two[2];
+    dsymem_owns(m, 62, 2, two, 20);
+    check("own stats: both at once, the first", 3, (long)two[0].tried);
+    check("own stats: both at once, the second", 1, (long)two[1].tried);
+    check_str("own stats: both at once, its name", "e.com", two[1].names[0]);
+    dsymem_owns(m, 3, 1, &o, 20);
+    check("own stats: a quic win is not a tcp one", 0, (long)o.tried);
+    dsymem_clear(m);
+    dsymem_owns(m, 62, 1, &o, 20);
+    check("own stats: nothing after a clear", 0, (long)(o.tried + o.won) + o.nnames);
+    dsymem_free(m);
+}
+
+static void own_stats_name_the_32_latest(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    static struct dsy_own o;
+    char sni[64];
+    for (int i = 0; i < 40; i++) {
+        snprintf(sni, sizeof sni, "n%d.com", (i * 7) % 40);
+        feed(m, sni, 62, 1, 0, 100 + (uint64_t)((i * 7) % 40));
+    }
+    dsymem_owns(m, 62, 1, &o, 200);
+    check("32 names: every win counts", 40, (long)o.won);
+    check("32 names: 32 named", 32, o.nnames);
+    int ok = 1;
+    for (int i = 0; i < 32; i++) {
+        snprintf(sni, sizeof sni, "n%d.com", 39 - i);
+        ok &= strcmp(sni, o.names[i]) == 0;
+    }
+    check("32 names: from the latest down", 1, ok);
+    dsymem_clear(m);
+    for (int i = 0; i < 40; i++) {
+        snprintf(sni, sizeof sni, "n%d.com", i);
+        feed(m, sni, 62, 1, 0, 100);
+    }
+    dsymem_owns(m, 62, 1, &o, 200);
+    ok = 1;
+    for (int i = 0; i < 32; i++) {
+        snprintf(sni, sizeof sni, "n%d.com", i);
+        ok &= strcmp(sni, o.names[i]) == 0;
+    }
+    check("32 names: of one second they keep their places", 1, ok);
+    dsymem_free(m);
+}
+
+static void expired_and_other_route_entries_do_not_count(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    static struct dsy_own o;
+    dsymem_epoch_token(m, "wan1");
+    feed(m, "old.com", 62, 1, 0, 100);
+    feed(m, "new.com", 62, 1, 0, 200);
+    dsymem_owns(m, 62, 1, &o, 100 + 86400);
+    check("not counted: both live at a day", 2, (long)o.tried);
+    dsymem_owns(m, 62, 1, &o, 100 + 86401);
+    check("not counted: one expired", 1, (long)o.tried);
+    check("not counted: its win neither", 1, (long)o.won);
+    check_str("not counted: the live one is named", "new.com", o.names[0]);
+    dsymem_epoch_token(m, "wan2");
+    feed(m, "there.com", 62, 0, 0, 201);
+    dsymem_owns(m, 62, 1, &o, 201);
+    check("not counted: another route's names", 1, (long)o.tried);
+    check("not counted: another route's wins", 0, (long)o.won);
+    dsymem_free(m);
+}
+
+static void parent_and_global_keys_do_not_count(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    static struct dsy_own o;
+    feed(m, "www.a.com", 62, 1, 0, 10);
+    check("host, parent and global entries", 3, (long)dsymem_count(m));
+    dsymem_owns(m, 62, 1, &o, 10);
+    check("host entries only: tried", 1, (long)o.tried);
+    check("host entries only: won", 1, (long)o.won);
+    check("host entries only: names", 1, o.nnames);
+    check_str("host entries only: the host", "www.a.com", o.names[0]);
+    dsymem_free(m);
+}
+
+static void a_name_that_is_no_host_name_counts_unnamed(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    static struct dsy_own o[2];
+    feed(m, "a_b\"c", 62, 1, 0, 9);
+    feed(m, "www.a.com", 62, 1, 0, 10);
+    feed(m, "a_b.example.org", 62, 1, 0, 11);
+    feed(m, "a_b.example.org", 63, 0, 0, 11);
+    feed(m, "a_b.example.org", 7, 1, 0, 11);
+    feed(m, "www.a.com", 7, 1, 0, 10);
+    dsymem_owns(m, 62, 2, o, 11);
+    check("no host name: tried", 3, (long)o[0].tried);
+    check("no host name: won", 3, (long)o[0].won);
+    check("no host name: not named", 1, o[0].nnames);
+    check_str("no host name: the host is", "www.a.com", o[0].names[0]);
+    check("no host name: a loss counts too", 1, (long)o[1].tried);
+    check("no host name: and is no win", 0, (long)o[1].won);
+    check("no host name: only the host has a card row", 1, (long)dsymem_keys(m, 11));
+    dsymem_free(m);
+}
+
+static void own_stats_are_due_after_a_change_or_ten_minutes(void) {
+    check("own stats due: changed, within two seconds", 0, dsy_own_due(1, 1999));
+    check("own stats due: changed, after two seconds", 1, dsy_own_due(1, 2000));
+    check("own stats due: unchanged, within ten minutes", 0, dsy_own_due(0, 599999));
+    check("own stats due: unchanged, after ten minutes", 1, dsy_own_due(0, 600000));
+}
+
 int main(void) {
     first_qualifying_level_wins();
     host_gate_level_via_peek();
@@ -2303,5 +2602,17 @@ int main(void) {
     fb_silent_never_evicts();
     top_of_one_host_matches_the_listing();
     fb_silent_name_is_listed_closed();
+    untried_user_slot_goes_before_global_winners();
+    name_that_has_a_winner_keeps_it_first();
+    user_slot_with_any_result_is_ranked_by_score();
+    a_skipped_user_slot_no_longer_leads();
+    own_leads_until_a_result_or_a_skip();
+    a_user_slot_is_untried_again_when_its_results_are_gone();
+    won_counts_a_win_that_no_longer_leads();
+    own_stats_name_the_32_latest();
+    expired_and_other_route_entries_do_not_count();
+    parent_and_global_keys_do_not_count();
+    a_name_that_is_no_host_name_counts_unnamed();
+    own_stats_are_due_after_a_change_or_ten_minutes();
     return unit_done("dsymemmatch");
 }

@@ -9,6 +9,7 @@ bool firc_api_register_routes(firc_httpd_t *h, const firc_api_ctxs_t *c)
     firc_groups_register_routes(h, c->groups);
     firc_tunnels_register_routes(h, c->tunnels);
     firc_strategies_register_routes(h, c->tunnels);
+    firc_strategy_check_register_routes(h, c->tunnels);
     firc_capture_register_routes(h, c->capture);
     firc_update_register_routes(h, c->update);
     must_route(h, "GET", "/api/v1/auth", firc_auth_status_handler, c->auth);

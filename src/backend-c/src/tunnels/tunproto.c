@@ -192,9 +192,8 @@ static bool parse_inbound(const cJSON *root, firc_tev_t *out)
     return w == NULL || copy_str(root, "why", out->why, sizeof(out->why));
 }
 
-static bool host_key(const cJSON *root, char *dst)
+static bool host_of(const cJSON *v, char *dst)
 {
-    const cJSON *v = cJSON_GetObjectItemCaseSensitive(root, "key");
     if (!cJSON_IsString(v) || !v->valuestring)
         return false;
     size_t n = strlen(v->valuestring);
@@ -297,7 +296,7 @@ static bool parse_dsy(const cJSON *root, firc_tev_t *out)
     }
     uint32_t at = 0;
     const cJSON *id = cJSON_GetObjectItemCaseSensitive(root, "id");
-    if (!host_key(root, out->key) || !cJSON_IsString(id) || id->valuestring == NULL ||
+    if (!host_of(cJSON_GetObjectItemCaseSensitive(root, "key"), out->key) || !cJSON_IsString(id) || id->valuestring == NULL ||
         !u32_of(cJSON_GetObjectItemCaseSensitive(root, "wins"), &out->wins) ||
         !u32_of(cJSON_GetObjectItemCaseSensitive(root, "losses"), &out->losses) ||
         !u32_of(cJSON_GetObjectItemCaseSensitive(root, "at"), &at))
@@ -321,6 +320,34 @@ static bool parse_dsy(const cJSON *root, firc_tev_t *out)
         return false;
     snprintf(out->dsy_strategy, sizeof out->dsy_strategy, "%s", id->valuestring);
     out->at = at;
+    return true;
+}
+
+static bool parse_dsyown(const cJSON *root, firc_tev_t *out)
+{
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(root, "id");
+    const cJSON *names = cJSON_GetObjectItemCaseSensitive(root, "names");
+    if (!cJSON_IsString(id) || id->valuestring == NULL || strncmp(id->valuestring, "user:", 5) != 0 ||
+        !firc_dsy_strategy_ok(id->valuestring, false) ||
+        !u32_of(cJSON_GetObjectItemCaseSensitive(root, "tried"), &out->own_tried) ||
+        !u32_of(cJSON_GetObjectItemCaseSensitive(root, "won"), &out->own_won) || out->own_won > out->own_tried ||
+        !cJSON_IsArray(names))
+        return false;
+    snprintf(out->dsy_strategy, sizeof out->dsy_strategy, "%s", id->valuestring);
+    size_t at = 0;
+    const cJSON *v;
+    cJSON_ArrayForEach(v, names)
+    {
+        char host[FIRC_DSY_KEY_MAX + 1];
+        if (out->n_own_names == FIRC_DSY_OWN_NAMES || out->n_own_names == out->own_won || !host_of(v, host))
+            return false;
+        size_t n = strlen(host) + 1;
+        if (n > sizeof out->own_names - at)
+            return false;
+        memcpy(out->own_names + at, host, n);
+        at += n;
+        out->n_own_names++;
+    }
     return true;
 }
 
@@ -533,6 +560,10 @@ static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
         out->kind = FIRC_TEV_DSY;
         return parse_dsy(root, out);
     }
+    if (strcmp(type, "dsyown") == 0) {
+        out->kind = FIRC_TEV_DSYOWN;
+        return parse_dsyown(root, out);
+    }
     if (strcmp(type, "pins") == 0) {
         out->kind = FIRC_TEV_PINS;
         return whole_of(cJSON_GetObjectItemCaseSensitive(root, "count"), &out->count);
@@ -595,7 +626,7 @@ void firc_tun_event_parse(const char *line, size_t len, firc_tev_t *out)
     const cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
     bool ok = cJSON_IsObject(root) && cJSON_IsString(type) && type->valuestring &&
               parse_fields(root, type->valuestring, out) &&
-              ((out->kind != FIRC_TEV_DSY && out->kind != FIRC_TEV_SVC && out->kind != FIRC_TEV_PINLOST &&
+              ((out->kind != FIRC_TEV_DSY && out->kind != FIRC_TEV_DSYOWN && out->kind != FIRC_TEV_SVC && out->kind != FIRC_TEV_PINLOST &&
                 out->kind != FIRC_TEV_BW && out->kind != FIRC_TEV_BW_NODE) ||
                !escaped_nul(line, len));
     cJSON_Delete(root);

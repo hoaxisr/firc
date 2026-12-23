@@ -6,8 +6,9 @@
 #include "dsygolden.h"
 
 #define DSY_ENOTS (-3)
+#define DSY_ELOCAL (-7)
 
-static inline int dsy_play_skipped(int rc) { return rc < -1; }
+static inline int dsy_play_skipped(int rc) { return rc < -1 && rc != DSY_ELOCAL; }
 
 uint32_t dsy_clock(int fd);
 int dsy_repair_off(int fd);

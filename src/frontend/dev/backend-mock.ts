@@ -9,6 +9,7 @@ import type { Interfaces } from "../src/types.ts";
 import { isSinkAnswer } from "../src/utils/device-validators.ts";
 import { fallbackRefusal, groupHasResolver, keptFallback } from "./group-resolve.ts";
 import { activeOf, listOf, moveUp, type MockIfaceState } from "./move-up.ts";
+import { MockStrategies } from "./strategies.ts";
 
 const API_BASE = "/api/v1";
 
@@ -418,55 +419,70 @@ function liveOf(group: any, active: string): { live: boolean; liveReason?: strin
   return { live: true };
 }
 
-const STRATEGY_FILES: {
-  name: string;
-  text: string;
-  note?: string;
-  error?: string;
-  nameless?: boolean;
-  unloaded?: boolean;
-}[] = [
-  { name: "discord-split", text: "--lua-desync=multisplit:pos=1,midsld" },
-  { name: "broken", text: "--lua-desync=fake:tcp_ts=-1000", error: "stage 1: fake without blob=" },
-  { name: "fresh", text: "--lua-desync=multidisorder:pos=2", unloaded: true },
-  { name: "Bad Name", text: "", nameless: true, error: "not a strategy name" },
-];
+const STRATEGIES = new MockStrategies({
+  now: NOW,
+  own: [
+    {
+      name: "strategy-1",
+      text: "--filter-tcp=443 --filter-l7=tls --hostlist=/opt/etc/nfqws2/user.list\n--lua-desync=fake:blob=tls_clienthello_www_google_com:tcp_md5:repeats=6 --lua-desync=multisplit:pos=1,midsld",
+      stats: {
+        tried: 14,
+        won: 12,
+        names: [
+          "youtube.com",
+          "googlevideo.com",
+          "rutracker.org",
+          "nyaa.si",
+          "scontent-arn2-1.cdninstagram.com",
+        ],
+      },
+    },
+    {
+      name: "discord-split",
+      text: "--lua-desync=multisplit:pos=1,midsld",
+      stats: { tried: 1, won: 1, names: ["discord.com"] },
+    },
+    { name: "fresh", text: "--lua-desync=multidisorder:pos=2", unloaded: true },
+    { name: "strategy-2", text: "--lua-desync=multidisorder:pos=1,midsld:seqovl=8" },
+    {
+      name: "old-fake",
+      text: "--lua-desync=fake:blob=my_hello.bin:tcp_seq=1000000 --lua-desync=multisplit:pos=2",
+      stats: { tried: 4, won: 0, names: [] },
+    },
+    {
+      name: "extra-fake",
+      text: "--lua-desync=fake:blob=extra.bin:optional:tcp_md5 --lua-desync=multisplit:pos=1,midsld",
+    },
+    { name: "broken", text: "--lua-desync=fake:tcp_ts=-1000" },
+    {
+      name: "strategy-4",
+      text: "--blob=tls_sochi:@/opt/etc/nfqws2/tls_sochi.bin --lua-desync=fake:blob=tls_sochi:tcp_md5 --lua-desync=multidisorder:pos=2",
+    },
+    {
+      name: "from-chat",
+      text: "--lua-desync=multisplit:pos=3 --new --lua-desync=multidisorder:pos=4",
+    },
+    { name: "Bad Name", text: "" },
+  ],
+  files: [
+    { name: "my_hello.bin", size: 517, at: NOW() - 86400 },
+    { name: "spare.bin", size: 1390, at: NOW() - 3 * 86400 },
+  ],
+  unreadable: ["broken.bin"],
+});
 
-const range = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
-
-function strategyRows() {
-  return [
-    { id: "none", kind: "none", name: "", text: "" },
-    ...range(45).map((n) => ({
-      id: `golden:${n}`,
-      kind: "golden",
-      name: "",
-      text: `multisplit:pos=${n}`,
-    })),
-    ...range(16).map((n) => ({
-      id: `silver:${n}`,
-      kind: "silver",
-      name: "",
-      text: `fake:blob=fake_default_tls:tcp_ts=-1000\nmultisplit:pos=${n}`,
-    })),
-    ...range(24).map((n) => ({ id: `quic:${n}`, kind: "quic", name: "", text: "" })),
-    ...STRATEGY_FILES.map((f) => ({
-      id: f.nameless ? "" : `user:${f.name}`,
-      kind: "user",
-      name: f.name,
-      text: f.text,
-      ...(f.note ? { note: f.note } : {}),
-      ...(f.error ? { error: f.error } : {}),
-    })),
-  ];
-}
+const strategyRes = () =>
+  STRATEGIES.rows(
+    DATA.groups,
+    TUNNELS.some((tn) => tn.desync && tn.enable),
+  );
 
 const TCP_STRATEGY =
   /^(none|golden:([1-9]|[1-3]\d|4[0-5])|silver:([1-9]|1[0-6])|user:[a-z0-9][a-z0-9_-]{0,31})$/;
 const QUIC_STRATEGY = /^(none|quic:([1-9]|1\d|2[0-4]))$/;
 
 function strategyExists(id: string, quic: boolean) {
-  return strategyRows().some(
+  return strategyRes().strategies.some(
     (r) => r.id === id && !("error" in r) && (r.kind === "none" || (r.kind === "quic") === quic),
   );
 }
@@ -565,7 +581,7 @@ function strategyErrorOf(group: any, rule: any): string | undefined {
   if (quic && !strategyExists(quic, true)) return `strategy ${quic} does not exist`;
   const clash = pinClash(group, rule);
   if (clash) return clash;
-  const unloaded = STRATEGY_FILES.find((f) => f.unloaded && tcp === `user:${f.name}`);
+  const unloaded = STRATEGIES.own.find((o) => o.unloaded && tcp === `user:${o.name}`);
   const device = listOf(group).find((name: string) =>
     TUNNELS.some((tn) => tn.desync && tn.device === name),
   );
@@ -2085,99 +2101,44 @@ const tunnelState = (tn: any) => {
 
 app.get(`${API_BASE}/tunnels`, (c) => c.json({ tunnels: TUNNELS }));
 
-app.get(`${API_BASE}/strategies`, (c) => c.json({ strategies: strategyRows() }));
+const jsonBody = (c: any) => c.req.json().catch(() => null);
+const answer = (c: any, { status, body }: { status: number; body?: object }) =>
+  body ? c.json(body, status) : c.body(null, status);
 
-const STRATEGY_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-const STRATEGY_KINDS = ["fake", "multisplit", "multidisorder", "hostfakesplit"];
-const STRATEGY_USER_MAX = 32;
-const STRATEGY_TEXT_MAX = 16384;
-const STRATEGY_UNDERSTOOD = [
-  "--lua-desync=",
-  "--lua-init=",
-  "--new",
-  "--filter-tcp=",
-  "--filter-udp=",
-  "--filter-l7=",
-  "--payload=",
-  "--out-range=",
-];
+app.get(`${API_BASE}/strategies`, (c) => c.json(strategyRes()));
 
-function strategyStages(text: string): string {
-  return text
-    .split(/\s+/)
-    .filter((tk) => tk.startsWith("--lua-desync="))
-    .map((tk) => tk.slice("--lua-desync=".length))
-    .join("\n");
-}
+app.post(`${API_BASE}/strategies`, async (c) =>
+  answer(c, STRATEGIES.add((await jsonBody(c))?.strategies)),
+);
 
-function strategyParse(text: string): { why?: string; note?: string } {
-  const tokens = text.split(/\s+/).filter(Boolean);
-  const stages = tokens.filter((tk) => tk.startsWith("--lua-desync="));
-  if (stages.length === 0) return { why: "no --lua-desync=" };
-  if (stages.length > 2) return { why: `${stages.length} stages, at most 2` };
-  for (const [i, stage] of stages.entries()) {
-    const body = stage.slice("--lua-desync=".length);
-    const kind = body.split(":")[0];
-    if (!STRATEGY_KINDS.includes(kind)) {
-      return { why: `stage ${i + 1}: ${kind.slice(0, 60)} is not supported` };
-    }
-    if (kind === "fake" && !/(^|:)blob=/.test(body)) {
-      return { why: `stage ${i + 1}: fake without blob=` };
-    }
-  }
-  const notes = tokens
-    .filter((tk) => !STRATEGY_UNDERSTOOD.some((p) => tk.startsWith(p)))
-    .map((tk) =>
-      tk.startsWith("--hostlist") || tk.startsWith("--ipset")
-        ? `${tk.split("=")[0].slice(0, 48)}: applies to every name`
-        : `${tk.slice(0, 48)} ignored`,
-    );
-  return notes.length ? { note: notes.join("; ") } : {};
-}
+app.post(`${API_BASE}/strategies/parse`, async (c) =>
+  answer(c, STRATEGIES.parse((await jsonBody(c))?.text)),
+);
 
-app.post(`${API_BASE}/strategies`, async (c) => {
-  const body = await c.req.json().catch(() => null);
-  if (typeof body?.name !== "string" || typeof body?.text !== "string") {
-    return c.json({ error: "name and text must be strings" }, 400);
-  }
-  const { name, text } = body;
-  if (!STRATEGY_NAME.test(name)) {
-    return c.json({ error: "name must match ^[a-z0-9][a-z0-9_-]{0,31}$" }, 400);
-  }
-  if (text.length > STRATEGY_TEXT_MAX) {
-    return c.json({ error: `text over the limit of ${STRATEGY_TEXT_MAX} bytes` }, 400);
-  }
-  const parsed = strategyParse(text);
-  if (parsed.why) return c.json({ error: parsed.why }, 400);
-  if (STRATEGY_FILES.some((f) => f.name === name)) {
-    return c.json({ error: `a strategy already exists: ${name}` }, 409);
-  }
-  const stages = strategyStages(text);
-  const builtin = strategyRows().find(
-    (r) => (r.kind === "golden" || r.kind === "silver") && r.text === stages,
-  );
-  if (builtin) return c.json({ error: `same strategy as ${builtin.id}` }, 409);
-  const same = STRATEGY_FILES.find((f) => !f.error && strategyStages(f.text) === stages);
-  if (same) return c.json({ error: `same strategy as user:${same.name}` }, 409);
-  if (STRATEGY_FILES.filter((f) => !f.error).length >= STRATEGY_USER_MAX) {
-    return c.json({ error: `over the limit of ${STRATEGY_USER_MAX}` }, 409);
-  }
-  STRATEGY_FILES.push({ name, text, ...(parsed.note ? { note: parsed.note } : {}) });
-  return c.json({ id: `user:${name}` }, 201);
-});
+app.delete(`${API_BASE}/strategies/:name`, (c) =>
+  answer(c, STRATEGIES.remove(c.req.param("name"), DATA.groups)),
+);
 
-app.delete(`${API_BASE}/strategies/:name`, (c) => {
-  const name = c.req.param("name");
-  const pinning = DATA.groups.filter((g: any) =>
-    (g.rules ?? []).some((r: any) => r?.strategy?.tcp === `user:${name}`),
-  );
-  if (pinning.length > 0) {
-    const names = pinning.map((g: any) => g.name).join(", ");
-    return c.json({ error: `strategy ${name} is pinned by groups ${names}` }, 409);
-  }
-  const at = STRATEGY_FILES.findIndex((f) => f.name === name);
-  if (at < 0) return c.json({ error: `no strategy named ${name}` }, 404);
-  STRATEGY_FILES.splice(at, 1);
+app.get(`${API_BASE}/strategy-files`, (c) => c.json(STRATEGIES.listFiles()));
+
+app.put(`${API_BASE}/strategy-files/:name`, async (c) =>
+  answer(c, STRATEGIES.putFile(c.req.param("name"), (await jsonBody(c))?.data)),
+);
+
+app.delete(`${API_BASE}/strategy-files/:name`, (c) =>
+  answer(c, STRATEGIES.removeFile(c.req.param("name"))),
+);
+
+app.post(`${API_BASE}/strategy-check`, async (c) =>
+  answer(c, STRATEGIES.startCheck(await jsonBody(c))),
+);
+
+app.get(`${API_BASE}/strategy-check`, (c) => c.json(STRATEGIES.pollCheck()));
+
+app.get(`${API_BASE}/strategy-finds`, (c) => c.json(STRATEGIES.finds()));
+
+app.delete(`${API_BASE}/strategy-check`, (c) => {
+  STRATEGIES.stopCheck(Number(c.req.query("id")));
   return c.body(null, 204);
 });
 

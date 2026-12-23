@@ -3267,6 +3267,19 @@ size_t firc_tunrun_restart_desync(firc_tunrun_t *t)
     return n;
 }
 
+size_t firc_tunrun_desync_own(const firc_tunrun_t *t, firc_tunrun_own_t out[FIRC_TUN_MAX])
+{
+    size_t n = 0;
+    for (size_t i = 0; i < t->cur.n; i++) {
+        const firc_tunnel_t *tun = &t->cur.t[i];
+        if (tun->desync && firc_tunsup_has_child(t->sup, tun->id)) {
+            out[n].v = firc_tunsup_own(t->sup, tun->id, &out[n].n);
+            n++;
+        }
+    }
+    return n;
+}
+
 size_t firc_tunrun_desync_snapshot(const firc_tunrun_t *t, const char *id, firc_dsy_entry_t *out, size_t cap)
 {
     return firc_tunsup_desync_snapshot(t->sup, id, out, cap, (int64_t)time(NULL));

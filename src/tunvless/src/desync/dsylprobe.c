@@ -5,11 +5,8 @@
 
 #include "../lib/scrypto.h"
 #include "dsyhello.h"
-#include "reality.h"
 
-int dsyl_tls_hello(const char *sni, uint8_t *out, size_t cap, size_t *out_len) {
-    struct reality_state *st = calloc(1, sizeof *st);
-    if (!st) return -1;
+int dsyl_tls_hello(const char *sni, struct dsyl_hello *h) {
     struct reality_cfg cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.sni = sni;
@@ -17,11 +14,13 @@ int dsyl_tls_hello(const char *sni, uint8_t *out, size_t cap, size_t *out_len) {
     cfg.fp = "chrome";
     cfg.plain = 1;
     cfg.pq = 1;
-    *out_len = 0;
-    int rc = reality_build_hello_carry(&cfg, st, NULL, out, cap, out_len);
-    sc_wipe(st, sizeof *st);
-    free(st);
-    return rc == 0 ? 0 : -1;
+    memset(h, 0, sizeof *h);
+    return reality_build_hello_carry(&cfg, &h->keys, NULL, h->b, sizeof h->b, &h->n) == 0 ? 0 : -1;
+}
+
+void dsyl_hello_free(struct dsyl_hello *h) {
+    if (h) sc_wipe(h, sizeof *h);
+    free(h);
 }
 
 int dsyl_tls_verdict(const uint8_t *hello, size_t hn, const uint8_t *p, size_t n, const char **reason) {

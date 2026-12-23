@@ -1,0 +1,3 @@
+--blob=my:0x0102 "--lua-init=q=tls_mod(own,'rnd')"
+--payload=tls_client_hello --lua-desync=fake:blob=my:tcp_md5 --lua-desync=multisplit:pos=1
+--payload=tls_client_hello --blob=own:0x03 --lua-desync=fake:blob=q:tcp_md5 --lua-desync=fake:blob=reasm_data:tls_mod=rnd:badsum --lua-desync=multisplit:pos=2

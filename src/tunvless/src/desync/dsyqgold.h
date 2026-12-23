@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #define DSY_QCAT_MAX 24
+#define DSYQ_DECOY "www.google.com"
 
 enum dsy_qfake { QF_NONE, QF_GEN, QF_SNI };
 

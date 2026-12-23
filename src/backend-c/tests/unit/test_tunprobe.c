@@ -285,6 +285,35 @@ TEST a_hung_child_is_killed_at_the_deadline(void)
     PASS();
 }
 
+TEST a_child_that_never_pauses_ends_at_its_deadline_too(void)
+{
+    setenv("FAKE_MODE", "chatty", 1);
+    char *links[] = {"vless://" U "@a.example.invalid:443?security=none#A"};
+    firc_tunprobe_opts_t o = opts(0, false, NULL, 300);
+    firc_tunprobe_t *p = NULL;
+    int64_t t0 = now_ms();
+    ASSERT_EQ(FIRC_OK, firc_tunprobe_start(g_fx.loop, &o, links, 1, on_done, NULL, &p));
+    run_until(3000, answered);
+    ASSERT_EQ(1, g_fx.calls);
+    ASSERT(g_fx.done_at - t0 < 1500);
+    ASSERT_STR_EQ("probe_timeout", g_fx.rows[0].code);
+    PASS();
+}
+
+TEST the_last_row_of_a_dead_child_is_read(void)
+{
+    setenv("FAKE_MODE", "probelast", 1);
+    char *links[] = {"vless://" U "@a.example.invalid:443?security=none#A"};
+    firc_tunprobe_opts_t o = opts(0, false, NULL, 5000);
+    firc_tunprobe_t *p = NULL;
+    ASSERT_EQ(FIRC_OK, firc_tunprobe_start(g_fx.loop, &o, links, 1, on_done, NULL, &p));
+    usleep(500000);
+    run_until(3000, answered);
+    ASSERT_EQ(1, g_fx.calls);
+    ASSERT(g_fx.rows[0].have && g_fx.rows[0].ok);
+    PASS();
+}
+
 TEST a_failed_row_takes_its_code_arg_and_why(void)
 {
     char *links[] = {"vless://" U "@url403.example.invalid:443?security=none#A",
@@ -452,6 +481,8 @@ SUITE(tunprobe)
     RUN_TEST(the_command_line_carries_the_check_url_only_when_set);
     RUN_TEST(links_beyond_a_pipe_buffer_all_reach_the_child);
     RUN_TEST(a_hung_child_is_killed_at_the_deadline);
+    RUN_TEST(a_child_that_never_pauses_ends_at_its_deadline_too);
+    RUN_TEST(the_last_row_of_a_dead_child_is_read);
     RUN_TEST(a_failed_row_takes_its_code_arg_and_why);
     RUN_TEST(a_child_gone_without_a_line_is_other);
     RUN_TEST(a_cancel_kills_the_child_and_never_answers);

@@ -445,6 +445,7 @@ static void teardown(void *ud)
     while (waitpid(-1, NULL, WNOHANG) > 0) {
     }
     unsetenv("FIRC_STRATEGIES_DIR");
+    unsetenv("FIRC_STRATEGY_FILES_DIR");
     env_teardown();
     tmpdirs_sweep();
 }
@@ -707,7 +708,7 @@ TEST a_desync_tunnel_is_spawned_without_the_check_url(void)
     read_file(g_argv, buf, sizeof buf);
     ASSERT_STR_EQ("--control\n-d\ntunvless4\n-a\n203.0.113.5/32\n"
                   "--tcp-port\n3604\n--desync\n--desync-mem\n" FIRC_TUNNELS_CACHE_DIR "/d.desync\n"
-                  "--desync-strategies\n" FIRC_STRATEGIES_DIR "\n",
+                  "--desync-strategies\n" FIRC_STRATEGIES_DIR "\n--desync-blobs\n" FIRC_STRATEGY_FILES_DIR "\n",
                   buf);
     rec_close(&r);
     ASSERT(no_children());
@@ -846,10 +847,31 @@ TEST a_desync_tunnel_is_spawned_with_its_memory_file(void)
     read_file(g_argv, buf, sizeof buf);
     ASSERT_STR_EQ("--control\n-d\ntunvless4\n-a\n203.0.113.5/32\n"
                   "--tcp-port\n3604\n--desync\n--desync-mem\n" FIRC_TUNNELS_CACHE_DIR "/d.desync\n"
-                  "--desync-strategies\n" FIRC_STRATEGIES_DIR "\n",
+                  "--desync-strategies\n" FIRC_STRATEGIES_DIR "\n--desync-blobs\n" FIRC_STRATEGY_FILES_DIR "\n",
                   buf);
     rec_close(&r);
     ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST child_gets_the_files_directory(void)
+{
+    env_setup("desync");
+    setenv("FIRC_STRATEGY_FILES_DIR", "/tmp/own-blobs", 1);
+    firc_tunnel_t t;
+    tun_init(&t, "d", 4, NULL, 0);
+    t.desync = true;
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 700);
+    char buf[512];
+    read_file(g_argv, buf, sizeof buf);
+    ASSERT(strstr(buf, "\n--desync-blobs\n/tmp/own-blobs\n") != NULL);
+    rec_close(&r);
+    unsetenv("FIRC_STRATEGY_FILES_DIR");
     env_teardown();
     PASS();
 }
@@ -1279,6 +1301,27 @@ TEST flood_line_dropped_loop_responsive(void)
     ASSERT_EQ(FIRC_TUN_ST_UP, st.status);
     ASSERT_EQ(1, st.n_active);
     ASSERT_STR_EQ("B", st.active[0]);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_child_that_never_pauses_leaves_the_loop_free(void)
+{
+    env_setup("chatty");
+    alarm(20);
+    char *links[] = {"vless://u@h:443#x"};
+    firc_tunnel_t t;
+    tun_init(&t, "a", 0, links, 1);
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    firc_loop_add_timer(r.loop, 10, 10, tick_cb, &r, NULL);
+    run_ms(&r, 1000);
+    alarm(0);
+    ASSERT(r.ticks >= 50);
     rec_close(&r);
     ASSERT(no_children());
     env_teardown();
@@ -6101,7 +6144,7 @@ TEST real_tunvless_runs_a_desync_slot(void)
         SKIPm("build ../tunvless first: out/tunvless and out/tests/dsymempre");
     }
     env_setup("desync");
-    char cache[96], cmd[256];
+    char cache[96], cmd[320];
     snprintf(cache, sizeof cache, "%s/cache", g_dir);
     ASSERT_EQ(0, mkdir(cache, 0700));
     setenv("FIRC_TUNNELS_CACHE_DIR", cache, 1);
@@ -6109,7 +6152,9 @@ TEST real_tunvless_runs_a_desync_slot(void)
     snprintf(strat, sizeof strat, "%s/strategies", g_dir);
     ASSERT_EQ(0, mkdir(strat, 0755));
     setenv("FIRC_STRATEGIES_DIR", strat, 1);
-    snprintf(cmd, sizeof cmd, REAL_DSYMEMPRE " %s/a.desync dsd.test 7", cache);
+    snprintf(cmd, sizeof cmd, "echo --lua-desync=multisplit:pos=7 >%s/mine", strat);
+    ASSERT_EQ(0, system(cmd));
+    snprintf(cmd, sizeof cmd, "DSY_STRATEGIES=%s " REAL_DSYMEMPRE " %s/a.desync dsd.test 62:f 7", strat, cache);
     ASSERT_EQ(0, system(cmd));
     firc_tunnel_t t;
     firc_tunnels_t set;
@@ -6130,12 +6175,27 @@ TEST real_tunvless_runs_a_desync_slot(void)
     ASSERT_EQ(1u, e[0].wins);
     ASSERT_EQ(0u, e[0].losses);
     ASSERT_EQ(1, firc_tunsup_desync_count(r.s, "a"));
+    size_t n_own = 0;
+    for (int i = 0; i < 50 && firc_tunsup_own(r.s, "a", &n_own) == NULL; i++) {
+        run_ms(&r, 20);
+    }
+    ASSERT_EQ(1, n_own);
+    const firc_dsy_own_t *own = firc_tunsup_own(r.s, "a", &n_own);
+    ASSERT_STR_EQ("user:mine", own->id);
+    ASSERT_EQ(1u, own->tried);
+    ASSERT_EQ(0u, own->won);
     ASSERT_EQ(FIRC_OK, firc_tunsup_command(r.s, "a", FIRC_TUN_CMD_EPOCH, "eth9", 4, NULL, 0));
     for (int i = 0; i < 50 && firc_tunsup_desync_snapshot(r.s, "a", e, 4, DSY_NOW) != 0; i++) {
         run_ms(&r, 100);
     }
     ASSERT_EQ(0, firc_tunsup_desync_snapshot(r.s, "a", e, 4, DSY_NOW));
     ASSERT_EQ(0, firc_tunsup_desync_count(r.s, "a"));
+    for (int i = 0; i < 50 && ((own = firc_tunsup_own(r.s, "a", &n_own)) == NULL || own->tried != 0); i++) {
+        run_ms(&r, 100);
+    }
+    ASSERT_EQ(1, n_own);
+    ASSERT_STR_EQ("user:mine", own->id);
+    ASSERT_EQ(0u, own->tried);
     ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "a").status);
     rec_close(&r);
     ASSERT(no_children());
@@ -6295,6 +6355,134 @@ TEST reset_and_exit_drop_table(void)
     PASS();
 }
 
+static void dsyown_line(const char *id, unsigned tried, unsigned won, const char *names)
+{
+    char line[600];
+    snprintf(line, sizeof line, "{\"type\":\"dsyown\",\"id\":\"%s\",\"tried\":%u,\"won\":%u,\"names\":[%s]}", id, tried, won,
+             names);
+    dsy_raw(line);
+}
+
+TEST own_stats_keep_the_last_line_of_each_strategy(void)
+{
+    env_setup("desync");
+    g_dsy_ev[0] = 0;
+    dsyown_line("user:mine", 3, 1, "\"youtube.com\"");
+    dsyown_line("user:other", 0, 0, "");
+    dsyown_line("user:mine", 5, 2, "\"discord.com\",\"youtube.com\"");
+    dsyown_line("user:mine", 9, 10, "\"bad.com\"");
+    dsyown_line("golden:1", 9, 9, "\"bad.com\"");
+    dsy_line(1, 1, 1, 0, 10);
+    setenv("FAKE_EVENTS", g_dsy_ev, 1);
+    firc_tunnel_t t;
+    firc_tunnels_t set;
+    desync_one(&t, &set);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_until_dsy(&r, 1, "k1.example", 3000);
+    size_t n = 9;
+    const firc_dsy_own_t *own = firc_tunsup_own(r.s, "a", &n);
+    ASSERT_EQ(2, n);
+    ASSERT_STR_EQ("user:mine", own[0].id);
+    ASSERT_EQ(5u, own[0].tried);
+    ASSERT_EQ(2u, own[0].won);
+    ASSERT_EQ(2, own[0].n_names);
+    ASSERT_STR_EQ("discord.com", own[0].names[0]);
+    ASSERT_STR_EQ("youtube.com", own[0].names[1]);
+    ASSERT_STR_EQ("user:other", own[1].id);
+    ASSERT_EQ(0u, own[1].tried);
+    ASSERT_EQ(0, own[1].n_names);
+    n = 9;
+    ASSERT(firc_tunsup_own(r.s, "b", &n) == NULL);
+    ASSERT_EQ(0, n);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST own_stats_hold_32_strategies(void)
+{
+    env_setup("desync");
+    g_dsy_ev[0] = 0;
+    for (int i = 0; i < 33; i++) {
+        char id[16];
+        snprintf(id, sizeof id, "user:s%d", i);
+        dsyown_line(id, (unsigned)i, 0, "");
+    }
+    dsyown_line("user:s31", 77, 0, "");
+    dsy_line(1, 1, 1, 0, 10);
+    setenv("FAKE_EVENTS", g_dsy_ev, 1);
+    firc_tunnel_t t;
+    firc_tunnels_t set;
+    desync_one(&t, &set);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_until_dsy(&r, 1, "k1.example", 3000);
+    size_t n = 0;
+    const firc_dsy_own_t *own = firc_tunsup_own(r.s, "a", &n);
+    ASSERT_EQ(32, n);
+    ASSERT_STR_EQ("user:s31", own[31].id);
+    ASSERT_EQ(77u, own[31].tried);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST stats_go_when_the_child_goes(void)
+{
+    env_setup("desync");
+    g_dsy_ev[0] = 0;
+    dsyown_line("user:mine", 3, 1, "\"youtube.com\"");
+    dsyown_line("user:other", 1, 0, "");
+    dsy_raw("{\"type\":\"dsy\",\"reset\":true,\"keys\":0}");
+    dsyown_line("user:other", 2, 0, "");
+    dsy_line(3, 3, 4, 5, 30);
+    setenv("FAKE_EVENTS", g_dsy_ev, 1);
+    firc_tunnel_t t;
+    firc_tunnels_t set;
+    desync_one(&t, &set);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_until_dsy(&r, 1, "k3.example", 3000);
+    size_t n = 0;
+    const firc_dsy_own_t *own = firc_tunsup_own(r.s, "a", &n);
+    ASSERT_EQ(1, n);
+    ASSERT_STR_EQ("user:other", own[0].id);
+    ASSERT_EQ(2u, own[0].tried);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+
+    env_setup("runs");
+    setenv("FAKE_RUN_1",
+           "{\"type\":\"ready\",\"dev\":\"tunvless4\"}\n"
+           "{\"type\":\"dsyown\",\"id\":\"user:mine\",\"tried\":1,\"won\":1,\"names\":[\"x.example\"]}\n"
+           "{\"type\":\"dsy\",\"key\":\"x.example\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":1,\"keys\":1}\n"
+           "sleep 0.5\nexit 1",
+           1);
+    setenv("FAKE_RUN_2", "sleep 30", 1);
+    desync_one(&t, &set);
+    rec_open(&r);
+    firc_tunsup_set_second_ms_for_test(r.s, 1000);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_until_dsy(&r, 1, "x.example", 3000);
+    ASSERT(firc_tunsup_own(r.s, "a", &n) != NULL);
+    ASSERT_EQ(1, n);
+    run_until_backoffs(&r, 1, 3000);
+    ASSERT_EQ(1, r.n_backoffs);
+    firc_tunsup_own(r.s, "a", &n);
+    ASSERT_EQ(0, n);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
 static void clear_cb(firc_loop_t *loop, void *ud)
 {
     (void)loop;
@@ -6424,7 +6612,7 @@ TEST a_desync_tunnel_with_a_fallback_carries_its_mark(void)
     read_file(g_argv, buf, sizeof buf);
     ASSERT_STR_EQ("--control\n-d\ntunvless4\n-a\n203.0.113.5/32\n--tcp-port\n3604\n--desync\n--desync-mem\n"
                   FIRC_TUNNELS_CACHE_DIR "/d.desync\n--desync-strategies\n" FIRC_STRATEGIES_DIR "\n"
-                  "--desync-fallback-mark\n0x20000\n",
+                  "--desync-blobs\n" FIRC_STRATEGY_FILES_DIR "\n--desync-fallback-mark\n0x20000\n",
                   buf);
     ASSERT(firc_tunsup_holds_dfb(r.s, "d", 0x20000));
     ASSERT_FALSE(firc_tunsup_holds_dfb(r.s, "d", 0x30000));
@@ -6506,6 +6694,7 @@ TEST dsy_events_on_a_nodes_slot_keep_no_table(void)
     env_setup("nodes");
     setenv("FAKE_EVENTS", "{\"type\":\"active\",\"nodes\":[\"A\"]}\n"
                           "{\"type\":\"dsy\",\"key\":\"x.example\",\"id\":\"golden:1\",\"wins\":1,\"losses\":0,\"at\":1,\"keys\":1}\n"
+                          "{\"type\":\"dsyown\",\"id\":\"user:mine\",\"tried\":1,\"won\":0,\"names\":[]}\n"
                           "{\"type\":\"node_up\",\"node\":\"A\"}", 1);
     char *links[] = {"vless://u@h1:1#x"};
     firc_tunnel_t t;
@@ -6517,6 +6706,9 @@ TEST dsy_events_on_a_nodes_slot_keep_no_table(void)
     run_ms(&r, 800);
     ASSERT_EQ(1, r.n_nup);
     ASSERT_EQ(0, firc_tunsup_desync_count(r.s, "a"));
+    size_t n_own = 9;
+    firc_tunsup_own(r.s, "a", &n_own);
+    ASSERT_EQ(0, n_own);
     rec_close(&r);
     ASSERT(no_children());
     env_teardown();
@@ -7001,6 +7193,7 @@ int main(int argc, char **argv)
     RUN_TEST(a_terminating_child_respawns_once_with_the_new_check_url);
     RUN_TEST(argv_minimal_without_options);
     RUN_TEST(a_desync_tunnel_is_spawned_with_its_memory_file);
+    RUN_TEST(child_gets_the_files_directory);
     RUN_TEST(a_desync_tunnel_takes_no_node_settings);
     RUN_TEST(a_desync_tunnel_with_a_mark_carries_it);
     RUN_TEST(a_desync_tunnel_with_no_mark_has_no_m_option);
@@ -7018,6 +7211,9 @@ int main(int argc, char **argv)
     RUN_TEST(snapshot_keeps_via_and_retry_at);
     RUN_TEST(full_table_keeps_a_failing_nonzero_id_row);
     RUN_TEST(reset_and_exit_drop_table);
+    RUN_TEST(own_stats_keep_the_last_line_of_each_strategy);
+    RUN_TEST(own_stats_hold_32_strategies);
+    RUN_TEST(stats_go_when_the_child_goes);
     RUN_TEST(real_tunvless_runs_a_desync_slot);
     RUN_TEST(desync_count_is_the_childs_key_count);
     RUN_TEST(full_table_evicts_a_none_row_first);
@@ -7039,6 +7235,7 @@ int main(int argc, char **argv)
     RUN_TEST(backoff_resets_after_stable_run);
     RUN_TEST(badconf_not_restarted);
     RUN_TEST(flood_line_dropped_loop_responsive);
+    RUN_TEST(a_child_that_never_pauses_leaves_the_loop_free);
     RUN_TEST(noread_child_never_blocks_loop);
     RUN_TEST(closed_stdin_counts_as_failed_start);
     RUN_TEST(stop_kills_child_ignoring_term);

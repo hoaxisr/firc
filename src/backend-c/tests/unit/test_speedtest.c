@@ -392,6 +392,48 @@ TEST one_test_at_a_time_and_only_with_a_valid_server(void)
     PASS();
 }
 
+TEST children_that_never_pause_end_at_the_deadline_too(void)
+{
+    static const char *const modes[][2] = {{"ok", "chatty"}, {"chatty", "hang"}};
+    for (int i = 0; i < 2; i++) {
+        setenv("FAKE_TV_MODE", modes[i][0], 1);
+        setenv("FAKE_IPERF_MODE", modes[i][1], 1);
+        firc_speedtest_set_times_for_test(g_fx.st, 3000, 300, 20, 1000);
+        firc_st_job_t j = job();
+        int64_t t0 = now_ms();
+        ASSERT_EQ(FIRC_OK, firc_speedtest_start(g_fx.st, &j));
+        run_until(5000, idle);
+        ASSERT(now_ms() - t0 < 2000);
+        ASSERT(result() != NULL);
+        ASSERT_STR_EQ("iperf3 did not finish in time", result()->down.why);
+        ASSERT(gone_soon(first_pid(g_fx.tv_pid)));
+    }
+    PASS();
+}
+
+TEST a_long_answer_of_iperf3_is_read_to_its_end(void)
+{
+    setenv("FAKE_IPERF_MODE", "long", 1);
+    firc_st_job_t j = job();
+    ASSERT_EQ(FIRC_OK, firc_speedtest_start(g_fx.st, &j));
+    run_until(8000, idle);
+    ASSERT(result() != NULL);
+    ASSERT(result()->down.ok && result()->up.ok);
+    PASS();
+}
+
+TEST the_last_words_of_a_dead_tunnel_are_its_reason(void)
+{
+    setenv("FAKE_TV_MODE", "dielast", 1);
+    setenv("FAKE_IPERF_MODE", "hang", 1);
+    firc_st_job_t j = job();
+    ASSERT_EQ(FIRC_OK, firc_speedtest_start(g_fx.st, &j));
+    run_until(8000, idle);
+    ASSERT(result() != NULL);
+    ASSERT_STR_EQ("the test tunnel stopped: out of memory", result()->down.why);
+    PASS();
+}
+
 /* catches: the reason an iperf3 refused to run replaced by its usage text, or lost */
 TEST an_iperf3_that_cannot_run_says_why(void)
 {
@@ -701,6 +743,9 @@ SUITE(speedtest)
     RUN_TEST(a_tunnel_that_dies_mid_test_stops_iperf3_and_fails_closed);
     RUN_TEST(a_cancel_stops_every_child_and_keeps_nothing);
     RUN_TEST(one_test_at_a_time_and_only_with_a_valid_server);
+    RUN_TEST(children_that_never_pause_end_at_the_deadline_too);
+    RUN_TEST(a_long_answer_of_iperf3_is_read_to_its_end);
+    RUN_TEST(the_last_words_of_a_dead_tunnel_are_its_reason);
     RUN_TEST(an_iperf3_that_cannot_run_says_why);
     RUN_TEST(a_tunnel_that_closed_its_output_leaves_the_result_alone);
     RUN_TEST(a_hung_iperf3_ends_at_its_deadline);

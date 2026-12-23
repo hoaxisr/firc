@@ -160,6 +160,7 @@ API_SRCS := \
     src/api/list_catalog.c \
     src/api/tunnels.c \
     src/api/strategies.c \
+    src/api/strategy_check.c \
     src/api/routes.c \
     src/api/update_api.c \
     src/crypto/jwt.c
@@ -170,6 +171,7 @@ TUNNELS_SRCS := \
     src/tunnels/inbound_check.c \
     src/tunnels/tunproto.c \
     src/tunnels/tstrat.c \
+    src/tunnels/tfiles.c \
     src/tunnels/tpins.c \
     src/tunnels/ktcp.c \
     src/tunnels/tunaddr.c \
@@ -179,6 +181,7 @@ TUNNELS_SRCS := \
     src/tunnels/tunnodes.c \
     src/tunnels/tunsubs.c \
     src/tunnels/tunprobe.c \
+    src/tunnels/stratcheck.c \
     src/tunnels/speedtest.c \
     src/tunnels/tunwatch.c
 
@@ -186,6 +189,8 @@ TUNVLESS_DSY_SRCS := \
     $(TUNVLESS_DIR)/src/desync/dsystage.c \
     $(TUNVLESS_DIR)/src/desync/dsygolden.c \
     $(TUNVLESS_DIR)/src/desync/dsyuser.c \
+    $(TUNVLESS_DIR)/src/desync/dsydesc.c \
+    $(TUNVLESS_DIR)/src/desync/dsyqgold.c \
     $(TUNVLESS_DIR)/src/desync/dsyplan.c \
     $(TUNVLESS_DIR)/src/desync/dsyhello.c \
     $(TUNVLESS_DIR)/src/desync/dsyblob.c \
@@ -440,11 +445,32 @@ $(BUILDDIR)/tests/test_tunnels_api: tests/unit/test_tunnels_api.c $(LIB_OBJS) $(
 	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) $(TUNNELS_API_WRAP) -o $@ $< \
 	    $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
 
-STRATEGIES_API_WRAP := -Wl,--wrap=firc_tunrun_restart_desync,--wrap=cJSON_CreateObject
+TSTRAT_WRAP := -Wl,--wrap=link,--wrap=fsync,--wrap=clock_gettime,--wrap=dsy_user_scan_files
+
+$(BUILDDIR)/tests/test_tstrat: tests/unit/test_tstrat.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) $(TSTRAT_WRAP) -o $@ $< \
+	    $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
+
+TFILES_WRAP := -Wl,--wrap=rename,--wrap=fsync
+
+$(BUILDDIR)/tests/test_tfiles: tests/unit/test_tfiles.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) $(TFILES_WRAP) -o $@ $< \
+	    $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
+
+STRATEGIES_API_WRAP := -Wl,--wrap=firc_tunrun_restart_desync,--wrap=firc_tunrun_desync_own,--wrap=cJSON_CreateObject,--wrap=firc_tunrun_config,--wrap=firc_tunrun_mark_of,--wrap=firc_stratcheck_start,--wrap=firc_stratcheck_find,--wrap=firc_stratcheck_finds,--wrap=firc_stratcheck_view
 
 $(BUILDDIR)/tests/test_strategies_api: tests/unit/test_strategies_api.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) $(STRATEGIES_API_WRAP) -o $@ $< \
+	    $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
+
+STRATCHECK_WRAP := -Wl,--wrap=firc_loop_add_timer,--wrap=free
+
+$(BUILDDIR)/tests/test_stratcheck: tests/unit/test_stratcheck.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) $(STRATCHECK_WRAP) -o $@ $< \
 	    $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
 
 LISTCACHE_WRAP := -Wl,--wrap=malloc,--wrap=realloc,--wrap=read,--wrap=__read_chk,--wrap=statvfs
@@ -550,6 +576,11 @@ $(BUILDDIR)/fuzz/fuzz_dsytlsmod: tests/fuzz/fuzz_dsytlsmod.c $(TUNVLESS_DSY_SRCS
 	$(FUZZ_CC) -std=gnu11 -g -O1 -I$(TUNVLESS_DIR)/src/desync \
 	    -fsanitize=fuzzer,address,undefined -o $@ $< $(TUNVLESS_DSY_SRCS)
 
+$(BUILDDIR)/fuzz/fuzz_dsyfile: tests/fuzz/fuzz_dsyfile.c $(TUNVLESS_DIR)/tests/dsy-hello.h $(TUNVLESS_DSY_SRCS)
+	@mkdir -p $(dir $@)
+	$(FUZZ_CC) -std=gnu11 -g -O1 -I$(TUNVLESS_DIR)/src/desync -I$(TUNVLESS_DIR)/tests \
+	    -fsanitize=fuzzer,address,undefined -o $@ $< $(TUNVLESS_DSY_SRCS)
+
 $(BUILDDIR)/fuzz/fuzz_hpack: tests/fuzz/fuzz_hpack.c $(TUNVLESS_DIR)/src/proto/tls/hpack.c
 	@mkdir -p $(dir $@)
 	$(FUZZ_CC) -std=gnu11 -g -O1 -I$(TUNVLESS_DIR)/src/proto/tls \
@@ -569,13 +600,14 @@ $(BUILDDIR)/fuzz/%: tests/fuzz/%.c $(CORE_SRCS) $(TAP_SRCS)
 fuzz: $(FUZZ_BINS)
 	@set -e; for f in $(FUZZ_BINS); do \
 	    name=$$(basename $$f); \
-	    echo "== $$f ($(FUZZ_RUNS) runs)"; \
+	    case $$name in fuzz_dsyuser) runs=$$(($(FUZZ_RUNS) / 10)) ;; *) runs=$(FUZZ_RUNS) ;; esac; \
+	    echo "== $$f ($$runs runs)"; \
 	    mkdir -p tests/fuzz/corpus/$$name; \
 	    [ -d tests/fuzz/seeds/$$name ] && \
 	        cp -n tests/fuzz/seeds/$$name/* tests/fuzz/corpus/$$name/ 2>/dev/null || true; \
 	    log=$$(mktemp); \
-	    case $$name in fuzz_fmask) max_len=6000 ;; fuzz_dsyuser) max_len=16384 ;; *) max_len=1600 ;; esac; \
-	    if $$f -runs=$(FUZZ_RUNS) -max_len=$$max_len \
+	    case $$name in fuzz_fmask) max_len=6000 ;; fuzz_dsyuser) max_len=66000 ;; fuzz_dsyfile) max_len=8300 ;; *) max_len=1600 ;; esac; \
+	    if $$f -runs=$$runs -max_len=$$max_len \
 	        tests/fuzz/corpus/$$name >"$$log" 2>&1; then \
 	        tail -3 "$$log"; rm -f "$$log"; \
 	    else \

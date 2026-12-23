@@ -75,7 +75,7 @@ static void notify_fields(const firc_rtnl_t *r) {
 firc_rtnl_t *firc_rtnl_open(void) {
     firc_rtnl_t *r = calloc(1, sizeof(*r));
     if (!r) { return NULL; }
-    r->nl = mnl_socket_open(NETLINK_ROUTE);
+    r->nl = mnl_socket_open2(NETLINK_ROUTE, SOCK_CLOEXEC);
     if (!r->nl) {
         free(r);
         return NULL;

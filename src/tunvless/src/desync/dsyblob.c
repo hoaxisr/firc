@@ -1,6 +1,12 @@
 #include "dsyblob.h"
 
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "../lib/osrand.h"
 
@@ -86,7 +92,8 @@ static void grow(uint8_t *b, size_t exts, size_t by) {
 
 static int random_name(uint8_t *name, size_t n) {
     unsigned char tld;
-    if (os_rand_seed(name, (unsigned int)n) || os_rand_seed(&tld, 1)) return -1;
+    if (os_rand_seed(name, (unsigned int)n)) return -1;
+    tld = name[n - 1];
     for (size_t i = 0; i < n; i++) name[i] = (uint8_t)dsy_alnum[name[i] % (i ? 36 : 26)];
     if (n >= 7) {
         name[n - 4] = '.';
@@ -140,10 +147,138 @@ static int tls_mod(const struct dsy_hello *real, const char *sni, uint8_t mods, 
     return 0;
 }
 
-const struct dsy_named_blob *dsy_blob_find(const char *name) {
+static struct {
+    char *dir;
+    int listed, err;
+    uint32_t asked;
+    size_t n;
+    struct {
+        char name[DSY_FILE_NAME_MAX + 1];
+        int asked, err;
+        const char *why;
+        uint8_t *b;
+        struct dsy_named_blob blob;
+    } v[DSY_FILES_MAX];
+} files;
+
+_Static_assert(DSY_FILES_MAX <= 32, "a bit for each file");
+
+void dsy_files_from(const char *dir) {
+    for (size_t i = 0; i < files.n; i++) free(files.v[i].b);
+    free(files.dir);
+    memset(&files, 0, sizeof files);
+    if (dir && !(files.dir = strdup(dir))) files.err = ENOMEM;
+}
+
+int dsy_file_name_ok(const char *name) {
+    size_t n = strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-");
+    return n && n <= DSY_FILE_NAME_MAX && !name[n] && *name != '.' && strncmp(name, "0x", 2) && strcmp(name, "reasm_data");
+}
+
+static const struct dsy_named_blob *shipped(const char *name) {
+    size_t n = strlen(name);
+    if (n > 4 && !strcmp(name + n - 4, ".bin")) n -= 4;
     for (size_t i = 0; i < DSY_BLOBS_N; i++)
-        if (strcmp(dsy_blobs[i].name, name) == 0) return &dsy_blobs[i];
+        if (!strncmp(dsy_blobs[i].name, name, n) && !dsy_blobs[i].name[n]) return &dsy_blobs[i];
     return NULL;
+}
+
+int dsy_file_shipped(const char *name) { return shipped(name) != NULL; }
+
+static void list_files(void) {
+    DIR *d = files.dir ? opendir(files.dir) : NULL;
+    struct dirent *e;
+    files.listed = 1;
+    if (files.dir && !d && errno != ENOENT) files.err = errno;
+    while (d && (errno = 0, e = readdir(d))) {
+        size_t at = files.n;
+        if (!dsy_file_name_ok(e->d_name) || dsy_file_shipped(e->d_name)) continue;
+        while (at && strcmp(e->d_name, files.v[at - 1].name) < 0) at--;
+        if (at == DSY_FILES_MAX) continue;
+        if (files.n < DSY_FILES_MAX) files.n++;
+        memmove(&files.v[at + 1], &files.v[at], (files.n - 1 - at) * sizeof *files.v);
+        memcpy(files.v[at].name, e->d_name, strlen(e->d_name) + 1);
+    }
+    if (d && errno) files.err = errno;
+    if (d) closedir(d);
+}
+
+static int read_file(const char *name, uint8_t *b, size_t *n, const char **why) {
+    int dir = open(files.dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int fd = dir < 0 ? -1 : openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int err = fd < 0 ? errno : 0;
+    struct stat st;
+    ssize_t got = 0;
+    *n = 0;
+    if (dir >= 0 && (err == ELOOP || err == ENXIO)) {
+        err = 0;
+        *why = "is not a regular file";
+    } else if (fd >= 0 && fstat(fd, &st)) {
+        err = errno;
+    } else if (fd >= 0 && !S_ISREG(st.st_mode)) {
+        *why = "is not a regular file";
+    } else if (fd >= 0) {
+        while (*n <= DSY_FILE_MAX && (got = read(fd, b + *n, DSY_FILE_MAX + 1 - *n)) > 0) *n += (size_t)got;
+        if (got < 0) err = errno;
+        else if (!*n) *why = "is empty";
+        else if (*n > DSY_FILE_MAX) *why = "is over 8192 bytes";
+    }
+    if (fd >= 0) close(fd);
+    if (dir >= 0) close(dir);
+    return err == ENOENT ? 0 : err;
+}
+
+static size_t file_at(const char *name) {
+    size_t i = 0;
+    if (!files.listed) list_files();
+    while (i < files.n && strcmp(files.v[i].name, name)) i++;
+    return i;
+}
+
+static const struct dsy_named_blob *own_file(const char *name) {
+    size_t i = file_at(name), n;
+    uint8_t *b;
+    if (i == files.n) return NULL;
+    __atomic_fetch_or(&files.asked, (uint32_t)1 << i, __ATOMIC_RELAXED);
+    if (!files.v[i].asked) {
+        b = malloc(DSY_FILE_MAX + 1);
+        files.v[i].asked = b != NULL;
+        files.v[i].err = b ? read_file(name, b, &n, &files.v[i].why) : ENOMEM;
+        if (b && n && !files.v[i].err && !files.v[i].why) {
+            files.v[i].b = b;
+            files.v[i].blob = (struct dsy_named_blob){files.v[i].name, b, n};
+        } else free(b);
+    }
+    return files.v[i].b ? &files.v[i].blob : NULL;
+}
+
+size_t dsy_files_list(const char *names[DSY_FILES_MAX], int *err) {
+    if (!files.listed) list_files();
+    for (size_t i = 0; i < files.n; i++) names[i] = files.v[i].name;
+    *err = files.err;
+    return files.n;
+}
+
+int dsy_files_failed(void) {
+    int err = files.err;
+    for (size_t i = 0; !err && i < files.n; i++) err = files.v[i].err;
+    return err != 0;
+}
+
+uint32_t dsy_files_asked(void) {
+    return __atomic_exchange_n(&files.asked, 0, __ATOMIC_RELAXED);
+}
+
+int dsy_file_error(const char *name, const char **why) {
+    size_t i = file_at(name);
+    *why = i < files.n ? files.v[i].why : NULL;
+    if (i < files.n) return files.v[i].err;
+    return dsy_file_name_ok(name) ? files.err : 0;
+}
+
+const struct dsy_named_blob *dsy_blob_find(const char *name) {
+    const struct dsy_named_blob *b = shipped(name);
+    return b ? b : own_file(name);
 }
 
 static int hex(int c) { return c <= '9' ? c - '0' : c - 'a' + 10; }

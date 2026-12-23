@@ -9,7 +9,6 @@
 
 #define FRAMES_MAX 40
 #define PLAIN_MAX 4096
-#define DECOY "www.google.com"
 
 struct frame {
     size_t off, len;
@@ -128,11 +127,11 @@ static void wr16(uint8_t *p, size_t v) {
 
 static int make_decoy(struct work *w) {
     const struct dsy_hello *h = &w->hello;
-    size_t l = strlen(DECOY), old = h->host_end - h->host, n = h->end;
+    size_t l = strlen(DSYQ_DECOY), old = h->host_end - h->host, n = h->end;
     size_t total = n - old + l;
     if (total > sizeof w->decoy) return -1;
     memcpy(w->decoy, w->stream, h->host);
-    memcpy(w->decoy + h->host, DECOY, l);
+    memcpy(w->decoy + h->host, DSYQ_DECOY, l);
     memcpy(w->decoy + h->host + l, w->stream + h->host_end, n - h->host_end);
     size_t hs = total - 4;
     w->decoy[1] = (uint8_t)(hs >> 16);

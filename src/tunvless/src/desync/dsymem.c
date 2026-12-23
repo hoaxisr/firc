@@ -18,6 +18,7 @@
 #define HOSTKEY_MAX 96
 #define REASON_MAX 24
 #define LEVELS 3
+#define OWN_FIRST (1 + DSY_BUILTIN_N)
 
 struct slot {
     uint32_t s, n;
@@ -57,6 +58,7 @@ struct dsy_mem {
     struct entry **ent;
     uint64_t ident[DSY_MEM_MAX];
     int nident;
+    uint64_t own_at[DSY_USER_MAX];
     int max_conc;
     int total_active;
     struct { char sni[264]; int n; } act[DSYMEM_ACT_MAX];
@@ -103,6 +105,7 @@ void dsymem_free(struct dsy_mem *m) {
 }
 
 static void fb_silent_reset_locked(struct dsy_mem *m);
+static void own_rescan(struct dsy_mem *m);
 
 bool dsymem_epoch_token(struct dsy_mem *m, const char *token) {
     if (!m || !token) return false;
@@ -113,6 +116,7 @@ bool dsymem_epoch_token(struct dsy_mem *m, const char *token) {
     if (strcmp(m->token, token) != 0) {
         memcpy(m->token, token, n + 1);
         fb_silent_reset_locked(m);
+        own_rescan(m);
         m->dirty = 1;
         m->dirty_gen++;
         bump = true;
@@ -137,6 +141,7 @@ void dsymem_clear(struct dsy_mem *m) {
         m->ent[i] = NULL;
     }
     m->count = 0;
+    memset(m->own_at, 0, sizeof m->own_at);
     for (size_t i = 0; i < m->nbuckets; i++) m->buckets[i] = -1;
     m->dirty = 1;
     m->dirty_gen++;
@@ -200,6 +205,16 @@ static int held(struct entry *const *keep, int nkeep, const struct entry *e) {
 }
 
 static size_t current_route(const struct dsy_mem *m, const struct entry *e);
+
+static void own_rescan(struct dsy_mem *m) {
+    memset(m->own_at, 0, sizeof m->own_at);
+    for (size_t i = 0; i < m->count; i++) {
+        const struct entry *e = m->ent[i];
+        if (!current_route(m, e)) continue;
+        for (int k = 0; k < DSY_USER_MAX; k++)
+            if (e->slot[OWN_FIRST + k].n > 0 && e->updated > m->own_at[k]) m->own_at[k] = e->updated;
+    }
+}
 
 static int shared_global(const struct dsy_mem *m, const struct entry *e) {
     const char *k = strncmp(e->key, "quic|", 5) == 0 ? e->key + 5 : e->key;
@@ -294,6 +309,17 @@ static void live_verdict(struct entry *e, uint8_t id, int success, int was_ok) {
     }
 }
 
+static void own_seen(struct dsy_mem *m, uint8_t id, uint64_t now_s) {
+    if (id >= OWN_FIRST && now_s > m->own_at[id - OWN_FIRST]) m->own_at[id - OWN_FIRST] = now_s;
+}
+
+void dsymem_skipped(struct dsy_mem *m, uint8_t id, uint64_t now_s) {
+    if (!m || id >= DSY_MEM_MAX) return;
+    pthread_mutex_lock(&m->mu);
+    own_seen(m, id, now_s);
+    pthread_mutex_unlock(&m->mu);
+}
+
 static void record(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t id, int success,
                    uint32_t latency_ms, const char *reason, uint64_t now_s, int levels, int live) {
     char host[SNI_MAX + 1];
@@ -305,6 +331,7 @@ static void record(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t
     build_keys(m, p, host, &ks);
     if (!success && levels > 1 && !has_win(find(m, ks.k[0], fnv(ks.k[0])), now_s, top)) levels = 1;
     if (levels < ks.n) ks.n = levels;
+    own_seen(m, id, now_s);
     struct entry *he = live ? get_or_add(m, ks.k[0], now_s, NULL, 0) : NULL;
     if (he) live_verdict(he, id, success, strcmp(he->slot[id].reason, "ok") == 0);
     struct entry *touched[LEVELS];
@@ -348,20 +375,44 @@ void dsymem_record_learn(struct dsy_mem *m, enum dsy_proto p, const char *sni, u
     record(m, p, sni, id, success, latency_ms, reason, now_s, host_only ? 1 : LEVELS, 0);
 }
 
-static int expired(const struct entry *e, uint64_t now_s) {
-    return e->updated <= now_s && now_s - e->updated > DSYMEM_TTL_S;
-}
+static int day_passed(uint64_t at, uint64_t now_s) { return at <= now_s && now_s - at > DSYMEM_TTL_S; }
 
-static double weight(struct dsy_mem *m, const struct keys *ks, int id, uint64_t now_s) {
+static int expired(const struct entry *e, uint64_t now_s) { return day_passed(e->updated, now_s); }
+
+static const struct slot *result(struct dsy_mem *m, const struct keys *ks, int id, uint64_t now_s, int *level) {
     for (int i = 0; i < ks->n; i++) {
         struct entry *e = find(m, ks->k[i], fnv(ks->k[i]));
         if (!e || e->slot[id].n == 0 || expired(e, now_s)) continue;
-        const struct slot *sl = &e->slot[id];
         int is_parent = i > 0 && i < ks->n - 1;
-        if (is_parent && !(e->nhosts >= 3 && sl->s >= 8)) continue;
-        return ((double)sl->s + 1.0) / ((double)sl->n + 2.0) - i * 0.03 - sl->ewma / 1e7;
+        if (is_parent && !(e->nhosts >= 3 && e->slot[id].s >= 8)) continue;
+        *level = i;
+        return &e->slot[id];
     }
-    return 0.5;
+    return NULL;
+}
+
+static double weight(struct dsy_mem *m, const struct keys *ks, int id, uint64_t now_s) {
+    int level;
+    const struct slot *sl = result(m, ks, id, now_s, &level);
+    return sl ? ((double)sl->s + 1.0) / ((double)sl->n + 2.0) - level * 0.03 - sl->ewma / 1e7 : 0.5;
+}
+
+static int own_untried(struct dsy_mem *m, const struct keys *ks, int id, uint64_t now_s) {
+    int level;
+    if (id < OWN_FIRST) return 0;
+    uint64_t at = m->own_at[id - OWN_FIRST];
+    return (at == 0 || day_passed(at, now_s)) && !result(m, ks, id, now_s, &level);
+}
+
+int dsymem_own_leads(struct dsy_mem *m, const char *sni, uint8_t id, uint64_t now_s) {
+    char host[SNI_MAX + 1];
+    if (!m || id >= DSY_MEM_MAX || normalize(sni, host) < 0) return 0;
+    struct keys ks;
+    pthread_mutex_lock(&m->mu);
+    build_keys(m, DSY_TCP, host, &ks);
+    int leads = own_untried(m, &ks, id, now_s);
+    pthread_mutex_unlock(&m->mu);
+    return leads;
 }
 
 int dsymem_peek(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t id, double *score, uint64_t now_s) {
@@ -380,18 +431,31 @@ static const struct entry *host_entry(struct dsy_mem *m, const struct keys *ks, 
     return e && !expired(e, now_s) ? e : NULL;
 }
 
+enum { TIER_WON, TIER_PLAIN, TIER_UNTRIED_OWN, TIER_REST, TIER_LOST };
+
 static int rank_locked(struct dsy_mem *m, const struct keys *ks, uint8_t *all, int top, uint64_t now_s) {
     double w[DSY_MEM_MAX];
-    int lost[DSY_MEM_MAX] = {0};
+    uint8_t tier[DSY_MEM_MAX];
+    int own = 0;
     const struct entry *he = ks ? host_entry(m, ks, now_s) : NULL;
     for (int id = 0; id <= top; id++) {
         w[id] = ks ? weight(m, ks, id, now_s) : 0.5;
-        lost[id] = he && he->slot[id].n > 0 && he->slot[id].s == 0;
+        tier[id] = TIER_REST;
+        if (he && he->slot[id].n > 0 && he->slot[id].s == 0) {
+            tier[id] = TIER_LOST;
+        } else if (ks && own_untried(m, ks, id, now_s)) {
+            tier[id] = TIER_UNTRIED_OWN;
+            own = 1;
+        }
+    }
+    for (int id = 0; own && id <= top; id++) {
+        if (he && he->slot[id].s > 0) tier[id] = TIER_WON;
+        else if (id == 0 && tier[id] == TIER_REST) tier[id] = TIER_PLAIN;
     }
     int n = 0;
     for (int id = 0; id <= top; id++) {
         int j = n++;
-        while (j > 0 && (lost[all[j - 1]] > lost[id] || (lost[all[j - 1]] == lost[id] && w[all[j - 1]] < w[id]))) {
+        while (j > 0 && (tier[all[j - 1]] > tier[id] || (tier[all[j - 1]] == tier[id] && w[all[j - 1]] < w[id]))) {
             all[j] = all[j - 1];
             j--;
         }
@@ -856,6 +920,7 @@ int dsymem_load(struct dsy_mem *m, const char *path, uint64_t now_s) {
     m->nbuckets = t->nbuckets;
     m->buckets = t->buckets;
     m->ent = t->ent;
+    own_rescan(m);
     m->dirty = changed;
     m->dirty_gen++;
     t->count = c;
@@ -987,22 +1052,29 @@ static int most_tried(const struct entry *e, int top) {
     return best;
 }
 
-static int listed(const struct dsy_mem *m, const struct entry *e, struct dsy_top *out, uint64_t now_s) {
+static int host_of(const struct dsy_mem *m, const struct entry *e, enum dsy_proto *p, char host[DSYMEM_HOST_MAX + 1],
+                   uint64_t now_s) {
     size_t sl = current_route(m, e);
-    enum dsy_proto p = strncmp(e->key, "quic|", 5) == 0 ? DSY_QUIC : DSY_TCP;
-    size_t pl = strlen(proto_prefix(p));
+    *p = strncmp(e->key, "quic|", 5) == 0 ? DSY_QUIC : DSY_TCP;
+    size_t pl = strlen(proto_prefix(*p));
     if (strncmp(e->key + pl, "host:", 5) != 0 || !sl || expired(e, now_s)) return 0;
     size_t hl = strlen(e->key) - pl - 5 - sl;
     if (hl == 0 || hl > DSYMEM_HOST_MAX) return 0;
-    char host[DSYMEM_HOST_MAX + 1];
     memcpy(host, e->key + pl + 5, hl);
     host[hl] = 0;
+    return 1;
+}
+
+static int listed(const struct dsy_mem *m, const struct entry *e, struct dsy_top *out, uint64_t now_s) {
+    enum dsy_proto p;
+    char host[DSYMEM_HOST_MAX + 1];
+    if (!host_of(m, e, &p, host, now_s) || !host_ok(host)) return 0;
     int top = top_for(p);
     int id = top_of(e, top);
     if (id < 0) id = most_tried(e, top);
-    if (id < 0 || !host_ok(host)) return 0;
+    if (id < 0) return 0;
     if (out) {
-        memcpy(out->host, host, hl + 1);
+        memcpy(out->host, host, strlen(host) + 1);
         out->id = (uint8_t)id;
         out->wins = e->slot[id].s;
         out->losses = e->slot[id].s ? e->slot[id].n - e->slot[id].s : all_losses(e, top);
@@ -1077,4 +1149,41 @@ int dsymem_top(struct dsy_mem *m, enum dsy_proto p, const char *sni, struct dsy_
     }
     pthread_mutex_unlock(&m->mu);
     return got;
+}
+
+void dsymem_owns(struct dsy_mem *m, int first, int n, struct dsy_own *out, uint64_t now_s) {
+    if (!m || !out || first < 0 || n < 1 || n > DSY_USER_MAX || first + n > DSY_MEM_MAX) return;
+    int pick[DSY_USER_MAX][DSY_OWN_NAMES];
+    char host[DSYMEM_HOST_MAX + 1];
+    enum dsy_proto p;
+    for (int k = 0; k < n; k++) {
+        out[k].tried = 0;
+        out[k].won = 0;
+        out[k].nnames = 0;
+    }
+    pthread_mutex_lock(&m->mu);
+    for (size_t i = 0; i < m->count; i++) {
+        const struct entry *e = m->ent[i];
+        int named = -1;
+        for (int k = 0; k < n; k++) {
+            const struct slot *sl = &e->slot[first + k];
+            if (sl->n == 0) continue;
+            if (named < 0) {
+                if (!host_of(m, e, &p, host, now_s) || p != DSY_TCP) break;
+                named = host_ok(host);
+            }
+            out[k].tried++;
+            if (sl->s == 0) continue;
+            out[k].won++;
+            if (!named) continue;
+            int j = out[k].nnames;
+            if (j < DSY_OWN_NAMES) out[k].nnames++;
+            else if (m->ent[pick[k][--j]]->updated >= e->updated) continue;
+            for (; j > 0 && m->ent[pick[k][j - 1]]->updated < e->updated; j--) pick[k][j] = pick[k][j - 1];
+            pick[k][j] = (int)i;
+        }
+    }
+    for (int k = 0; k < n; k++)
+        for (int j = 0; j < out[k].nnames; j++) host_of(m, m->ent[pick[k][j]], &p, out[k].names[j], now_s);
+    pthread_mutex_unlock(&m->mu);
 }

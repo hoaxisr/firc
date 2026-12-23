@@ -1,3 +1,4 @@
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -5,7 +6,33 @@
 #include <sys/stat.h>
 
 #include "unit.h"
+#include "dsy-files.h"
+#include "../src/desync/dsyblob.h"
 #include "../src/desync/dsystrat.h"
+
+#define WITH_FILE "--blob=x:@/a/own.bin --lua-desync=fake:blob=x:tcp_md5 --lua-desync=multisplit:pos=2"
+
+static int reads_fail;
+ssize_t __real_read(int fd, void *b, size_t n);
+ssize_t __wrap_read(int fd, void *b, size_t n);
+
+ssize_t __wrap_read(int fd, void *b, size_t n) {
+    if (!reads_fail) return __real_read(fd, b, n);
+    errno = EIO;
+    return -1;
+}
+
+static int names_left = -1;
+struct dirent *__real_readdir(DIR *d);
+struct dirent *__wrap_readdir(DIR *d);
+
+struct dirent *__wrap_readdir(DIR *d) {
+    if (names_left < 0) return __real_readdir(d);
+    if (names_left-- > 0) return __real_readdir(d);
+    names_left = 0;
+    errno = EIO;
+    return NULL;
+}
 
 static void put(const char *dir, const char *name, const char *text) {
     char path[256];
@@ -193,11 +220,98 @@ static void idents(void) {
     drop(dir);
 }
 
+static void strategy_with_a_file_loads_when_the_file_is_there(void) {
+    char dir[32], files[32];
+    struct dsy_user u;
+    files_make(dir);
+    files_make(files);
+    put(dir, "own", WITH_FILE);
+    put(dir, "plain", "--lua-desync=multisplit:pos=7");
+    check("without the file", 1, dsystrat_load_dir(dir));
+    check("without the file: find", -1, dsystrat_find(DSY_TCP, "user:own"));
+    files_put(files, "own.bin", "abc", 3);
+    dsy_files_from(files);
+    check("with the file", 2, dsystrat_load_dir(dir));
+    check("with the file: find", 62, dsystrat_find(DSY_TCP, "user:own"));
+    check("parse", 0, dsy_user_parse("--lua-desync=fake:blob=0x616263:tcp_md5 --lua-desync=multisplit:pos=2", &u));
+    check("the identity is that of the bytes", 1, dsystrat_ident(62) == u.ident);
+    dsy_files_from(NULL);
+    files_drop(dir);
+    files_drop(files);
+}
+
+static int load_errno(const char *dir) {
+    errno = E2BIG;
+    return dsystrat_load_dir(dir) < 0 ? -1 : errno;
+}
+
+static void unreadable_files_directory_is_an_error_not_no_files(void) {
+    char dir[32], files[32], file[64];
+    files_make(dir);
+    files_make(files);
+    put(dir, "own", WITH_FILE);
+    put(dir, "plain", "--lua-desync=multisplit:pos=7");
+    files_put(files, "own.bin", "abc", 3);
+    snprintf(file, sizeof file, "%s/own.bin", files);
+    dsy_files_from(file);
+    check("a file in place of the directory", ENOTDIR, load_errno(dir));
+    check("what can run is loaded", 62, dsystrat_find(DSY_TCP, "user:plain"));
+    check("what cannot be judged is not", -1, dsystrat_find(DSY_TCP, "user:own"));
+    dsy_files_from(files);
+    check("the directory", 0, load_errno(dir));
+    check("both are loaded", 63, dsystrat_find(DSY_TCP, "user:plain"));
+    unlink(file);
+    dsy_files_from(files);
+    check("a missing file is no error", 0, load_errno(dir));
+    files_put(files, "own.bin", "", 0);
+    dsy_files_from(files);
+    check("an empty file is no error", 0, load_errno(dir));
+    dsy_files_from(NULL);
+    files_drop(dir);
+    files_drop(files);
+}
+
+static void strategy_that_cannot_be_read_is_an_error(void) {
+    struct dsy_user_files rows;
+    char dir[32], names[32][33];
+    files_make(dir);
+    put(dir, "plain", "--lua-desync=multisplit:pos=7");
+    check("symlink", 0, symlink("plain", files_path(dir, "link")));
+    put(dir, "wrong", "--lua-desync=oob:urp=1");
+    check("a refused text and a symlink are none", 0, load_errno(dir));
+    reads_fail = 1;
+    check("a failed read", EIO, load_errno(dir));
+    check("the rows", 0, (long)dsy_user_scan_files(dir, names, NULL, 32, &rows));
+    check("all three", 3, (long)rows.n);
+    if (rows.n == 3) {
+        check_str("a symlink is no file", "not a regular file", rows.v[0].why);
+        check_str("the row says what failed", "could not read the strategy: Input/output error", rows.v[1].why);
+        check("a symlink is no read error", 0, rows.v[0].err);
+        check("the row keeps its own error", EIO, rows.v[1].err);
+    }
+    dsy_user_files_free(&rows);
+    reads_fail = 0;
+    names_left = 0;
+    check("names that cannot be listed", EIO, load_errno(dir));
+    names_left = 0;
+    check("nor by the list of rows", 0, (long)dsy_user_scan_files(dir, names, NULL, 32, &rows));
+    check("which says so", EIO, rows.err);
+    dsy_user_files_free(&rows);
+    names_left = -1;
+    check("nothing is loaded", -1, dsystrat_find(DSY_TCP, "user:plain"));
+    check("no directory given", 0, load_errno(NULL));
+    check("a missing directory", 0, load_errno("/nonexistent/dsyuser"));
+    files_drop(dir);
+}
+
 int main(void) {
     ids_of_every_kind();
     profiles_by_slot();
     a_reload_replaces_the_users();
     at_most_32_users();
     idents();
+    strategy_with_a_file_loads_when_the_file_is_there();
+    unreadable_files_directory_is_an_error_not_no_files();
+    strategy_that_cannot_be_read_is_an_error();
     return unit_done("dsystratmatch");
 }

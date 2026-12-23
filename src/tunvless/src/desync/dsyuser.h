@@ -7,25 +7,41 @@
 
 #define DSY_USER_TEXT_MAX 16384
 #define DSY_USER_MAX 32
+#define DSY_PASTE_MAX 65536
+#define DSY_SPLIT_MAX 128
 #define DSY_USER_NAME_RULE "name must match ^[a-z0-9][a-z0-9_-]{0,31}$"
 #define DSY_USER_LIMIT_FMT "over the limit of %d"
 
 struct dsy_user {
     struct dsy_profile prof;
-    char note[256];
+    struct dsy_note notes[DSY_NOTES_MAX];
     char why[160];
-    char need[DSY_BLOB_NAME];
+    char code[24], arg[96];
     uint64_t ident;
+};
+
+enum dsy_cand_state { DSY_CAND_OK, DSY_CAND_FILE, DSY_CAND_REFUSED, DSY_CAND_QUIC };
+
+struct dsy_cand {
+    struct dsy_user u;
+    enum dsy_cand_state state;
+    int number;
+    char *text;
 };
 
 int dsy_profile_sane(const struct dsy_profile *p, char *why, size_t cap);
 int dsy_user_parse(const char *text, struct dsy_user *out);
+int dsy_user_split(const char *text, struct dsy_cand *out, size_t cap, size_t *n);
+void dsy_cand_free(struct dsy_cand *v, size_t n);
 int dsy_user_name_ok(const char *name);
+int dsy_decoy_may_arrive(const struct dsy_profile *p);
 struct dsy_user_file {
     char name[256];
     char *text;
     char why[160];
-    int index;
+    char code[24], arg[96];
+    int index, err;
+    uint32_t uses;
 };
 
 struct dsy_user_files {

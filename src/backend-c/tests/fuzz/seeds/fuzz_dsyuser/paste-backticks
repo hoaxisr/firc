@@ -1,0 +1,4 @@
+1. don't mind
+`--blob=my:0x0102 --lua-desync=fake:blob=my:tcp_md5 --lua-desync=multisplit:pos=1`
+2. second
+`--blob=my:0x0304 --lua-desync=fake:blob=my:tcp_md5 --lua-desync=multisplit:pos=1`

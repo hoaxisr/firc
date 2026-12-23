@@ -1,22 +1,25 @@
 #include "firc/tstrat.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
+#include "dsyblob.h"
 #include "dsyuser.h"
 #include "firc/paths.h"
 #include "firc/tunproto.h"
 
-#define NAME_RULE DSY_USER_NAME_RULE
-#define NOMEM_WHY "out of memory"
-#define PATH_CAP 4096
 #define NAME_MAX_BYTES 255
+#define KEEP_ROWS 64
+#define KEEP_AGE_S 3
 
 const char *firc_strat_dir(void)
 {
@@ -24,21 +27,51 @@ const char *firc_strat_dir(void)
     return p != NULL && p[0] != 0 ? p : FIRC_STRATEGIES_DIR;
 }
 
-static void say(char *why, size_t cap, const char *msg)
+const char *firc_strat_files_dir(void)
 {
-    if (why != NULL && cap > 0)
-        snprintf(why, cap, "%s", msg);
+    const char *p = getenv("FIRC_STRATEGY_FILES_DIR");
+    return p != NULL && p[0] != 0 ? p : FIRC_STRATEGY_FILES_DIR;
 }
 
-static void say_with(char *why, size_t cap, const char *head, const char *arg)
+int firc_strat_path(char path[FIRC_STRAT_PATH], const char *dir, const char *name)
 {
-    if (why != NULL && cap > 0)
-        snprintf(why, cap, "%s%s", head, arg);
+    int n = snprintf(path, FIRC_STRAT_PATH, "%s/%s", dir, name);
+    return n < 0 || n >= FIRC_STRAT_PATH ? -1 : 0;
 }
 
-static void say_errno(char *why, size_t cap, int err)
+int firc_strat_paths(char tmp[FIRC_STRAT_PATH], char dst[FIRC_STRAT_PATH], const char *dir, const char *name)
 {
-    say(why, cap, strerror(err));
+    int n = snprintf(tmp, FIRC_STRAT_PATH, "%s/.%s.tmp", dir, name);
+    return n < 0 || n >= FIRC_STRAT_PATH ? -1 : firc_strat_path(dst, dir, name);
+}
+
+int firc_strat_refuse(firc_strat_no_t *no, int status, struct dsy_code code, const char *arg, const char *fmt, ...)
+{
+    const struct dsy_say to = {.why = no->why,
+                               .code = no->code,
+                               .arg = no->arg,
+                               .why_cap = sizeof no->why,
+                               .code_cap = sizeof no->code,
+                               .arg_cap = sizeof no->arg};
+    char why[sizeof no->why];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(why, sizeof why, fmt, ap);
+    va_end(ap);
+    dsy_refuse(code, dsy_about(&to, "%s", arg), "%s", why);
+    return status;
+}
+
+int firc_strat_failed(firc_strat_no_t *no, int err)
+{
+    if (err == ENOMEM)
+        return firc_strat_refuse(no, 500, DSY_NO_OTHER, "", "out of memory");
+    return firc_strat_refuse(no, 500, DSY_NO_IO, "", "%s", strerror(err));
+}
+
+static int refuse_taken(firc_strat_no_t *no, const char *name)
+{
+    return firc_strat_refuse(no, 409, (struct dsy_code){"taken"}, name, "a strategy already exists: %s", name);
 }
 
 static char *profile_text(const struct dsy_profile *p)
@@ -50,13 +83,29 @@ static char *profile_text(const struct dsy_profile *p)
     return text;
 }
 
+static int keep_parts(firc_strat_t *r, const struct dsy_part *parts, size_t n)
+{
+    r->parts = malloc((n + 1) * sizeof *r->parts);
+    if (r->parts == NULL)
+        return -1;
+    memcpy(r->parts, parts, n * sizeof *r->parts);
+    r->n_parts = n;
+    return 0;
+}
+
+static int put_parts(firc_strat_t *r, const struct dsy_profile *p)
+{
+    struct dsy_part parts[DSY_PARTS_MAX] = {0};
+    return keep_parts(r, parts, (size_t)dsy_describe(p, parts, DSY_PARTS_MAX));
+}
+
 static int put_builtin(firc_strat_t *r, const char *id, int kind, const struct dsy_profile *p)
 {
     memset(r, 0, sizeof *r);
     snprintf(r->id, sizeof r->id, "%s", id);
     r->kind = kind;
     r->text = p != NULL ? profile_text(p) : strdup("");
-    return r->text != NULL ? 0 : -1;
+    return r->text != NULL && (p == NULL || put_parts(r, p) == 0) ? 0 : -1;
 }
 
 static int builtins(firc_strat_t *out, size_t cap, size_t *n)
@@ -64,9 +113,8 @@ static int builtins(firc_strat_t *out, size_t cap, size_t *n)
     char id[48];
     if (*n >= cap)
         return E2BIG;
-    if (put_builtin(&out[*n], "none", FIRC_STRAT_NONE, NULL))
+    if (put_builtin(&out[(*n)++], "none", FIRC_STRAT_NONE, NULL))
         return ENOMEM;
-    (*n)++;
     for (int k = 1; k <= DSY_BUILTIN_N; k++) {
         struct dsy_profile g;
         if (dsy_golden(k, &g))
@@ -74,42 +122,259 @@ static int builtins(firc_strat_t *out, size_t cap, size_t *n)
         if (*n >= cap)
             return E2BIG;
         dsy_builtin_label(k, id, sizeof id);
-        if (put_builtin(&out[*n], id, k > DSY_GOLDEN_N ? FIRC_STRAT_SILVER : FIRC_STRAT_GOLDEN, &g))
+        if (put_builtin(&out[(*n)++], id, k > DSY_GOLDEN_N ? FIRC_STRAT_SILVER : FIRC_STRAT_GOLDEN, &g))
             return ENOMEM;
-        (*n)++;
     }
     for (int k = 1; k <= FIRC_DSY_QUIC_N; k++) {
         if (*n >= cap)
             return E2BIG;
         snprintf(id, sizeof id, "quic:%d", k);
-        if (put_builtin(&out[*n], id, FIRC_STRAT_QUIC, NULL))
+        struct dsy_part parts[DSY_PARTS_MAX] = {0};
+        struct dsy_qprofile q;
+        firc_strat_t *r = &out[(*n)++];
+        if (put_builtin(r, id, FIRC_STRAT_QUIC, NULL) || dsy_qgolden(k, &q) ||
+            keep_parts(r, parts, (size_t)dsy_qdescribe(&q, parts, DSY_PARTS_MAX)))
             return ENOMEM;
-        (*n)++;
     }
     return 0;
 }
 
-static int list_files(firc_strat_t *out, size_t cap, size_t *n, const struct dsy_user *users,
-                      struct dsy_user_files *files)
+typedef struct {
+    uint64_t sum;
+    size_t n;
+    int64_t newest;
+} stamp_t;
+
+static struct {
+    firc_strat_store_t s;
+    stamp_t stamp;
+    bool kept;
+} last;
+
+void firc_strat_store_drop(void)
 {
-    for (size_t i = 0; i < files->n; i++) {
-        struct dsy_user_file *f = &files->v[i];
+    dsy_user_files_free(&last.s.rows);
+    free(last.s.names);
+    free(last.s.users);
+    memset(&last, 0, sizeof last);
+}
+
+void firc_strat_store_close(void)
+{
+    if (!last.kept)
+        firc_strat_store_drop();
+}
+
+void firc_strat_end(void)
+{
+    firc_strat_store_drop();
+    dsy_files_from(NULL);
+}
+
+static uint64_t mix(uint64_t h, uint8_t b)
+{
+    return (h ^ b) * UINT64_C(0x100000001b3);
+}
+
+static uint64_t mix_number(uint64_t h, int64_t v)
+{
+    for (int shift = 0; shift < 64; shift += 8)
+        h = mix(h, (uint8_t)((uint64_t)v >> shift));
+    return h;
+}
+
+static uint64_t mix_name(uint64_t h, const char *name)
+{
+    for (; *name != '\0'; name++)
+        h = mix(h, (uint8_t)*name);
+    return h;
+}
+
+static bool is_file_of_ours(const char *name)
+{
+    return dsy_file_name_ok(name) && !dsy_file_shipped(name);
+}
+
+static bool is_visible(const char *name)
+{
+    return name[0] != '.';
+}
+
+static void add_stat(stamp_t *out, uint64_t seed, const struct stat *st, const char *name)
+{
+    const int64_t v[] = {(int64_t)st->st_dev,         (int64_t)st->st_ino,         (int64_t)st->st_mode,
+                         (int64_t)st->st_size,        (int64_t)st->st_mtim.tv_sec, (int64_t)st->st_mtim.tv_nsec,
+                         (int64_t)st->st_ctim.tv_sec, (int64_t)st->st_ctim.tv_nsec};
+    uint64_t h = seed;
+    for (size_t i = 0; i < sizeof v / sizeof v[0]; i++)
+        h = mix_number(h, v[i]);
+    out->sum += mix_name(h, name);
+    out->n++;
+    if (out->newest < (int64_t)st->st_ctim.tv_sec)
+        out->newest = (int64_t)st->st_ctim.tv_sec;
+}
+
+static bool stamp_dir(const char *dir, bool (*counts)(const char *name), uint64_t seed, stamp_t *out)
+{
+    DIR *d = opendir(dir);
+    if (d == NULL)
+        return errno == ENOENT;
+    const struct dirent *e;
+    struct stat st;
+    bool ok = fstat(dirfd(d), &st) == 0;
+    if (ok)
+        add_stat(out, seed, &st, "");
+    while (ok && (errno = 0, e = readdir(d)) != NULL) {
+        if (!counts(e->d_name))
+            continue;
+        ok = fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0;
+        if (!ok)
+            break;
+        add_stat(out, seed, &st, e->d_name);
+    }
+    ok = ok && errno == 0;
+    closedir(d);
+    return ok;
+}
+
+static bool stamp_of(const char *dir, const char *files, stamp_t *out)
+{
+    memset(out, 0, sizeof *out);
+    return stamp_dir(dir, is_visible, UINT64_C(0xcbf29ce484222325), out) &&
+           stamp_dir(files, is_file_of_ours, UINT64_C(0x84222325cbf29ce4), out);
+}
+
+static bool is_kept(const char *dir, const char *files)
+{
+    stamp_t now;
+    return last.kept && !dsy_files_failed() && stamp_of(dir, files, &now) && now.sum == last.stamp.sum &&
+           now.n == last.stamp.n;
+}
+
+static bool may_keep(int64_t since)
+{
+    if (last.s.rows.n > KEEP_ROWS || dsy_files_failed() || since - last.stamp.newest < KEEP_AGE_S)
+        return false;
+    for (size_t i = 0; i < last.s.rows.n; i++)
+        if (last.s.rows.v[i].err != 0)
+            return false;
+    return true;
+}
+
+static int scan(const char *dir, firc_strat_store_t *s)
+{
+    dsy_files_from(firc_strat_files_dir());
+    s->names = malloc(DSY_USER_MAX * sizeof *s->names);
+    s->users = malloc(DSY_USER_MAX * sizeof *s->users);
+    if (s->names == NULL || s->users == NULL)
+        return ENOMEM;
+    s->n = dsy_user_scan_files(dir, s->names, s->users, DSY_USER_MAX, &s->rows);
+    if (s->n == (size_t)-1)
+        return ENOMEM;
+    return s->rows.err == ENOENT ? 0 : s->rows.err;
+}
+
+int firc_strat_store_open(const char *dir, const firc_strat_store_t **out)
+{
+    const char *files = firc_strat_files_dir();
+    struct timespec now = {0};
+    *out = &last.s;
+    if (is_kept(dir, files))
+        return 0;
+    firc_strat_store_drop();
+    (void)clock_gettime(CLOCK_REALTIME, &now);
+    last.kept = stamp_of(dir, files, &last.stamp);
+    int err = scan(dir, &last.s);
+    if (err != 0) {
+        firc_strat_store_drop();
+        return err;
+    }
+    last.kept = last.kept && may_keep((int64_t)now.tv_sec);
+    return 0;
+}
+
+void firc_strat_plays(const firc_strat_store_t *s, firc_strat_plays_t *out)
+{
+    memset(out, 0, sizeof *out);
+    out->n = s->n;
+    for (size_t i = 0; i < s->n; i++) {
+        memcpy(out->names[i], s->names[i], sizeof out->names[i]);
+        out->idents[i] = s->users[i].ident;
+    }
+}
+
+bool firc_strat_plays_otherwise(const char *dir, const firc_strat_plays_t *was)
+{
+    const firc_strat_store_t *s;
+    firc_strat_store_drop();
+    if (firc_strat_store_open(dir, &s) != 0)
+        return true;
+    bool other = s->n != was->n;
+    for (size_t i = 0; !other && i < s->n; i++)
+        other = strcmp(s->names[i], was->names[i]) != 0 || s->users[i].ident != was->idents[i];
+    firc_strat_store_close();
+    return other;
+}
+
+static const struct dsy_user_file *row_of(const firc_strat_store_t *s, const char *name)
+{
+    for (size_t i = 0; i < s->rows.n; i++)
+        if (strcmp(s->rows.v[i].name, name) == 0)
+            return &s->rows.v[i];
+    return NULL;
+}
+
+static void builtin_idents(uint64_t out[DSY_BUILTIN_N])
+{
+    for (int k = 1; k <= DSY_BUILTIN_N; k++) {
+        struct dsy_profile g;
+        out[k - 1] = dsy_golden(k, &g) ? 0 : dsy_profile_ident(&g);
+    }
+}
+
+static bool same_as(const firc_strat_store_t *s, const uint64_t built[DSY_BUILTIN_N], uint64_t ident, char *id, size_t cap)
+{
+    for (int k = 1; k <= DSY_BUILTIN_N; k++) {
+        if (built[k - 1] == ident) {
+            dsy_builtin_label(k, id, cap);
+            return true;
+        }
+    }
+    for (size_t i = 0; i < s->n; i++) {
+        if (s->users[i].ident == ident) {
+            snprintf(id, cap, "user:%s", s->names[i]);
+            return true;
+        }
+    }
+    return false;
+}
+
+static int list_files(firc_strat_t *out, size_t cap, size_t *n, const firc_strat_store_t *s)
+{
+    for (size_t i = 0; i < s->rows.n; i++) {
+        const struct dsy_user_file *f = &s->rows.v[i];
         if (*n >= cap)
             return E2BIG;
-        firc_strat_t *r = &out[*n];
+        firc_strat_t *r = &out[(*n)++];
         memset(r, 0, sizeof *r);
         r->kind = FIRC_STRAT_USER;
         snprintf(r->name, sizeof r->name, "%s", f->name);
-        if (firc_dsy_user_name_ok(f->name))
-            snprintf(r->id, sizeof r->id, "user:%.32s", f->name);
         snprintf(r->error, sizeof r->error, "%s", f->why);
-        if (f->index >= 0)
-            snprintf(r->note, sizeof r->note, "%s", users[f->index].note);
-        r->text = f->text != NULL ? f->text : strdup("");
-        f->text = NULL;
+        snprintf(r->code, sizeof r->code, "%s", f->code);
+        if (firc_dsy_user_name_ok(f->name)) {
+            snprintf(r->id, sizeof r->id, "user:%.32s", f->name);
+            snprintf(r->arg, sizeof r->arg, "%s", f->arg);
+        } else {
+            memcpy(r->arg, r->name, sizeof r->arg);
+        }
+        r->text = strdup(f->text != NULL ? f->text : "");
         if (r->text == NULL)
             return ENOMEM;
-        (*n)++;
+        if (f->index >= 0) {
+            memcpy(r->notes, s->users[f->index].notes, sizeof r->notes);
+            if (put_parts(r, &s->users[f->index].prof))
+                return ENOMEM;
+        }
     }
     return 0;
 }
@@ -118,103 +383,172 @@ void firc_strat_free(firc_strat_t *rows, size_t n)
 {
     for (size_t i = 0; i < n; i++) {
         free(rows[i].text);
+        free(rows[i].parts);
         rows[i].text = NULL;
+        rows[i].parts = NULL;
     }
 }
 
 int firc_strat_list(const char *dir, firc_strat_t *out, size_t cap, size_t *n)
 {
-    char (*names)[33] = malloc(DSY_USER_MAX * sizeof *names);
-    struct dsy_user *users = malloc(DSY_USER_MAX * sizeof *users);
-    struct dsy_user_files files = {0};
-    int rc = ENOMEM;
+    const firc_strat_store_t *s;
     *n = 0;
-    if (names != NULL && users != NULL) {
-        rc = builtins(out, cap, n);
-        if (rc == 0) {
-            if (dsy_user_scan_files(dir, names, users, DSY_USER_MAX, &files) == (size_t)-1)
-                rc = ENOMEM;
-            else if (files.err != 0 && files.err != ENOENT)
-                rc = files.err;
-            else
-                rc = list_files(out, cap, n, users, &files);
-        }
-    }
+    int rc = firc_strat_store_open(dir, &s);
+    if (rc != 0)
+        return rc;
+    rc = builtins(out, cap, n);
+    if (rc == 0)
+        rc = list_files(out, cap, n, s);
     if (rc != 0) {
         firc_strat_free(out, *n);
         *n = 0;
     }
-    dsy_user_files_free(&files);
-    free(names);
-    free(users);
+    firc_strat_store_close();
     return rc;
 }
 
-static int path_of(char *path, const char *dir, const char *name)
+static void propose_name(const firc_strat_store_t *s, int *k, char *name, size_t cap)
 {
-    int n = snprintf(path, PATH_CAP, "%s/%s", dir, name);
-    return n < 0 || n >= PATH_CAP ? -1 : 0;
+    do {
+        snprintf(name, cap, "strategy-%d", ++*k);
+    } while (row_of(s, name) != NULL);
 }
 
-static int check_unique(const char *dir, const char *name, const struct dsy_user *u, char *why, size_t cap)
+static void tell_file(const struct dsy_profile *p, firc_strat_about_t *a)
 {
-    char path[PATH_CAP];
-    char (*names)[33];
-    struct dsy_user *users;
-    struct stat st;
-    size_t nvalid;
+    for (int i = 0; i < p->nstages; i++) {
+        const struct dsy_stage *st = &p->stage[i];
+        const char *const names[] = {st->blob, st->pattern, st->fill};
+        for (size_t k = 0; k < sizeof names / sizeof *names; k++) {
+            char path[FIRC_STRAT_PATH];
+            struct stat sb;
+            if (!dsy_file_name_ok(names[k]) || dsy_file_shipped(names[k]) ||
+                firc_strat_path(path, firc_strat_files_dir(), names[k]) || lstat(path, &sb) != 0)
+                continue;
+            snprintf(a->file, sizeof a->file, "%s", names[k]);
+            a->at = (int64_t)sb.st_mtime;
+            return;
+        }
+    }
+}
+
+static int parse_all(const firc_strat_store_t *s, const char *text, firc_strat_found_t *out, firc_strat_no_t *no)
+{
+    uint64_t built[DSY_BUILTIN_N];
+    int k = 0;
+    out->v = malloc(DSY_SPLIT_MAX * sizeof *out->v);
+    out->about = calloc(DSY_SPLIT_MAX, sizeof *out->about);
+    if (out->v == NULL || out->about == NULL)
+        return firc_strat_failed(no, ENOMEM);
+    int r = dsy_user_split(text, out->v, DSY_SPLIT_MAX, &out->n);
+    if (r == -2)
+        return firc_strat_failed(no, ENOMEM);
+    if (r != 0) {
+        const struct dsy_user *u = &out->v[0].u;
+        return firc_strat_refuse(no, 400, (struct dsy_code){u->code}, u->arg, "%s", u->why);
+    }
+    builtin_idents(built);
+    out->free = DSY_USER_MAX - s->n;
+    for (size_t i = 0; i < out->n; i++) {
+        firc_strat_about_t *a = &out->about[i];
+        propose_name(s, &k, a->name, sizeof a->name);
+        if (out->v[i].state == DSY_CAND_OK) {
+            same_as(s, built, out->v[i].u.ident, a->same, sizeof a->same);
+            tell_file(&out->v[i].u.prof, a);
+        }
+    }
+    return 200;
+}
+
+int firc_strat_parse(const char *dir, const char *text, firc_strat_found_t *out, firc_strat_no_t *no)
+{
+    const firc_strat_store_t *s;
+    memset(out, 0, sizeof *out);
+    memset(no, 0, sizeof *no);
+    int err = firc_strat_store_open(dir, &s);
+    if (err != 0)
+        return firc_strat_failed(no, err);
+    int rc = parse_all(s, text, out, no);
+    if (rc != 200)
+        firc_strat_found_free(out);
+    firc_strat_store_close();
+    return rc;
+}
+
+int firc_strat_about(const char *dir, const uint64_t *idents, size_t n, firc_strat_about_t *out)
+{
+    const firc_strat_store_t *s;
+    uint64_t built[DSY_BUILTIN_N];
+    int k = 0, err = firc_strat_store_open(dir, &s);
+    if (err != 0)
+        return err;
+    builtin_idents(built);
+    memset(out, 0, n * sizeof *out);
+    for (size_t i = 0; i < n; i++)
+        if (!same_as(s, built, idents[i], out[i].same, sizeof out[i].same))
+            propose_name(s, &k, out[i].name, sizeof out[i].name);
+    firc_strat_store_close();
+    return 0;
+}
+
+void firc_strat_found_free(firc_strat_found_t *f)
+{
+    if (f->v != NULL)
+        dsy_cand_free(f->v, f->n);
+    free(f->v);
+    free(f->about);
+    memset(f, 0, sizeof *f);
+}
+
+static int judge(const firc_strat_store_t *s, const uint64_t built[DSY_BUILTIN_N], const firc_strat_new_t *v, size_t at,
+                 uint64_t *idents, firc_strat_no_t *no)
+{
+    struct dsy_user u;
+    char same[40];
+    no->at = at;
+    if (!firc_dsy_user_name_ok(v[at].name))
+        return firc_strat_refuse(no, 400, DSY_NO_NAME, v[at].name, "%s", DSY_USER_NAME_RULE);
+    int r = strlen(v[at].text) > DSY_USER_TEXT_MAX ? 1 : dsy_user_parse(v[at].text, &u);
+    if (r == 1)
+        return firc_strat_refuse(no, 400, DSY_NO_TEXT, "16384", "text over the limit of %d bytes", DSY_USER_TEXT_MAX);
+    if (r == -2)
+        return firc_strat_failed(no, ENOMEM);
+    if (r != 0)
+        return firc_strat_refuse(no, strcmp(u.code, DSY_NO_IO.name) == 0 ? 500 : 400, (struct dsy_code){u.code}, u.arg,
+                                 "%s", u.why);
+    bool taken = row_of(s, v[at].name) != NULL;
+    bool twin = same_as(s, built, u.ident, same, sizeof same);
+    for (size_t i = 0; i < at; i++) {
+        taken = taken || strcmp(v[i].name, v[at].name) == 0;
+        if (!twin && idents[i] == u.ident) {
+            snprintf(same, sizeof same, "user:%s", v[i].name);
+            twin = true;
+        }
+    }
+    if (taken)
+        return refuse_taken(no, v[at].name);
+    if (twin)
+        return firc_strat_refuse(no, 409, DSY_NO_SAME, same, "same strategy as %s", same);
+    idents[at] = u.ident;
+    return 201;
+}
+
+static int judge_all(const firc_strat_store_t *s, const firc_strat_new_t *v, size_t n, firc_strat_no_t *no)
+{
+    uint64_t built[DSY_BUILTIN_N], idents[DSY_USER_MAX] = {0};
     int rc = 201;
-    if (path_of(path, dir, name)) {
-        say(why, cap, "path too long");
-        return 500;
+    if (s->n + n > DSY_USER_MAX) {
+        char over[24];
+        snprintf(over, sizeof over, "%zu", s->n + n - DSY_USER_MAX);
+        return firc_strat_refuse(no, 409, DSY_NO_ROOM, over, "%s over the limit of %d", over, DSY_USER_MAX);
     }
-    if (lstat(path, &st) == 0) {
-        say_with(why, cap, "a strategy already exists: ", name);
-        return 409;
-    }
-    for (int k = 1; k <= DSY_BUILTIN_N; k++) {
-        struct dsy_profile g;
-        if (!dsy_golden(k, &g) && dsy_profile_ident(&g) == u->ident) {
-            char id[24];
-            dsy_builtin_label(k, id, sizeof id);
-            say_with(why, cap, "same strategy as ", id);
-            return 409;
-        }
-    }
-    names = malloc(DSY_USER_MAX * sizeof *names);
-    users = malloc(DSY_USER_MAX * sizeof *users);
-    if (names == NULL || users == NULL) {
-        say(why, cap, NOMEM_WHY);
-        rc = 500;
-    } else {
-        nvalid = dsy_user_scan(dir, names, users, DSY_USER_MAX);
-        if (nvalid == (size_t)-1) {
-            if (errno == ENOMEM)
-                say(why, cap, NOMEM_WHY);
-            else
-                say_errno(why, cap, errno);
-            rc = 500;
-        }
-        for (size_t i = 0; rc == 201 && i < nvalid; i++) {
-            if (users[i].ident == u->ident) {
-                char id[40];
-                snprintf(id, sizeof id, "user:%s", names[i]);
-                say_with(why, cap, "same strategy as ", id);
-                rc = 409;
-            }
-        }
-        if (rc == 201 && nvalid >= DSY_USER_MAX) {
-            if (why != NULL && cap > 0)
-                snprintf(why, cap, DSY_USER_LIMIT_FMT, DSY_USER_MAX);
-            rc = 409;
-        }
-    }
-    free(names);
-    free(users);
+    builtin_idents(built);
+    for (size_t i = 0; rc == 201 && i < n; i++)
+        rc = judge(s, built, v, i, idents, no);
     return rc;
 }
 
-static int write_all(int fd, const char *s, size_t len)
+static int write_all(int fd, const uint8_t *s, size_t len)
 {
     while (len) {
         ssize_t w = write(fd, s, len);
@@ -226,171 +560,159 @@ static int write_all(int fd, const char *s, size_t len)
     return 0;
 }
 
-static int sync_dir(const char *dir)
+void firc_strat_sync_dir(const char *dir)
 {
     int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    int rc;
     if (fd < 0)
-        return -1;
-    rc = fsync(fd);
+        return;
+    (void)fsync(fd);
     close(fd);
-    return rc;
 }
 
-static int publish(const char *tmp, const char *dst, const char *name, char *why, size_t cap)
+int firc_strat_stage(const char *tmp, const void *data, size_t len)
 {
-    if (link(tmp, dst) != 0) {
-        int err = errno;
+    if (unlink(tmp) != 0 && errno != ENOENT)
+        return errno;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return errno;
+    int err = fchmod(fd, 0644) || write_all(fd, data, len) || fsync(fd) ? errno : 0;
+    if (close(fd) && err == 0)
+        err = errno;
+    if (err != 0)
         unlink(tmp);
-        if (err == EEXIST) {
-            say_with(why, cap, "a strategy already exists: ", name);
-            return 409;
-        }
-        say_errno(why, cap, err);
-        return 500;
-    }
-    unlink(tmp);
-    return 201;
+    return err;
 }
 
-static int store(const char *dir, const char *name, const char *text, char *why, size_t cap)
+static void sweep(const char *dir)
 {
-    char tmp[PATH_CAP], dst[PATH_CAP], leaf[48];
-    int fd, rc;
-    if (mkdir(dir, 0755) == 0)
+    DIR *d = opendir(dir);
+    const struct dirent *e;
+    while (d != NULL && (e = readdir(d)) != NULL) {
+        size_t len = strlen(e->d_name);
+        if (len > 5 && e->d_name[0] == '.' && strcmp(e->d_name + len - 4, ".tmp") == 0)
+            (void)unlinkat(dirfd(d), e->d_name, 0);
+    }
+    if (d != NULL)
+        closedir(d);
+}
+
+int firc_strat_make_dir(const char *dir)
+{
+    if (mkdir(dir, 0755) == 0) {
         (void)chmod(dir, 0755);
-    else if (errno != EEXIST) {
-        say_errno(why, cap, errno);
-        return 500;
+        return 0;
     }
-    snprintf(leaf, sizeof leaf, ".%s.tmp", name);
-    if (path_of(tmp, dir, leaf) || path_of(dst, dir, name)) {
-        say(why, cap, "path too long");
-        return 500;
-    }
-    if (unlink(tmp) != 0 && errno != ENOENT) {
-        say_errno(why, cap, errno);
-        return 500;
-    }
-    fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (fd < 0) {
-        say_errno(why, cap, errno);
-        return 500;
-    }
-    if (fchmod(fd, 0644) || write_all(fd, text, strlen(text)) || fsync(fd)) {
-        say_errno(why, cap, errno);
-        close(fd);
-        unlink(tmp);
-        return 500;
-    }
-    if (close(fd)) {
-        say_errno(why, cap, errno);
-        unlink(tmp);
-        return 500;
-    }
-    rc = publish(tmp, dst, name, why, cap);
-    if (rc == 201)
-        (void)sync_dir(dir);
-    return rc;
-}
-
-int firc_strat_add(const char *dir, const char *name, const char *text, char *why, size_t cap)
-{
-    struct dsy_user u;
-    int r, rc;
-    say(why, cap, "");
-    if (!firc_dsy_user_name_ok(name)) {
-        say(why, cap, NAME_RULE);
-        return 400;
-    }
-    if (strlen(text) > DSY_USER_TEXT_MAX) {
-        say(why, cap, "text over the limit of 16384 bytes");
-        return 400;
-    }
-    r = dsy_user_parse(text, &u);
-    if (r == -2) {
-        say(why, cap, NOMEM_WHY);
-        return 500;
-    }
-    if (r) {
-        say(why, cap, u.why);
-        return 400;
-    }
-    rc = check_unique(dir, name, &u, why, cap);
-    if (rc != 201)
-        return rc;
-    return store(dir, name, text, why, cap);
-}
-
-static int removable_odd_name(const char *dir, const char *name, char *path, char *why, size_t cap)
-{
-    struct stat st;
-    if (name == NULL || name[0] == 0 || name[0] == '.' || strchr(name, '/') != NULL ||
-        strlen(name) > NAME_MAX_BYTES) {
-        say(why, cap, NAME_RULE);
-        return 400;
-    }
-    if (path_of(path, dir, name)) {
-        say(why, cap, "path too long");
-        return 500;
-    }
-    if (lstat(path, &st) != 0) {
-        if (errno == ENOENT || errno == ENOTDIR) {
-            say_with(why, cap, "no strategy named ", name);
-            return 404;
-        }
-        say_errno(why, cap, errno);
-        return 500;
-    }
-    if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
-        say(why, cap, "not a regular file");
-        return 400;
-    }
+    if (errno != EEXIST)
+        return errno;
+    sweep(dir);
     return 0;
 }
 
-int firc_strat_remove(const char *dir, const char *name, char *why, size_t cap)
+static int store(const char *dir, const firc_strat_new_t *v, size_t n, firc_strat_no_t *no)
 {
-    char path[PATH_CAP];
-    say(why, cap, "");
-    if (firc_dsy_user_name_ok(name)) {
-        if (path_of(path, dir, name)) {
-            say(why, cap, "path too long");
-            return 500;
+    char tmp[FIRC_STRAT_PATH], dst[FIRC_STRAT_PATH];
+    size_t staged = 0, linked = 0;
+    no->at = n;
+    int err = firc_strat_make_dir(dir);
+    for (; err == 0 && staged < n; staged += err == 0) {
+        no->at = staged;
+        err = firc_strat_paths(tmp, dst, dir, v[staged].name)
+                  ? ENAMETOOLONG
+                  : firc_strat_stage(tmp, v[staged].text, strlen(v[staged].text));
+    }
+    for (; err == 0 && linked < n; linked += err == 0) {
+        no->at = linked;
+        (void)firc_strat_paths(tmp, dst, dir, v[linked].name);
+        err = link(tmp, dst) != 0 ? errno : 0;
+    }
+    for (size_t i = 0; i < staged; i++) {
+        (void)firc_strat_paths(tmp, dst, dir, v[i].name);
+        unlink(tmp);
+        if (err != 0 && i < linked)
+            unlink(dst);
+    }
+    if (linked > 0)
+        firc_strat_sync_dir(dir);
+    if (err == EEXIST)
+        return refuse_taken(no, v[no->at].name);
+    return err != 0 ? firc_strat_failed(no, err) : 201;
+}
+
+int firc_strat_add_all(const char *dir, const firc_strat_new_t *v, size_t n, firc_strat_no_t *no)
+{
+    const firc_strat_store_t *s;
+    size_t bytes = 0;
+    memset(no, 0, sizeof *no);
+    no->at = n;
+    for (size_t i = 0; i < n; i++)
+        bytes += strlen(v[i].text);
+    if (bytes > FIRC_STRAT_ADD_MAX)
+        return firc_strat_refuse(no, 400, DSY_NO_TEXT, "524288", "the texts are over 524288 bytes together");
+    int err = firc_strat_store_open(dir, &s);
+    if (err != 0)
+        return firc_strat_failed(no, err);
+    int rc = judge_all(s, v, n, no);
+    firc_strat_store_close();
+    if (rc == 201)
+        rc = store(dir, v, n, no);
+    firc_strat_store_drop();
+    return rc;
+}
+
+int firc_strat_remove(const char *dir, const char *name, bool *changed, firc_strat_no_t *no)
+{
+    *changed = false;
+    char path[FIRC_STRAT_PATH];
+    struct stat st;
+    memset(no, 0, sizeof *no);
+    if (name == NULL || name[0] == 0 || name[0] == '.' || strchr(name, '/') != NULL || strlen(name) > NAME_MAX_BYTES)
+        return firc_strat_refuse(no, 400, DSY_NO_NAME, name != NULL ? name : "", "%s", DSY_USER_NAME_RULE);
+    int err = firc_strat_path(path, dir, name) ? ENAMETOOLONG : lstat(path, &st) != 0 ? errno : 0;
+    if (err == 0 && S_ISDIR(st.st_mode))
+        return firc_strat_refuse(no, 400, DSY_NO_OTHER, "", "not a regular file");
+    if (err == 0) {
+        const firc_strat_store_t *s;
+        firc_strat_plays_t was;
+        bool known = firc_strat_store_open(dir, &s) == 0;
+        if (known) {
+            firc_strat_plays(s, &was);
+            firc_strat_store_close();
         }
-    } else {
-        int rc = removable_odd_name(dir, name, path, why, cap);
-        if (rc)
-            return rc;
+        if (unlink(path) == 0) {
+            firc_strat_sync_dir(dir);
+            *changed = !known || firc_strat_plays_otherwise(dir, &was);
+            return 204;
+        }
+        err = errno;
     }
-    if (unlink(path) == 0)
-        return 204;
-    if (errno == ENOENT || errno == ENOTDIR) {
-        say_with(why, cap, "no strategy named ", name);
-        return 404;
-    }
-    if (errno == EISDIR) {
-        say(why, cap, "not a regular file");
-        return 400;
-    }
-    say_errno(why, cap, errno);
-    return 500;
+    if (err != ENOENT && err != ENOTDIR)
+        return firc_strat_failed(no, err);
+    return firc_strat_refuse(no, 404, (struct dsy_code){""}, "", "no strategy named %s", name);
 }
 
 int firc_strat_users(const char *dir, firc_strat_name_t **out, size_t *n)
 {
-    firc_strat_name_t *names = malloc(DSY_USER_MAX * sizeof *names);
-    size_t got = names != NULL ? dsy_user_scan(dir, names, NULL, DSY_USER_MAX) : (size_t)-1;
-    int err = got != (size_t)-1 ? 0 : names != NULL ? errno : ENOMEM;
+    const firc_strat_store_t *s;
     *out = NULL;
     *n = 0;
-    if (err != 0 || got == 0) {
-        free(names);
+    int err = firc_strat_store_open(dir, &s);
+    if (err != 0)
         return err;
+    for (size_t i = 0; err == 0 && i < s->rows.n; i++)
+        if (firc_dsy_user_name_ok(s->rows.v[i].name))
+            err = s->rows.v[i].err;
+    if (s->n > 0) {
+        *out = malloc(s->n * sizeof **out);
+        if (*out != NULL) {
+            memcpy(*out, s->names, s->n * sizeof **out);
+            *n = s->n;
+        } else {
+            err = ENOMEM;
+        }
     }
-    *out = names;
-    *n = got;
-    return 0;
+    firc_strat_store_close();
+    return err;
 }
 
 bool firc_strat_known(const char *id, bool quic, firc_strat_name_t *users, size_t n)
@@ -405,12 +727,32 @@ bool firc_strat_known(const char *id, bool quic, firc_strat_name_t *users, size_
     return false;
 }
 
+int firc_strat_fault(const char *dir, const char *id, int err, struct dsy_user_files *rows)
+{
+    char names[DSY_USER_MAX][33];
+    if (rows->v == NULL) {
+        firc_strat_store_drop();
+        dsy_files_from(firc_strat_files_dir());
+        if (dsy_user_scan_files(dir, names, NULL, DSY_USER_MAX, rows) == (size_t)-1)
+            return ENOMEM;
+    }
+    for (size_t i = 0; i < rows->n; i++)
+        if (strcmp(rows->v[i].name, id + 5) == 0)
+            return rows->v[i].index >= 0 ? err : rows->v[i].err;
+    return rows->err == ENOENT ? 0 : rows->err;
+}
+
 int firc_strat_resolve(const char *dir, const char *id, bool quic, bool *found)
 {
     size_t n = 0;
     firc_strat_name_t *users = NULL;
     int err = firc_dsy_strategy_ok(id, quic) && strncmp(id, "user:", 5) == 0 ? firc_strat_users(dir, &users, &n) : 0;
-    *found = err == 0 && firc_strat_known(id, quic, users, n);
+    *found = firc_strat_known(id, quic, users, n);
     free(users);
+    if (*found || err == 0)
+        return 0;
+    struct dsy_user_files rows = {0};
+    err = firc_strat_fault(dir, id, err, &rows);
+    dsy_user_files_free(&rows);
     return err;
 }

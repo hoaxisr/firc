@@ -128,6 +128,40 @@ static void desync_strategies_with_desync_is_accepted(void) {
     check("kept", 0, strcmp(o.desync_strategies, "/opt/etc/firc/strategies"));
 }
 
+static void desync_blobs_without_desync_is_refused(void) {
+    struct opts o;
+    char why[160];
+    opts_defaults(&o);
+    o.desync_blobs = "/opt/etc/firc/blobs";
+    o.args_n = 1;
+    check("exit 2", 2, opts_finish(&o, why, sizeof why));
+    check("message", 0, strcmp(why, "--desync-blobs needs --desync or --desync-check"));
+    o.desync = 1;
+    o.args_n = 0;
+    check("with --desync", 0, opts_finish(&o, why, sizeof why));
+}
+
+static int check_with(void (*change)(struct opts *)) {
+    struct opts o;
+    char why[160] = "";
+    opts_defaults(&o);
+    o.desync_check = 1;
+    o.desync_blobs = "/opt/etc/firc/blobs";
+    o.desync_strategies = "/opt/etc/firc/strategies";
+    if (change) change(&o);
+    int rc = opts_finish(&o, why, sizeof why);
+    return rc && strcmp(why, "--desync-check takes --desync-blobs, --desync-strategies and --mark only") ? 99 : rc;
+}
+
+static void with_a_node(struct opts *o) { o->args_n = 1; }
+static void with_another_option(struct opts *o) { o->not_for_check = 1; }
+
+static void desync_check_stands_alone(void) {
+    check("desync_check_stands_alone", 0, check_with(NULL));
+    check("desync_check_stands_alone: no node", 2, check_with(with_a_node));
+    check("desync_check_stands_alone: no other option", 2, check_with(with_another_option));
+}
+
 static int run_bw(struct opts *o, const char *url, char *why, size_t n) {
     o->bw_url_raw = url;
     if (url) o->bw_any_set = 1;
@@ -279,6 +313,7 @@ int main(void) {
     order_does_not_ask_the_pool_for_an_idle_timeout();
     desync_strategies_without_desync_is_refused();
     desync_strategies_with_desync_is_accepted();
+    desync_blobs_without_desync_is_refused();
     a_bandwidth_url_selects_latency_and_fills_the_defaults();
     without_a_bandwidth_url_order_and_interrupt_dead_stay();
     a_bandwidth_option_without_its_url_is_refused();
@@ -289,5 +324,6 @@ int main(void) {
     an_unset_selected_interval_follows_a_short_sweep_interval();
     a_budget_below_one_sample_is_refused();
     desync_refuses_bandwidth_and_interrupt_options();
+    desync_check_stands_alone();
     return unit_done("optsmatch");
 }

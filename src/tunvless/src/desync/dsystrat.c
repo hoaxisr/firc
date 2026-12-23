@@ -13,7 +13,6 @@ static int g_n;
 
 int dsystrat_load_dir(const char *dir) {
     g_n = 0;
-    if (!dir) return 0;
     size_t n = dsy_user_scan(dir, g_name, g_user, DSY_USER_MAX);
     if (n == (size_t)-1) return -1;
     g_n = (int)n;

@@ -45,7 +45,7 @@ struct dsy_plan {
     int n;
     uint8_t dropped, skip, nshared;
     struct {
-        uint8_t share;
+        uint16_t share;
         uint16_t at, n;
     } shared[3 * DSY_STAGES];
     uint8_t buf[DSY_BUF];

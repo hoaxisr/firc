@@ -109,6 +109,7 @@ struct tls13 {
     struct sc_hash_ctx tr;
     struct sc_hash_ctx tr384;
     size_t hash_n;                  /* 32 or 48, known after ServerHello */
+    int opened;
 };
 
 /* client_hello: the record ALREADY sent to the server, 5-byte record header included (for the

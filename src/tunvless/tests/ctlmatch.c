@@ -1,6 +1,7 @@
 #include "unit.h"
 #include "../src/control.h"
 #include "ckcode.h"
+#include "dsymem.h"
 #include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
@@ -31,6 +32,16 @@ static void dsy_via_learning(void) { ctl_emit_dsy("a.example", "none", 0, 0, 9, 
 static void dsy_via_retry(void) { ctl_emit_dsy("a.example", "golden:3", 0, 46, 9, false, false, "fallback", false, 1700001800, 2); }
 static void dsy_via_plain(void) { ctl_emit_dsy("a.example", "none", 0, 0, 9, false, false, "fallback", false, 0, 2); }
 static void dsy_via_closed(void) { ctl_emit_dsy("a.example", "none", 0, 25, 9, true, true, "fallback", false, 4294967295u, 2); }
+static struct dsy_own g_own;
+static char g_own_last[CTL_DSYOWN_LINE];
+static void own_names(int n, size_t len) {
+    g_own.nnames = n;
+    for (int i = 0; i < n; i++) {
+        memset(g_own.names[i], 'a' + i, len);
+        g_own.names[i][len] = 0;
+    }
+}
+static void dsyown(void) { ctl_emit_dsyown("user:mine", &g_own, g_own_last); }
 static void svc_ok(void) { ctl_emit_svc("https://a.example/p?q=\"x\"", 1); }
 static void svc_bad(void) { ctl_emit_svc("http://b.example:8080/", 0); }
 static struct ck g_k;
@@ -186,6 +197,51 @@ int main(void) {
     check_str("dsy_line_carries_via_learning_and_retry_at: after closed, before keys",
               "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":9,\"proto\":\"quic\",\"closed\":true,\"via\":\"fallback\",\"retryAt\":4294967295,\"keys\":2}\n",
               (capture(ev, sizeof ev, dsy_via_closed), ev));
+    g_own.tried = 4;
+    g_own.won = 2;
+    g_own.nnames = 2;
+    strcpy(g_own.names[0], "youtube.com");
+    strcpy(g_own.names[1], "discord.com");
+    check_str("dsyown line", "{\"type\":\"dsyown\",\"id\":\"user:mine\",\"tried\":4,\"won\":2,\"names\":[\"youtube.com\",\"discord.com\"]}\n",
+              (capture(ev, sizeof ev, dsyown), ev));
+    check_str("unchanged_stats_are_not_sent", "", (capture(ev, sizeof ev, dsyown), ev));
+    g_own.tried = 5;
+    check_str("unchanged_stats_are_not_sent: one more try is a change",
+              "{\"type\":\"dsyown\",\"id\":\"user:mine\",\"tried\":5,\"won\":2,\"names\":[\"youtube.com\",\"discord.com\"]}\n",
+              (capture(ev, sizeof ev, dsyown), ev));
+    strcpy(g_own.names[1], "x.com");
+    check_str("unchanged_stats_are_not_sent: another name is a change",
+              "{\"type\":\"dsyown\",\"id\":\"user:mine\",\"tried\":5,\"won\":2,\"names\":[\"youtube.com\",\"x.com\"]}\n",
+              (capture(ev, sizeof ev, dsyown), ev));
+    memset(&g_own, 0, sizeof g_own);
+    check_str("dsyown with nothing tried", "{\"type\":\"dsyown\",\"id\":\"user:mine\",\"tried\":0,\"won\":0,\"names\":[]}\n",
+              (capture(ev, sizeof ev, dsyown), ev));
+    {
+        char l[4096];
+        own_names(5, 253);
+        g_own.tried = g_own.won = 4294967295u;
+        capture(l, sizeof l, dsyown);
+        size_t ln = strlen(l);
+        check("long_names_do_not_break_the_line: three of 253 bytes fit", 1,
+              strstr(l, "cc\"]}\n") != NULL);
+        check("long_names_do_not_break_the_line: one line", 1, ln > 0 && ln <= 1024 && strchr(l, '\n') == l + ln - 1);
+        own_names(5, 253);
+        strcpy(g_own.names[4], "z.com");
+        capture(l, sizeof l, dsyown);
+        check("long_names_do_not_break_the_line: a short name after one left out still fits", 1, strstr(l, "cc\",\"z.com\"]}\n") != NULL);
+        memset(&g_own, 0, sizeof g_own);
+        size_t free_bytes = 1023 - strlen("{\"type\":\"dsyown\",\"id\":\"user:mine\",\"tried\":0,\"won\":0,\"names\":[]}");
+        own_names(4, 253);
+        size_t rest = free_bytes - 3 * 256 + 1 - 3;
+        g_own.names[3][rest] = 0;
+        capture(l, sizeof l, dsyown);
+        check("long_names_do_not_break_the_line: 1023 bytes and the newline", 1024, (long)strlen(l));
+        check("long_names_do_not_break_the_line: with the fourth name", 1, strstr(l, "dd\"]}\n") != NULL);
+        own_names(4, 253);
+        g_own.names[3][rest + 1] = 0;
+        capture(l, sizeof l, dsyown);
+        check("long_names_do_not_break_the_line: one byte more and it is left out", 1, strstr(l, "cc\"]}\n") != NULL);
+    }
     check_str("active with v6 flags", "{\"type\":\"active\",\"nodes\":[\"A\",\"B\"],\"index\":[4,7],\"v6\":[true,false]}\n",
               (capture(ev, sizeof ev, active_v6), ev));
     check_str("check ok has timings and no why",

@@ -257,7 +257,7 @@ static int spawn(const char *const *argv, const char *in, size_t in_len, pid_t *
 static bool drain(child_t *c)
 {
     char tmp[4096];
-    for (;;) {
+    for (int i = 0; i < FIRC_TUN_READS; i++) {
         ssize_t n = read(c->fd, tmp, sizeof tmp);
         if (n < 0 && errno == EINTR) {
             continue;
@@ -276,6 +276,7 @@ static bool drain(child_t *c)
             c->trunc = true;
         }
     }
+    return true;
 }
 
 static const cJSON *path2(const cJSON *o, const char *a, const char *b)
@@ -619,7 +620,7 @@ static void tv_cb(firc_loop_t *loop, int fd, uint32_t events, void *ud)
     (void)events;
     firc_speedtest_t *s = ud;
     char buf[4096];
-    for (;;) {
+    for (int i = 0; i < FIRC_TUN_READS; i++) {
         ssize_t n = read(fd, buf, sizeof buf);
         if (n > 0) {
             (void)firc_tun_lines_feed(&s->lines, buf, (size_t)n, tv_line, s);

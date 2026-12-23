@@ -67,7 +67,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tmp/k.pem" -out "$tmp/c.pem"
 
 for n in c r s; do ip netns add dsd-$n || skip "netns add"; done
 ip link add vc type veth peer name vr1
-ip link add vs type veth peer name vr2
+ip link add vs mtu 9000 type veth peer name vr2 mtu 9000
 ip link add fb1 type veth peer name fb2
 ip link set vc netns dsd-c; ip link set vr1 netns dsd-r
 ip link set vs netns dsd-s; ip link set vr2 netns dsd-r
@@ -2118,6 +2118,22 @@ case_card_rows_learning_then_desync() {
     stop_tun
 }
 
+case_the_learner_reports_own_strategies() {
+    rm -f "$tmp/own.bin"
+    mkdir -p "$tmp/own"
+    printf '%s\n' --lua-desync=multisplit:pos=7 >"$tmp/own/seven"
+    start_tun "$tmp/own.bin" 4660 --desync-strategies "$tmp/own" --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv "own.test=cut:7"
+    check "the_learner_reports_own_strategies: the flow goes by the fallback" "srv:own.test from $DFB_SRC" "$(client own.test)"
+    wait_for "$EV" '"type":"dsyown".*"tried":1' 20
+    check "the_learner_reports_own_strategies: the plain hello, then the own strategy" "none loss (rst) user:seven win (ok)" \
+        "$(learner_of 'own\.test' | oneline)"
+    check "the_learner_reports_own_strategies: its stats" \
+        '{"type":"dsyown","id":"user:seven","tried":1,"won":1,"names":["own.test"]}' "$(grep '"type":"dsyown"' "$EV" | tail -n 1)"
+    stop_tun
+}
+
 case_card_row_retry_at_after_empty_sweep() {
     rm -f "$tmp/ra.bin"
     start_tun "$tmp/ra.bin" 4660 --desync-fallback-mark $DFB
@@ -2693,7 +2709,7 @@ CASES="$CASES quic_open_name_with_udp_less_fallback_stays_open quic_fallback_edg
 CASES="$CASES quic_datagrams_after_the_hello_reach_the_fallback_in_order quic_learned_extra_attempt_with_fallback_down"
 CASES="$CASES quic_learner_sweeps_25_ids quic_closed_name_with_failed_fallback_dial_is_refused"
 CASES="$CASES quic_fallback_down_before_the_trial_is_armed_keeps_the_name_open"
-CASES="$CASES card_rows_learning_then_desync card_row_retry_at_after_empty_sweep no_via_without_fallback"
+CASES="$CASES card_rows_learning_then_desync the_learner_reports_own_strategies card_row_retry_at_after_empty_sweep no_via_without_fallback"
 CASES="$CASES closed_name_follows_the_fallback_edge"
 CASES="$CASES a_pin_survives_a_late_hello_with_a_fallback a_late_pin_dials_again_on_the_tun_path"
 CASES="$CASES pinned_loss_goes_to_the_fallback pinned_fallback_loss_fails unloaded_pin_dials_nothing_with_a_fallback"

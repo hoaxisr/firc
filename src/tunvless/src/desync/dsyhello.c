@@ -115,8 +115,16 @@ static size_t handshake_head(const uint8_t *b, size_t n, uint8_t *out, size_t ca
     return got;
 }
 
+enum { SID = 39, TLS13 = 0x13 };
+
+int dsy_answer_provable(const uint8_t *answer, size_t n) {
+    uint8_t his[SID + 32 + 1];
+    size_t got = handshake_head(answer, n, his, sizeof his);
+    if (got < SID || his[0] != 0x02 || got <= (size_t)SID + his[SID - 1] || his[SID + his[SID - 1]] != TLS13) return 0;
+    return be16(answer + 3) >= 4 + ((size_t)his[1] << 16 | (size_t)his[2] << 8 | his[3]);
+}
+
 int dsy_hello_answered(const uint8_t *hello, size_t hn, const uint8_t *answer, size_t n) {
-    enum { SID = 39, TLS13 = 0x13 };
     uint8_t ours[SID + 32], his[SID + 32 + 1];
     size_t got, len;
     if (n && answer[0] != 0x16) return 1;

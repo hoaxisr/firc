@@ -33,7 +33,7 @@
 static struct {
     int calls, fail_at, fail_errno, fail_frame, frame_errno, half;
     int repair, raw_open, frames, queued, plain;
-    int ts, wscale, no_window, rand_byte, ttl, probes, seen, no_probe;
+    int ts, wscale, no_window, rand_byte, ttl, probes, seen, no_probe, state, write_errno;
     uint32_t mss, cwnd, now, connected, rcv_wnd, rcv_wup, rcv_nxt;
     uint16_t window[FRAMES], id[FRAMES];
 } k;
@@ -72,6 +72,7 @@ int __wrap_getsockopt(int fd, int level, int opt, void *v, socklen_t *n) {
     if (refused()) return -1;
     if (level == IPPROTO_TCP && opt == TCP_INFO) {
         struct tcp_info *t = v;
+        t->tcpi_state = (uint8_t)k.state;
         t->tcpi_options = (uint8_t)k.ts;
         t->tcpi_snd_mss = k.mss;
         t->tcpi_snd_cwnd = k.cwnd;
@@ -146,6 +147,10 @@ ssize_t __wrap_write(int fd, const void *b, size_t n) {
     (void)fd;
     (void)b;
     if (refused()) return -1;
+    if (k.write_errno) {
+        errno = k.write_errno;
+        return -1;
+    }
     if (k.half) n /= 2;
     *(k.repair ? &k.queued : &k.plain) += (int)n;
     return (ssize_t)n;
@@ -157,6 +162,7 @@ static size_t flight_n;
 static void reset(void) {
     memset(&k, 0, sizeof k);
     k.ts = 1;
+    k.state = TCP_ESTABLISHED;
     k.ttl = OWN_TTL;
     k.mss = 1448;
     k.cwnd = 10;
@@ -245,7 +251,7 @@ static void an_impossible_plan_is_a_skip(void) {
     nothing_left(w);
     check("skips are told from failures", 1,
           dsy_play_skipped(DSY_ESKIP) && dsy_play_skipped(DSY_ESPOILED) && dsy_play_skipped(DSY_ELATE) && dsy_play_skipped(DSY_ENOHOST) && dsy_play_skipped(DSY_ENOTS));
-    check("a failure and a play are no skips", 0, dsy_play_skipped(-1) || dsy_play_skipped(0));
+    check("a failure and a play are no skips", 0, dsy_play_skipped(-1) || dsy_play_skipped(DSY_ELOCAL) || dsy_play_skipped(0));
 }
 
 static void taken_zeros_skip_the_flow(void) {
@@ -283,10 +289,10 @@ static void a_loss_is_never_a_skip(void) {
                 skips += dsy_play_skipped(rc) != 0;
                 first += rc == DSY_ESKIP && !touched;
                 late += touched && rc && (dsy_play_skipped(rc) || er == EMSGSIZE);
-                lost += touched && rc == -1;
+                lost += touched && rc == DSY_ELOCAL;
                 leaks += k.raw_open != 0;
                 seen += k.seen;
-                short_lived += rc != -1 && k.ttl != OWN_TTL;
+                short_lived += rc != DSY_ELOCAL && k.ttl != OWN_TTL;
             }
     check("a_loss_is_never_a_skip: steps failed", 1, steps > 60);
     check("a_loss_is_never_a_skip: failures after a frame or the hello", 1, lost > 10);
@@ -299,12 +305,52 @@ static void a_loss_is_never_a_skip(void) {
     reset();
     k.fail_frame = 2;
     k.frame_errno = EMSGSIZE;
-    check("a_loss_is_never_a_skip: the second frame too long", -1, play(split1));
+    check("a_loss_is_never_a_skip: the second frame too long", DSY_ELOCAL, play(split1));
     check("a_loss_is_never_a_skip: its errno", EIO, errno);
     reset();
     k.half = 1;
     check("a_loss_is_never_a_skip: half of the hello queued", -1, play(split1));
     check("a_loss_is_never_a_skip: half, errno", ETIMEDOUT, errno);
+}
+
+static void a_failure_is_ours_only_while_the_connection_lives(void) {
+#define NAME "a_failure_is_ours_only_while_the_connection_lives"
+    static const char text[] = "--lua-desync=hostfakesplit:tcp_md5:nodrop";
+    static const int gone[] = {TCP_CLOSE, TCP_CLOSE_WAIT};
+    int steps = 0, ours = 0, theirs = 0, kept = 0;
+    for (int at = 1;; at++) {
+        reset();
+        k.fail_at = at;
+        k.fail_errno = EACCES;
+        int rc = play(text);
+        if (k.calls < at) break;
+        if (!rc) continue;
+        steps++;
+        ours += rc == DSY_ELOCAL;
+        kept += errno == EACCES;
+        for (int i = 0; i < 2; i++) {
+            reset();
+            k.state = gone[i];
+            k.fail_at = at;
+            k.fail_errno = EPERM;
+            theirs += play(text) == -1;
+        }
+    }
+    check(NAME ": steps failed", 1, steps > 15);
+    check(NAME ": every one is ours", steps, ours);
+    check(NAME ": the errno stays", 1, kept > 10);
+    check(NAME ": none after a reset or a close", 2 * steps, theirs);
+    static const int far[] = {EAGAIN, ETIMEDOUT};
+    for (int i = 0; i < 2; i++) {
+        reset();
+        k.write_errno = far[i];
+        check(NAME ": a peer that takes nothing is a loss", -1, play(split1));
+    }
+    reset();
+    k.write_errno = ECONNRESET;
+    k.state = TCP_CLOSE;
+    check(NAME ": a reset before the hello is a loss", -1, play(split1));
+#undef NAME
 }
 
 static int play_later(const char *text, uint32_t connected, uint32_t now) {
@@ -413,6 +459,7 @@ int main(void) {
     an_impossible_plan_is_a_skip();
     taken_zeros_skip_the_flow();
     a_loss_is_never_a_skip();
+    a_failure_is_ours_only_while_the_connection_lives();
     frames_carry_the_window_of_the_socket();
     the_window_probe_of_an_old_kernel_dies_at_the_first_hop();
     ids_start_random_and_never_zero();

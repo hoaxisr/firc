@@ -669,6 +669,31 @@ TEST a_second_failure_while_a_reopen_waits_adds_nothing(void) {
 
 GREATEST_MAIN_DEFS();
 
+TEST no_netlink_socket_reaches_a_child(void) {
+    firc_loop_t *loop = NULL;
+    firc_nl_watcher_t *w = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    int first = lowest_free_fd();
+    ASSERT_EQ(FIRC_OK, firc_nl_watcher_create(loop, NULL, NULL, NULL, NULL, NULL, NULL, &w));
+    firc_rtnl_t *r = firc_rtnl_open();
+    ASSERT(r != NULL);
+    int sockets = 0, kept = 0;
+    for (int fd = first; fd < 64; fd++) {
+        struct sockaddr_nl a;
+        socklen_t al = sizeof a;
+        if (getsockname(fd, (struct sockaddr *)&a, &al) == 0 && a.nl_family == AF_NETLINK) {
+            sockets++;
+            kept += (fcntl(fd, F_GETFD) & FD_CLOEXEC) == 0;
+        }
+    }
+    firc_rtnl_close(r);
+    firc_nl_watcher_destroy(w);
+    firc_loop_destroy(loop);
+    ASSERT_EQ(2, sockets);
+    ASSERT_EQ(0, kept);
+    PASS();
+}
+
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
@@ -693,5 +718,6 @@ int main(int argc, char **argv) {
     RUN_TEST(a_read_on_the_reopened_socket_resets_the_wait);
     RUN_TEST(a_second_failure_while_a_reopen_waits_adds_nothing);
     RUN_TEST(a_link_going_down_or_away_reaches_the_listener);
+    RUN_TEST(no_netlink_socket_reaches_a_child);
     GREATEST_MAIN_END();
 }

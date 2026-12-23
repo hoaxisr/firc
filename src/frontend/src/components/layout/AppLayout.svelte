@@ -273,6 +273,12 @@
     }
   }
 
+  @media (min-width: 701px) and (max-width: 820px) {
+    .tab-icon {
+      display: none;
+    }
+  }
+
   @media (max-width: 700px) {
     .mobile-dropdown-btn {
       display: inline-flex;

@@ -61,6 +61,7 @@ typedef struct firc_pin_view {
     size_t n_users;
     bool scanned;
     int scan_err;
+    struct dsy_user_files rows;
 } firc_pin_view_t;
 
 void firc_pin_view_free(firc_pin_view_t *v);

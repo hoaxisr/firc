@@ -630,6 +630,7 @@ static int handshake_run(struct tls13 *t, int fd,
                                  (unsigned char)(n >> 8), (unsigned char)n };
         rc = aead_open_once(&k->s_hk, s_seq++, aad, 5, rec, n);
         if (rc) return rc;
+        t->opened = 1;
         size_t pt = n - 16;
         /* The last non-zero byte is the real record type (RFC 8446 §5.4). */
         while (pt > 0 && rec[pt - 1] == 0) pt--;

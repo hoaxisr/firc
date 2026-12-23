@@ -1,0 +1,4 @@
+1. first
+--payload=tls_client_hello --lua-desync=multisplit:pos=1 # don't
+--payload=tls_client_hello --lua-desync=fake:blob=stun:tcp_md5 --lua-desync=multisplit:pos=2 \
+--lua-desync=multisplit:pos=3

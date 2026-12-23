@@ -48,7 +48,7 @@ struct fill {
 };
 
 static int blob(struct dsy_plan *o, const struct dsy_hello *h, const char *name, const char *sni, uint8_t mods,
-                uint8_t share, size_t *at, size_t *n) {
+                uint16_t share, size_t *at, size_t *n) {
     for (int i = 0; i < o->nshared; i++)
         if (share && o->shared[i].share == share) {
             *at = o->shared[i].at;
@@ -69,7 +69,8 @@ static int stash(struct dsy_plan *o, const struct fill *f, const uint8_t *src, s
     uint8_t *to = o->buf + o->used;
     if (f->len + n > sizeof o->buf - o->used) return give_up(o, DSY_SKIP_BUFFER);
     *at = o->used;
-    for (size_t i = 0; i < f->len; i++) to[i] = f->n ? o->buf[f->at + i % f->n] : 0;
+    if (!f->n) memset(to, 0, f->len);
+    for (size_t i = 0; f->n && i < f->len; i += f->n) memcpy(to + i, o->buf + f->at, f->len - i < f->n ? f->len - i : f->n);
     memcpy(to + f->len, src, n);
     o->used += f->len + n;
     return 0;
@@ -101,14 +102,12 @@ static int decoy_name(size_t n, const char *tmpl, char *out) {
         memcpy(out, tmpl + tl - n, n);
         return 0;
     }
+    if (n && os_rand_seed((unsigned char *)out, (unsigned int)n)) return -1;
     if (!tl && n >= 7) {
-        unsigned char c;
-        if (os_rand_seed(&c, 1)) return -1;
-        tmpl = dsy_tlds[c % 6];
+        tmpl = dsy_tlds[(unsigned char)out[n - 1] % 6];
         tl = 3;
     }
     if (tl) prefix -= tl + 1;
-    if (prefix && os_rand_seed((unsigned char *)out, (unsigned int)prefix)) return -1;
     for (size_t i = 0; i < prefix; i++) out[i] = dsy_alnum[(unsigned char)out[i] % (i ? 36 : 26)];
     if (tl) {
         out[prefix] = '.';

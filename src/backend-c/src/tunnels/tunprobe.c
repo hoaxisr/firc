@@ -3,9 +3,7 @@
 #include "firc/tunprobe.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <signal.h>
-#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,11 +12,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "firc/spawn.h"
 #include "firc/tunproto.h"
 #include "firc/tunnels.h"
 #include "firc/utf8.h"
-
-extern char **environ;
 
 struct firc_tunprobe {
     firc_loop_t *loop;
@@ -167,7 +164,7 @@ static void out_cb(firc_loop_t *loop, int fd, uint32_t events, void *ud)
     (void)events;
     firc_tunprobe_t *p = ud;
     char buf[4096];
-    for (;;) {
+    for (int i = 0; i < FIRC_TUN_READS; i++) {
         ssize_t n = read(fd, buf, sizeof buf);
         if (n > 0) {
             (void)firc_tun_lines_feed(&p->lines, buf, (size_t)n, on_line, p);
@@ -237,13 +234,7 @@ static char *join(char *const *links, size_t n, size_t *len)
     return buf;
 }
 
-static int set_nonblock(int fd)
-{
-    int fl = fcntl(fd, F_GETFL, 0);
-    return fl < 0 ? -1 : fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-}
-
-static int spawn_child(const firc_tunprobe_opts_t *o, pid_t *pid, int *in_fd, int *out_fd)
+static firc_err_t spawn_child(const firc_tunprobe_opts_t *o, pid_t *pid, int *in_fd, int *out_fd)
 {
     char timeout[16];
     char mark[16];
@@ -298,77 +289,7 @@ static int spawn_child(const firc_tunprobe_opts_t *o, pid_t *pid, int *in_fd, in
     argv[a++] = "-";
     argv[a] = NULL;
 
-    int in[2] = {-1, -1};
-    int out[2] = {-1, -1};
-    int null_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
-    int rc = 0;
-    if (null_fd < 0 || pipe2(in, O_CLOEXEC) != 0 || pipe2(out, O_CLOEXEC) != 0) {
-        rc = errno;
-    }
-    if (rc == 0 && (set_nonblock(in[1]) != 0 || set_nonblock(out[0]) != 0)) {
-        rc = errno;
-    }
-    posix_spawn_file_actions_t fa;
-    posix_spawnattr_t attr;
-    bool fa_ok = false;
-    bool attr_ok = false;
-    if (rc == 0) {
-        rc = posix_spawn_file_actions_init(&fa);
-        fa_ok = rc == 0;
-    }
-    if (rc == 0) {
-        rc = posix_spawn_file_actions_adddup2(&fa, in[0], STDIN_FILENO);
-    }
-    if (rc == 0) {
-        rc = posix_spawn_file_actions_adddup2(&fa, out[1], STDOUT_FILENO);
-    }
-    if (rc == 0) {
-        rc = posix_spawn_file_actions_adddup2(&fa, null_fd, STDERR_FILENO);
-    }
-    if (rc == 0) {
-        rc = posix_spawnattr_init(&attr);
-        attr_ok = rc == 0;
-    }
-    sigset_t all;
-    sigset_t none;
-    sigfillset(&all);
-    sigemptyset(&none);
-    if (rc == 0) {
-        rc = posix_spawnattr_setsigdefault(&attr, &all);
-    }
-    if (rc == 0) {
-        rc = posix_spawnattr_setsigmask(&attr, &none);
-    }
-    if (rc == 0) {
-        rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
-    }
-    if (rc == 0) {
-        rc = posix_spawnp(pid, o->binary, &fa, &attr, (char *const *)argv, environ);
-    }
-    if (attr_ok) {
-        posix_spawnattr_destroy(&attr);
-    }
-    if (fa_ok) {
-        posix_spawn_file_actions_destroy(&fa);
-    }
-    int ends[] = {in[0], out[1], null_fd};
-    for (size_t i = 0; i < sizeof ends / sizeof ends[0]; i++) {
-        if (ends[i] >= 0) {
-            close(ends[i]);
-        }
-    }
-    if (rc != 0) {
-        if (in[1] >= 0) {
-            close(in[1]);
-        }
-        if (out[0] >= 0) {
-            close(out[0]);
-        }
-        return rc;
-    }
-    *in_fd = in[1];
-    *out_fd = out[0];
-    return 0;
+    return firc_spawn_piped(argv, pid, in_fd, out_fd);
 }
 
 firc_err_t firc_tunprobe_start(firc_loop_t *loop, const firc_tunprobe_opts_t *o, char *const *links, size_t n,
@@ -391,11 +312,10 @@ firc_err_t firc_tunprobe_start(firc_loop_t *loop, const firc_tunprobe_opts_t *o,
         destroy(p);
         return FIRC_ERR_NOMEM;
     }
-    int rc = spawn_child(o, &p->pid, &p->in_fd, &p->out_fd);
-    if (rc != 0) {
-        p->pid = 0;
+    firc_err_t err = spawn_child(o, &p->pid, &p->in_fd, &p->out_fd);
+    if (err != FIRC_OK) {
         destroy(p);
-        return firc_err_from_errno(rc);
+        return err;
     }
     if (firc_loop_add_fd(loop, p->out_fd, EPOLLIN, out_cb, p) != FIRC_OK ||
         firc_loop_add_fd(loop, p->in_fd, EPOLLOUT, in_cb, p) != FIRC_OK ||

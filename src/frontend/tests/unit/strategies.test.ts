@@ -10,8 +10,16 @@ const {
   pinWith,
   pinText,
   strategyGroups,
-  refusalText,
-  strategyReason,
+  describe: describeParts,
+  describeId,
+  reasonText,
+  noteText,
+  statusOf,
+  allSites,
+  refusalReason,
+  fileReason,
+  missingFileNote,
+  fileToUpload,
 } = await import("../../src/modules/tunnels/strategies.ts");
 const { toConfigPayload } = await import("../../src/modules/groups/groups-data.ts");
 
@@ -34,9 +42,35 @@ const ROWS: StrategyRow[] = [
   row("user:alpha", "user"),
 ];
 
+describe("the file a strategy can be given", () => {
+  const note = (code: string, arg = "x.bin") => ({ code, arg });
+  const candidate = (extra: object) =>
+    ({ n: 1, state: "ok", name: "a", text: "", ...extra }) as any;
+
+  it("a skipped or zeroed optional file is found among the notes, other notes are not files", () => {
+    for (const code of ["skip_blob", "zero_blob"]) {
+      assert.deepStrictEqual(missingFileNote([note("ttl", "4"), note(code)]), note(code));
+    }
+    assert.strictEqual(missingFileNote([note("skip_payload"), note("ignored")]), undefined);
+    assert.strictEqual(missingFileNote(undefined), undefined);
+  });
+
+  it("the needed file goes first, then a missing optional one, then the one to replace", () => {
+    const file = { name: "here.bin", at: 5 };
+    const notes = [note("skip_blob", "maybe.bin")];
+    const of = (extra: object) => fileToUpload(candidate(extra));
+    assert.strictEqual(of({ state: "file", arg: "must.bin", notes, file }), "must.bin");
+    assert.strictEqual(of({ notes, file }), "maybe.bin");
+    assert.strictEqual(of({ state: "known", notes }), "maybe.bin");
+    assert.strictEqual(of({ file }), "here.bin");
+    assert.strictEqual(of({ state: "refused", code: "same", arg: "1", notes }), "");
+    assert.strictEqual(of({}), "");
+  });
+});
+
 describe("strategy options", () => {
   it("label each kind by name, Auto first, never a raw id", () => {
-    const tcp = strategyOptions(ROWS, "tcp", "auto", tr);
+    const tcp = strategyOptions(ROWS, "tcp", "auto", tr, "ru");
     assert.deepStrictEqual(
       tcp.map((o) => [o.value, o.label]),
       [
@@ -54,7 +88,7 @@ describe("strategy options", () => {
   });
 
   it("offer QUIC only none and its numbered rows", () => {
-    const quic = strategyOptions(ROWS, "quic", "auto", en);
+    const quic = strategyOptions(ROWS, "quic", "auto", en, "en");
     assert.deepStrictEqual(
       quic.map((o) => [o.value, o.label]),
       [
@@ -69,37 +103,50 @@ describe("strategy options", () => {
   it("put every golden before any silver whatever the answer order", () => {
     const rows = [row("silver:1", "silver"), row("golden:45", "golden"), row("golden:9", "golden")];
     assert.deepStrictEqual(
-      strategyOptions(rows, "tcp", "auto", en).map((o) => o.value),
+      strategyOptions(rows, "tcp", "auto", en, "en").map((o) => o.value),
       ["auto", "golden:9", "golden:45", "silver:1"],
     );
   });
 
-  it("disable an unusable own file and a nameless one, each with its reason", () => {
+  it("disable an unusable own file and a nameless one, each with its reason in Russian", () => {
     const rows = [
-      row("user:bad", "user", { error: "a stage has no cut" }),
-      row("", "user", { name: "Bad Name", error: "not a strategy name" }),
+      row("user:bad", "user", { error: "needs the file x.bin", code: "file", arg: "x.bin" }),
+      row("", "user", { name: "Bad Name", error: "not a strategy name", code: "name" }),
     ];
-    const opts = strategyOptions(rows, "tcp", "auto", en);
+    const opts = strategyOptions(rows, "tcp", "auto", tr, "ru");
     assert.deepStrictEqual(
       opts.map((o) => [o.value, o.disabled ?? false, o.hint ?? ""]),
       [
         ["auto", false, ""],
-        ["user:bad", true, "a stage has no cut"],
-        ["file:Bad Name", true, "not a strategy name"],
+        ["user:bad", true, "Нужен файл x.bin"],
+        [
+          "file:Bad Name",
+          true,
+          "Имя не подходит: можно a–z, 0–9, «-» и «_», не больше 32 символов, первой буква или цифра",
+        ],
       ],
     );
     assert.strictEqual(opts.at(-1)?.label, "Bad Name");
   });
 
+  it("carry the description of a strategy under its name", () => {
+    const parts = [{ kind: "fake", arg: "vk.com" }];
+    const opts = strategyOptions([row("golden:1", "golden", { parts })], "tcp", "auto", tr, "ru");
+    assert.deepStrictEqual(
+      opts.map((o) => o.subline),
+      [undefined, "поддельное приветствие vk.com"],
+    );
+  });
+
   it("keep a pinned id the list lacks, marked missing", () => {
-    const opts = strategyOptions([row("none", "none")], "tcp", "user:gone", en);
+    const opts = strategyOptions([row("none", "none")], "tcp", "user:gone", en, "en");
     const gone = opts.find((o) => o.value === "user:gone");
     assert.deepStrictEqual([gone?.label, gone?.missing], ["gone", true]);
   });
 });
 
 describe("strategy search", () => {
-  const opts = strategyOptions(ROWS, "tcp", "auto", tr);
+  const opts = strategyOptions(ROWS, "tcp", "auto", tr, "ru");
 
   it("match the shown label, any case", () => {
     assert.deepStrictEqual(
@@ -120,6 +167,34 @@ describe("strategy search", () => {
       searchOptions(opts, "№1").map((o) => o.value),
       ["auto", "none", "golden:1", "golden:10", "silver:10"],
     );
+  });
+
+  it("match the words of the description too", () => {
+    const parts = [{ kind: "disorder", arg: "2" }];
+    const rows = [row("golden:1", "golden"), row("golden:2", "golden", { parts })];
+    assert.deepStrictEqual(
+      searchOptions(strategyOptions(rows, "tcp", "auto", tr, "ru"), "обратном").map((o) => o.value),
+      ["auto", "golden:2"],
+    );
+  });
+
+  it("a number matches the number of a strategy, not a byte or a site of a description", () => {
+    const split = [{ kind: "split", arg: "1,midsld,1220" }];
+    const w3 = [{ kind: "fake", arg: "w3.org" }];
+    const rows = [
+      row("golden:3", "golden", { parts: split }),
+      row("golden:12", "golden", { parts: w3 }),
+      row("golden:13", "golden", { parts: w3 }),
+      row("silver:12", "silver"),
+      row("user:strategy-12", "user"),
+    ];
+    const all = strategyOptions(rows, "tcp", "auto", tr, "ru");
+    const found = (query: string) => searchOptions(all, query).map((o) => o.value);
+    assert.deepStrictEqual(found("12"), ["auto", "golden:12", "silver:12", "user:strategy-12"]);
+    assert.deepStrictEqual(found("golden 3"), ["auto", "golden:3"]);
+    assert.deepStrictEqual(found("№13"), ["auto", "golden:13"]);
+    assert.deepStrictEqual(found("#13"), ["auto", "golden:13"]);
+    assert.deepStrictEqual(found("w3.org 12"), ["auto", "golden:12"]);
   });
 
   it("an empty query keeps every option", () => {
@@ -233,18 +308,16 @@ describe("the save shape", () => {
 });
 
 describe("strategy groups", () => {
-  it("split the rows into golden, silver, quic and own, built-ins in numeric order, none left out", () => {
+  it("split the rows into built-ins for sites, for QUIC and own ones, numbers in order", () => {
     const groups = strategyGroups([
       ...ROWS,
       row("", "user", { name: "Bad Name", error: "not a strategy name" }),
+      row("user:strategy-10", "user"),
+      row("user:strategy-2", "user"),
     ]);
     assert.deepStrictEqual(
-      groups.golden.map((r) => r.id),
-      ["golden:1", "golden:2", "golden:10"],
-    );
-    assert.deepStrictEqual(
-      groups.silver.map((r) => r.id),
-      ["silver:3", "silver:10"],
+      groups.sites.map((r) => r.id),
+      ["golden:1", "golden:2", "golden:10", "silver:3", "silver:10"],
     );
     assert.deepStrictEqual(
       groups.quic.map((r) => r.id),
@@ -252,55 +325,481 @@ describe("strategy groups", () => {
     );
     assert.deepStrictEqual(
       groups.own.map((r) => r.name),
-      ["zeta", "alpha", "Bad Name"],
+      ["alpha", "Bad Name", "strategy-2", "strategy-10", "zeta"],
     );
-  });
-
-  it("give empty groups for no rows", () => {
-    assert.deepStrictEqual(strategyGroups([]), { golden: [], silver: [], quic: [], own: [] });
   });
 });
 
-describe("refusal text", () => {
-  it("take the daemon's error from a JSON body", () => {
-    assert.strictEqual(
-      refusalText('{"error":"strategy a is pinned by groups X, Y"}'),
-      "strategy a is pinned by groups X, Y",
-    );
+describe("the notes of a strategy", () => {
+  const NOTES: [string, string, RegExp, RegExp][] = [
+    ["every_name", "--hostlist", /for every site/, /всех сайтов/],
+    ["any_port", "8443,2053", /any port/, /любом порту/],
+    ["auto", "circular:fails=3", /in turn/, /сам перебирает/],
+    ["split_numbers", "", /strategy of its own/, /отдельная стратегия/],
+    ["other_packets", "luaexec:code=1", /for other data/, /других данных/],
+    ["never_runs", "multisplit:pos=9", /never runs/, /никогда/],
+    ["first_only", "-d10", /^The range/, /^Диапазон/],
+    ["skip_payload", "http_req", /of the kind/, /данных вида/],
+    ["skip_range", "-s0", /is not in it/, /не входит/],
+    ["skip_blob", "tls_max", /optional.*left out/, /необязательное.*пропущено/],
+    ["zero_blob", "tls_max", /zeros/, /нули/],
+    ["init_ignored", "my.lua", /script/, /Скрипт/],
+    ["one_marker", "pos=1,midsld", /only the first one/, /только первое$/],
+    ["no_effect", "midhost", /changes nothing/, /ни на что не влияет/],
+    ["ignored", "--qnum", /^--qnum is not used$/, /^--qnum не учитывается$/],
+    ["rest_ignored", "", /after --/, /после --/],
+    ["section_skipped", "3", /^Part 3/, /^Часть 3/],
+    ["syn", "", /drop the connection/, /обрывают/],
+    ["badsum", "", /fake data for real/, /поддельные данные за настоящие/],
+    ["ttl", "4", /hops/, /узлов сети/],
+    ["more", "12", /^and 12 more$/, /^и ещё 12$/],
+  ];
+
+  it("every code has the text that says what it means, in both languages, and no other has", () => {
+    for (const [t, column] of [
+      [en, 2],
+      [tr, 3],
+    ] as const) {
+      const texts = NOTES.map(([code, arg]) => [code, noteText({ code, arg }, t)]);
+      for (const note of NOTES) {
+        const saying = texts.filter(([, text]) => note[column].test(text)).map(([code]) => code);
+        assert.deepStrictEqual(saying, [note[0]]);
+      }
+    }
   });
 
-  it("fall back to the raw message when it is not JSON or has no error", () => {
-    assert.strictEqual(refusalText("Bad Gateway"), "Bad Gateway");
-    assert.strictEqual(refusalText('{"x":1}'), '{"x":1}');
-    assert.strictEqual(refusalText('{"error":""}'), '{"error":""}');
+  it("what is told once for several actions does not say one", () => {
+    for (const code of ["skip_payload", "skip_range", "skip_blob"]) {
+      assert.doesNotMatch(noteText({ code, arg: "x" }, en), /\bone\b|\baction\b/i, code);
+      assert.doesNotMatch(noteText({ code, arg: "x" }, tr), /одно|действие/i, code);
+    }
+  });
+
+  it("every text names its argument and leaves no placeholder", () => {
+    for (const [code, arg] of NOTES) {
+      for (const text of [noteText({ code, arg }, en), noteText({ code, arg }, tr)]) {
+        assert.ok(text.includes(arg), `${code}: ${text}`);
+        assert.doesNotMatch(text, /[{}]/, code);
+      }
+      assert.doesNotMatch(noteText({ code, arg }, en), /[а-яё]/i, code);
+    }
+  });
+
+  it("a note that came without an argument does not say undefined", () => {
+    for (const code of [...NOTES.map(([code]) => code), "brand_new"]) {
+      assert.doesNotMatch(noteText({ code } as any, tr), /undefined|[{}]/, code);
+    }
+  });
+
+  it("a code of a newer daemon shows as it came", () => {
+    assert.strictEqual(noteText({ code: "brand_new", arg: "x=1" }, tr), "brand_new: x=1");
+    assert.strictEqual(noteText({ code: "brand_new", arg: "" }, tr), "brand_new");
+  });
+
+  it("an argument with a dollar sign is shown as it is", () => {
+    assert.ok(noteText({ code: "ignored", arg: "--x$&y" }, tr).startsWith("--x$&y "));
+  });
+
+  it("the rest is counted", () => {
+    assert.strictEqual(noteText({ code: "more", arg: "5" }, tr), "и ещё 5");
+    assert.strictEqual(noteText({ code: "more", arg: "5" }, en), "and 5 more");
   });
 });
 
-describe("strategy reason", () => {
-  const pinned = '{"error":"strategy mine is pinned by groups Streaming, Games"}';
+describe("a strategy in words", () => {
+  const ru1 = (kind: string, arg = "") => describeParts([{ kind, arg }], tr, "ru");
 
-  it("translate the pinned refusal with its name and groups", () => {
+  it("every part kind has a Russian text", () => {
+    assert.strictEqual(ru1("fake", "vk.com"), "поддельное приветствие vk.com");
+    assert.strictEqual(ru1("fake"), "поддельное приветствие");
+    assert.strictEqual(describeParts([{ kind: "fake", arg: "" }], en, "en"), "fake hello");
+    assert.strictEqual(ru1("split", "midsld"), "разрез в имени сайта");
+    assert.strictEqual(ru1("disorder", "2"), "разрез в начале, в обратном порядке");
+    assert.strictEqual(ru1("hostfake", "google.com"), "поддельное имя google.com внутри запроса");
+    assert.strictEqual(ru1("hostfake"), "поддельное имя сайта внутри запроса");
+    assert.strictEqual(ru1("fakedsplit", "midsld"), "разрез в имени сайта, между частями подделки");
     assert.strictEqual(
-      strategyReason(pinned, tr),
-      "Стратегия mine закреплена за группами Streaming, Games",
+      ru1("fakeddisorder", "1"),
+      "разрез в начале, между частями подделки, в обратном порядке",
+    );
+    assert.strictEqual(ru1("overlap"), "с перекрытием");
+    assert.strictEqual(ru1("raw", "tcpseg"), "tcpseg");
+  });
+
+  it("an unknown kind shows what the daemon sent", () => {
+    assert.strictEqual(ru1("newkind", "a=1"), "newkind a=1");
+    assert.strictEqual(ru1("newkind"), "newkind");
+  });
+
+  it("names each place of the cut once, in the order of the list", () => {
+    assert.strictEqual(
+      ru1("split", "1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1"),
+      "разрез в начале, перед именем сайта и в имени сайта",
     );
     assert.strictEqual(
-      strategyReason(pinned, en),
-      "strategy mine is pinned by groups Streaming, Games",
+      ru1("split", "1,midsld,1220"),
+      "разрез в начале, в имени сайта и после байта 1220",
+    );
+    assert.strictEqual(ru1("split", "-10"), "разрез в конце");
+    assert.strictEqual(ru1("split", "extlen+3"), "разрез extlen+3");
+  });
+
+  it("a cut at an edge of the site name is beside the name, one past the edge is in it", () => {
+    assert.strictEqual(ru1("split", "host"), "разрез перед именем сайта");
+    assert.strictEqual(ru1("split", "host-5"), "разрез перед именем сайта");
+    assert.strictEqual(ru1("split", "host+0"), "разрез перед именем сайта");
+    assert.strictEqual(ru1("split", "host+1"), "разрез в имени сайта");
+    assert.strictEqual(ru1("split", "endhost"), "разрез после имени сайта");
+    assert.strictEqual(ru1("split", "endhost+2"), "разрез после имени сайта");
+    assert.strictEqual(ru1("split", "endhost-1"), "разрез в имени сайта");
+    assert.strictEqual(ru1("split", "sld,endsld"), "разрез в имени сайта");
+  });
+
+  it("a QUIC part has a text in both languages, with the right plural", () => {
+    const en1 = (kind: string, arg = "") => describeParts([{ kind, arg }], en, "en");
+    for (const [kind, arg, russian, english] of [
+      ["noise", "1,1", "мусорный пакет перед первым", "a junk packet before the first one"],
+      ["noise", "2,1", "2 мусорных пакета перед первым", "2 junk packets before the first one"],
+      ["noise", "6,1", "6 мусорных пакетов перед первым", "6 junk packets before the first one"],
+      [
+        "noise",
+        "1,3",
+        "по мусорному пакету перед каждым из первых 3",
+        "a junk packet before each of the first 3",
+      ],
+      [
+        "noise",
+        "2,2",
+        "по 2 мусорных пакета перед каждым из первых 2",
+        "2 junk packets before each of the first 2",
+      ],
+      [
+        "noise",
+        "5,4",
+        "по 5 мусорных пакетов перед каждым из первых 4",
+        "5 junk packets before each of the first 4",
+      ],
+      ["reaches", "", "мусор доходит до сайта", "the junk reaches the site"],
+      ["times", "2", "2 раза", "2 times"],
+      ["times", "5", "5 раз", "5 times"],
+      ["pad", "64", "пакет длиннее на 64 байта", "the packet is 64 bytes longer"],
+      ["pad", "256", "пакет длиннее на 256 байт", "the packet is 256 bytes longer"],
+      ["reverse", "", "куски в обратном порядке", "the pieces in reverse order"],
+      ["hostlast", "", "кусок с именем сайта последним", "the piece with the site name goes last"],
+    ]) {
+      assert.strictEqual(ru1(kind, arg), russian);
+      assert.strictEqual(en1(kind, arg), english);
+    }
+  });
+
+  it("the QUIC marker of the name start is told apart from its middle", () => {
+    assert.strictEqual(ru1("split", "sni+1"), "разрез после первой буквы имени сайта");
+    assert.strictEqual(
+      ru1("split", "sni+1,endhost-1"),
+      "разрез после первой буквы имени сайта и перед последней",
+    );
+    assert.strictEqual(ru1("split", "midsld"), "разрез в имени сайта");
+    assert.strictEqual(ru1("split", "sni"), "разрез перед именем сайта");
+    assert.strictEqual(ru1("split", "sni+2"), "разрез в имени сайта");
+  });
+
+  it("puts the parts in stage order and has no text for none", () => {
+    const parts = [
+      { kind: "fake", arg: "www.google.com" },
+      { kind: "disorder", arg: "1,midsld" },
+      { kind: "overlap", arg: "" },
+    ];
+    assert.strictEqual(
+      describeParts(parts, tr, "ru"),
+      "поддельное приветствие www.google.com, разрез в начале и в имени сайта, в обратном порядке, с перекрытием",
+    );
+    assert.strictEqual(
+      describeParts(parts, en, "en"),
+      "fake hello of www.google.com, cut at the start and in the site name, in reverse order, with an overlap",
+    );
+    assert.strictEqual(describeParts([], tr, "ru"), "");
+    assert.strictEqual(describeParts(undefined, tr, "ru"), "");
+  });
+
+  it("the memory card finds the same words by the id", () => {
+    const rows = [row("golden:3", "golden", { parts: [{ kind: "fake", arg: "vk.com" }] })];
+    assert.strictEqual(describeId("golden:3", rows, tr, "ru"), "поддельное приветствие vk.com");
+    assert.strictEqual(describeId("golden:4", rows, tr, "ru"), "");
+  });
+});
+
+describe("the reason of a refusal", () => {
+  const RU: [string, string, string][] = [
+    ["incoming", "--in-range", "Меняет входящие пакеты. firc так не умеет"],
+    ["handshake", "syndata", "Меняет само установление соединения (syndata). firc так не умеет"],
+    ["function", "luaexec", "Функция luaexec в firc не поддерживается"],
+    ["argument", "ip_id=rnd", "Не подходит параметр ip_id=rnd"],
+    ["file", "tls_sochi.bin", "Нужен файл tls_sochi.bin"],
+    ["nfqws1", "", "Это стратегия nfqws1. Нужна для nfqws2, с параметром --lua-desync"],
+    ["breaks", "ip_ttl=64", "Соединения перестали бы открываться (ip_ttl=64)"],
+    ["no_tls", "", "Здесь нет стратегии для сайтов по HTTPS"],
+    ["quic_later", "", "Для QUIC, появится позже"],
+    [
+      "no_uplink",
+      "tunvless1",
+      "Маршрут десинк-туннеля tunvless1 на роутере ещё не готов. Попробуйте чуть позже",
+    ],
+    ["no_doh", "", "На роутере не работает DNS over HTTPS, без него сайт не проверить"],
+    ["http", "", "Только для сайтов без шифрования (порт 80). firc так не умеет"],
+    ["gap", "3", "В номерах strategy= пропуск: 3"],
+    ["number", "strategy=65", "Не подходит номер strategy=65"],
+    ["stages", "16", "Слишком много действий в одной стратегии, можно не больше 16"],
+    ["hex_long", "", "Строка 0x… слишком длинная, загрузите её файлом"],
+    ["value", "pos=x", "Не подходит значение pos=x"],
+    ["text_long", "65536", "Слишком много текста или стратегий за один раз, предел: 65536"],
+    [
+      "several",
+      "2",
+      "В файле несколько стратегий (2). Удалите его и вставьте текст через «Добавить»",
+    ],
+    ["other", "", "firc не может это выполнить: why"],
+    [
+      "name",
+      "Bad",
+      "Имя не подходит: можно a–z, 0–9, «-» и «_», не больше 32 символов, первой буква или цифра",
+    ],
+    ["taken", "mine", "Имя mine уже занято"],
+    ["same", "golden:3", "Такая же уже есть: Golden №3"],
+    ["room", "2", "Можно хранить не больше 32 своих стратегий, лишних: 2"],
+    ["used", "one, two", "Сначала удалите стратегии, которым нужен этот файл: one, two"],
+    ["shipped", "zero_256", "Файл zero_256 входит в firc, заменить его нельзя"],
+    ["size", "9000", "Размер файла должен быть от 1 до 8192 байт"],
+    ["files_full", "", "Можно хранить не больше 32 файлов"],
+    ["io", "", "Роутер не смог это прочитать или записать: why"],
+    ["running", "", "Идёт другая проверка"],
+  ];
+
+  it("every code has a Russian text with its argument", () => {
+    for (const [code, arg, text] of RU) {
+      assert.strictEqual(reasonText(code, arg, "why", tr), text, code);
+    }
+  });
+
+  it("no code of the daemon's closed set is missing here", () => {
+    const closed =
+      "incoming handshake function argument file nfqws1 breaks no_tls quic_later no_doh no_uplink http gap number " +
+      "stages hex_long value text_long several other name taken same room used shipped size files_full io running";
+    assert.deepStrictEqual([...new Set(RU.map(([code]) => code))].sort(), closed.split(" ").sort());
+  });
+
+  it("a missing argument leaves no empty brackets or tail", () => {
+    for (const [code] of RU) {
+      const text = reasonText(code, "", "why", tr);
+      assert.doesNotMatch(text, /\(\)|\{|: $|\s$| {2}|не $/, code);
+    }
+    assert.strictEqual(
+      reasonText("breaks", undefined, "why", tr),
+      "Соединения перестали бы открываться",
     );
   });
 
-  it("translate the already-exists refusal", () => {
+  it("an unknown code or none shows the daemon's text", () => {
     assert.strictEqual(
-      strategyReason('{"error":"a strategy already exists: mine"}', tr),
-      "Стратегия уже есть: mine",
+      reasonText("brand_new", "x", "the daemon's words", tr),
+      "the daemon's words",
+    );
+    assert.strictEqual(reasonText("", "", "the daemon's words", tr), "the daemon's words");
+  });
+});
+
+describe("the status of an own strategy", () => {
+  const own = (extra: Partial<StrategyRow> = {}) => row("user:mine", "user", extra);
+  const stats = (tried: number, won: number, names: string[] = []) => ({
+    stats: { tried, won, names },
+  });
+  const ru2 = (extra: Partial<StrategyRow>, running = true) =>
+    statusOf(own(extra), running, tr, "ru");
+
+  it("a win is green and names three sites and the rest by number", () => {
+    assert.deepStrictEqual(ru2(stats(9, 5, ["a.ru", "b.ru", "c.ru", "d.ru"])), {
+      tone: "good",
+      text: "Открывает: a.ru, b.ru, c.ru и ещё 2",
+    });
+    assert.deepStrictEqual(ru2(stats(3, 2, ["a.ru", "b.ru"])), {
+      tone: "good",
+      text: "Открывает: a.ru, b.ru",
+    });
+    assert.strictEqual(ru2(stats(3, 2)).text, "Открывает сайтов: 2");
+  });
+
+  it("results without a win are red, in the right form of the noun", () => {
+    const text = (n: number) => ru2(stats(n, 0)).text;
+    assert.strictEqual(ru2(stats(4, 0)).tone, "bad");
+    assert.strictEqual(text(1), "Пробовалась на 1 сайте, он не открылся");
+    assert.strictEqual(text(2), "Пробовалась на 2 сайтах, ни один не открылся");
+    assert.strictEqual(text(5), "Пробовалась на 5 сайтах, ни один не открылся");
+    assert.strictEqual(text(11), "Пробовалась на 11 сайтах, ни один не открылся");
+    assert.strictEqual(text(21), "Пробовалась на 21 сайте, ни один не открылся");
+    assert.strictEqual(
+      statusOf(own(stats(1, 0)), true, en, "en").text,
+      "Tried on 1 site, it did not open",
     );
   });
 
-  it("leave an open-ended parser reason as sent", () => {
+  it("no result is grey", () => {
+    assert.deepStrictEqual(ru2(stats(0, 0)), {
+      tone: "idle",
+      text: "За последние сутки не пробовалась",
+    });
+  });
+
+  it("without a running tunnel it says where results come from, whatever it had", () => {
+    assert.deepStrictEqual(ru2(stats(3, 2, ["a.ru"]), false), {
+      tone: "idle",
+      text: "Результаты видны, когда туннель включён",
+    });
+  });
+
+  it("a file that cannot be used is amber with the reason, tunnel or not", () => {
+    const bad = { error: "needs the file x.bin", code: "file", arg: "x.bin" };
+    for (const running of [true, false]) {
+      assert.deepStrictEqual(ru2({ ...bad, ...stats(3, 2, ["a.ru"]) }, running), {
+        tone: "warn",
+        text: "Нужен файл x.bin",
+      });
+    }
+  });
+
+  it("a saved file over the limit speaks of its own text, not of a paste", () => {
+    const long = { code: "text_long", arg: "16384", error: "text over the limit of 16384 bytes" };
     assert.strictEqual(
-      strategyReason('{"error":"stage 1: fake without blob="}', tr),
-      "stage 1: fake without blob=",
+      ru2(long).text,
+      "Текст стратегии слишком длинный, можно не больше 16384 байт",
+    );
+  });
+
+  it("only pinned is grey and says its results do not count", () => {
+    assert.deepStrictEqual(ru2({ groups: ["Discord"], ...stats(0, 0) }), {
+      tone: "idle",
+      text: "Закреплена в группе «Discord», результаты по закреплённым не считаются",
+    });
+    assert.strictEqual(
+      ru2({ groups: ["Discord", "Игры"] }).text,
+      "Закреплена в группах «Discord», «Игры», результаты по закреплённым не считаются",
+    );
+  });
+
+  it("the pin is added to every other line", () => {
+    const pinned = { groups: ["Discord"] };
+    const text = (extra: Partial<StrategyRow>, running = true) =>
+      ru2({ ...pinned, ...extra }, running).text;
+    assert.strictEqual(
+      text(stats(1, 1, ["a.ru"])),
+      "Открывает: a.ru. Закреплена в группе «Discord»",
+    );
+    assert.strictEqual(
+      text(stats(4, 0)),
+      "Пробовалась на 4 сайтах, ни один не открылся. Закреплена в группе «Discord»",
+    );
+    assert.strictEqual(
+      text({}, false),
+      "Результаты видны, когда туннель включён. Закреплена в группе «Discord»",
+    );
+    assert.strictEqual(
+      text({ code: "file", arg: "x.bin", error: "e" }),
+      "Нужен файл x.bin. Закреплена в группе «Discord»",
+    );
+    assert.strictEqual(
+      ru2({ groups: [""], ...stats(1, 1, ["a.ru"]) }).text,
+      "Открывает: a.ru. Закреплена в группе «без названия»",
+    );
+  });
+});
+
+describe("the sites of an opened row", () => {
+  const sites = (won: number, names: string[]) =>
+    allSites(row("user:mine", "user", { stats: { tried: 60, won, names } }), tr);
+  const many = Array.from({ length: 32 }, (_, i) => `s${i}.ru`);
+
+  it("a list shorter than the count is called the latest and says how many are left out", () => {
+    assert.strictEqual(sites(50, many), `Последние сайты: ${many.join(", ")} и ещё 18`);
+    assert.strictEqual(sites(9, ["a.ru", "b.ru"]), "Последние сайты: a.ru, b.ru и ещё 7");
+  });
+
+  it("only a complete list is called all the sites", () => {
+    assert.strictEqual(
+      sites(4, ["a.ru", "b.ru", "c.ru", "d.ru"]),
+      "Все сайты: a.ru, b.ru, c.ru, d.ru",
+    );
+  });
+
+  it("says nothing when the status already names every site, or there are no names", () => {
+    assert.strictEqual(sites(3, ["a.ru", "b.ru", "c.ru"]), "");
+    assert.strictEqual(sites(5, []), "");
+    assert.strictEqual(allSites(row("user:mine", "user"), tr), "");
+  });
+});
+
+describe("a refused request", () => {
+  it("names the groups that pin the strategy by the code, not by the English text", () => {
+    assert.strictEqual(
+      refusalReason('{"error":"reworded","code":"used","arg":"Streaming, Games"}', tr),
+      "Стратегия закреплена, сначала уберите её из правил групп: Streaming, Games",
+    );
+    assert.strictEqual(
+      refusalReason('{"error":"reworded","code":"used","arg":""}', tr),
+      "Стратегия закреплена, сначала уберите её из правил групп",
+    );
+  });
+
+  it("never puts the name of the strategy where an argument belongs", () => {
+    const refused = (code: string) =>
+      refusalReason(`{"error":"why","code":"${code}","arg":"","name":"mine"}`, tr);
+    for (const code of "function argument value breaks file gap number stages handshake room used same".split(
+      " ",
+    )) {
+      assert.doesNotMatch(refused(code), /mine/, code);
+    }
+    assert.strictEqual(refused("function"), "Использует функцию, которая в firc не поддерживается");
+  });
+
+  it("over the limit of one strategy says so, and over all of them says the whole", () => {
+    const long = (extra: string) =>
+      refusalReason(`{"error":"e","code":"text_long","arg":"16384"${extra}}`, tr);
+    assert.strictEqual(
+      long(',"name":"mine"'),
+      "Текст стратегии слишком длинный, можно не больше 16384 байт",
+    );
+    assert.strictEqual(long(""), "Слишком много текста или стратегий за один раз, предел: 16384");
+  });
+
+  it("is worded by its code, and a taken name is named even without an argument", () => {
+    assert.strictEqual(
+      refusalReason('{"error":"e","code":"taken","arg":"","name":"mine"}', tr),
+      "Имя mine уже занято",
+    );
+    assert.strictEqual(
+      refusalReason('{"error":"e","code":"room","arg":"1"}', tr),
+      "Можно хранить не больше 32 своих стратегий, лишних: 1",
+    );
+  });
+
+  it("without a code or JSON shows what came", () => {
+    assert.strictEqual(
+      refusalReason('{"error":"tunnels are not running"}', tr),
+      "tunnels are not running",
+    );
+    assert.strictEqual(refusalReason("Bad Gateway", tr), "Bad Gateway");
+    assert.strictEqual(refusalReason('{"x":1}', tr), '{"x":1}');
+  });
+
+  it("of a file names the strategies that use it, and the rule for file names", () => {
+    assert.strictEqual(
+      fileReason('{"error":"in use","code":"used","arg":"one, two","usedBy":["one","two"]}', tr),
+      "Сначала удалите стратегии, которым нужен этот файл: one, two",
+    );
+    assert.strictEqual(
+      fileReason('{"error":"e","code":"name","arg":"имя.bin"}', tr),
+      "Имя файла не подходит: можно латинские буквы, цифры, «.», «_» и «-», не больше 64 символов",
+    );
+    assert.strictEqual(
+      fileReason('{"error":"e","code":"size","arg":"9000"}', tr),
+      "Размер файла должен быть от 1 до 8192 байт",
     );
   });
 });

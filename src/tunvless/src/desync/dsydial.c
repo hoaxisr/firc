@@ -102,7 +102,10 @@ static int g_fallback_up;
 static uint32_t g_fallback_gen;
 static int g_fallback_mark_told;
 static char g_mem_path[4096];
+static int g_mem_keep;
 static pthread_mutex_t g_emit_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_own_due;
+static uint64_t g_own_ms;
 
 static uint64_t dsy_now_ms(void) {
     struct timespec ts;
@@ -426,8 +429,9 @@ static void dsy_arm(struct dsy_sess *s) {
 }
 
 static int dsy_must_play(struct dsy_sess *s) {
-    uint8_t id;
-    return s->path == DP_PINNED || (dsymem_learned(g_mem, DSY_TCP, s->cat.sni, dsy_now_s(), &id) && id == dsy_cur_id(s));
+    uint8_t id, cur = dsy_cur_id(s);
+    return s->path == DP_PINNED || dsymem_own_leads(g_mem, s->cat.sni, cur, dsy_now_s()) ||
+           (dsymem_learned(g_mem, DSY_TCP, s->cat.sni, dsy_now_s(), &id) && id == cur);
 }
 
 static void dsy_keep_awake(int fd, const struct dsy_profile *p) {
@@ -441,6 +445,7 @@ static void dsy_keep_awake(int fd, const struct dsy_profile *p) {
 }
 
 static int dsy_play_current(struct dsy_sess *s) {
+    s->fsm.st = DSY_PLAYED;
     for (;;) {
         struct dsy_profile prof;
         if (!dsycat_next(&s->cat, &prof)) {
@@ -471,6 +476,7 @@ static int dsy_play_current(struct dsy_sess *s) {
                 dsy_cat_fail(s, "play");
                 return dsy_after_loss(s, DSY_EV_PLAY_FAIL);
             }
+            dsymem_skipped(g_mem, id, dsy_now_s());
             s->cat.cur++;
             continue;
         }
@@ -1285,7 +1291,28 @@ static void dsy_emit_top(const struct dsy_top *t, size_t keys) {
 static void dsy_emit_tops(const struct dsy_top *t, size_t n) {
     size_t keys = n ? dsymem_keys(g_mem, dsy_now_s()) : 0;
     for (size_t i = 0; i < n; i++) dsy_emit_top(&t[i], keys);
+    if (n) g_own_due = 1;
 }
+
+static void dsy_emit_own(int afresh) {
+    static struct dsy_own *own;
+    static char (*last)[CTL_DSYOWN_LINE];
+    int first = 1 + DSY_BUILTIN_N, n = dsystrat_tcp_count() - first;
+    if (n <= 0) return;
+    g_own_ms = dsy_now_ms();
+    if (!own) own = calloc((size_t)n, sizeof *own);
+    if (!last) last = calloc((size_t)n, sizeof *last);
+    if (!own || !last) return;
+    dsymem_owns(g_mem, first, n, own, dsy_now_s());
+    for (int k = 0; k < n; k++) {
+        char sid[48];
+        if (afresh) last[k][0] = 0;
+        if (dsystrat_id(DSY_TCP, first + k, sid, sizeof sid) == 0) ctl_emit_dsyown(sid, &own[k], last[k]);
+    }
+    g_own_due = 0;
+}
+
+static int dsy_may_save(void) { return g_mem_path[0] && !__atomic_load_n(&g_mem_keep, __ATOMIC_SEQ_CST); }
 
 static void dsy_tick(uint64_t now_ms) {
     static uint64_t last;
@@ -1300,8 +1327,9 @@ static void dsy_tick(uint64_t now_ms) {
         struct dsy_top t[DSY_TICK_KEYS];
         dsy_emit_tops(t, dsymem_take_changed(g_mem, t, DSY_TICK_KEYS, dsy_now_s()));
     }
+    if (g_own_ms && dsy_own_due(g_own_due, dsy_now_ms() - g_own_ms)) dsy_emit_own(0);
     pthread_mutex_unlock(&g_emit_mu);
-    if (g_mem_path[0]) dsymem_save_due(g_mem, g_mem_path, now_ms / 1000, dsy_now_s(), 0);
+    if (dsy_may_save()) dsymem_save_due(g_mem, g_mem_path, now_ms / 1000, dsy_now_s(), 0);
 }
 
 static int dsy_decoy_loss(struct dsy_sess *s) {
@@ -1409,7 +1437,7 @@ const struct dialer_ops desync_dialer = {
 };
 
 static void dsy_save(int force) {
-    if (!g_mem || !g_mem_path[0]) return;
+    if (!g_mem || !dsy_may_save()) return;
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     if (dsymem_save_due(g_mem, g_mem_path, (uint64_t)ts.tv_sec, dsy_now_s(), force) < 0)
@@ -1424,6 +1452,7 @@ void desync_tunnel_snapshot(void) {
     struct dsy_top t[DSY_SNAPSHOT_KEYS];
     pthread_mutex_lock(&g_emit_mu);
     dsy_emit_tops(t, dsymem_recent(g_mem, t, DSY_SNAPSHOT_KEYS, dsy_now_s()));
+    dsy_emit_own(1);
     pthread_mutex_unlock(&g_emit_mu);
 }
 
@@ -1441,6 +1470,7 @@ void desync_tunnel_epoch(const char *token) {
         struct dsy_top t[DSY_SNAPSHOT_KEYS];
         ctl_emit_dsy_reset(dsymem_keys(g_mem, dsy_now_s()));
         dsy_emit_tops(t, dsymem_recent(g_mem, t, DSY_SNAPSHOT_KEYS, dsy_now_s()));
+        dsy_emit_own(1);
     }
     pthread_mutex_unlock(&g_emit_mu);
     if (bumped) desync_tunnel_save();
@@ -1453,7 +1483,9 @@ void desync_tunnel_clear(void) {
         dsylearn_clear(g_mem);
     else
         dsymem_clear(g_mem);
+    __atomic_store_n(&g_mem_keep, 0, __ATOMIC_SEQ_CST);
     ctl_emit_dsy_reset(dsymem_keys(g_mem, dsy_now_s()));
+    dsy_emit_own(1);
     pthread_mutex_unlock(&g_emit_mu);
     desync_tunnel_save();
 }
@@ -1482,7 +1514,7 @@ void desync_tunnel_stop(void) {
 
 int desync_tunnel_run(const struct tun_cfg *tc, uint32_t mark, uint32_t fallback_mark, const char *mem_path,
                       const char *strategies, stack_ready_fn ready, void *arg) {
-    int keep_file = 0;
+    g_mem_keep = 0;
     if (dsystrat_load_dir(strategies) < 0) {
         if (errno == ENOMEM) {
             fprintf(stderr, "tunvless[error]: desync strategies not loaded: out of memory\n");
@@ -1490,7 +1522,13 @@ int desync_tunnel_run(const struct tun_cfg *tc, uint32_t mark, uint32_t fallback
         }
         fprintf(stderr, "tunvless[warn]: desync strategies not read from %s: %s; the memory file is left as it is\n",
                 strategies, strerror(errno));
-        keep_file = 1;
+        g_mem_keep = 1;
+    } else if (errno) {
+        fprintf(stderr,
+                "tunvless[warn]: a desync strategy in %s or a file it names could not be read: %s; "
+                "the memory file is left as it is\n",
+                strategies, strerror(errno));
+        g_mem_keep = 1;
     }
     g_mark = mark;
     g_fallback_mark = fallback_mark;
@@ -1502,7 +1540,7 @@ int desync_tunnel_run(const struct tun_cfg *tc, uint32_t mark, uint32_t fallback
     dsymem_set_idents(g_mem, ident, nident);
     g_mem_path[0] = 0;
     if (mem_path && *mem_path) {
-        if (!keep_file) snprintf(g_mem_path, sizeof g_mem_path, "%s", mem_path);
+        snprintf(g_mem_path, sizeof g_mem_path, "%s", mem_path);
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         dsymem_load(g_mem, mem_path, (uint64_t)ts.tv_sec);

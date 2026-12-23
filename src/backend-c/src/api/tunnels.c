@@ -2389,6 +2389,10 @@ void firc_tunnels_api_close(firc_tunnels_ctx_t *ctx)
     }
     firc_speedtest_free(ctx->speed);
     ctx->speed = NULL;
+    if (ctx->check != NULL) {
+        firc_stratcheck_stop(ctx->check, firc_stratcheck_view(ctx->check)->id);
+    }
+    ctx->doh = NULL;
     if (ctx->probe == NULL) {
         return;
     }

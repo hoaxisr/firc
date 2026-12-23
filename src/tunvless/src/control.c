@@ -1,5 +1,6 @@
 #include "control.h"
 #include "ckcode.h"
+#include "dsymem.h"
 #include <dirent.h>
 #include <inttypes.h>
 #include <pthread.h>
@@ -263,6 +264,24 @@ void ctl_emit_dsy_reset(size_t keys) {
     char l[64];
     int n = snprintf(l, sizeof l, "{\"type\":\"dsy\",\"reset\":true,\"keys\":%zu}\n", keys);
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+}
+
+void ctl_emit_dsyown(const char *id, const struct dsy_own *o, char last[CTL_DSYOWN_LINE]) {
+    char l[CTL_DSYOWN_LINE];
+    size_t max = sizeof l - 2;
+    int n = snprintf(l, sizeof l, "{\"type\":\"dsyown\",\"id\":\"%s\",\"tried\":%" PRIu32 ",\"won\":%" PRIu32 ",\"names\":[", id,
+                     o->tried, o->won);
+    if (n < 0 || (size_t)n + 2 > max) return;
+    size_t at = (size_t)n;
+    for (int i = 0; i < o->nnames; i++) {
+        const char *sep = l[at - 1] == '[' ? "" : ",";
+        if (at + strlen(sep) + strlen(o->names[i]) + 4 > max) continue;
+        at += (size_t)sprintf(l + at, "%s\"%s\"", sep, o->names[i]);
+    }
+    memcpy(l + at, "]}\n", 4);
+    if (strcmp(l, last) == 0) return;
+    memcpy(last, l, at + 4);
+    emit(l, at + 3);
 }
 
 void ctl_emit_bw(int running, const char *mode, uint64_t spent) {

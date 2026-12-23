@@ -834,7 +834,8 @@ static bool parse_headers(firc_http_conn_t *c, firc_http_req_t *req) {
     const char *qmark = memchr(path_start, '?', full_path_len);
     size_t path_only_len = qmark ? (size_t)(qmark - path_start) : full_path_len;
     char decoded_path[sizeof(req->path)] = {0};
-    percent_decode(path_start, path_only_len, decoded_path, sizeof(decoded_path), false);
+    size_t decoded_len = percent_decode(path_start, path_only_len, decoded_path, sizeof(decoded_path), false);
+    if (memchr(decoded_path, 0, decoded_len) != NULL) { return false; }
     path_clean(decoded_path, req->path, sizeof(req->path));
 
     if (qmark) {

@@ -21,6 +21,14 @@ The packets in dsyblobs.c that a strategy may name as a blob come from:
 - nfqws/nfqws2-keenetic, revision 65bf522639ab2bf7e295cdbac47b59177ba92805
   (MIT, Copyright (c) 2026 nfqws, the same terms as below): etc/nfqws2/blobs.
 
+The strategies a search plays come from:
+- zemidala/nfqws2-strategies, revision 52899adb36322d0910116da807030c97428b23f4
+  (published without a license file): the TLS strategies of data/, the texts in
+  dsyfindcat.c;
+- zemidala/nfqws2-ui, revision 7c36a57bd489181acf12c20bda561c37b71886f2 (MIT,
+  Copyright (c) 2026 zemidala, the same terms as below): the rules of its
+  strategy generator, written anew in dsyfind.c.
+
 The strategy lines and packets in tests/dsy-vectors.txt are not part of the
 programs. The packets were recorded from bol-van/zapret2 v1.0.9
 (7ed891086e276c9b749825d4d4b4d4e23180a593). The strategy lines come from:
@@ -32,6 +40,17 @@ programs. The packets were recorded from bol-van/zapret2 v1.0.9
   the same terms as below);
 - the catalogue of zemidala/nfqws2-strategies, revision
   52899adb36322d0910116da807030c97428b23f4 (published without a license file).
+
+The sample configurations in tests/dsy-pastes.txt, two of them also among the
+fuzz seeds of src/backend-c/tests/fuzz, are not part of the programs. They come
+from:
+- nfqws/nfqws2-keenetic, the revision above (MIT, the same terms as below):
+  NFQWS_ARGS of etc/nfqws2/nfqws2.conf;
+- bol-van/zapret2 v1.0.9, the revision above (MIT, below): the circular sample
+  of docs/manual.md and the winws2 sample of docs/readme.md without its last
+  section;
+- zemidala/nfqws2-strategies, the revision above: the TLS strategies of data/,
+  one per line.
 
 Packet-stage algorithms and the default TLS template are ported from
 bol-van/zapret2 (nfq2/protocol.c, nfq2/params.c and lua/zapret-antidpi.lua).

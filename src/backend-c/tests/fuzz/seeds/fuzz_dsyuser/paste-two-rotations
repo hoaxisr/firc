@@ -1,0 +1,1 @@
+NFQWS_ARGS+="--payload=http_req --lua-desync=circular --lua-desync=fake:blob=fake_default_http:tcp_md5:strategy=1 --payload=tls_client_hello --lua-desync=fake:blob=stun:tcp_md5:strategy=7 --lua-desync=learn --lua-desync=multisplit:pos=1:strategy=1 --lua-desync=multisplit:pos=3:strategy=2"; B=1

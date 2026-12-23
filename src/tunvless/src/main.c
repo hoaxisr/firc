@@ -50,6 +50,8 @@
 #include "ctlnodes.h"
 #include "ctlmap.h"
 #include "tstack.h"
+#include "dsyblob.h"
+#include "dsycheck.h"
 #include "dsydial.h"
 #include "dsypin.h"
 
@@ -117,9 +119,14 @@ static void usage(FILE *f) {
 "      --desync           no nodes: dial each flow's real address straight out of the WAN\n"
 "      --desync-mem FILE  with --desync, where the adaptive memory is kept\n"
 "      --desync-strategies DIR\n"
-"                         with --desync, the user strategies to try after the built-in ones\n"
+"                         with --desync, the user strategies to try after the built-in ones;\n"
+"                         with --desync-check, those a search tells as known\n"
+"      --desync-blobs DIR with --desync or --desync-check, the files strategies may name\n"
 "      --desync-fallback-mark N\n"
 "                         with --desync, SO_MARK on sockets to the fallback (not 0)\n"
+"      --desync-check     no device: play the strategies on stdin against the sites on stdin,\n"
+"                         a line on stdout per finished attempt, then exit; or with\n"
+"                         \"find quick|full\" there search for strategies that open one site\n"
 "      --tcp-pool CIDR    the fake address pool: a destination in it is mapped to its\n"
 "                         real address by the map commands on stdin\n"
 "\n"
@@ -238,7 +245,7 @@ static void raise_nofile(void) {
 
 enum { OPT_NO_PROBE = 256, OPT_INSECURE, OPT_CA, OPT_SILENCE, OPT_NO_RETRY, OPT_BY, OPT_INTERVAL, OPT_CONTROL,
        OPT_TCP_PORT, OPT_TCP_POOL, OPT_FP, OPT_FAILBACK, OPT_DESYNC, OPT_DESYNC_MEM, OPT_DESYNC_STRATEGIES,
-       OPT_DESYNC_FALLBACK_MARK, OPT_CHECK_URL, OPT_CHECK_STATUS, OPT_SELECT,
+       OPT_DESYNC_BLOBS, OPT_DESYNC_CHECK, OPT_DESYNC_FALLBACK_MARK, OPT_CHECK_URL, OPT_CHECK_STATUS, OPT_SELECT,
        OPT_SELECTED_CHECK_INTERVAL, OPT_TOLERANCE, OPT_IDLE_TIMEOUT,
        OPT_BW_URL, OPT_BW_STRATEGY, OPT_BW_MIN_MBPS, OPT_BW_SPEED_TOL, OPT_BW_INTERVAL,
        OPT_BW_TIMEOUT, OPT_BW_SAMPLE_MIB, OPT_BW_CONFIRMATIONS, OPT_BW_ADAPTIVE,
@@ -274,6 +281,8 @@ static int parse_args(int argc, char **argv) {
         { "desync",   no_argument,       NULL, OPT_DESYNC },
         { "desync-mem", required_argument, NULL, OPT_DESYNC_MEM },
         { "desync-strategies", required_argument, NULL, OPT_DESYNC_STRATEGIES },
+        { "desync-blobs", required_argument, NULL, OPT_DESYNC_BLOBS },
+        { "desync-check", no_argument, NULL, OPT_DESYNC_CHECK },
         { "desync-fallback-mark", required_argument, NULL, OPT_DESYNC_FALLBACK_MARK },
         { "check-url", required_argument, NULL, OPT_CHECK_URL },
         { "check-status", required_argument, NULL, OPT_CHECK_STATUS },
@@ -305,6 +314,7 @@ static int parse_args(int argc, char **argv) {
     int c;
     opts_defaults(&g);
     while ((c = getopt_long(argc, argv, "n:lpj:d:a:r:T:m:b:t:A:Vh", opts, NULL)) != -1) {
+        g.not_for_check |= c != 'm' && c != OPT_DESYNC_BLOBS && c != OPT_DESYNC_STRATEGIES && c != OPT_DESYNC_CHECK;
         switch (c) {
         case 'n': if (add_nodes(optarg) != 0) goto bad; break;
         case 'l': g.list = 1; break;
@@ -364,6 +374,8 @@ static int parse_args(int argc, char **argv) {
         case OPT_DESYNC: g.desync = 1; break;
         case OPT_DESYNC_MEM: g.desync_mem = optarg; break;
         case OPT_DESYNC_STRATEGIES: g.desync_strategies = optarg; break;
+        case OPT_DESYNC_BLOBS: g.desync_blobs = optarg; break;
+        case OPT_DESYNC_CHECK: g.desync_check = 1; break;
         case OPT_DESYNC_FALLBACK_MARK:
             if (optarg[0] < '0' || optarg[0] > '9' || parse_uint(optarg, &g.fallback_mark) != 0) goto bad;
             g.fallback_mark_set = 1;
@@ -1287,6 +1299,7 @@ static int run_desync(void) {
     g_stop_hook = desync_tunnel_stop;
     stop_on_signals();
     fprintf(stderr, LOG_I "tunvless %s\n", TUNVLESS_VERSION);
+    dsy_files_from(g.desync_blobs);
     int rc = desync_tunnel_run(&g.tc, g.mark, g.fallback_mark, g.desync_mem, g.desync_strategies, desync_ready, NULL);
     kept_remove();
     return rc;
@@ -1321,6 +1334,7 @@ int main(int argc, char **argv) {
     char budgets[200];
     hy2_budget_init("/proc/meminfo", budgets, sizeof budgets);
 
+    if (g.desync_check) return dsyc_run(g.desync_blobs, g.desync_strategies, g.mark);
     if (g.desync) return run_desync();
     rc = load_nodes();
     if (rc) return rc;

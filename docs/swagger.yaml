@@ -1799,7 +1799,7 @@ definitions:
       strategy:
         $ref: '#/definitions/types.RuleStrategy'
       strategyError:
-        description: 'Read-only, present only on a pinned rule whose pin cannot play now: `strategy <id> does not exist` or `no desync tunnel in the group''s interfaces`.'
+        description: 'Read-only, present only on a pinned rule whose pin cannot play now: `strategy <id> does not exist`, `could not read strategy <id>: <system error>` or `no desync tunnel in the group''s interfaces`.'
         example: strategy user:gone does not exist
         type: string
       type:
@@ -2909,8 +2909,23 @@ definitions:
         items:
           $ref: '#/definitions/types.StrategyRow'
         type: array
+      running:
+        description: 'A desync tunnel has a running process, so stats can grow'
+        type: boolean
     type: object
   types.StrategyAddReq:
+    properties:
+      strategies:
+        description: 'Stored all or none; the texts are at most 524288 bytes together'
+        items:
+          $ref: '#/definitions/types.StrategyNew'
+        maxItems: 32
+        minItems: 1
+        type: array
+    required:
+    - strategies
+    type: object
+  types.StrategyNew:
     properties:
       name:
         description: '1 to 32 of a-z 0-9 _ -, starting with a letter or digit'
@@ -2925,15 +2940,477 @@ definitions:
     type: object
   types.StrategyAddRes:
     properties:
+      added:
+        description: 'In the order of the request'
+        items:
+          properties:
+            id:
+              example: user:mine
+              type: string
+          type: object
+        type: array
+    type: object
+  types.StrategyCheckReq:
+    description: 'A check has text and pick; a search has find instead and exactly one site'
+    properties:
+      find:
+        description: 'Search for strategies that open the site: quick plays about 230 of them in 1 to 12 minutes, full about 2500 in 11 minutes to 2 hours; 3 hours at most'
+        enum:
+        - quick
+        - full
+        type: string
+      pick:
+        description: 'The numbers of the strategies to check, as POST /api/v1/strategies/parse numbers them in this text; ones it calls ok or known, none twice'
+        example: [1, 3]
+        items:
+          type: integer
+        maxItems: 128
+        minItems: 1
+        type: array
+      sites:
+        description: 'Site names of two labels or more, no addresses, none twice; asked in lower case'
+        example: [rutracker.org]
+        items:
+          type: string
+        maxItems: 5
+        minItems: 1
+        type: array
+      text:
+        description: 'The whole paste the numbers are of, as in StrategyParseReq'
+        example: '--filter-tcp=443 --lua-desync=multisplit:pos=1,midsld'
+        type: string
+    required:
+    - sites
+    type: object
+  types.StrategyCheckStartRes:
+    properties:
       id:
-        example: user:mine
+        description: 'The number of the check'
+        example: 7
+        type: integer
+    type: object
+  types.StrategyCheckBusyRes:
+    properties:
+      code:
+        enum:
+        - running
+        type: string
+      error:
+        example: a check is running
+        type: string
+      id:
+        description: 'The number of the check that runs'
+        example: 7
+        type: integer
+    type: object
+  types.StrategyCheckCell:
+    properties:
+      opened:
+        description: 'Attempts that got a server answer'
+        type: integer
+      state:
+        description: 'wait: not tried yet; run: some attempts are over; end: all are; unsent: the strategy could not be sent on this connection; noconn: the site took no connection'
+        enum:
+        - wait
+        - run
+        - end
+        - unsent
+        - noconn
+        type: string
+      tried:
+        description: 'Attempts that sent something, 0 to 3'
+        type: integer
+    type: object
+  types.StrategyCheckSite:
+    properties:
+      host:
+        example: rutracker.org
+        type: string
+      opened:
+        description: 'Attempts without any strategy that got a server answer'
+        type: integer
+      state:
+        description: 'What the site does without a strategy. wait: not known yet; closed: it does not open, strategies are checked on it; open: it opens by itself; silent: it takes no connection; no_address: it has no public IPv4 address; no_dns: no resolver answered. All but wait and closed get no strategy, their cells stay wait'
+        enum:
+        - wait
+        - closed
+        - open
+        - silent
+        - no_address
+        - no_dns
+        type: string
+      tried:
+        description: 'Attempts without any strategy, 0 to 3'
+        type: integer
+    type: object
+  types.StrategyCheckRow:
+    properties:
+      cells:
+        description: 'One per site, in the order of sites'
+        items:
+          $ref: '#/definitions/types.StrategyCheckCell'
+        type: array
+      n:
+        description: 'The number of the strategy'
+        type: integer
+    type: object
+  types.StrategyCheckRes:
+    properties:
+      done:
+        description: 'Attempts made; of a search, strategies played to their end'
+        type: integer
+      end:
+        description: 'Only on a search that is done. none: the set ran out, or the site opens by itself or has no address, see its state; enough: finds in 10 families, equal ones not counted; turned: the best find stopped opening the site, twice; silent: the site takes no connection, from the start or ten times in a row; unsent: the router could not send ten strategies in a row'
+        enum:
+        - none
+        - enough
+        - turned
+        - silent
+        - unsent
+        type: string
+      found:
+        description: 'Only of a search: how many finds /api/v1/strategy-finds has, the known ones too'
+        type: integer
+      id:
+        description: 'The number of the check; 0 when there was none since the start'
+        type: integer
+      leftS:
+        description: 'Seconds left at most, 0 when nothing runs or the strategies of a search are still being counted'
+        type: integer
+      mode:
+        description: 'find: a search, pick and rows are empty and its finds are at /api/v1/strategy-finds'
+        enum:
+        - check
+        - find
+        type: string
+      pick:
+        description: 'The strategy numbers, in the order of the request'
+        items:
+          type: integer
+        type: array
+      rows:
+        description: 'One per strategy, in the order of pick'
+        items:
+          $ref: '#/definitions/types.StrategyCheckRow'
+        type: array
+      sites:
+        items:
+          $ref: '#/definitions/types.StrategyCheckSite'
+        type: array
+      state:
+        description: 'idle: no check since the start; done: every attempt is over; timeout: it took too long; failed: the checking process ended early; uplink_changed: the first enabled desync tunnel got another uplink, is gone, or another one took its place. The rows stay until the next check'
+        enum:
+        - idle
+        - running
+        - done
+        - stopped
+        - timeout
+        - failed
+        - uplink_changed
+        type: string
+      total:
+        description: 'Attempts made and left, counting one for a strategy not tried on a site yet: grows when it opens the site, shrinks when a site needs no check. Of a search, strategies in the set, 0 while they are counted: shrinks when a family with a find is left'
+        type: integer
+    type: object
+  types.StrategyErrorRes:
+    properties:
+      arg:
+        description: 'What the code is about, a part of the paste, a name or a number; may be empty. taken and name: the name; same: the id of the other strategy; room: how many are too many; used: the names of the users joined by ", "; text_long and size: bytes; value: the field of the body, or the site name of a check. Names are never cut in used, any other arg is cut to 95 bytes at a whole character'
+        example: ip_autottl
+        type: string
+      code:
+        description: 'Absent when the error alone says all. incoming to io are about the text, no_doh and no_uplink are about a check, the rest about the store'
+        enum:
+        - incoming
+        - handshake
+        - function
+        - argument
+        - file
+        - nfqws1
+        - breaks
+        - no_tls
+        - quic_later
+        - http
+        - gap
+        - number
+        - stages
+        - hex_long
+        - value
+        - text_long
+        - several
+        - other
+        - io
+        - name
+        - taken
+        - same
+        - room
+        - used
+        - shipped
+        - size
+        - files_full
+        - no_doh
+        - no_uplink
+        example: argument
+        type: string
+      error:
+        description: 'The same in English'
+        example: 'stage 1: ip_autottl=-2 is not supported'
+        type: string
+      name:
+        description: 'Only when one strategy of an add is refused: its name'
+        type: string
+      usedBy:
+        description: 'Only with used on a file: the strategies that name it'
+        items:
+          type: string
+        type: array
+    type: object
+  types.StrategyFile:
+    properties:
+      at:
+        description: 'Unix seconds when it was written'
+        type: integer
+      name:
+        example: tls_mine.bin
+        type: string
+      size:
+        description: 'Bytes'
+        type: integer
+      usedBy:
+        description: 'The user strategies that name it, one refused for its file too'
+        items:
+          type: string
+        type: array
+    type: object
+  types.StrategyFilePutReq:
+    properties:
+      data:
+        description: 'The bytes of the file in base64, 1 to 8192 of them'
+        example: FgMBAgABAAH8AwM=
+        type: string
+    required:
+    - data
+    type: object
+  types.StrategyFilesRes:
+    properties:
+      files:
+        description: 'In name order; at most 32'
+        items:
+          $ref: '#/definitions/types.StrategyFile'
+        type: array
+    type: object
+  types.StrategyFound:
+    properties:
+      arg:
+        description: 'As in StrategyErrorRes'
+        type: string
+      code:
+        description: 'As in StrategyErrorRes; absent for ok and known. A repeat inside the paste is same with the number of the first one as arg'
+        type: string
+      error:
+        description: 'Only with code: why the strategy cannot be saved'
+        type: string
+      file:
+        description: 'Only on ok and known: the first uploaded file the strategy plays, already on the router before this paste'
+        properties:
+          at:
+            description: 'Unix seconds when it was written'
+            type: integer
+          name:
+            type: string
+        type: object
+      n:
+        description: 'Number in the paste, from 1'
+        type: integer
+      name:
+        description: 'A free name to offer, strategy-<k>'
+        example: strategy-1
+        type: string
+      notes:
+        items:
+          $ref: '#/definitions/types.StrategyNote'
+        maxItems: 8
+        type: array
+      parts:
+        items:
+          $ref: '#/definitions/types.StrategyPart'
+        type: array
+      same:
+        description: 'Only on known: the id of the equal strategy'
+        example: golden:3
+        type: string
+      state:
+        description: 'ok can be saved; known equals a built-in or a saved one; file names a file the router does not have (arg); quic is for QUIC; refused cannot be played'
+        enum:
+        - ok
+        - known
+        - file
+        - quic
+        - refused
+        type: string
+      text:
+        description: 'Its own part of the paste, to be sent to POST /api/v1/strategies as is'
+        type: string
+    type: object
+  types.StrategyFind:
+    properties:
+      family:
+        description: 'Strategies that differ only in positions and numbers have one family'
+        type: integer
+      ms:
+        description: 'Milliseconds to the first answer, the mean of the attempts that opened'
+        type: integer
+      name:
+        description: 'A free name to offer, strategy-<k>; empty when the same strategy is there already'
+        example: strategy-1
+        type: string
+      opened:
+        description: 'Attempts that got a server answer, 2 or 3'
+        type: integer
+      parts:
+        items:
+          $ref: '#/definitions/types.StrategyPart'
+        type: array
+      same:
+        description: 'Only when a built-in or a saved strategy is equal: its id'
+        example: golden:3
+        type: string
+      text:
+        description: 'To be sent to POST /api/v1/strategies as is'
+        type: string
+      tried:
+        description: 'Attempts that sent something, 2 or 3'
+        type: integer
+    type: object
+  types.StrategyFindsRes:
+    properties:
+      found:
+        description: 'In the order they were found, at most 256'
+        items:
+          $ref: '#/definitions/types.StrategyFind'
+        type: array
+      id:
+        description: 'The number of the search they belong to, as in /api/v1/strategy-check; 0 when there was none since the start'
+        type: integer
+      set:
+        description: 'Empty when there was no search since the start'
+        enum:
+        - ''
+        - quick
+        - full
+        type: string
+      site:
+        example: rutracker.org
+        type: string
+    type: object
+  types.StrategyParseReq:
+    properties:
+      text:
+        description: 'zapret2 options, one strategy or a whole config; at most 65536 bytes and 128 strategies, no zero byte'
+        example: '--filter-tcp=443 --lua-desync=multisplit:pos=1,midsld'
+        type: string
+    required:
+    - text
+    type: object
+  types.StrategyParseRes:
+    properties:
+      found:
+        items:
+          $ref: '#/definitions/types.StrategyFound'
+        type: array
+      free:
+        description: 'How many more strategies can be saved'
+        type: integer
+    type: object
+  types.StrategyPart:
+    properties:
+      arg:
+        description: 'fake: the site the decoy names, empty when it names none; split, disorder, fakedsplit, fakeddisorder: the positions as zapret2 writes them; raw: the zapret2 function. On QUIC rows: noise: R,P, R junk packets before each of the first P; times: how many times the fake is sent; pad: bytes added to the packet; reaches (the junk gets to the site), reverse (the pieces go in reverse order) and hostlast (the piece with the site name goes last) have none'
+        example: 1,midsld
+        type: string
+      kind:
+        enum:
+        - fake
+        - split
+        - disorder
+        - hostfake
+        - fakedsplit
+        - fakeddisorder
+        - overlap
+        - raw
+        - noise
+        - reaches
+        - times
+        - pad
+        - reverse
+        - hostlast
+        type: string
+    type: object
+  types.StrategyStats:
+    description: 'What the desync tunnels remember of a user strategy on their current routes, added up; a name opened in two tunnels counts once'
+    properties:
+      names:
+        description: 'Some of the names it opened, the latest first'
+        items:
+          type: string
+        maxItems: 32
+        type: array
+      tried:
+        description: 'Names it was tried on; one that failed in two tunnels counts twice, only the names it opened are told apart'
+        type: integer
+      won:
+        description: 'Names it opened'
+        type: integer
+    type: object
+  types.StrategyNote:
+    properties:
+      arg:
+        description: 'What the note is about: an option, a stage, a payload, a blob or a number, cut to 71 bytes; empty for split_numbers, rest_ignored, syn and badsum; for more, how many notes were left out'
+        example: --qnum
+        type: string
+      code:
+        description: 'more is always the last one'
+        enum:
+        - every_name
+        - any_port
+        - auto
+        - split_numbers
+        - other_packets
+        - never_runs
+        - first_only
+        - skip_payload
+        - skip_range
+        - skip_blob
+        - zero_blob
+        - init_ignored
+        - one_marker
+        - no_effect
+        - ignored
+        - rest_ignored
+        - section_skipped
+        - syn
+        - badsum
+        - ttl
+        - more
+        example: ignored
         type: string
     type: object
   types.StrategyRow:
     properties:
+      arg:
+        description: 'Only with code, as in StrategyErrorRes; for name the whole file name'
+        type: string
+      code:
+        description: 'Only on a user file that cannot be used, as in StrategyErrorRes; room: past the limit of 32, arg is its place past it'
+        type: string
       error:
         description: 'Only on a user file that cannot be used: why'
         type: string
+      groups:
+        description: 'Only on a user strategy with rules pinned to it: the names of their groups, in config order'
+        items:
+          type: string
+        type: array
       id:
         description: 'none, golden:<n>, silver:<n>, quic:<n> or user:<name>; empty for a file whose name breaks the rule'
         example: golden:1
@@ -2949,9 +3426,21 @@ definitions:
       name:
         description: 'The file name of a user strategy; empty for a built-in'
         type: string
-      note:
-        description: 'Only on a user file: what of the pasted text was ignored'
-        type: string
+      notes:
+        description: 'Only on a user file: what is played otherwise than the pasted text says, the most important first'
+        items:
+          $ref: '#/definitions/types.StrategyNote'
+        maxItems: 8
+        type: array
+      parts:
+        description: 'What it does, stage by stage; empty for none and a file that cannot be used'
+        items:
+          $ref: '#/definitions/types.StrategyPart'
+        type: array
+      stats:
+        description: 'Only on a user file with an id'
+        allOf:
+        - $ref: '#/definitions/types.StrategyStats'
       text:
         description: 'The stages of a built-in in canonical form, one per line; a user file as stored; empty for none and quic'
         type: string
@@ -5131,9 +5620,9 @@ paths:
     post:
       consumes:
       - application/json
-      description: 'Stores a user strategy pasted as zapret2 options and restarts every running desync tunnel'
+      description: 'Stores one or more user strategies, all or none, and restarts every running desync tunnel once'
       parameters:
-      - description: 'Name and text'
+      - description: 'Names and texts'
         in: body
         name: body
         required: true
@@ -5147,27 +5636,57 @@ paths:
           schema:
             $ref: '#/definitions/types.StrategyAddRes'
         "400":
-          description: 'Bad Request -- the name breaks the naming rule, the text is over 16384 bytes, or a stage the engine cannot run (the parameter named)'
+          description: 'Bad Request -- a name breaks the naming rule (name), a text is over 16384 bytes or all of them over 524288 (text_long), a text holds several strategies or one the engine cannot run, a file it names is missing or cannot be used, or the body has another shape or a zero byte (value)'
           schema:
-            $ref: '#/definitions/types.ErrorRes'
+            $ref: '#/definitions/types.StrategyErrorRes'
         "409":
-          description: 'Conflict -- the name is taken, the same strategy exists ("same strategy as golden:1"), or 32 user strategies are stored'
+          description: 'Conflict -- a name is taken, on the router or earlier in the request (taken), the same strategy exists there (same), or there would be more than 32 (room)'
           schema:
-            $ref: '#/definitions/types.ErrorRes'
+            $ref: '#/definitions/types.StrategyErrorRes'
         "500":
-          description: 'Internal Server Error -- the file cannot be written (the system error), or no memory for the answer (nothing stored)'
+          description: 'Internal Server Error -- the file cannot be written or a file the strategy names cannot be read (the system error), or no memory; nothing is stored'
           schema:
-            $ref: '#/definitions/types.ErrorRes'
+            $ref: '#/definitions/types.StrategyErrorRes'
         "503":
           description: 'Service Unavailable -- tunnels are not running'
           schema:
             $ref: '#/definitions/types.ErrorRes'
-      summary: 'Add a user strategy'
+      summary: 'Add user strategies'
+      tags:
+      - tunnels
+  /api/v1/strategies/parse:
+    post:
+      consumes:
+      - application/json
+      description: 'Splits a paste of zapret2 options into strategies and says of each what it does and whether it can be saved. Stores nothing'
+      parameters:
+      - description: 'The paste'
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/types.StrategyParseReq'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/types.StrategyParseRes'
+        "400":
+          description: 'Bad Request -- the paste is refused as a whole: over 65536 bytes or 128 strategies (text_long), for nfqws of zapret 1 (nfqws1), without any strategy (no_tls), broken quoting (other), or a body of another shape or with a zero byte (value)'
+          schema:
+            $ref: '#/definitions/types.StrategyErrorRes'
+        "500":
+          description: 'Internal Server Error -- the strategies directory cannot be read (the system error), or no memory'
+          schema:
+            $ref: '#/definitions/types.StrategyErrorRes'
+      summary: 'Parse a paste of strategies'
       tags:
       - tunnels
   /api/v1/strategies/{name}:
     delete:
-      description: 'Removes a user strategy file and restarts every running desync tunnel; refused while a group''s rule is pinned to it'
+      description: 'Removes a user strategy file and restarts every running desync tunnel when another set of strategies can be played after it, not for a file that could not be played; refused while a group''s rule is pinned to it'
       parameters:
       - description: 'File name of the strategy'
         in: path
@@ -5180,26 +5699,201 @@ paths:
         "204":
           description: 'No Content'
         "400":
-          description: 'Bad Request -- not a strategy file name, or not a regular file'
+          description: 'Bad Request -- not a strategy file name (name), or a directory (other)'
           schema:
-            $ref: '#/definitions/types.ErrorRes'
+            $ref: '#/definitions/types.StrategyErrorRes'
         "404":
           description: 'Not Found -- no strategy with that name'
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "409":
-          description: 'Conflict -- rules are pinned to it ("strategy x is pinned by groups a, b", in config order)'
+          description: 'Conflict -- rules are pinned to it ("strategy x is pinned by groups a, b", in config order; code used)'
           schema:
-            $ref: '#/definitions/types.ErrorRes'
+            $ref: '#/definitions/types.StrategyErrorRes'
         "500":
           description: 'Internal Server Error -- the file cannot be removed (the system error)'
           schema:
-            $ref: '#/definitions/types.ErrorRes'
+            $ref: '#/definitions/types.StrategyErrorRes'
         "503":
           description: 'Service Unavailable -- tunnels are not running'
           schema:
             $ref: '#/definitions/types.ErrorRes'
       summary: 'Delete a user strategy'
+      tags:
+      - tunnels
+  /api/v1/strategy-check:
+    delete:
+      description: 'Stops the check or the search; rows and finds stay. A number that is not of the running check stops nothing and is 204 too'
+      parameters:
+      - description: 'The number of the check'
+        in: query
+        name: id
+        required: true
+        type: integer
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: 'Bad Request -- id is not a number (value)'
+          schema:
+            $ref: '#/definitions/types.StrategyErrorRes'
+      summary: 'Stop the strategy check'
+      tags:
+      - tunnels
+    get:
+      description: 'Returns the running check or search, or the last one. It is kept in memory only'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/types.StrategyCheckRes'
+      summary: 'Show the strategy check'
+      tags:
+      - tunnels
+    post:
+      consumes:
+      - application/json
+      description: 'Tries the picked strategies of a paste on up to 5 sites, 3 attempts each, from the router itself over the uplink of the first enabled desync tunnel, or the default route. Each site is tried without a strategy first. With find it searches one site for strategies that open it, and ends when the set runs out, at finds in 10 families, or when the site turns away; the page may be closed meanwhile. One check or search runs at a time. Stores nothing'
+      parameters:
+      - description: 'Sites, the paste and the picked numbers, or a site and find'
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/types.StrategyCheckReq'
+      produces:
+      - application/json
+      responses:
+        "202":
+          description: Accepted
+          schema:
+            $ref: '#/definitions/types.StrategyCheckStartRes'
+        "400":
+          description: 'Bad Request -- a bad or repeated site (value, arg is the site), a bad list or a number the text does not have (value, arg is sites, pick, text or find), a picked strategy that cannot run (its own code), or a text that parse refuses as a whole'
+          schema:
+            $ref: '#/definitions/types.StrategyErrorRes'
+        "409":
+          description: 'Conflict -- a check or a search is running'
+          schema:
+            $ref: '#/definitions/types.StrategyCheckBusyRes'
+        "500":
+          description: 'Internal Server Error -- the strategies directory cannot be read (io), or no memory'
+          schema:
+            $ref: '#/definitions/types.StrategyErrorRes'
+        "503":
+          description: 'Service Unavailable -- DNS over HTTPS did not start (no_doh), or the rule and table of the uplink of the first enabled desync tunnel could not be set up (no_uplink, arg is its device)'
+          schema:
+            $ref: '#/definitions/types.StrategyErrorRes'
+      summary: 'Check strategies on sites'
+      tags:
+      - tunnels
+  /api/v1/strategy-files:
+    get:
+      description: 'Lists the uploaded files strategies can name as a blob; the ones that ship with firc are not listed'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/types.StrategyFilesRes'
+        "500":
+          description: 'Internal Server Error -- a directory cannot be read (the system error), or no memory'
+          schema:
+            $ref: '#/definitions/types.StrategyErrorRes'
+      summary: 'List strategy files'
+      tags:
+      - tunnels
+  /api/v1/strategy-finds:
+    get:
+      description: 'Returns what the running search, or the last one, has found. It is kept in memory only, until the next search; a check leaves it alone'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/types.StrategyFindsRes'
+        "500":
+          description: 'Internal Server Error -- the strategies directory cannot be read (the system error), or no memory'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+      summary: 'Show the strategies a search found'
+      tags:
+      - tunnels
+  /api/v1/strategy-files/{name}:
+    delete:
+      description: 'Removes an uploaded file no user strategy names'
+      parameters:
+      - description: 'File name: 1 to 64 of A-Z a-z 0-9 . _ -, not starting with a dot or 0x'
+        in: path
+        name: name
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "204":
+          description: 'No Content'
+        "404":
+          description: 'Not Found -- no uploaded file with that name'
+          schema:
+            $ref: '#/definitions/types.StrategyErrorRes'
+        "409":
+          description: 'Conflict -- strategies name it (used)'
+          schema:
+            $ref: '#/definitions/types.StrategyErrorRes'
+        "500":
+          description: 'Internal Server Error -- the file cannot be removed (the system error)'
+          schema:
+            $ref: '#/definitions/types.StrategyErrorRes'
+        "503":
+          description: 'Service Unavailable -- tunnels are not running'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+      summary: 'Delete a strategy file'
+      tags:
+      - tunnels
+    put:
+      consumes:
+      - application/json
+      description: 'Stores a file for strategies to name as a blob, over one no saved strategy plays. Restarts every running desync tunnel once when a saved strategy plays differently with it (it could not be played, or left the file out as optional), else nothing'
+      parameters:
+      - description: 'File name: 1 to 64 of A-Z a-z 0-9 . _ -, not starting with a dot or 0x'
+        in: path
+        name: name
+        required: true
+        type: string
+      - description: 'The bytes'
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/types.StrategyFilePutReq'
+      produces:
+      - application/json
+      responses:
+        "204":
+          description: 'No Content'
+        "400":
+          description: 'Bad Request -- not a file name (name), empty or over 8192 bytes (size), or not base64 (value)'
+          schema:
+            $ref: '#/definitions/types.StrategyErrorRes'
+        "409":
+          description: 'Conflict -- a file with that name ships with firc (shipped), strategies name the one stored (used), or 32 files are stored (files_full)'
+          schema:
+            $ref: '#/definitions/types.StrategyErrorRes'
+        "500":
+          description: 'Internal Server Error -- the file cannot be written (the system error), the old one stays'
+          schema:
+            $ref: '#/definitions/types.StrategyErrorRes'
+        "503":
+          description: 'Service Unavailable -- tunnels are not running'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+      summary: 'Store a strategy file'
       tags:
       - tunnels
 securityDefinitions:

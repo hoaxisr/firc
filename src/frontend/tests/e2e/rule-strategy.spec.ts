@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 
+import { MockStrategies } from "../../dev/strategies";
 import { GroupsPage } from "./pages/GroupsPage";
 import { signedIn } from "./pages/session";
 
@@ -22,11 +23,35 @@ let strategyFailures = 0;
 
 const STRATEGIES = [
   { id: "none", kind: "none", name: "", text: "" },
-  ...[1, 2, 3, 10].map((n) => ({ id: `golden:${n}`, kind: "golden", name: "", text: "fake" })),
+  ...[1, 2, 3, 10].map((n) => ({
+    id: `golden:${n}`,
+    kind: "golden",
+    name: "",
+    text: "fake",
+    parts: [{ kind: "fake", arg: `site${n}.example` }],
+  })),
   ...[1, 2].map((n) => ({ id: `silver:${n}`, kind: "silver", name: "", text: "fake" })),
-  ...[1, 2, 24].map((n) => ({ id: `quic:${n}`, kind: "quic", name: "", text: "" })),
+  ...[1, 2, 24].map((n) => ({
+    id: `quic:${n}`,
+    kind: "quic",
+    name: "",
+    text: "",
+    parts: [
+      { kind: "fake", arg: "www.google.com" },
+      { kind: "times", arg: String(n + 1) },
+      { kind: "split", arg: "sni+1,endhost-1" },
+    ],
+  })),
   { id: "user:mine", kind: "user", name: "mine", text: "--lua-desync=multisplit:pos=1" },
-  { id: "", kind: "user", name: "Bad Name", text: "", error: "not a strategy name" },
+  {
+    id: "",
+    kind: "user",
+    name: "Bad Name",
+    text: "",
+    error: "not a strategy name",
+    code: "name",
+    arg: "Bad Name",
+  },
 ];
 
 const group = (
@@ -88,7 +113,7 @@ async function setup(
   await page.route(/\/strategies(\?.*)?$/, (route) =>
     strategyFailures-- > 0
       ? route.fulfill({ status: 500, json: { error: "down" } })
-      : route.fulfill({ json: { strategies: STRATEGIES } }),
+      : route.fulfill({ json: { strategies: STRATEGIES, running: true } }),
   );
   await page.route(/\/groups\/[^/]+\/lists\/[^/]+\/rules(\?.*)?$/, (route) =>
     route.fulfill({
@@ -228,6 +253,9 @@ test.describe("A rule's desync strategy", () => {
     await expect(page.locator('[data-select-item][data-value="golden:10"]')).toContainText(
       "Golden #10",
     );
+    await expect(page.locator('[data-select-item][data-value="golden:10"]')).toContainText(
+      "fake hello of site10.example",
+    );
     await page.keyboard.press("Escape");
     await row.locator("[data-strategy-quic] [data-select-trigger]").click();
     expect(await shown()).toEqual(["auto", "none", "quic:1", "quic:2", "quic:24"]);
@@ -235,6 +263,101 @@ test.describe("A rule's desync strategy", () => {
     await row.locator("[data-strategy-search]").fill("silver");
     await row.locator("[data-strategy-tcp] [data-select-trigger]").click();
     expect(await shown()).toEqual(["auto", "none", "silver:1", "silver:2"]);
+    await page.keyboard.press("Escape");
+    await row.locator("[data-strategy-search]").fill("site3.example");
+    await row.locator("[data-strategy-tcp] [data-select-trigger]").click();
+    expect(await shown()).toEqual(["auto", "none", "golden:3"]);
+  });
+
+  test("the picker says in Russian why an own strategy cannot be used", async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem("locale", JSON.stringify({ value: "ru" })));
+    await setup(page, [DESYNC()]);
+    const row = ruleOf(page, 0, 0);
+    await row.locator("[data-rule-strategy]").click();
+    await row.locator("[data-strategy-tcp] [data-select-trigger]").click();
+    const bad = page.locator('[data-select-item][data-value="file:Bad Name"]');
+    await expect(bad).toHaveAttribute("data-disabled", "");
+    await expect(bad.locator("[data-value^='Имя не подходит']")).toHaveCount(1);
+  });
+
+  for (const width of [1100, 375, 320]) {
+    test(`a QUIC choice has its second line and fits ${width} px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 760 });
+      await page.addInitScript(() =>
+        localStorage.setItem("locale", JSON.stringify({ value: "ru" })),
+      );
+      await setup(page, [DESYNC()]);
+      const row = ruleOf(page, 0, 0);
+      await row.locator("[data-rule-strategy]").click();
+      await row.locator("[data-strategy-quic] [data-select-trigger]").click();
+      const item = page.locator('[data-select-item][data-value="quic:1"]');
+      await expect(item).toHaveText(
+        /QUIC №1\s*поддельное приветствие www\.google\.com, 2 раза, разрез после первой буквы имени сайта и перед последней/,
+      );
+      const spill = await page.locator("[data-select-content]").evaluate((el) => {
+        const box = el.getBoundingClientRect();
+        return [el, ...el.querySelectorAll("*")]
+          .filter((x) => {
+            const { left, right } = x.getBoundingClientRect();
+            return left < 0 || right > Math.min(window.innerWidth, box.right) + 0.5;
+          })
+          .map((x) => x.className || x.tagName);
+      });
+      expect(spill).toEqual([]);
+      await item.click();
+      await expect(row.locator("[data-rule-strategy]")).toHaveText("QUIC: QUIC №1");
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+      ).toBeLessThanOrEqual(0);
+    });
+  }
+
+  test("a list opens with a far choice in sight and does not move the page", async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 560 });
+    const names = ["a", "b", "c", "d", "e", "f"].map((x, i) =>
+      rule(`0b00000${i}`, `${x}.example`, "domain", { strategy: { quic: "quic:23" } }),
+    );
+    await setup(page, [group("0a000001", "Desync", "tunvless1", names)]);
+    const mock = new MockStrategies({ own: [], files: [], now: () => 1790000000 });
+    await page.route(/\/strategies(\?.*)?$/, (route) =>
+      route.fulfill({ json: mock.rows([], true) }),
+    );
+    const row = ruleOf(page, 0, 0);
+    await row.locator("[data-rule-strategy]").click();
+    const trigger = row.locator("[data-strategy-quic] [data-select-trigger]");
+    await expect(trigger).toHaveText("QUIC #23");
+    const list = page.locator("[data-select-content]");
+    const item = (value: string) => page.locator(`[data-select-item][data-value="${value}"]`);
+    const at = () => page.evaluate(() => [window.scrollY, document.body.scrollTop]);
+    expect(
+      await page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight),
+    ).toBeGreaterThan(100);
+    await trigger.scrollIntoViewIfNeeded();
+    const before = await at();
+
+    await trigger.click();
+    await expect(item("quic:23")).toBeInViewport({ ratio: 1 });
+    await expect(item("quic:23")).toHaveAttribute("data-highlighted", "");
+    expect(await at()).toEqual(before);
+    await page.keyboard.press("ArrowDown");
+    await expect(item("quic:24")).toHaveAttribute("data-highlighted", "");
+    await expect(item("quic:24")).toBeInViewport({ ratio: 1 });
+    await list.evaluate((el) => (el.scrollTop = 0));
+    await page.waitForTimeout(300);
+    expect(await list.evaluate((el) => el.scrollTop)).toBe(0);
+
+    await item("quic:4").click();
+    await expect(trigger).toHaveText("QUIC #4");
+    await trigger.click();
+    await expect(item("quic:4")).toBeInViewport({ ratio: 1 });
+    expect(await list.evaluate((el) => el.scrollTop)).toBe(0);
+    await page.keyboard.press("Escape");
+
+    await row.locator("[data-strategy-search]").fill("reverse");
+    await trigger.click();
+    await expect(item("auto")).toBeInViewport({ ratio: 1 });
+    await expect(item("quic:24")).toBeVisible();
+    await expect(item("quic:23")).toHaveCount(0);
   });
 
   test("no picker on a subnet rule, a list rule, or a group with no desync tunnel", async ({

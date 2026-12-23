@@ -487,6 +487,41 @@ jobs:
       - name: Tunnel tests in namespaces
         run: sudo make -C src/tunvless e2e
 
+  daemon_tunvless:
+    name: The daemon with a real tunvless
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget python3 iproute2 iptables openssl libpcre2-dev libyaml-dev libmnl-dev libcjson-dev libcurl4-openssl-dev zlib1g-dev
+
+      - name: Build
+        run: |
+          make -C src/tunvless fetch
+          make -C src/tunvless CFLAGS_EXTRA=-Werror out/tunvless out/tests/dsymempre
+          make -C src/backend-c CFLAGS_EXTRA=-Werror build/host/tests/test_tunsup build/host/tests/test_stratcheck
+
+      - name: Allow namespaces
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo modprobe -a tun iptable_filter iptable_mangle iptable_raw xt_mark xt_tcpudp || true
+
+      - name: Daemon tests with a real tunvless, none skipped
+        working-directory: src/backend-c
+        run: |
+          set -eu
+          run() {
+            timeout 120 unshare -Urmn "build/host/tests/$1" -t "$2" >out.txt 2>&1 || { cat out.txt; exit 1; }
+            cat out.txt
+            grep -qxF "Pass: $3, fail: 0, skip: 0." out.txt
+          }
+          run test_tunsup real_tunvless_runs_a_desync_slot 1
+          run test_stratcheck real_tunvless 2
+
   tunvless_cross:
     name: tunvless cross build and tests under qemu (${{ matrix.arch }})
     runs-on: ubuntu-24.04
@@ -544,7 +579,7 @@ jobs:
                  scryptomatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch dialmatch probematch xconnmatch \
                  fmaskmatch fmlinkmatch tscratchmatch gorandmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch \
                  dsygoldenmatch dsyframematch dsyflowmatch dsyconfmatch \
-                 ctlmapmatch ctlinbmatch ibhsmatch ratelogmatch addr6match tstackmatch qinitmatch dsyqplaymatch dsymemmatch dsycatmatch dsylearnmatch dsypinmatch dsyusermatch urlcheckmatch optsmatch bwmemmatch svciomatch svcsharedmatch bwtestmatch"
+                 ctlmapmatch ctlinbmatch ibhsmatch ratelogmatch addr6match tstackmatch qinitmatch dsyqplaymatch dsymemmatch dsycatmatch dsylearnmatch dsycheckmatch dsydescmatch dsyfindmatch dsypinmatch dsyusermatch urlcheckmatch optsmatch bwmemmatch svciomatch svcsharedmatch bwtestmatch"
           run=""
           for t in $tests; do
             case " $SKIP " in *" $t "*) echo "skipped under qemu: $t"; continue ;; esac

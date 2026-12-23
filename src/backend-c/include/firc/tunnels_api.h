@@ -7,7 +7,9 @@
 #include "firc/app.h"
 #include "firc/httpd.h"
 #include "firc/tunnels.h"
+#include "firc/doh.h"
 #include "firc/speedtest.h"
+#include "firc/stratcheck.h"
 #include "firc/tunprobe.h"
 #include "firc/tunrun.h"
 #include "firc/tunsubs.h"
@@ -30,6 +32,8 @@ typedef struct firc_tunnels_ctx {
     tun_probe_call_t *probe;
     firc_speedtest_t *speed;
     const char *iperf3;
+    firc_doh_t *doh;
+    firc_stratcheck_t *check;
     firc_tun_rate_t rates[FIRC_TUN_MAX * (2 + FIRC_TUN_MAX_INBOUNDS)];
 } firc_tunnels_ctx_t;
 
@@ -37,7 +41,6 @@ typedef struct firc_tunnels_ctx {
    no bodies, a NULL app lists no groups, a NULL sysfs_net reads /sys/class/net; probe starts NULL. */
 void firc_tunnels_register_routes(firc_httpd_t *h, firc_tunnels_ctx_t *ctx);
 
-/* Kills a probe and a speed test in flight and drops the probe's answer; call before firc_httpd_destroy. NULL-safe. */
 void firc_tunnels_api_close(firc_tunnels_ctx_t *ctx);
 
 #endif

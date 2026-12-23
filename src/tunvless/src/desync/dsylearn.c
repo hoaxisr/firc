@@ -10,7 +10,6 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
@@ -20,11 +19,10 @@
 #include "dsycat.h"
 #include "dsyflow.h"
 #include "dsygolden.h"
-#include "dsyhello.h"
 #include "dsylprobe.h"
 #include "dsyqplay.h"
 #include "dsystrat.h"
-#include "sockmark.h"
+#include "dsytry.h"
 #include "tstack.h"
 
 #define DSYL_BURST_MT 8000u
@@ -32,8 +30,6 @@
 #define DSYL_RATE_MT_PER_MS 4u
 #define DSYL_BACKOFF_FIRST_MS 1800000ull
 #define DSYL_BACKOFF_MAX_MS 28800000ull
-#define DSYL_TRIAL_MS 5000
-#define DSYL_HELLO_CAP 4096
 #define DSYL_STACK (128 * 1024)
 
 void dsyl_bucket_init(struct dsyl_bucket *b, uint64_t now_ms) {
@@ -53,6 +49,16 @@ uint64_t dsyl_bucket_take(struct dsyl_bucket *b, uint64_t now_ms) {
         return 0;
     }
     return (DSYL_TOKEN_MT - b->mt + DSYL_RATE_MT_PER_MS - 1) / DSYL_RATE_MT_PER_MS;
+}
+
+int dsyl_bucket_wait(int stop_fd, pthread_mutex_t *mu, struct dsyl_bucket *b) {
+    for (;;) {
+        pthread_mutex_lock(mu);
+        uint64_t wait = dsyl_bucket_take(b, dsyt_now_ms());
+        pthread_mutex_unlock(mu);
+        if (!wait) return 0;
+        if (dsyt_wait(stop_fd, -1, 0, (int)wait) < 0) return -1;
+    }
 }
 
 static int bo_find(const struct dsyl_backoff *b, uint8_t proto, const char *name) {
@@ -158,12 +164,6 @@ static void changed_locked(struct dsyl_state *l, uint8_t proto, const char *name
     dsyl_changes_add(&l->ch, proto, name);
 }
 
-static uint64_t mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
 static uint64_t wall_s(void) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -171,22 +171,6 @@ static uint64_t wall_s(void) {
 }
 
 static int stopping(struct dsyl_state *l) { return __atomic_load_n(&l->stop, __ATOMIC_SEQ_CST); }
-
-static int wait_fd(struct dsyl_state *l, int fd, short ev, int ms) {
-    struct pollfd p[2] = {{.fd = l->efd, .events = POLLIN}, {.fd = fd, .events = ev}};
-    uint64_t due = mono_ms() + (uint64_t)(ms > 0 ? ms : 0);
-    for (;;) {
-        if (stopping(l)) return -1;
-        uint64_t now = mono_ms();
-        int left = now >= due ? 0 : (int)(due - now);
-        int r = poll(p, fd >= 0 ? 2 : 1, left);
-        if (r < 0 && errno == EINTR) continue;
-        if (r < 0) return 0;
-        if (p[0].revents) return -1;
-        if (r > 0 && fd >= 0 && p[1].revents) return 1;
-        if (left == 0) return 0;
-    }
-}
 
 static const char *safe_host(const char *name, char *out, size_t cap) {
     size_t i = 0;
@@ -221,71 +205,17 @@ static int record_if_current(struct dsyl_state *l, const struct dsyl_job *j, uin
     return cur;
 }
 
+static void skipped_if_current(struct dsyl_state *l, const struct dsyl_job *j, uint8_t id) {
+    pthread_mutex_lock(&l->mu);
+    if (j->gen == l->gen) dsymem_skipped(l->mem, id, wall_s());
+    pthread_mutex_unlock(&l->mu);
+}
+
 static int is_stale(struct dsyl_state *l, const struct dsyl_job *j) {
     pthread_mutex_lock(&l->mu);
     int stale = j->gen != l->gen;
     pthread_mutex_unlock(&l->mu);
     return stale;
-}
-
-static int dial(struct dsyl_state *l, const struct dsyl_job *j, int *fd_out) {
-    *fd_out = -1;
-    int udp = j->proto == DSY_QUIC;
-    int fd = socket(AF_INET, (udp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) return errno ? errno : EMFILE;
-    if (tr_sock_prepare(fd) != 0) {
-        close(fd);
-        return EPERM;
-    }
-    int one = 1;
-    if (!udp) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_port = htons(j->port);
-    memcpy(&a.sin_addr, j->addr, 4);
-    int err = 0;
-    if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
-        err = errno;
-        if (err == EINPROGRESS) {
-            int w = wait_fd(l, fd, POLLOUT, DSYL_TRIAL_MS);
-            if (w < 0) {
-                close(fd);
-                return EINTR;
-            }
-            if (w == 0) {
-                err = ETIMEDOUT;
-            } else {
-                socklen_t sl = sizeof err;
-                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &sl) != 0) err = errno;
-            }
-        }
-    }
-    if (err) {
-        close(fd);
-        return err;
-    }
-    *fd_out = fd;
-    return 0;
-}
-
-static int send_all(struct dsyl_state *l, int fd, const uint8_t *p, size_t n) {
-    uint64_t due = mono_ms() + DSYL_TRIAL_MS;
-    while (n) {
-        ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
-        if (w > 0) {
-            p += w;
-            n -= (size_t)w;
-            continue;
-        }
-        if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return -1;
-        uint64_t now = mono_ms();
-        if (now >= due) return -1;
-        int r = wait_fd(l, fd, POLLOUT, (int)(due - now));
-        if (r < 0) return -2;
-        if (r == 0) return -1;
-    }
-    return 0;
 }
 
 int dsyl_play_bounded(int fd, uint32_t mark, uint32_t connected, const uint8_t *hello, size_t n, const struct dsy_profile *prof) {
@@ -296,33 +226,6 @@ int dsyl_play_bounded(int fd, uint32_t mark, uint32_t connected, const uint8_t *
     int rc = dsy_play(fd, mark, connected, hello, n, prof);
     if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     return rc;
-}
-
-static int reply(struct dsyl_state *l, int fd, const uint8_t *hello, size_t hn, const char **reason) {
-    uint8_t buf[DSY_ANSWER_MAX];
-    size_t got = 0;
-    uint64_t due = mono_ms() + DSYL_TRIAL_MS;
-    for (;;) {
-        ssize_t r = recv(fd, buf + got, sizeof buf - got, 0);
-        if (r > 0) {
-            got += (size_t)r;
-            int v = dsyl_tls_verdict(hello, hn, buf, got, reason);
-            if (v != 0) return v;
-            if (got == sizeof buf) return 1;
-            continue;
-        }
-        if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-            *reason = "rst";
-            return -1;
-        }
-        uint64_t now = mono_ms();
-        int w = now >= due ? 0 : wait_fd(l, fd, POLLIN, (int)(due - now));
-        if (w < 0) return -2;
-        if (w == 0) {
-            *reason = "silent";
-            return -1;
-        }
-    }
 }
 
 struct dsyl_qprobe {
@@ -361,7 +264,7 @@ static int qplay(int fd, struct dsyl_qprobe *b, uint8_t id) {
 }
 
 static int qreply(struct dsyl_state *l, int fd, struct dsyl_qprobe *b, const char **reason) {
-    uint64_t due = mono_ms() + DSYL_TRIAL_MS;
+    uint64_t due = dsyt_now_ms() + DSYT_TRIAL_MS;
     for (;;) {
         ssize_t r = recv(fd, b->rx, sizeof b->rx, 0);
         if (r >= 0) {
@@ -372,8 +275,8 @@ static int qreply(struct dsyl_state *l, int fd, struct dsyl_qprobe *b, const cha
             *reason = "icmp";
             return -1;
         }
-        uint64_t now = mono_ms();
-        int w = now >= due ? 0 : wait_fd(l, fd, POLLIN, (int)(due - now));
+        uint64_t now = dsyt_now_ms();
+        int w = now >= due ? 0 : dsyt_wait(l->efd, fd, POLLIN, (int)(due - now));
         if (w < 0) return -2;
         if (w == 0) {
             *reason = "silent";
@@ -382,21 +285,11 @@ static int qreply(struct dsyl_state *l, int fd, struct dsyl_qprobe *b, const cha
     }
 }
 
-static int bucket_wait(struct dsyl_state *l) {
-    for (;;) {
-        pthread_mutex_lock(&l->mu);
-        uint64_t wait = dsyl_bucket_take(&l->bucket, mono_ms());
-        pthread_mutex_unlock(&l->mu);
-        if (!wait) return 0;
-        if (wait_fd(l, -1, 0, (int)wait) < 0) return -1;
-    }
-}
-
 static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
     uint8_t order[DSY_MEM_MAX];
     int quic = j->proto == DSY_QUIC;
     int n = dsymem_sweep(l->mem, (enum dsy_proto)j->proto, j->name, DSY_MEM_MAX - 1, order, DSY_MEM_MAX, wall_s());
-    uint8_t *hello = quic ? NULL : malloc(DSYL_HELLO_CAP);
+    struct dsyl_hello *hello = quic ? NULL : malloc(sizeof *hello);
     struct dsyl_qprobe *qb = quic ? malloc(sizeof *qb) : NULL;
     if (quic ? !qb : !hello) {
         free(hello);
@@ -409,23 +302,23 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
     for (int i = 0; i < n && !stopping(l); i++) {
         uint8_t id = order[i];
         if (fd < 0) {
-            if (bucket_wait(l) < 0) break;
+            if (dsyl_bucket_wait(l->efd, &l->mu, &l->bucket) < 0) break;
             if (is_stale(l, j)) {
                 *stale = 1;
                 break;
             }
-            uint64_t t0 = mono_ms();
-            int err = dial(l, j, &fd);
+            uint64_t t0 = dsyt_now_ms();
+            int err = dsyt_dial(l->efd, quic, j->addr, j->port, &fd);
             if (err == EINTR) break;
             if (err) {
                 const char *why = dsycat_dial_reason(err);
                 fprintf(stderr, "tunvless[debug]: desync %s: learner dial failed (%s) in %llu ms\n",
-                        safe_host(j->name, h, sizeof h), why ? why : "local", (unsigned long long)(mono_ms() - t0));
+                        safe_host(j->name, h, sizeof h), why ? why : "local", (unsigned long long)(dsyt_now_ms() - t0));
                 if (!why) {
                     won = -1;
                     break;
                 }
-                record_if_current(l, j, 0, 0, (uint32_t)(mono_ms() - t0), why, 1);
+                record_if_current(l, j, 0, 0, (uint32_t)(dsyt_now_ms() - t0), why, 1);
                 if (++cfail == 2) break;
                 continue;
             }
@@ -437,7 +330,7 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
                 won = -1;
                 break;
             }
-            uint64_t t0 = mono_ms();
+            uint64_t t0 = dsyt_now_ms();
             const char *reason = "ok";
             int v = qplay(fd, qb, id);
             if (v == 1) {
@@ -453,7 +346,7 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
             } else {
                 reason = "play";
             }
-            uint32_t lat = (uint32_t)(mono_ms() - t0);
+            uint32_t lat = (uint32_t)(dsyt_now_ms() - t0);
             if (record_if_current(l, j, id, v == 1, lat, v == 1 ? "ok" : reason, 0)) {
                 log_verdict(j, id, v == 1 ? "win" : "loss", v == 1 ? "ok" : reason, lat);
             } else {
@@ -470,26 +363,26 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
             }
             continue;
         }
-        size_t hn = 0;
-        if (dsyl_tls_hello(j->name, hello, DSYL_HELLO_CAP, &hn) != 0) {
+        if (dsyl_tls_hello(j->name, hello) != 0) {
             won = -1;
             break;
         }
-        uint64_t t0 = mono_ms();
+        uint64_t t0 = dsyt_now_ms();
         const char *reason = "ok";
+        struct dsy_profile prof;
         int v;
         if (id == 0) {
-            int sr = send_all(l, fd, hello, hn);
+            int sr = dsyt_send_all(l->efd, fd, hello->b, hello->n);
             if (sr == -2) break;
             v = sr == 0 ? 0 : -1;
             if (sr) reason = "play";
         } else {
-            struct dsy_profile prof;
             if (dsystrat_tcp(id, &prof) != 0) continue;
-            int rc = dsyl_play_bounded(fd, l->mark, connected, hello, hn, &prof);
+            int rc = dsyl_play_bounded(fd, l->mark, connected, hello->b, hello->n, &prof);
             if (dsy_play_skipped(rc)) {
                 fprintf(stderr, "tunvless[debug]: desync %s: learner strategy %s skipped\n",
                         safe_host(j->name, h, sizeof h), slot_id(DSY_TCP, id, sid, sizeof sid));
+                skipped_if_current(l, j, id);
                 continue;
             }
             if (stopping(l)) break;
@@ -497,10 +390,10 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
             if (rc) reason = "play";
         }
         if (v == 0) {
-            v = reply(l, fd, hello, hn, &reason);
+            v = dsyt_reply(l->efd, fd, hello, id ? &prof : NULL, &reason);
             if (v == -2) break;
         }
-        uint32_t lat = (uint32_t)(mono_ms() - t0);
+        uint32_t lat = (uint32_t)(dsyt_now_ms() - t0);
         if (record_if_current(l, j, id, v == 1, lat, v == 1 ? "ok" : reason, 0)) {
             log_verdict(j, id, v == 1 ? "win" : "loss", v == 1 ? "ok" : reason, lat);
         } else {
@@ -517,7 +410,7 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
         }
     }
     if (fd >= 0) close(fd);
-    free(hello);
+    dsyl_hello_free(hello);
     free(qb);
     return won;
 }
@@ -549,7 +442,7 @@ static void *worker(void *arg) {
         line[0] = 0;
         if (won == 1 && !stale) dsyl_backoff_forget(&l->bo, j.proto, j.name);
         if (won == 0 && !stale && !l->stop) {
-            uint64_t now = mono_ms();
+            uint64_t now = dsyt_now_ms();
             dsyl_backoff_fail(&l->bo, j.proto, j.name, now);
             uint64_t until = now;
             dsyl_backoff_blocked(&l->bo, j.proto, j.name, now, &until);
@@ -590,7 +483,7 @@ int dsylearn_start(struct dsy_mem *mem, uint32_t mark) {
     l->ch.n = 0;
     l->ch.over = false;
     dsyl_backoff_reset(&l->bo);
-    dsyl_bucket_init(&l->bucket, mono_ms());
+    dsyl_bucket_init(&l->bucket, dsyt_now_ms());
     l->stop = l->efd < 0;
     pthread_mutex_unlock(&l->mu);
     if (l->efd < 0) return -1;

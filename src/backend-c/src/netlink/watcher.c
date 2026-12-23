@@ -227,7 +227,7 @@ static void on_readable(firc_loop_t *loop, int fd, uint32_t events, void *ud) {
 }
 
 static firc_err_t open_socket(firc_nl_watcher_t *w) {
-    w->nl = mnl_socket_open(NETLINK_ROUTE);
+    w->nl = mnl_socket_open2(NETLINK_ROUTE, SOCK_CLOEXEC);
     if (!w->nl) { return firc_err_from_errno(errno); }
 
     /* Room for route-multicast bursts; SO_RCVBUFFORCE passes rmem_max with CAP_NET_ADMIN. */

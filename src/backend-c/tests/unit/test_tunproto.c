@@ -823,6 +823,81 @@ TEST tunproto_rejects_bad_dsy(void)
     PASS();
 }
 
+TEST tunproto_parses_dsyown(void)
+{
+    firc_tev_t e = parse("{\"type\":\"dsyown\",\"id\":\"user:mine\",\"tried\":4,\"won\":2,\"names\":[\"youtube.com\",\"a-0.b\"]}");
+    ASSERT_EQ(FIRC_TEV_DSYOWN, e.kind);
+    ASSERT_STR_EQ("user:mine", e.dsy_strategy);
+    ASSERT_EQ(4u, e.own_tried);
+    ASSERT_EQ(2u, e.own_won);
+    ASSERT_EQ(2, e.n_own_names);
+    ASSERT_STR_EQ("youtube.com", e.own_names);
+    ASSERT_STR_EQ("a-0.b", e.own_names + 12);
+    e = parse("{\"type\":\"dsyown\",\"id\":\"user:0\",\"tried\":4294967295,\"won\":4294967295,\"names\":[]}");
+    ASSERT_EQ(FIRC_TEV_DSYOWN, e.kind);
+    ASSERT_EQ(4294967295u, e.own_won);
+    ASSERT_EQ(0, e.n_own_names);
+    char line[1100];
+    int n = snprintf(line, sizeof line, "{\"type\":\"dsyown\",\"id\":\"user:mine\",\"tried\":40,\"won\":40,\"names\":[");
+    for (int i = 0; i < 32; i++) {
+        n += snprintf(line + n, sizeof line - (size_t)n, "%s\"n%d.com\"", i > 0 ? "," : "", 10 + i);
+    }
+    snprintf(line + n, sizeof line - (size_t)n, "]}");
+    e = parse(line);
+    ASSERT_EQ(FIRC_TEV_DSYOWN, e.kind);
+    ASSERT_EQ(32, e.n_own_names);
+    ASSERT_STR_EQ("n41.com", e.own_names + 31 * 8);
+    snprintf(line + n, sizeof line - (size_t)n, ",\"n42.com\"]}");
+    ASSERT_EQ(FIRC_TEV_BAD, parse(line).kind);
+    PASS();
+}
+
+TEST tunproto_rejects_bad_dsyown(void)
+{
+    static const char *const bad[] = {
+        "{\"type\":\"dsyown\"}",
+        "{\"type\":\"dsyown\",\"tried\":1,\"won\":1,\"names\":[]}",
+        "{\"type\":\"dsyown\",\"id\":7,\"tried\":1,\"won\":1,\"names\":[]}",
+        "{\"type\":\"dsyown\",\"id\":\"none\",\"tried\":1,\"won\":1,\"names\":[]}",
+        "{\"type\":\"dsyown\",\"id\":\"golden:1\",\"tried\":1,\"won\":1,\"names\":[]}",
+        "{\"type\":\"dsyown\",\"id\":\"user:\",\"tried\":1,\"won\":1,\"names\":[]}",
+        "{\"type\":\"dsyown\",\"id\":\"user:Mine\",\"tried\":1,\"won\":1,\"names\":[]}",
+        "{\"type\":\"dsyown\",\"id\":\"user:abcdefghijklmnopqrstuvwxyz0123456\",\"tried\":1,\"won\":1,\"names\":[]}",
+        "{\"type\":\"dsyown\",\"id\":\"user:a\",\"won\":0,\"names\":[]}",
+        "{\"type\":\"dsyown\",\"id\":\"user:a\",\"tried\":1,\"names\":[]}",
+        "{\"type\":\"dsyown\",\"id\":\"user:a\",\"tried\":1,\"won\":1}",
+        "{\"type\":\"dsyown\",\"id\":\"user:a\",\"tried\":-1,\"won\":0,\"names\":[]}",
+        "{\"type\":\"dsyown\",\"id\":\"user:a\",\"tried\":1.5,\"won\":1,\"names\":[]}",
+        "{\"type\":\"dsyown\",\"id\":\"user:a\",\"tried\":4294967296,\"won\":1,\"names\":[]}",
+        "{\"type\":\"dsyown\",\"id\":\"user:a\",\"tried\":1,\"won\":\"1\",\"names\":[]}",
+        "{\"type\":\"dsyown\",\"id\":\"user:a\",\"tried\":1,\"won\":2,\"names\":[]}",
+        "{\"type\":\"dsyown\",\"id\":\"user:a\",\"tried\":2,\"won\":1,\"names\":[\"a\",\"b\"]}",
+        "{\"type\":\"dsyown\",\"id\":\"user:a\",\"tried\":1,\"won\":1,\"names\":\"a\"}",
+        "{\"type\":\"dsyown\",\"id\":\"user:a\",\"tried\":1,\"won\":1,\"names\":{\"0\":\"a\"}}",
+        "{\"type\":\"dsyown\",\"id\":\"user:a\",\"tried\":1,\"won\":1,\"names\":[1]}",
+        "{\"type\":\"dsyown\",\"id\":\"user:a\",\"tried\":1,\"won\":1,\"names\":[null]}",
+        "{\"type\":\"dsyown\",\"id\":\"user:a\",\"tried\":1,\"won\":1,\"names\":[\"\"]}",
+        "{\"type\":\"dsyown\",\"id\":\"user:a\",\"tried\":1,\"won\":1,\"names\":[\"A.com\"]}",
+        "{\"type\":\"dsyown\",\"id\":\"user:a\",\"tried\":2,\"won\":2,\"names\":[\"a.com\",\"b c\"]}",
+        "{\"type\":\"dsyown\",\"id\":\"user:a\",\"tried\":1,\"won\":1,\"names\":[\"a\\u0000b\"]}",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        firc_tev_t e = parse(bad[i]);
+        ASSERT_EQ_FMTm(bad[i], FIRC_TEV_BAD, e.kind, "%d");
+        ASSERT_EQm(bad[i], 0, e.n_own_names);
+    }
+    char line[600];
+    char key[255];
+    memset(key, 'a', 254);
+    key[254] = 0;
+    snprintf(line, sizeof line, "{\"type\":\"dsyown\",\"id\":\"user:a\",\"tried\":1,\"won\":1,\"names\":[\"%s\"]}", key);
+    ASSERT_EQ(FIRC_TEV_BAD, parse(line).kind);
+    key[253] = 0;
+    snprintf(line, sizeof line, "{\"type\":\"dsyown\",\"id\":\"user:a\",\"tried\":1,\"won\":1,\"names\":[\"%s\"]}", key);
+    ASSERT_EQ(FIRC_TEV_DSYOWN, parse(line).kind);
+    PASS();
+}
+
 TEST miss_needs_a_dotted_quad_fake(void)
 {
     /* catches: the fake key misspelt, its bytes reversed, or an IPv6, short or garbage fake accepted */
@@ -1191,6 +1266,8 @@ int main(int argc, char **argv)
     RUN_TEST(parse_dsy_reads_via_learning_retry_at);
     RUN_TEST(parse_dsy_refuses_learning_without_fallback);
     RUN_TEST(tunproto_rejects_bad_dsy);
+    RUN_TEST(tunproto_parses_dsyown);
+    RUN_TEST(tunproto_rejects_bad_dsyown);
     RUN_TEST(each_tag_gives_its_level_and_is_cut);
     RUN_TEST(anything_but_a_whole_tag_is_info_and_kept);
     RUN_TEST(the_tag_is_read_within_len);

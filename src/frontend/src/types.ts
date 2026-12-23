@@ -63,16 +63,94 @@ export const RuleSchema = object({
 });
 export type Rule = InferOutput<typeof RuleSchema>;
 
+export type StrategyPart = { kind: string; arg: string };
+
+export type StrategyNote = { code: string; arg: string };
+
+export type StrategyStats = { tried: number; won: number; names: string[] };
+
 export type StrategyRow = {
   id: string;
   kind: "none" | "golden" | "silver" | "user" | "quic";
   name: string;
   text: string;
-  note?: string;
+  notes?: StrategyNote[];
   error?: string;
+  code?: string;
+  arg?: string;
+  parts?: StrategyPart[];
+  groups?: string[];
+  stats?: StrategyStats;
 };
 
-export type StrategiesRes = { strategies: StrategyRow[] };
+export type StrategiesRes = { strategies: StrategyRow[]; running: boolean };
+
+export type StrategyFile = { name: string; size: number; at: number; usedBy: string[] };
+
+export type StrategyFilesRes = { files: StrategyFile[] };
+
+export type StrategyFound = {
+  n: number;
+  state: "ok" | "file" | "refused" | "quic" | "known";
+  name: string;
+  text: string;
+  parts: StrategyPart[];
+  notes?: StrategyNote[];
+  code?: string;
+  arg?: string;
+  error?: string;
+  same?: string;
+  file?: { name: string; at: number };
+};
+
+export type StrategyParseRes = { found: StrategyFound[]; free: number };
+
+export type StrategyCheckSite = {
+  host: string;
+  state: "wait" | "closed" | "open" | "silent" | "no_address" | "no_dns";
+  opened: number;
+  tried: number;
+};
+
+export type StrategyCheckCell = {
+  state: "wait" | "run" | "end" | "unsent" | "noconn";
+  opened: number;
+  tried: number;
+};
+
+export type StrategyCheckRes = {
+  id: number;
+  state: "idle" | "running" | "done" | "stopped" | "timeout" | "failed" | "uplink_changed";
+  mode: "check" | "find";
+  end?: "none" | "enough" | "turned" | "silent" | "unsent";
+  found?: number;
+  done: number;
+  total: number;
+  leftS: number;
+  sites: StrategyCheckSite[];
+  pick: number[];
+  rows: { n: number; cells: StrategyCheckCell[] }[];
+};
+
+export type StrategySet = "quick" | "full";
+
+export type StrategyFind = {
+  text: string;
+  parts: StrategyPart[];
+  name: string;
+  family: number;
+  opened: number;
+  tried: number;
+  ms: number;
+  same?: string;
+};
+
+export type StrategyFindsRes = {
+  id: number;
+  site: string;
+  set: StrategySet | "";
+  found: StrategyFind[];
+};
 
 export function ruleTakesPorts(type: string): boolean {
   return type === "subnet" || type === "subnet6";

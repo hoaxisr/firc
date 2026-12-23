@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "dsy-files.h"
 #include "unit.h"
 #include "../src/desync/dsyblob.h"
 #include "../src/desync/dsyframe.h"
@@ -43,7 +44,7 @@ struct run {
 static int fill, two_bytes = -1;
 static struct hello hellos[16];
 static int nhello;
-static uint8_t blob[2048];
+static uint8_t blob[8192];
 static size_t blob_n;
 static char **frames;
 static int nframe;
@@ -371,10 +372,14 @@ static void vectors(char *text) {
         int want, got;
     } floors[16];
     struct dsy_profile p;
-    int nfloor = 0, nvec = 0, wrong = 0, refused = 0, random_bytes = 0, accepted = 0, row = 0, rows_equal = 1;
+    size_t files_n;
+    int nfile, nfloor = 0, nvec = 0, wrong = 0, refused = 0, random_bytes = 0, accepted = 0, row = 0, rows_equal = 1;
     int used[16] = {0}, windows = 0, kept = 0, nreason = 0, stated = -1;
     char reasons[8][24];
-    char *l, *strategy = NULL;
+    char *l, *strategy = NULL, dir[32];
+    files_make(dir);
+    files_n = files_of_vectors(dir, text, &nfile);
+    dsy_files_from(dir);
     while ((l = line_of(&text))) {
         if (*l == '#') continue;
         if (!strncmp(l, "hello ", 6)) {
@@ -448,7 +453,10 @@ static void vectors(char *text) {
     check("floor_does_not_fall: refused strategies", 0, refused);
     check("floor_does_not_fall: sources", 9, nfloor);
     for (int i = 0; i < nfloor; i++) check(floors[i].name, floors[i].want, floors[i].got);
-    check("the blob of the fixture is ours", (long)blob_n, (long)sizeof dsy_fake_default_tls);
+    check("the blob of the fixture is ours", (long)sizeof dsy_fake_default_tls, (long)(blob_n - files_n));
+    check("strategies_play_uploaded_files", 6, nfile);
+    dsy_files_from(NULL);
+    files_drop(dir);
 }
 
 static uint32_t seq_of(const struct run *r, int i) { return ntohl(*(const uint32_t *)(const void *)(r->b[i] + 24)) - 1000000u; }

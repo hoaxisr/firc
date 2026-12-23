@@ -142,6 +142,7 @@ ctx.load_cert_chain(cert, key)
 segs = {}
 isn = {}
 pays = {}
+signed = set()
 seg_lock = threading.Lock()
 stop = threading.Event()
 exempt = os.environ.get("DSY_EXEMPT", "")
@@ -191,6 +192,19 @@ def is_probe(hs):
     return b"h2" in alpn(hs)
 
 
+def tcp_options(tcp):
+    kinds, p, end = set(), 20, (tcp[12] >> 4) * 4
+    while p < end and tcp[p]:
+        kinds.add(tcp[p])
+        if tcp[p] == 1:
+            p += 1
+        elif p + 1 < end and tcp[p + 1] >= 2:
+            p += tcp[p + 1]
+        else:
+            break
+    return kinds
+
+
 def wire_verdict(name, rule, cport, need, data=b""):
     end = time.time() + 2
     while True:
@@ -204,6 +218,9 @@ def wire_verdict(name, rule, cport, need, data=b""):
     if rule.startswith("cut:"):
         n = int(rule.split(":", 1)[1])
         return "answer" if any(r == 0 and b == data[:n] for r, b in got) else "rst"
+    if rule == "md5-first":
+        with seg_lock:
+            return "answer" if cport in signed else "rst"
     fake = rule.split(":", 1)[1].encode()
     return "answer" if any(r > 100000 and fake in b for r, b in got) else "rst"
 
@@ -220,7 +237,7 @@ def verdict(name, src, hs=b"", cport=0, need=0, data=b""):
         return "answer"
     if rule == "probe-only":
         return "answer" if is_probe(hs) else "rst"
-    if rule == "sni-dpi" or rule.startswith("fakeseq:") or rule.startswith("cut:"):
+    if rule in ("sni-dpi", "md5-first") or rule.startswith("fakeseq:") or rule.startswith("cut:"):
         return wire_verdict(name, rule, cport, need, data)
     if rule.startswith("wan-delay:"):
         return "delay"
@@ -234,6 +251,9 @@ def verdict(name, src, hs=b"", cport=0, need=0, data=b""):
         return "silent" if n <= int(rule.split(":", 1)[1]) else "answer"
     if rule.startswith("decoy-first:"):
         return "decoy" if n <= int(rule.split(":", 1)[1]) else "answer"
+    if rule.startswith("open-between:"):
+        first, last = rule.split(":")[1:]
+        return "answer" if int(first) <= n <= int(last) else "rst"
     if rule.startswith("cut-first:"):
         return "half" if n <= int(rule.split(":", 1)[1]) else "answer"
     if rule in ("half", "halves"):
@@ -302,9 +322,12 @@ def capture():
             with seg_lock:
                 isn[sport] = seq
                 pays.pop(sport, None)
+                signed.discard(sport)
         if len(tcp) - doff > 0:
             with seg_lock:
                 segs[sport] = segs.get(sport, 0) + 1
+                if 19 in tcp_options(tcp):
+                    signed.add(sport)
                 if sport in isn:
                     pays.setdefault(sport, []).append(((seq - isn[sport] - 1) & 0xFFFFFFFF, bytes(tcp[doff:])))
     s.close()
@@ -626,7 +649,7 @@ def handle(c, n):
 
 
 def main():
-    wire = any(r == "sni-dpi" or r.startswith("fakeseq:") or r.startswith("cut:") for r in rules.values())
+    wire = any(r in ("sni-dpi", "md5-first") or r.startswith("fakeseq:") or r.startswith("cut:") for r in rules.values())
     if mode in ("dpi", "rstcap") or (mode == "srv" and wire):
         threading.Thread(target=capture, daemon=True).start()
         time.sleep(0.2)

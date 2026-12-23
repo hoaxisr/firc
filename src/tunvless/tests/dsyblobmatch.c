@@ -1,6 +1,10 @@
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
 #include "unit.h"
+#include "dsy-files.h"
 #include "dsy-hello.h"
 #include "../src/desync/dsyhello.h"
 #include "../src/desync/dsyblob.h"
@@ -489,6 +493,346 @@ static void shipped_blobs(void) {
     check("an unknown name", 1, dsy_blob_find("no_such_blob") == NULL);
 }
 
+static void names_of_files(void) {
+    static const char *const ok[] = {"a", "Tls_Max-1.bin", "0", "-x", "_", "a..b",
+                                     "a234567890123456789012345678901234567890123456789012345678901234"};
+    static const char *const bad[] = {"", ".", "..", ".hidden", "a/b", "../a", "a b", "a\\b", "a:b", "\xd1\x8f", "a\n", "0x16", "reasm_data",
+                                      "a2345678901234567890123456789012345678901234567890123456789012345"};
+    for (size_t i = 0; i < sizeof ok / sizeof *ok; i++) check(ok[i], 1, dsy_file_name_ok(ok[i]));
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) check(bad[i], 0, dsy_file_name_ok(bad[i]));
+}
+
+static void names_of_shipped_files(void) {
+    check("a shipped blob", 1, dsy_file_shipped("tls_clienthello_vk_com"));
+    check("the file it comes from", 1, dsy_file_shipped("tls_clienthello_vk_com.bin"));
+    check("another ending is another file", 0, dsy_file_shipped("tls_clienthello_vk_com.bak"));
+    check("a longer name", 0, dsy_file_shipped("tls_clienthello_vk_com2.bin"));
+    check("the beginning of a name", 0, dsy_file_shipped("tls_clienthello_vk"));
+    check("the file of a shipped blob is that blob", 1,
+          dsy_blob_find("tls_clienthello_vk_com.bin") == dsy_blob_find("tls_clienthello_vk_com"));
+}
+
+static long length_of(const char *name) {
+    const struct dsy_named_blob *b = dsy_blob_find(name);
+    return b ? (long)b->n : -1;
+}
+
+static void file_of_the_directory_is_a_blob(void) {
+    static const uint8_t bytes[] = {0, 1, 0xff, 0, 7};
+    uint8_t out[16];
+    size_t n = 0;
+    char dir[32];
+    files_make(dir);
+    files_put(dir, "own.bin", bytes, sizeof bytes);
+    check("before the directory is set", -1, length_of("own.bin"));
+    dsy_files_from(dir);
+    check("all its bytes", sizeof bytes, length_of("own.bin"));
+    if (dsy_blob_find("own.bin")) {
+        check_mem("as they are", bytes, dsy_blob_find("own.bin")->b, sizeof bytes);
+        check_str("under its name", "own.bin", dsy_blob_find("own.bin")->name);
+    }
+    check("the name is exact", -1, length_of("own"));
+    check("played", 0, dsy_blob(NULL, "own.bin", "", 0, out, sizeof out, &n));
+    check("played whole", sizeof bytes, (long)n);
+    dsy_files_from(NULL);
+    check("no directory", -1, length_of("own.bin"));
+    files_drop(dir);
+}
+
+static void files_are_listed_and_the_asked_ones_told_once(void) {
+    const char *names[DSY_FILES_MAX] = {0};
+    char dir[32], name[8];
+    int err = 7;
+    files_make(dir);
+    files_put(dir, "b.bin", "b", 1);
+    files_put(dir, "a.bin", "", 0);
+    files_put(dir, "c.bin", "c", 1);
+    files_put(dir, ".d.bin.tmp", "d", 1);
+    files_put(dir, "tls_clienthello_vk_com.bin", "e", 1);
+    dsy_files_from(dir);
+    check("three files of ours", 3, (long)dsy_files_list(names, &err));
+    check("no error", 0, err);
+    check_str("in name order: first", "a.bin", names[0]);
+    check_str("in name order: last", "c.bin", names[2]);
+    check("a list asks for none", 0, (long)dsy_files_asked());
+    dsy_blob_find("c.bin");
+    dsy_blob_find("a.bin");
+    dsy_blob_find("none.bin");
+    dsy_blob_find("tls_clienthello_vk_com");
+    check("asked, the empty one too", 5, (long)dsy_files_asked());
+    check("told once", 0, (long)dsy_files_asked());
+    dsy_blob_find("c.bin");
+    check("a second ask of the same file is told again", 4, (long)dsy_files_asked());
+    for (int i = 0; i < DSY_FILES_MAX; i++) {
+        snprintf(name, sizeof name, "f%02d", i);
+        files_put(dir, name, "f", 1);
+    }
+    dsy_blob_find("b.bin");
+    dsy_files_from(dir);
+    check("another list forgets what was asked", 0, (long)dsy_files_asked());
+    check("no more than the limit", DSY_FILES_MAX, (long)dsy_files_list(names, &err));
+    dsy_blob_find("f28");
+    check("the last place", 1, dsy_files_asked() == 1u << 31);
+    check("a file that is not there is no failure", 0, (dsy_blob_find("gone"), dsy_files_failed()));
+    files_put(dir, "z", "z", 1);
+    dsy_files_from(files_path(dir, "z"));
+    check("no files where the directory is a file", 0, (long)dsy_files_list(names, &err));
+    check("and why", ENOTDIR, err);
+    check("a directory that cannot be read is told", 1, dsy_files_failed());
+    dsy_files_from(NULL);
+    files_drop(dir);
+}
+
+static int open_files(void) {
+    int n = 0;
+    for (int fd = 0; fd < 256; fd++) n += fcntl(fd, F_GETFD) >= 0;
+    return n;
+}
+
+enum { AS_IT_IS, FOUR_BYTES_THEN_EIO, ONE_BY_ONE, BYTE_THEN_END };
+
+static int reading, reads;
+ssize_t __real_read(int fd, void *b, size_t n);
+ssize_t __wrap_read(int fd, void *b, size_t n);
+
+ssize_t __wrap_read(int fd, void *b, size_t n) {
+    int nth = reads++;
+    if (reading == AS_IT_IS) return __real_read(fd, b, n);
+    if (reading == ONE_BY_ONE) return __real_read(fd, b, n ? 1 : 0);
+    if (reading == BYTE_THEN_END) {
+        *(char *)b = 'x';
+        return !nth;
+    }
+    if (!nth) return __real_read(fd, b, 4);
+    errno = EIO;
+    return -1;
+}
+
+static int no_memory;
+char *__real_strdup(const char *s);
+char *__wrap_strdup(const char *s);
+
+char *__wrap_strdup(const char *s) { return no_memory ? NULL : __real_strdup(s); }
+
+static int names_left = -1;
+struct dirent *__real_readdir(DIR *d);
+struct dirent *__wrap_readdir(DIR *d);
+
+struct dirent *__wrap_readdir(DIR *d) {
+    if (names_left < 0) return __real_readdir(d);
+    if (names_left-- > 0) return __real_readdir(d);
+    names_left = 0;
+    errno = EIO;
+    return NULL;
+}
+
+static const char *fault_of(const char *name) {
+    const char *why = "unset";
+    int err;
+    length_of(name);
+    err = dsy_file_error(name, &why);
+    return err ? strerror(err) : why ? why : "no such file";
+}
+
+static void failed_read_is_an_error_not_a_short_file(void) {
+    char dir[32];
+    files_make(dir);
+    files_put(dir, "own", "abcdefgh", 8);
+    dsy_files_from(dir);
+    reads = 0;
+    reading = FOUR_BYTES_THEN_EIO;
+    check("nothing failed before a read", 0, dsy_files_failed());
+    check("4 bytes and an error", -1, length_of("own"));
+    check("a failed read is told", 1, dsy_files_failed());
+    reading = AS_IT_IS;
+    check_str("the error is kept", strerror(EIO), fault_of("own"));
+    check("until the next start", -1, length_of("own"));
+    dsy_files_from(dir);
+    reads = 0;
+    reading = ONE_BY_ONE;
+    check("8 short reads", 8, length_of("own"));
+    reading = AS_IT_IS;
+    if (dsy_blob_find("own")) check_mem("all the bytes", (const uint8_t *)"abcdefgh", dsy_blob_find("own")->b, 8);
+    files_drop(dir);
+    dsy_files_from(NULL);
+}
+
+static void fifo_that_gives_bytes_is_no_file(void) {
+    char dir[32];
+    files_make(dir);
+    check("fifo", 0, mkfifo(files_path(dir, "own"), 0644));
+    dsy_files_from(dir);
+    reads = 0;
+    reading = BYTE_THEN_END;
+    check("a fifo", -1, length_of("own"));
+    reading = AS_IT_IS;
+    check("it was not read", 0, reads);
+    files_drop(dir);
+    dsy_files_from(NULL);
+}
+
+static void names_that_cannot_be_listed_are_an_error(void) {
+    char dir[32];
+    files_make(dir);
+    files_put(dir, "own", "x", 1);
+    dsy_files_from(dir);
+    names_left = 0;
+    check_str("no name came", strerror(EIO), fault_of("own"));
+    dsy_files_from(dir);
+    names_left = 3;
+    check("a name that came is read", 1, length_of("own"));
+    check_str("one that did not may be there", strerror(EIO), fault_of("other"));
+    names_left = -1;
+    files_drop(dir);
+    dsy_files_from(NULL);
+}
+
+static void unreadable_files_directory_is_an_error(void) {
+    char dir[32], file[64];
+    files_make(dir);
+    files_put(dir, "plain", "x", 1);
+    snprintf(file, sizeof file, "%s/plain", dir);
+    dsy_files_from(file);
+    check_str("a file in place of the directory", strerror(ENOTDIR), fault_of("own"));
+    check_str("a name no file can have", "no such file", fault_of("my hello"));
+    check("the shipped ones stay", 517, length_of("tls_clienthello_vk_com"));
+    dsy_files_from(dir);
+    check_str("a new start forgets the error", "no such file", fault_of("own"));
+    files_drop(dir);
+    dsy_files_from(dir);
+    check_str("no directory is no error", "no such file", fault_of("own"));
+    no_memory = 1;
+    dsy_files_from("/nonexistent/dsyfiles");
+    no_memory = 0;
+    check_str("no memory for its name", strerror(ENOMEM), fault_of("own"));
+    dsy_files_from(NULL);
+    check_str("none given is no error", "no such file", fault_of("own"));
+}
+
+static void over_8192_empty_33rd_symlink_and_fifo_are_not_read(void) {
+    static uint8_t big[8193];
+    char dir[32], name[80];
+    int before, fifo;
+    files_make(dir);
+    for (int i = 0; i < 26; i++) {
+        snprintf(name, sizeof name, "m%02d", i);
+        files_put(dir, name, big, 1);
+    }
+    files_put(dir, "a-most", big, 8192);
+    files_put(dir, "b-over", big, 8193);
+    files_put(dir, "c-empty", big, 0);
+    check("fifo", 0, mkfifo(files_path(dir, "d-fifo"), 0644));
+    snprintf(name, sizeof name, "%s/m00", dir);
+    check("another fifo", 0, mkfifo(files_path(dir, "d-fifo-with-data"), 0644));
+    fifo = open(files_path(dir, "d-fifo-with-data"), O_RDWR);
+    check("data in it", 1, (long)write(fifo, "x", 1));
+    check("symlink", 0, symlink(name, files_path(dir, "e-link")));
+    files_put(dir, "z-33rd", big, 1);
+    files_put(dir, ".hidden", big, 1);
+    files_put(dir, "a name", big, 1);
+    files_put(dir, "0x16", big, 1);
+    files_put(dir, "fake_default_tls.bin", big, 1);
+    before = open_files();
+    dsy_files_from(dir);
+    alarm(20);
+    check("1 byte", 1, length_of("m00"));
+    check("8192 bytes", 8192, length_of("a-most"));
+    check("8193 bytes", -1, length_of("b-over"));
+    check("no bytes", -1, length_of("c-empty"));
+    check("a fifo", -1, length_of("d-fifo"));
+    check("a fifo with data", -1, length_of("d-fifo-with-data"));
+    check("a symlink", -1, length_of("e-link"));
+    check_str("8193 bytes: why", "is over 8192 bytes", fault_of("b-over"));
+    check_str("no bytes: why", "is empty", fault_of("c-empty"));
+    check_str("a fifo: why", "is not a regular file", fault_of("d-fifo"));
+    check_str("a symlink: why", "is not a regular file", fault_of("e-link"));
+    check("the 32nd name", 1, length_of("m25"));
+    check("the 33rd name", -1, length_of("z-33rd"));
+    alarm(0);
+    check("nothing is left open", before, open_files());
+    close(fifo);
+    unlink(files_path(dir, "m13"));
+    dsy_files_from(dir);
+    check("one name less and it is the 32nd", 1, length_of("z-33rd"));
+    files_drop(dir);
+    dsy_files_from(NULL);
+}
+
+static void directory_and_a_path_are_no_files(void) {
+    char dir[32], outside[64];
+    files_make(dir);
+    check("mkdir", 0, mkdir(files_path(dir, "sub"), 0755));
+    files_put(dir, "sub/in", "x", 1);
+    snprintf(outside, sizeof outside, "../%s/top", dir + 5);
+    files_put(dir, "top", "x", 1);
+    dsy_files_from(dir);
+    check("a directory", -1, length_of("sub"));
+    check_str("a directory: why", "is not a regular file", fault_of("sub"));
+    check("a file under it", -1, length_of("sub/in"));
+    check("a way out and back", -1, length_of(outside));
+    check("the file itself", 1, length_of("top"));
+    files_drop(dir);
+    dsy_files_from(NULL);
+}
+
+static void shipped_name_in_the_directory_is_ignored(void) {
+    char dir[32];
+    files_make(dir);
+    files_put(dir, "tls_clienthello_vk_com", "x", 1);
+    files_put(dir, "tls_clienthello_vk_com.bin", "x", 1);
+    dsy_files_from(dir);
+    check("shipped, 517 bytes", 517, length_of("tls_clienthello_vk_com"));
+    check("shipped, by its file", 517, length_of("tls_clienthello_vk_com.bin"));
+    files_drop(dir);
+    dsy_files_from(NULL);
+}
+
+static void only_named_files_are_read(void) {
+    char dir[32];
+    files_make(dir);
+    files_put(dir, "a", "1", 1);
+    files_put(dir, "b", "1", 1);
+    dsy_files_from(dir);
+    check("a is read when asked for", 1, length_of("a"));
+    files_put(dir, "a", "22", 2);
+    files_put(dir, "b", "22", 2);
+    check("and kept", 1, length_of("a"));
+    check("b was not read before it was named", 2, length_of("b"));
+    check("a stays where it is", 1, dsy_blob_find("a") == dsy_blob_find("a"));
+    dsy_files_from(dir);
+    check("a new start forgets a", 2, length_of("a"));
+    unlink(files_path(dir, "a"));
+    dsy_files_from(dir);
+    check("a file taken away", -1, length_of("a"));
+    check("b is there", 2, length_of("b"));
+    files_put(dir, "c", "1", 1);
+    dsy_files_from(dir);
+    check("the names are listed", 2, length_of("b"));
+    unlink(files_path(dir, "c"));
+    check_str("a file taken away after that", "no such file", fault_of("c"));
+    files_drop(dir);
+    dsy_files_from(NULL);
+}
+
+static void missing_directory_is_no_files(void) {
+    dsy_files_from("/nonexistent/dsyfiles");
+    check("no such directory", -1, length_of("own.bin"));
+    check("the shipped ones stay", 517, length_of("tls_clienthello_vk_com"));
+    dsy_files_from(NULL);
+}
+
+static void directory_name_need_not_outlive_the_call(void) {
+    char dir[32], given[32];
+    files_make(dir);
+    files_put(dir, "own", "x", 1);
+    strcpy(given, dir);
+    dsy_files_from(given);
+    memset(given, 'x', sizeof given - 1);
+    check("the directory given", 1, length_of("own"));
+    files_drop(dir);
+    dsy_files_from(NULL);
+}
+
 int main(void) {
     default_blob_is_awgm_template();
     reasm_is_the_real_hello();
@@ -513,5 +857,19 @@ int main(void) {
     rndsni_keeps_the_length_and_ends_in_a_zone();
     markers_of_a_cut_hello();
     shipped_blobs();
+    names_of_files();
+    names_of_shipped_files();
+    file_of_the_directory_is_a_blob();
+    files_are_listed_and_the_asked_ones_told_once();
+    failed_read_is_an_error_not_a_short_file();
+    fifo_that_gives_bytes_is_no_file();
+    unreadable_files_directory_is_an_error();
+    names_that_cannot_be_listed_are_an_error();
+    over_8192_empty_33rd_symlink_and_fifo_are_not_read();
+    directory_and_a_path_are_no_files();
+    shipped_name_in_the_directory_is_ignored();
+    only_named_files_are_read();
+    missing_directory_is_no_files();
+    directory_name_need_not_outlive_the_call();
     return unit_done("dsyblobmatch");
 }

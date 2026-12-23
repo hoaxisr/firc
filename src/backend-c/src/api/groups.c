@@ -634,25 +634,27 @@ static const firc_rule_t *stored_rule(const firc_group_t *stored, firc_id_t id) 
     return NULL;
 }
 
-typedef bool (*resolves_fn)(void *ud, const char *id, bool quic);
+typedef bool (*resolves_fn)(void *ud, const char *id, bool quic, int *fail);
 
-static const char *missing_pin(const firc_rule_t *r, resolves_fn resolves, void *ud, char *msg, size_t len) {
+static const char *missing_pin(const firc_rule_t *r, resolves_fn resolves, void *ud, char *msg, size_t len, int *fail) {
     const char *const ids[2] = {r->strategy_tcp, r->strategy_quic};
     for (size_t p = 0; p < 2; p++) {
-        if (firc_strategy_named(ids[p]) && !resolves(ud, ids[p], p == 1)) {
+        if (!firc_strategy_named(ids[p]) || resolves(ud, ids[p], p == 1, fail)) { continue; }
+        if (*fail != 0) {
+            snprintf(msg, len, "could not read strategy %.48s: %s", ids[p], strerror(*fail));
+        } else {
             snprintf(msg, len, "strategy %.48s does not exist", ids[p]);
-            return msg;
         }
+        return msg;
     }
     return NULL;
 }
 
-static bool strat_resolves(void *ud, const char *id, bool quic) {
-    int *fail = ud;
+static bool strat_resolves(void *ud, const char *id, bool quic, int *fail) {
+    (void)ud;
     bool found = false;
-    int err = firc_strat_resolve(firc_strat_dir(), id, quic, &found);
-    if (err != 0) { *fail = err; }
-    return err != 0 || found;
+    *fail = firc_strat_resolve(firc_strat_dir(), id, quic, &found);
+    return found;
 }
 
 static const char *pin_refusal(const firc_groups_ctx_t *ctx, const firc_group_t *g, const firc_group_t *stored,
@@ -667,8 +669,8 @@ static const char *pin_refusal(const firc_groups_ctx_t *ctx, const firc_group_t 
         }
         snprintf(field, flen, "rules[%zu].strategy", i);
         if (!has_desync_iface(ctx->tunrun, g)) { return "a strategy needs a desync tunnel in the group's interfaces"; }
-        const char *why = missing_pin(r, strat_resolves, fail, msg, mlen);
-        if (why != NULL || *fail != 0) { return why; }
+        const char *why = missing_pin(r, strat_resolves, NULL, msg, mlen, fail);
+        if (why != NULL) { return why; }
     }
     return NULL;
 }
@@ -852,6 +854,7 @@ static firc_err_t group_from_req(const firc_groups_ctx_t *ctx, const cJSON *req,
         dns_why = pin_refusal(ctx, group, existing, rules_field, sizeof(rules_field), msgbuf, msgbuf_len, &strat_fail);
     }
     if (strat_fail != 0) {
+        *err_msg = dns_why;
         firc_group_free(group);
         return strat_fail == ENOMEM ? FIRC_ERR_NOMEM : FIRC_ERR_IO;
     }
@@ -868,16 +871,19 @@ static firc_err_t group_from_req(const firc_groups_ctx_t *ctx, const cJSON *req,
 void firc_pin_view_free(firc_pin_view_t *v) {
     free(v->users);
     v->users = NULL;
+    dsy_user_files_free(&v->rows);
 }
 
-static bool view_resolves(void *ud, const char *id, bool quic) {
+static bool view_resolves(void *ud, const char *id, bool quic, int *fail) {
     firc_pin_view_t *v = ud;
     bool user = strncmp(id, "user:", 5) == 0;
     if (!v->scanned && user) {
         v->scanned = true;
         v->scan_err = firc_strat_users(firc_strat_dir(), &v->users, &v->n_users);
     }
-    return (user && v->scan_err != 0) || firc_strat_known(id, quic, v->users, v->n_users);
+    if (firc_strat_known(id, quic, v->users, v->n_users)) { return true; }
+    if (user && v->scan_err != 0) { *fail = firc_strat_fault(firc_strat_dir(), id, v->scan_err, &v->rows); }
+    return false;
 }
 
 static const char *lost_pin(const firc_pin_view_t *v, const firc_group_t *g, const firc_rule_t *r, char *buf,
@@ -898,7 +904,8 @@ static const char *lost_pin(const firc_pin_view_t *v, const firc_group_t *g, con
 static const char *pin_error(firc_pin_view_t *v, const firc_group_t *g, const firc_rule_t *r, char *buf, size_t len) {
     if (!firc_rule_has_strategy(r)) { return firc_app_pin_clash(v->app, g, r, buf, len); }
     if (!has_desync_iface(v->tunrun, g)) { return "no desync tunnel in the group's interfaces"; }
-    const char *why = missing_pin(r, view_resolves, v, buf, len);
+    int fail = 0;
+    const char *why = missing_pin(r, view_resolves, v, buf, len, &fail);
     if (why == NULL) { why = firc_app_pin_clash(v->app, g, r, buf, len); }
     return why != NULL ? why : lost_pin(v, g, r, buf, len);
 }
@@ -1141,7 +1148,7 @@ static bool hand_rules_set(firc_groups_ctx_t *ctx, firc_ruleset_t *rs, firc_grou
     firc_group_t probe = *cur;
     probe.rules = next->rules;
     probe.n_rules = next->n_rules;
-    char fieldbuf[48], msgbuf[96], id[FIRC_ID_STR_LEN];
+    char fieldbuf[48], msgbuf[160], id[FIRC_ID_STR_LEN];
     firc_id_format(cur->id, id);
     const char *why = model_refusal(&probe, fieldbuf, sizeof(fieldbuf));
     int strat_fail = 0;
@@ -1150,7 +1157,7 @@ static bool hand_rules_set(firc_groups_ctx_t *ctx, firc_ruleset_t *rs, firc_grou
                                       : NULL;
     if (strat_fail != 0) {
         firc_app_drop_hand_rules(rs, next);
-        firc_http_res_write_error(res, 500, firc_err_str(strat_fail == ENOMEM ? FIRC_ERR_NOMEM : FIRC_ERR_IO));
+        firc_http_res_write_error(res, 500, strat_fail == ENOMEM ? firc_err_str(FIRC_ERR_NOMEM) : pin_why);
         return false;
     }
     if (pin_why != NULL) {
@@ -1276,7 +1283,7 @@ static void handle_put_groups(firc_http_req_t *req, firc_http_res_t *res, void *
             cJSON_Delete(json);
             for (int j = 0; j < i; j++) { firc_group_free(new_groups[j]); }
             free(new_groups);
-            firc_http_res_write_error(res, 500, firc_err_str(err));
+            firc_http_res_write_error(res, 500, err == FIRC_ERR_IO ? err_msg : firc_err_str(err));
             return;
         }
         if (err != FIRC_OK) {
@@ -1328,7 +1335,7 @@ static void handle_create_group(firc_http_req_t *req, firc_http_res_t *res, void
     firc_err_t err = group_from_req(ctx, json, NULL, &group, &err_msg, &err_field, err_group, msgbuf, sizeof(msgbuf));
     cJSON_Delete(json);
     if (err != FIRC_OK && err != FIRC_ERR_INVAL) {
-        firc_http_res_write_error(res, 500, firc_err_str(err));
+        firc_http_res_write_error(res, 500, err == FIRC_ERR_IO ? err_msg : firc_err_str(err));
         return;
     }
     if (err != FIRC_OK) {
@@ -1379,7 +1386,7 @@ static void handle_put_group(firc_http_req_t *req, firc_http_res_t *res, void *u
     firc_err_t err = group_from_req(ctx, json, live, &built, &err_msg, &err_field, err_group, msgbuf, sizeof(msgbuf));
     cJSON_Delete(json);
     if (err != FIRC_OK && err != FIRC_ERR_INVAL) {
-        firc_http_res_write_error(res, 500, firc_err_str(err));
+        firc_http_res_write_error(res, 500, err == FIRC_ERR_IO ? err_msg : firc_err_str(err));
         return;
     }
     if (err != FIRC_OK) {

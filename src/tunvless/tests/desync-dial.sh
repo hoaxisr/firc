@@ -9,7 +9,7 @@ PRE="${DSYMEMPRE:-$HERE/../out/tests/dsymempre}"
 [ -x "$PRE" ] || skip "no preload tool $PRE (make out/tests/dsymempre)"
 PRE="$(cd "$(dirname "$PRE")" && pwd)/$(basename "$PRE")"
 
-for t in ip python3 unshare mount iptables openssl; do command -v $t >/dev/null 2>&1 || skip "no $t"; done
+for t in ip tc python3 unshare mount iptables openssl; do command -v $t >/dev/null 2>&1 || skip "no $t"; done
 
 if [ "${DSY_INNER:-}" != 1 ]; then
     NS=-mn
@@ -51,6 +51,8 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tmp/k.pem" -out "$tmp/c.pem"
     || skip "openssl cert"
 
 for n in c r s; do ip netns add dsd-$n || skip "netns add"; done
+ip netns exec dsd-s tc qdisc add dev lo root netem delay 1ms || skip "netem"
+ip netns exec dsd-s tc qdisc del dev lo root
 ip link add vc type veth peer name vr1
 ip link add vs type veth peer name vr2
 ip link set vc netns dsd-c; ip link set vr1 netns dsd-r
@@ -529,6 +531,22 @@ sleep 0.5
 check "fail_closed_on_fin makes max_attempts upstream connections" 3 \
     "$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
 stop_tun
+
+ip netns exec dsd-s iptables -A INPUT -p tcp --dport 443 -m length --length 100:65535 -j REJECT --reject-with tcp-reset \
+    || skip "iptables REJECT"
+rm -f "$tmp/memrej.bin"
+: >"$tmp/tun.log"
+start_tun "$tmp/memrej.bin"
+start_peer finclose
+check "reset_during_a_retry: the client is reset" RESET \
+    "$(ip netns exec dsd-c timeout 25 python3 -I -c "$CLIENT_FIN" 2>&1 | tail -n 1)"
+sleep 0.5
+stop_tun
+check "reset_during_a_retry: the second strategy was cut while it was played" 1 \
+    "$(grep -m 2 'desync dsd.test: strategy' "$tmp/tun.log" | tail -n 1 | grep -c 'loss (play)')"
+check "reset_during_a_retry still makes max_attempts upstream connections" 3 \
+    "$(grep -c '^ACCEPT' "$tmp/peer.out" 2>/dev/null)"
+ip netns exec dsd-s iptables -F INPUT
 
 CLIENT_HOLDFIN='
 import socket
@@ -1695,13 +1713,19 @@ printf '%s\n' '--lua-desync=multisplit:pos=1:repeats=150' >"$tmp/strategies/big"
 TUN_EXTRA="--desync-strategies $tmp/strategies"
 start_tun "$tmp/memu.bin"
 TUN_EXTRA=""
-DSY_NAMES=cut7.test=cut:7
+own_of() { sed -n 's/^{"type":"dsyown","id":"user:'"$1"'",\(.*\)}$/\1/p' "$EV" 2>/dev/null; }
+OWN0='"tried":0,"won":0,"names":[]'
+OWN1='"tried":1,"won":1,"names":["cut7.test"]'
+check "own_stats: every own strategy is reported at the start" "$OWN0 $OWN0" "$(own_of seven) $(own_of big)"
+DSY_NAMES=cut7.test=cut:7,n1.test=cut:7,n2.test=cut:7,n3.test=cut:7,n4.test=cut:7,n5.test=cut:7,n6.test=cut:7,n7.test=cut:7,n8.test=cut:7,n9.test=cut:7
 export DSY_NAMES
 start_peer srv
 unset DSY_NAMES
-UR="$(ip netns exec dsd-c timeout 240 python3 -I -c "$CLIENT_SRV" cut7.test 40 30 2>&1 | tail -n 1)"
-check "auto_reaches_a_user_slot: repeated connects end opened" "srv:cut7.test from 10.78.0.1" "${UR% after *}"
+check "an_untried_own_strategy_goes_first: the first connect opens" "srv:cut7.test from 10.78.0.1 after 1" \
+    "$(ip netns exec dsd-c timeout 30 python3 -I -c "$CLIENT_SRV" cut7.test 1 30 2>&1 | tail -n 1)"
 sleep 2.5
+check "tunnel_without_a_fallback_reports_too: tried on one name and it opened" "$OWN1" "$(own_of seven | tail -n 1)"
+check "tunnel_without_a_fallback_reports_too: a strategy that was not played stays at zero" "$OWN0" "$(own_of big)"
 check "auto_reaches_a_user_slot: the row names the user strategy as the winner" '"id":"user:seven","wins":1,"losses":0' \
     "$(dsy_last cut7.test)"
 check "auto_reaches_a_user_slot: no built-in won" 0 "$(dsy_of cut7.test | grep -v '"id":"user:seven"' | grep -c '"wins":[1-9]')"
@@ -1709,6 +1733,40 @@ check "auto_reaches_a_user_slot: the journal names the winner by its id" 1 \
     "$(grep -cE '^tunvless\[debug\]: desync cut7\.test: strategy user:seven win \(ok\) in [0-9]+ ms$' "$tmp/tun.log")"
 check "overflow_is_a_skip_not_a_loss: a strategy over the packet cap leaves no line" 0 "$(grep -c 'user:big' "$tmp/tun.log")"
 ULAST="$(dsy_last cut7.test)"
+stop_tun
+cp "$tmp/memu.bin" "$tmp/memo.bin"
+TUN_EXTRA="--desync-strategies $tmp/strategies"
+start_tun "$tmp/memo.bin"
+TUN_EXTRA=""
+check "loaded_memory_is_reported_after_a_start: once each" "$OWN1 $OWN0" "$(own_of seven) $(own_of big)"
+check "loaded_memory_is_reported_after_a_start: again opens" "srv:cut7.test from 10.78.0.1 after 1" \
+    "$(ip netns exec dsd-c timeout 30 python3 -I -c "$CLIENT_SRV" cut7.test 1 30 2>&1 | tail -n 1)"
+sleep 2.5
+check "unchanged_stats_are_not_sent: a second win on the same name sends nothing" "$OWN1" "$(own_of seven)"
+t0="$(date +%s)"
+for n in 1 2 3 4 5 6 7 8 9; do
+    ip netns exec dsd-c timeout 30 python3 -I -c "$CLIENT_SRV" n$n.test 9 30 >/dev/null 2>&1
+    sleep 1
+done
+t1="$(date +%s)"
+sleep 2.5
+check "own_stats_wait_two_seconds: the last line has every name, the latest first" \
+    '"tried":10,"won":10,"names":["n9.test","n8.test","n7.test","n6.test","n5.test","n4.test","n3.test","n2.test","n1.test","cut7.test"]' "$(own_of seven | tail -n 1)"
+check "own_stats_wait_two_seconds: not more than one line in two seconds" yes \
+    "$([ $(($(own_of seven | wc -l) - 1)) -le $(((t1 - t0) / 2 + 2)) ] && echo yes || echo no)"
+check "a_skipped_own_strategy_does_not_lead_for_ever: only the first new name tries the plain hello" 1 \
+    "$(grep -cE '^tunvless\[debug\]: desync n[1-9]\.test: strategy none loss' "$tmp/tun.log")"
+printf 'clear\n' >&7
+wait_count resets 1
+sleep 0.5
+check "clear_reports_zero: the last line of the strategy" "$OWN0" "$(own_of seven | tail -n 1)"
+check "clear_reports_zero: every strategy after the reset" 2 \
+    "$(sed -n '/"reset":true/,$p' "$EV" | grep -c '"type":"dsyown"')"
+printf 'epoch eth3\n' >&7
+wait_count resets 2
+sleep 0.5
+check "a_new_route_reports_afresh: every strategy after the second reset" 4 \
+    "$(sed -n '/"reset":true/,$p' "$EV" | grep -c '"type":"dsyown"')"
 stop_tun
 check "auto_reaches_a_user_slot: the saved top names the user strategy as the card does" "$ULAST" \
     "$(DUMP --users big,seven "$tmp/memu.bin" cut7.test top)"
@@ -1731,11 +1789,38 @@ check "unreadable_strategies_keep_the_memory: the file is not rewritten" same \
 check "unreadable_strategies_keep_the_memory: the user row is still there" "$ULAST" \
     "$(DUMP --users aaa,big,seven "$tmp/memu.bin" cut7.test top)"
 
+cp "$tmp/memk.bin" "$tmp/memz.bin"
+TUN_EXTRA="--desync-strategies $tmp/strategies/seven"
+start_tun "$tmp/memz.bin"
+TUN_EXTRA=""
+printf 'clear\n' >&7
+wait_count resets 1
+stop_tun
+TUN_EXTRA="--desync-strategies $tmp/strategies"
+start_tun "$tmp/memz.bin"
+TUN_EXTRA=""
+check "a_clear_with_unreadable_strategies_lasts: no row after the next start" 0 "$(dsy_n cut7.test)"
+check "a_clear_with_unreadable_strategies_lasts: nor in its stats" "$OWN0" "$(own_of seven)"
+stop_tun
+
+mv "$tmp/strategies/seven" "$tmp/seven"
+printf '%s\n' '--lua-desync=fake:blob=own.bin:tcp_md5 --lua-desync=multisplit:pos=9' >"$tmp/strategies/seven"
+TUN_EXTRA="--desync-strategies $tmp/strategies --desync-blobs $tmp/strategies/aaa"
+start_tun "$tmp/memu.bin"
+TUN_EXTRA=""
+stop_tun
+check "unreadable_files_keep_the_memory: the reason is logged once" 1 \
+    "$(grep -cxF "tunvless[warn]: a desync strategy in $tmp/strategies or a file it names could not be read: Not a directory; the memory file is left as it is" "$tmp/tun.log")"
+check "unreadable_files_keep_the_memory: the file is not rewritten" same \
+    "$(cmp -s "$tmp/memu.bin" "$tmp/memk.bin" && echo same || echo changed)"
+mv "$tmp/seven" "$tmp/strategies/seven"
+
 rm -f "$tmp/strategies/aaa" "$tmp/strategies/big"
+mkdir -p "$tmp/blobs"
 pin_tun() {
     rm -f "$1"
     : >"$tmp/tun.log"
-    TUN_EXTRA="--desync-strategies $tmp/strategies"
+    TUN_EXTRA="--desync-strategies $tmp/strategies --desync-blobs $tmp/blobs"
     start_tun "$1"
     TUN_EXTRA=""
     DSY_NAMES="$2"
@@ -1761,6 +1846,19 @@ sleep 1.5
 check "pinned_user_strategy_opens_once: no card row" 0 "$(dsy_n cut7.test)"
 stop_tun
 check "pinned_user_strategy_opens_once: nothing is saved for the name" 0 "$(DUMP --users seven "$tmp/memp.bin" cut7.test total)"
+
+printf 'thirteen byte' >"$tmp/blobs/own.bin"
+printf '%s\n' '--blob=x:@/any/dir/own.bin --lua-desync=fake:blob=x:tcp_md5 --lua-desync=multisplit:pos=7' >"$tmp/strategies/own"
+pin_tun "$tmp/memw.bin" "cut7.test=cut:7"
+push_pins 'cut7.test tcp=user:own'
+ip netns exec dsd-s iptables -A INPUT -s 10.78.0.1 -p tcp --dport 443 -m length --length 85 -m comment --comment ownfile
+check "a_strategy_plays_the_uploaded_file: the first connect opens" "srv:cut7.test from 10.78.0.1 after 1" "$(srv_once cut7.test)"
+check "a_strategy_plays_the_uploaded_file: one decoy as long as the file" 1 \
+    "$(ip netns exec dsd-s iptables -L INPUT -nvx 2>/dev/null | awk 'index($0, "ownfile"){print $1; exit}')"
+check "a_strategy_plays_the_uploaded_file: one pinned win is logged" 1 "$(pinned_lines 'cut7\.test' 'user:own win')"
+stop_tun
+ip netns exec dsd-s iptables -D INPUT -s 10.78.0.1 -p tcp --dport 443 -m length --length 85 -m comment --comment ownfile
+rm -f "$tmp/strategies/own"
 
 pin_tun "$tmp/memq.bin" ""
 check "a_mixed_case_sni_without_pins_is_auto_as_before: the first connect opens" "srv:Cut7.Test from 10.78.0.1 after 1" \
@@ -1846,7 +1944,9 @@ stop_tun
 pin_tun "$tmp/memf.bin" "cut7.test=cut:7"
 push_pins 'cut7.test tcp=user:seven'
 kill "$PP" 2>/dev/null; wait "$PP" 2>/dev/null; PP=""
+ip netns exec dsd-s tc qdisc add dev vs root netem delay 200ms
 check "a_pinned_name_whose_dial_fails_leaves_no_row: the client fails" "NONE ERR" "$(srv_once cut7.test | cut -d' ' -f1-2)"
+sleep 1
 stop_tun
 check "a_pinned_name_whose_dial_fails_leaves_no_row: nothing is saved for the name" 0 \
     "$(DUMP --users seven "$tmp/memf.bin" cut7.test total)"
@@ -1854,7 +1954,9 @@ pin_tun "$tmp/memf2.bin" "cut7.test=cut:7"
 kill "$PP" 2>/dev/null; wait "$PP" 2>/dev/null; PP=""
 check "a_pinned_name_whose_dial_fails_leaves_no_row: without pins the client fails too" "NONE ERR" \
     "$(srv_once cut7.test | cut -d' ' -f1-2)"
+wait_count 'dsy_n cut7.test' 1
 stop_tun
+ip netns exec dsd-s tc qdisc del dev vs root
 check "a_pinned_name_whose_dial_fails_leaves_no_row: without pins one connect loss is saved on none" "0 0 1" \
     "$(DUMP --users seven "$tmp/memf2.bin" cut7.test win)"
 
@@ -1873,6 +1975,25 @@ except Exception as e:
     print("ERR %s" % type(e).__name__)
 '
 srv_late() { ip netns exec dsd-c timeout 40 python3 -I -c "$CLIENT_LATE" "$1" "$2" 2>&1 | tail -n 1; }
+
+printf '%s\n' '--lua-desync=fake:blob=fake_default_tls:tcp_ts=-600 --lua-desync=multisplit:pos=7' >"$tmp/strategies/aged"
+rm -f "$tmp/memn.bin" "$tmp/strategies/seven"
+"$PRE" "$tmp/memn.bin" slow.test 0:f || skip "preload slow.test"
+: >"$tmp/tun.log"
+TUN_EXTRA="--desync-strategies $tmp/strategies --desync-blobs $tmp/blobs"
+start_tun "$tmp/memn.bin"
+TUN_EXTRA=""
+start_peer srv
+check "a_late_hello_does_not_cost_a_new_own_strategy_its_try: the client opens" "srv:slow.test from 10.78.0.1" "$(srv_late slow.test 1)"
+wait_count 'own_of aged | wc -l' 2
+check "a_late_hello_does_not_cost_a_new_own_strategy_its_try: it is the one that opened" "user:aged win" \
+    "$(sed -nE 's/^tunvless\[debug\]: desync slow\.test: strategy ([^ ]+ (win|loss)).*/\1/p' "$tmp/tun.log")"
+check "a_late_hello_does_not_cost_a_new_own_strategy_its_try: on the second connection" 2 "$(accepts)"
+check "a_late_hello_does_not_cost_a_new_own_strategy_its_try: it has a result" '"tried":1,"won":1,"names":["slow.test"]' \
+    "$(own_of aged | tail -n 1)"
+stop_tun
+rm -f "$tmp/strategies/aged"
+printf '%s\n' '--lua-desync=multisplit:pos=7' >"$tmp/strategies/seven"
 
 pin_tun "$tmp/memv.bin" ""
 push_pins 'late.test tcp=golden:1'

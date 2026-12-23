@@ -132,6 +132,8 @@ typedef struct slot {
     firc_dsy_entry_t dsy[FIRC_TUN_DSY_KEEP];
     size_t n_dsy;
     uint32_t n_keys;
+    firc_dsy_own_t own[FIRC_DSY_OWN_MAX];
+    size_t n_own;
     char **svc;
     size_t n_svc;
 } slot_t;
@@ -321,6 +323,14 @@ static void pend_drop(slot_t *sl)
     sl->n_refused_h = 0;
 }
 
+static void own_clear(slot_t *sl)
+{
+    for (size_t i = 0; i < sl->n_own; i++) {
+        free(sl->own[i].names);
+    }
+    sl->n_own = 0;
+}
+
 static void release_io(slot_t *sl)
 {
     close_in(sl);
@@ -337,6 +347,7 @@ static void release_io(slot_t *sl)
     sl->net_owed = false;
     sl->n_dsy = 0;
     sl->n_keys = 0;
+    own_clear(sl);
     memset(&sl->out_lines, 0, sizeof sl->out_lines);
     memset(&sl->err_lines, 0, sizeof sl->err_lines);
 }
@@ -963,6 +974,7 @@ static void keep_dsy(slot_t *sl, const firc_tev_t *ev)
     sl->n_keys = ev->dsy_keys;
     if (ev->dsy_reset) {
         sl->n_dsy = 0;
+        own_clear(sl);
         return;
     }
     size_t at = dsy_find(sl, ev->key, ev->dsy_quic);
@@ -990,6 +1002,43 @@ static void keep_dsy(slot_t *sl, const firc_tev_t *ev)
     e->via = ev->dsy_via;
     e->learning = ev->dsy_learning;
     e->retry_at = ev->retry_at;
+}
+
+static void keep_own(slot_t *sl, const firc_tev_t *ev)
+{
+    size_t at = 0;
+    while (at < sl->n_own && strcmp(sl->own[at].id, ev->dsy_strategy) != 0) {
+        at++;
+    }
+    if (at == FIRC_DSY_OWN_MAX) {
+        return;
+    }
+    char **names = NULL;
+    if (ev->n_own_names > 0) {
+        size_t text = 0;
+        for (size_t i = 0; i < ev->n_own_names; i++) {
+            text += strlen(ev->own_names + text) + 1;
+        }
+        names = malloc(ev->n_own_names * sizeof *names + text);
+        if (names == NULL) {
+            return;
+        }
+        char *p = memcpy(names + ev->n_own_names, ev->own_names, text);
+        for (size_t i = 0; i < ev->n_own_names; i++, p += strlen(p) + 1) {
+            names[i] = p;
+        }
+    }
+    firc_dsy_own_t *o = &sl->own[at];
+    if (at == sl->n_own) {
+        sl->n_own++;
+    } else {
+        free(o->names);
+    }
+    snprintf(o->id, sizeof o->id, "%s", ev->dsy_strategy);
+    o->tried = ev->own_tried;
+    o->won = ev->own_won;
+    o->names = names;
+    o->n_names = ev->n_own_names;
 }
 
 static void on_out_line(const char *line, size_t len, void *ud)
@@ -1070,6 +1119,11 @@ static void on_out_line(const char *line, size_t len, void *ud)
             keep_dsy(sl, &ev);
         }
         return;
+    case FIRC_TEV_DSYOWN:
+        if (sl->cfg.desync) {
+            keep_own(sl, &ev);
+        }
+        return;
     case FIRC_TEV_PINS_FULL:
         if (!sl->terminating) {
             firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "pin table full, restarting");
@@ -1138,7 +1192,7 @@ static void drain(slot_t *sl, int *fd, firc_tun_lines_t *lines, firc_tun_line_fn
                   const char *what)
 {
     char buf[4096];
-    for (;;) {
+    for (int i = 0; i < FIRC_TUN_READS; i++) {
         ssize_t n = read(*fd, buf, sizeof buf);
         if (n > 0) {
             if (firc_tun_lines_feed(lines, buf, (size_t)n, fn, sl) > 0 && !*warned) {
@@ -1637,6 +1691,8 @@ static void spawn_past(slot_t *sl, bool open)
         argv[a++] = mem;
         argv[a++] = "--desync-strategies";
         argv[a++] = firc_strat_dir();
+        argv[a++] = "--desync-blobs";
+        argv[a++] = firc_strat_files_dir();
         if (sl->dfb_mark != 0) {
             argv[a++] = "--desync-fallback-mark";
             argv[a++] = dfb_mark;
@@ -2581,6 +2637,13 @@ size_t firc_tunsup_desync_count(const firc_tunsup_t *s, const char *id)
 {
     const slot_t *sl = find_slot(s, id);
     return sl != NULL ? sl->n_keys : 0;
+}
+
+const firc_dsy_own_t *firc_tunsup_own(const firc_tunsup_t *s, const char *id, size_t *n)
+{
+    const slot_t *sl = find_slot(s, id);
+    *n = sl != NULL ? sl->n_own : 0;
+    return *n > 0 ? sl->own : NULL;
 }
 
 void firc_tunsup_set_on_settle(firc_tunsup_t *s, void (*fn)(void *ud), void *ud)

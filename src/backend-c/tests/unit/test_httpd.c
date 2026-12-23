@@ -695,6 +695,34 @@ TEST an_admitted_body_admits_nothing_after_it(void) {
     PASS();
 }
 
+static int get_path(const char *path, size_t len) {
+    int fd = connect_tcp(TEST_PORT);
+    if (fd < 0) { return -1; }
+    static const char tail[] = " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    char resp[4096];
+    bool sent = send_all(fd, "GET ", 4) && send_all(fd, path, len) && send_all(fd, tail, sizeof(tail) - 1);
+    ssize_t got = sent ? recv_response(fd, resp, sizeof(resp)) : -1;
+    close(fd);
+    return got > 0 ? status_code_of(resp) : 0;
+}
+
+TEST a_zero_byte_in_a_path_is_400(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    int plain = get_path("/groups/a%2500b", 15);
+    int inside = get_path("/groups/a%00b", 13);
+    int at_the_end = get_path("/groups/a%00", 12);
+    int raw = get_path("/groups/a\0b", 11);
+    int unknown = get_path("/no%00where", 11);
+    harness_stop(h);
+    ASSERT_EQ(200, plain);
+    ASSERT_EQ(400, inside);
+    ASSERT_EQ(400, at_the_end);
+    ASSERT_EQ(400, raw);
+    ASSERT_EQ(400, unknown);
+    PASS();
+}
+
 static int echo_with_length(const char *length) {
     int fd = connect_tcp(TEST_PORT);
     if (fd < 0) { return -1; }
@@ -1221,5 +1249,6 @@ int main(int argc, char **argv) {
     RUN_TEST(after_sent_does_not_run_when_the_server_goes_away);
     RUN_TEST(an_answer_with_after_sent_closes_its_connection);
     RUN_TEST(a_route_past_the_table_fails_and_marks_the_server);
+    RUN_TEST(a_zero_byte_in_a_path_is_400);
     GREATEST_MAIN_END();
 }

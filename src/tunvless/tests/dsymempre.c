@@ -15,6 +15,8 @@ int main(int argc, char **argv) {
     uint64_t now = at ? strtoull(at, NULL, 10) : (uint64_t)time(NULL);
     struct dsy_mem *m = dsymem_new(1024);
     if (!m) return 1;
+    const char *strategies = getenv("DSY_STRATEGIES");
+    if (strategies && dsystrat_load_dir(strategies) < 0) return 1;
     uint64_t ident[DSY_MEM_MAX];
     int nident = dsystrat_tcp_count();
     for (int i = 0; i < nident; i++) ident[i] = dsystrat_ident(i);

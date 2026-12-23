@@ -1,7 +1,7 @@
 <script lang="ts">
   import Button from "../../../components/ui/Button.svelte";
   import Select from "../../../components/ui/Select.svelte";
-  import { t } from "../../../data/locale.svelte";
+  import { locale, t } from "../../../data/locale.svelte";
   import { loadStrategies, strategies } from "../../tunnels/strategies.svelte";
 
   import type { Rule } from "../../../types";
@@ -37,7 +37,7 @@
   const quic = $derived(rule.strategy?.quic ?? AUTO);
 
   function view(proto: StrategyProto, selected: string) {
-    const all = strategyOptions(strategies.rows, proto, selected, t);
+    const all = strategyOptions(strategies.rows, proto, selected, t, locale.current);
     const shown = new Set(searchOptions(all, query).map((o) => o.value));
     return all.map((o) => ({ ...o, hidden: !shown.has(o.value) }));
   }

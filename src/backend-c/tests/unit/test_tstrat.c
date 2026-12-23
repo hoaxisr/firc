@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "firc/tstrat.h"
@@ -20,6 +21,7 @@
 
 static char root[64];
 static char dir[96];
+static char blobs[96];
 static firc_strat_t rows[256];
 static size_t nrows;
 
@@ -49,14 +51,26 @@ static void setup_cb(void *ud)
     if (!mkdtemp(root))
         abort();
     snprintf(dir, sizeof dir, "%s/strategies", root);
+    snprintf(blobs, sizeof blobs, "%s/blobs", root);
+    setenv("FIRC_STRATEGY_FILES_DIR", blobs, 1);
     nrows = 0;
 }
+
+static int g_links_left = -1, g_syncs_left = -1, g_dir_syncs, g_scans, g_later;
+static bool g_passing;
+static const char *g_copied_meanwhile;
 
 static void teardown_cb(void *ud)
 {
     (void)ud;
     firc_strat_free(rows, nrows);
     nrows = 0;
+    g_links_left = g_syncs_left = -1;
+    g_dir_syncs = g_scans = g_later = 0;
+    g_copied_meanwhile = NULL;
+    g_passing = false;
+    firc_strat_end();
+    unsetenv("FIRC_STRATEGY_FILES_DIR");
     rmtree(root);
 }
 
@@ -84,6 +98,92 @@ static bool resolves(const char *d, const char *id, bool quic)
 {
     bool found = false;
     return firc_strat_resolve(d, id, quic, &found) == 0 && found;
+}
+
+static firc_strat_no_t no;
+static bool g_changed;
+
+static int told(int status, char *why, size_t cap)
+{
+    snprintf(why, cap, "%.*s", (int)cap - 1, no.why);
+    return status;
+}
+
+static int add(const char *d, const char *name, const char *text, char *why, size_t cap)
+{
+    const firc_strat_new_t one = {name, text};
+    return told(firc_strat_add_all(d, &one, 1, &no), why, cap);
+}
+
+static int del(const char *d, const char *name, char *why, size_t cap)
+{
+    return told(firc_strat_remove(d, name, &g_changed, &no), why, cap);
+}
+
+static void put_blob(const char *name, const char *bytes);
+static void drop_blob(const char *name);
+
+int __real_link(const char *from, const char *to);
+int __wrap_link(const char *from, const char *to);
+int __real_fsync(int fd);
+int __wrap_fsync(int fd);
+
+int __real_clock_gettime(clockid_t id, struct timespec *t);
+int __wrap_clock_gettime(clockid_t id, struct timespec *t);
+size_t __real_dsy_user_scan_files(const char *d, char names[][33], struct dsy_user *users, size_t cap,
+                                  struct dsy_user_files *files);
+size_t __wrap_dsy_user_scan_files(const char *d, char names[][33], struct dsy_user *users, size_t cap,
+                                  struct dsy_user_files *files);
+
+int __wrap_clock_gettime(clockid_t id, struct timespec *t)
+{
+    int rc = __real_clock_gettime(id, t);
+    t->tv_sec += g_later;
+    return rc;
+}
+
+size_t __wrap_dsy_user_scan_files(const char *d, char names[][33], struct dsy_user *users, size_t cap,
+                                  struct dsy_user_files *files)
+{
+    g_scans++;
+    if (!g_passing)
+        return __real_dsy_user_scan_files(d, names, users, cap, files);
+    g_passing = false;
+    put("ghost", OK_B);
+    put_blob("own.bin", "abc");
+    size_t n = __real_dsy_user_scan_files(d, names, users, cap, files);
+    char path[256];
+    snprintf(path, sizeof path, "%s/ghost", dir);
+    unlink(path);
+    drop_blob("own.bin");
+    return n;
+}
+
+int __wrap_link(const char *from, const char *to)
+{
+    if (g_copied_meanwhile != NULL && strcmp(strrchr(to, '/') + 1, g_copied_meanwhile) == 0)
+        put(g_copied_meanwhile, "copy");
+    if (g_links_left == 0) {
+        errno = EIO;
+        return -1;
+    }
+    if (g_links_left > 0)
+        g_links_left--;
+    return __real_link(from, to);
+}
+
+int __wrap_fsync(int fd)
+{
+    if (g_syncs_left == 0) {
+        errno = ENOSPC;
+        return -1;
+    }
+    if (g_syncs_left > 0)
+        g_syncs_left--;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode))
+        g_dir_syncs++;
+    return __real_fsync(fd);
 }
 
 static size_t nfiles(void)
@@ -130,6 +230,13 @@ TEST missing_dir_lists_builtins_only(void)
     ASSERT_STR_EQ("quic:1", rows[62].id);
     ASSERT_EQ(4, rows[62].kind);
     ASSERT_STR_EQ("quic:24", rows[85].id);
+    ASSERT_EQ(3, (int)rows[85].n_parts);
+    ASSERT_STR_EQ("fake", rows[85].parts[0].kind);
+    ASSERT_STR_EQ("www.google.com", rows[85].parts[0].arg);
+    ASSERT_STR_EQ("times", rows[85].parts[1].kind);
+    ASSERT_STR_EQ("2", rows[85].parts[1].arg);
+    ASSERT_STR_EQ("reverse", rows[85].parts[2].kind);
+    ASSERT_STR_EQ("", rows[85].text);
     ASSERT_STR_EQ("fake:blob=fake_default_tls:sni=:pos=:host=:tcp_seq=0:tcp_ts=-1000:tcp_md5=0:nodrop=0:seqovl=0:repeats=1\n"
                   "multisplit:blob=:sni=:pos=1,midsld:host=:tcp_seq=0:tcp_ts=0:tcp_md5=0:nodrop=0:seqovl=0:repeats=1",
                   rows[1].text);
@@ -141,7 +248,7 @@ TEST missing_dir_lists_builtins_only(void)
 TEST missing_dir_remove_is_404(void)
 {
     char why[160];
-    ASSERT_EQ(404, firc_strat_remove(dir, "x", why, sizeof why));
+    ASSERT_EQ(404, del(dir, "x", why, sizeof why));
     PASS();
 }
 
@@ -151,7 +258,7 @@ TEST first_add_creates_dir_0755_and_file_0644_under_a_strict_umask(void)
     struct stat st;
     char path[256];
     mode_t old = umask(077);
-    int rc = firc_strat_add(dir, "x", OK_A, why, sizeof why);
+    int rc = add(dir, "x", OK_A, why, sizeof why);
     umask(old);
     ASSERT_EQ(201, rc);
     ASSERT_EQ(0, stat(dir, &st));
@@ -167,7 +274,7 @@ TEST add_list_remove_round_trip_keeps_the_pasted_text(void)
 {
     char why[160];
     const char *paste = "# note\r\n  --lua-desync=multisplit:pos=1,99  \r\n";
-    ASSERT_EQ(201, firc_strat_add(dir, "x", paste, why, sizeof why));
+    ASSERT_EQ(201, add(dir, "x", paste, why, sizeof why));
     ASSERT_EQ(86 + 1, list());
     const firc_strat_t *u = find("user:x");
     ASSERT(u);
@@ -175,9 +282,9 @@ TEST add_list_remove_round_trip_keeps_the_pasted_text(void)
     ASSERT_STR_EQ("x", u->name);
     ASSERT(!u->error[0]);
     ASSERT_STR_EQ(paste, u->text);
-    ASSERT_EQ(204, firc_strat_remove(dir, "x", why, sizeof why));
+    ASSERT_EQ(204, del(dir, "x", why, sizeof why));
     ASSERT_EQ(86, list());
-    ASSERT_EQ(404, firc_strat_remove(dir, "x", why, sizeof why));
+    ASSERT_EQ(404, del(dir, "x", why, sizeof why));
     PASS();
 }
 
@@ -189,7 +296,7 @@ TEST bad_names_are_400_on_add_and_touch_nothing(void)
     struct stat st;
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
         why[0] = 0;
-        ASSERT_EQ(400, firc_strat_add(dir, bad[i], OK_A, why, sizeof why));
+        ASSERT_EQ(400, add(dir, bad[i], OK_A, why, sizeof why));
         ASSERT(strstr(why, "^[a-z0-9][a-z0-9_-]{0,31}$"));
     }
     ASSERT_EQ(-1, stat(dir, &st));
@@ -206,7 +313,7 @@ TEST remove_refuses_path_like_names_and_never_leaves_the_dir(void)
     fclose(f);
     put("keep", OK_A);
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
-        ASSERT_EQ(400, firc_strat_remove(dir, bad[i], why, sizeof why));
+        ASSERT_EQ(400, del(dir, bad[i], why, sizeof why));
     ASSERT_EQ(0, access(esc, F_OK));
     ASSERT_EQ(1, nfiles());
     PASS();
@@ -216,7 +323,7 @@ TEST bad_name_does_not_create_outside_file(void)
 {
     char why[160], esc[256];
     snprintf(esc, sizeof esc, "%s/escape", root);
-    ASSERT_EQ(400, firc_strat_add(dir, "../escape", OK_A, why, sizeof why));
+    ASSERT_EQ(400, add(dir, "../escape", OK_A, why, sizeof why));
     ASSERT_EQ(-1, access(esc, F_OK));
     PASS();
 }
@@ -224,8 +331,8 @@ TEST bad_name_does_not_create_outside_file(void)
 TEST name_of_32_chars_is_accepted_and_33_is_not(void)
 {
     char why[160];
-    ASSERT_EQ(201, firc_strat_add(dir, "a2345678901234567890123456789012", OK_A, why, sizeof why));
-    ASSERT_EQ(400, firc_strat_add(dir, "a23456789012345678901234567890123", OK_B, why, sizeof why));
+    ASSERT_EQ(201, add(dir, "a2345678901234567890123456789012", OK_A, why, sizeof why));
+    ASSERT_EQ(400, add(dir, "a23456789012345678901234567890123", OK_B, why, sizeof why));
     PASS();
 }
 
@@ -236,11 +343,11 @@ TEST text_of_exactly_16384_bytes_is_accepted_and_one_more_is_not(void)
     memset(big, ' ', 16384 + 1);
     big[16385] = 0;
     memcpy(big, OK_A, strlen(OK_A));
-    ASSERT_EQ(400, firc_strat_add(dir, "x", big, why, sizeof why));
+    ASSERT_EQ(400, add(dir, "x", big, why, sizeof why));
     ASSERT(strstr(why, "16384"));
     ASSERT_EQ(0, nfiles());
     big[16384] = 0;
-    ASSERT_EQ(201, firc_strat_add(dir, "x", big, why, sizeof why));
+    ASSERT_EQ(201, add(dir, "x", big, why, sizeof why));
     ASSERT_EQ(1, nfiles());
     free(big);
     PASS();
@@ -259,7 +366,7 @@ TEST ident_of_shipped_blobs_is_the_one_tunvless_keeps(void)
 TEST parse_refusal_names_the_parameter(void)
 {
     char why[160] = "";
-    ASSERT_EQ(400, firc_strat_add(dir, "x", BAD_AUTOTTL, why, sizeof why));
+    ASSERT_EQ(400, add(dir, "x", BAD_AUTOTTL, why, sizeof why));
     ASSERT(strstr(why, "ip_autottl"));
     ASSERT_EQ(0, nfiles());
     PASS();
@@ -268,7 +375,7 @@ TEST parse_refusal_names_the_parameter(void)
 TEST duplicate_of_golden_is_409_naming_it(void)
 {
     char why[160] = "";
-    ASSERT_EQ(409, firc_strat_add(dir, "mine", G1, why, sizeof why));
+    ASSERT_EQ(409, add(dir, "mine", G1, why, sizeof why));
     ASSERT(strstr(why, "golden:1"));
     ASSERT_EQ(0, nfiles());
     PASS();
@@ -277,7 +384,7 @@ TEST duplicate_of_golden_is_409_naming_it(void)
 TEST duplicate_of_silver_is_409_naming_it(void)
 {
     char why[160] = "";
-    ASSERT_EQ(409, firc_strat_add(dir, "mine",
+    ASSERT_EQ(409, add(dir, "mine",
                                   "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:repeats=1 --lua-desync=multisplit:pos=1,midsld,1220", why,
                                   sizeof why));
     ASSERT(strstr(why, "golden:2"));
@@ -287,10 +394,10 @@ TEST duplicate_of_silver_is_409_naming_it(void)
 TEST duplicate_of_user_ident_is_409_and_same_name_is_409(void)
 {
     char why[160] = "";
-    ASSERT_EQ(201, firc_strat_add(dir, "a", OK_A, why, sizeof why));
-    ASSERT_EQ(409, firc_strat_add(dir, "b", OK_A, why, sizeof why));
+    ASSERT_EQ(201, add(dir, "a", OK_A, why, sizeof why));
+    ASSERT_EQ(409, add(dir, "b", OK_A, why, sizeof why));
     ASSERT(strstr(why, "user:a"));
-    ASSERT_EQ(409, firc_strat_add(dir, "a", OK_B, why, sizeof why));
+    ASSERT_EQ(409, add(dir, "a", OK_B, why, sizeof why));
     ASSERT_EQ(1, nfiles());
     PASS();
 }
@@ -302,7 +409,7 @@ TEST add_refuses_a_name_held_by_a_dangling_symlink(void)
     snprintf(path, sizeof path, "%s/x", dir);
     snprintf(tmp, sizeof tmp, "%s/.x.tmp", dir);
     ASSERT_EQ(0, symlink("/nonexistent", path));
-    ASSERT_EQ(409, firc_strat_add(dir, "x", OK_A, why, sizeof why));
+    ASSERT_EQ(409, add(dir, "x", OK_A, why, sizeof why));
     ASSERT(why[0]);
     ASSERT_EQ(-1, access(tmp, F_OK));
     PASS();
@@ -312,7 +419,7 @@ TEST stale_temp_file_is_replaced_by_the_next_add(void)
 {
     char why[160] = "";
     put(".x.tmp", "junk");
-    ASSERT_EQ(201, firc_strat_add(dir, "x", OK_A, why, sizeof why));
+    ASSERT_EQ(201, add(dir, "x", OK_A, why, sizeof why));
     ASSERT_EQ(1, nfiles());
     PASS();
 }
@@ -331,10 +438,12 @@ TEST thirty_third_is_409(void)
     for (int i = 0; i < 32; i++) {
         snprintf(name, sizeof name, "s%02d", i);
         snprintf(text, sizeof text, "--lua-desync=multisplit:pos=1,%d", 200 + i);
-        ASSERT_EQ(201, firc_strat_add(dir, name, text, why, sizeof why));
+        ASSERT_EQ(201, add(dir, name, text, why, sizeof why));
     }
-    ASSERT_EQ(409, firc_strat_add(dir, "s99", "--lua-desync=multisplit:pos=1,300", why, sizeof why));
-    ASSERT_STR_EQ("over the limit of 32", why);
+    ASSERT_EQ(409, add(dir, "s99", "--lua-desync=multisplit:pos=1,300", why, sizeof why));
+    ASSERT_STR_EQ("1 over the limit of 32", why);
+    ASSERT_STR_EQ("room", no.code);
+    ASSERT_STR_EQ("1", no.arg);
     ASSERT_EQ(32, nfiles());
     PASS();
 }
@@ -372,7 +481,7 @@ TEST long_hand_copied_name_is_shown_whole_and_removable(void)
     ASSERT_EQ(86 + 1, list());
     ASSERT(by_name(name));
     ASSERT_STR_EQ("", by_name(name)->id);
-    ASSERT_EQ(204, firc_strat_remove(dir, name, why, sizeof why));
+    ASSERT_EQ(204, del(dir, name, why, sizeof why));
     ASSERT_EQ(0, nfiles());
     PASS();
 }
@@ -381,8 +490,8 @@ TEST bad_named_file_can_be_removed_by_its_name(void)
 {
     char why[160];
     put("Upper", OK_B);
-    ASSERT_EQ(404, firc_strat_remove(dir, "Nope", why, sizeof why));
-    ASSERT_EQ(204, firc_strat_remove(dir, "Upper", why, sizeof why));
+    ASSERT_EQ(404, del(dir, "Nope", why, sizeof why));
+    ASSERT_EQ(204, del(dir, "Upper", why, sizeof why));
     ASSERT_EQ(0, nfiles());
     PASS();
 }
@@ -425,7 +534,7 @@ TEST unwritable_dir_is_500_with_errno_and_no_temp_left(void)
         SKIP();
     mkdir(dir, 0755);
     chmod(dir, 0555);
-    ASSERT_EQ(500, firc_strat_add(dir, "x", OK_A, why, sizeof why));
+    ASSERT_EQ(500, add(dir, "x", OK_A, why, sizeof why));
     ASSERT(strstr(why, strerror(EACCES)));
     ASSERT_EQ(0, nfiles());
     PASS();
@@ -438,7 +547,7 @@ TEST unreadable_dir_refuses_an_add_with_errno_and_writes_nothing(void)
         SKIP();
     mkdir(dir, 0755);
     chmod(dir, 0300);
-    ASSERT_EQ(500, firc_strat_add(dir, "x", OK_A, why, sizeof why));
+    ASSERT_EQ(500, add(dir, "x", OK_A, why, sizeof why));
     ASSERT_STR_EQ(strerror(EACCES), why);
     chmod(dir, 0755);
     ASSERT_EQ(0, nfiles());
@@ -449,7 +558,7 @@ TEST dir_that_cannot_be_created_is_500_with_errno(void)
 {
     char why[160] = "", deep[200];
     snprintf(deep, sizeof deep, "%s/no/such/strategies", root);
-    ASSERT_EQ(500, firc_strat_add(deep, "x", OK_A, why, sizeof why));
+    ASSERT_EQ(500, add(deep, "x", OK_A, why, sizeof why));
     ASSERT(strstr(why, strerror(ENOENT)));
     PASS();
 }
@@ -497,7 +606,7 @@ TEST removing_a_directory_with_a_valid_name_is_400(void)
     mkdir(dir, 0755);
     snprintf(path, sizeof path, "%s/sub", dir);
     ASSERT_EQ(0, mkdir(path, 0755));
-    ASSERT_EQ(400, firc_strat_remove(dir, "sub", why, sizeof why));
+    ASSERT_EQ(400, del(dir, "sub", why, sizeof why));
     ASSERT_STR_EQ("not a regular file", why);
     ASSERT_EQ(0, access(path, F_OK));
     PASS();
@@ -506,7 +615,7 @@ TEST removing_a_directory_with_a_valid_name_is_400(void)
 TEST resolve_accepts_valid_ids_only(void)
 {
     char why[160];
-    ASSERT_EQ(201, firc_strat_add(dir, "x", OK_A, why, sizeof why));
+    ASSERT_EQ(201, add(dir, "x", OK_A, why, sizeof why));
     put("bad", BAD_AUTOTTL);
     ASSERT(resolves(dir, "golden:1", false));
     ASSERT(resolves(dir, "silver:16", false));
@@ -529,8 +638,8 @@ TEST resolve_accepts_valid_ids_only(void)
 TEST users_lists_the_valid_names_and_known_reads_them(void)
 {
     char why[160];
-    ASSERT_EQ(201, firc_strat_add(dir, "x", OK_A, why, sizeof why));
-    ASSERT_EQ(201, firc_strat_add(dir, "a1", OK_B, why, sizeof why));
+    ASSERT_EQ(201, add(dir, "x", OK_A, why, sizeof why));
+    ASSERT_EQ(201, add(dir, "a1", OK_B, why, sizeof why));
     put("bad", BAD_AUTOTTL);
     size_t n = 9;
     firc_strat_name_t *users = NULL;
@@ -561,7 +670,7 @@ TEST users_of_a_dir_that_cannot_be_read_say_why(void)
 {
     char why[160], path[256];
     bool found = true;
-    ASSERT_EQ(201, firc_strat_add(dir, "x", OK_A, why, sizeof why));
+    ASSERT_EQ(201, add(dir, "x", OK_A, why, sizeof why));
     snprintf(path, sizeof path, "%s/x", dir);
     size_t n = 9;
     firc_strat_name_t *users = NULL;
@@ -579,6 +688,678 @@ TEST resolve_with_missing_dir_keeps_builtins(void)
 {
     ASSERT(resolves(dir, "golden:45", false));
     ASSERT(!resolves(dir, "user:x", false));
+    PASS();
+}
+
+#define WITH_FILE "--blob=x:@/opt/etc/nfqws2/own.bin --lua-desync=fake:blob=x:tcp_md5 --lua-desync=multisplit:pos=2"
+
+static void put_blob(const char *name, const char *bytes)
+{
+    char path[256];
+    FILE *f;
+    mkdir(blobs, 0755);
+    snprintf(path, sizeof path, "%s/%s", blobs, name);
+    f = fopen(path, "w");
+    fputs(bytes, f);
+    fclose(f);
+}
+
+static void drop_blob(const char *name)
+{
+    char path[256];
+    snprintf(path, sizeof path, "%s/%s", blobs, name);
+    unlink(path);
+}
+
+TEST add_needs_the_file_a_strategy_names(void)
+{
+    char why[160];
+    ASSERT_EQ(400, add(dir, "x", WITH_FILE, why, sizeof why));
+    ASSERT_STR_EQ("stage 1: needs the file own.bin", why);
+    put_blob("own.bin", "abc");
+    ASSERT_EQ(201, add(dir, "x", WITH_FILE, why, sizeof why));
+    drop_blob("own.bin");
+    ASSERT_EQ(400, add(dir, "y", WITH_FILE, why, sizeof why));
+    PASS();
+}
+
+TEST unreadable_files_directory_is_an_error_not_no_files(void)
+{
+    char why[160], path[256];
+    size_t n = 0;
+    bool found = true;
+    firc_strat_name_t *users = NULL;
+    put("x", WITH_FILE);
+    put("plain", OK_A);
+    put_blob("own.bin", "abc");
+    snprintf(path, sizeof path, "%s/own.bin", blobs);
+    setenv("FIRC_STRATEGY_FILES_DIR", path, 1);
+    ASSERT_EQ(86 + 2, list());
+    ASSERT_STR_EQ("stage 1: could not read the file own.bin: Not a directory", find("user:x")->error);
+    ASSERT_STR_EQ("", find("user:plain")->error);
+    ASSERT_EQ(ENOTDIR, firc_strat_users(dir, &users, &n));
+    ASSERT_EQ(1u, (unsigned)n);
+    ASSERT_STR_EQ("plain", users[0]);
+    free(users);
+    ASSERT_EQ(ENOTDIR, firc_strat_resolve(dir, "user:x", false, &found));
+    ASSERT_FALSE(found);
+    ASSERT_EQ(0, firc_strat_resolve(dir, "user:plain", false, &found));
+    ASSERT(found);
+    ASSERT_EQ(0, firc_strat_resolve(dir, "user:gone", false, &found));
+    ASSERT_FALSE(found);
+    ASSERT_EQ(500, add(dir, "y", WITH_FILE, why, sizeof why));
+    ASSERT_STR_EQ("stage 1: could not read the file own.bin: Not a directory", why);
+    ASSERT_EQ(201, add(dir, "z", OK_B, why, sizeof why));
+    PASS();
+}
+
+TEST refused_strategy_is_not_blamed_on_another_ones_read_error(void)
+{
+    char why[160], path[256];
+    bool found = true;
+    struct dsy_user_files read = {0};
+    put("bad", BAD_AUTOTTL);
+    put("plain", OK_A);
+    put("same", G1);
+    put("zbad", BAD_AUTOTTL);
+    put("x", WITH_FILE);
+    put_blob("own.bin", "abc");
+    snprintf(path, sizeof path, "%s/own.bin", blobs);
+    setenv("FIRC_STRATEGY_FILES_DIR", path, 1);
+    ASSERT_EQ(ENOTDIR, firc_strat_resolve(dir, "user:x", false, &found));
+    ASSERT_FALSE(found);
+    ASSERT_EQ(0, firc_strat_resolve(dir, "user:bad", false, &found));
+    ASSERT_FALSE(found);
+    ASSERT_EQ(0, firc_strat_resolve(dir, "user:zbad", false, &found));
+    ASSERT_FALSE(found);
+    ASSERT_EQ(0, firc_strat_resolve(dir, "user:same", false, &found));
+    ASSERT_FALSE(found);
+    ASSERT_EQ(400, add(dir, "y", BAD_AUTOTTL, why, sizeof why));
+    ASSERT_EQ(ENOTDIR, firc_strat_resolve(path, "user:bad", false, &found));
+    ASSERT_EQ(ENOMEM, firc_strat_fault(dir, "user:plain", ENOMEM, &read));
+    ASSERT_EQ(0, firc_strat_fault(dir, "user:bad", ENOMEM, &read));
+    dsy_user_files_free(&read);
+    ASSERT_EQ(0, firc_strat_fault("/nonexistent/tstrat", "user:bad", EIO, &read));
+    PASS();
+}
+
+TEST pin_of_a_strategy_with_an_uploaded_file_resolves(void)
+{
+    put("x", WITH_FILE);
+    ASSERT(!resolves(dir, "user:x", false));
+    put_blob("own.bin", "abc");
+    ASSERT(resolves(dir, "user:x", false));
+    drop_blob("own.bin");
+    ASSERT(!resolves(dir, "user:x", false));
+    PASS();
+}
+
+TEST file_removed_by_hand_makes_the_row_need_it(void)
+{
+    put("x", WITH_FILE);
+    put_blob("own.bin", "abc");
+    ASSERT(list() != (size_t)-1);
+    ASSERT_STR_EQ("", find("user:x")->error);
+    drop_blob("own.bin");
+    ASSERT(list() != (size_t)-1);
+    ASSERT_STR_EQ("stage 1: needs the file own.bin", find("user:x")->error);
+    ASSERT_STR_EQ(WITH_FILE, find("user:x")->text);
+    put_blob("own.bin", "abc");
+    ASSERT(list() != (size_t)-1);
+    ASSERT_STR_EQ("", find("user:x")->error);
+    PASS();
+}
+
+TEST file_changed_by_hand_is_read_again(void)
+{
+    char why[160];
+    put_blob("own.bin", "abc");
+    ASSERT_EQ(201, add(dir, "x", WITH_FILE, why, sizeof why));
+    ASSERT_EQ(409, add(dir, "y", WITH_FILE, why, sizeof why));
+    ASSERT_STR_EQ("same strategy as user:x", why);
+    ASSERT_EQ(409, add(dir, "y", "--lua-desync=fake:blob=0x616263:tcp_md5 --lua-desync=multisplit:pos=2", why,
+                                  sizeof why));
+    put_blob("own.bin", "abd");
+    ASSERT_EQ(201, add(dir, "y", "--lua-desync=fake:blob=0x616263:tcp_md5 --lua-desync=multisplit:pos=2", why,
+                                  sizeof why));
+    PASS();
+}
+
+TEST all_or_nothing(void)
+{
+    const firc_strat_new_t v[] = {{"a", OK_A}, {"b", OK_B}, {"mine", "--lua-desync=multisplit:pos=1,97"}};
+    put("mine", "--lua-desync=multisplit:pos=1,96");
+    ASSERT_EQ(409, firc_strat_add_all(dir, v, 3, &no));
+    ASSERT_STR_EQ("taken", no.code);
+    ASSERT_STR_EQ("mine", no.arg);
+    ASSERT_EQ(2u, (unsigned)no.at);
+    ASSERT_EQ(1, nfiles());
+    ASSERT_EQ(201, firc_strat_add_all(dir, v, 2, &no));
+    ASSERT_EQ(3, nfiles());
+    ASSERT_EQ(86 + 3, list());
+    ASSERT_STR_EQ(OK_A, find("user:a")->text);
+    ASSERT_STR_EQ(OK_B, find("user:b")->text);
+    PASS();
+}
+
+TEST write_error_removes_what_this_call_wrote(void)
+{
+    const firc_strat_new_t v[] = {{"a", OK_A}, {"b", OK_B}, {"c", "--lua-desync=multisplit:pos=1,97"}};
+    put("old", "--lua-desync=multisplit:pos=1,96");
+    g_links_left = 2;
+    ASSERT_EQ(500, firc_strat_add_all(dir, v, 3, &no));
+    ASSERT_STR_EQ("io", no.code);
+    ASSERT_STR_EQ(strerror(EIO), no.why);
+    ASSERT_EQ(2u, (unsigned)no.at);
+    ASSERT_EQ(1, nfiles());
+    g_links_left = -1;
+    g_syncs_left = 1;
+    ASSERT_EQ(500, firc_strat_add_all(dir, v, 3, &no));
+    ASSERT_STR_EQ("io", no.code);
+    ASSERT_STR_EQ(strerror(ENOSPC), no.why);
+    ASSERT_EQ(1u, (unsigned)no.at);
+    ASSERT_EQ(1, nfiles());
+    g_syncs_left = -1;
+    ASSERT_EQ(86 + 1, list());
+    ASSERT(find("user:old"));
+    ASSERT_EQ(201, firc_strat_add_all(dir, v, 3, &no));
+    PASS();
+}
+
+TEST a_copy_by_hand_during_an_add_wins(void)
+{
+    const firc_strat_new_t v[] = {{"a", OK_A}, {"b", OK_B}, {"c", "--lua-desync=multisplit:pos=1,97"}};
+    g_copied_meanwhile = "b";
+    ASSERT_EQ(409, firc_strat_add_all(dir, v, 3, &no));
+    ASSERT_STR_EQ("taken", no.code);
+    ASSERT_STR_EQ("b", no.arg);
+    ASSERT_EQ(1u, (unsigned)no.at);
+    ASSERT_EQ(1, nfiles());
+    list();
+    ASSERT_STR_EQ("copy", by_name("b")->text);
+    PASS();
+}
+
+TEST an_add_and_a_delete_reach_the_disk(void)
+{
+    const firc_strat_new_t v[] = {{"a", OK_A}, {"b", OK_B}};
+    char why[160];
+    ASSERT_EQ(201, firc_strat_add_all(dir, v, 2, &no));
+    ASSERT_EQ(1, g_dir_syncs);
+    ASSERT_EQ(204, del(dir, "a", why, sizeof why));
+    ASSERT_EQ(2, g_dir_syncs);
+    PASS();
+}
+
+TEST a_delete_tells_whether_something_plays_differently(void)
+{
+    char why[160];
+    put("a", OK_A);
+    put("b", "--payload=tls_client_hello " OK_A);
+    put("c", BAD_AUTOTTL);
+    ASSERT_EQ(204, del(dir, "c", why, sizeof why));
+    ASSERT_FALSE(g_changed);
+    ASSERT_EQ(204, del(dir, "b", why, sizeof why));
+    ASSERT_FALSE(g_changed);
+    put("b", "--payload=tls_client_hello " OK_A);
+    ASSERT_EQ(204, del(dir, "a", why, sizeof why));
+    ASSERT(g_changed);
+    ASSERT_EQ(404, del(dir, "a", why, sizeof why));
+    ASSERT_FALSE(g_changed);
+    PASS();
+}
+
+TEST temp_files_of_a_crash_go_with_the_next_add(void)
+{
+    char why[160], path[256];
+    put(".old.tmp", OK_A);
+    put(".tmp", "x");
+    put(".keepme", "x");
+    snprintf(path, sizeof path, "%s/.dir.tmp", dir);
+    ASSERT_EQ(0, mkdir(path, 0755));
+    ASSERT_EQ(201, add(dir, "x", OK_B, why, sizeof why));
+    ASSERT_EQ(4, nfiles());
+    snprintf(path, sizeof path, "%s/.old.tmp", dir);
+    ASSERT_EQ(-1, access(path, F_OK));
+    PASS();
+}
+
+TEST equal_ones_in_one_call_are_refused_naming_both(void)
+{
+    const firc_strat_new_t same[] = {{"a", OK_A}, {"b", OK_B}, {"c", "--payload=tls_client_hello " OK_A}};
+    const firc_strat_new_t name[] = {{"a", OK_A}, {"a", OK_A}};
+    ASSERT_EQ(409, firc_strat_add_all(dir, same, 3, &no));
+    ASSERT_STR_EQ("same", no.code);
+    ASSERT_STR_EQ("user:a", no.arg);
+    ASSERT_EQ(2u, (unsigned)no.at);
+    ASSERT_EQ(409, firc_strat_add_all(dir, name, 2, &no));
+    ASSERT_STR_EQ("taken", no.code);
+    ASSERT_STR_EQ("a", no.arg);
+    ASSERT_EQ(1u, (unsigned)no.at);
+    ASSERT_EQ(0, nfiles());
+    PASS();
+}
+
+static void fill(int from, int to)
+{
+    char name[16], text[96];
+    for (int i = from; i < to; i++) {
+        snprintf(name, sizeof name, "s%02d", i);
+        snprintf(text, sizeof text, "--lua-desync=multisplit:pos=1,%d", 200 + i);
+        put(name, text);
+    }
+}
+
+TEST free_slots_too_few_is_room_with_the_count(void)
+{
+    const firc_strat_new_t v[] = {{"a", OK_A},
+                                  {"b", OK_B},
+                                  {"c", "--lua-desync=multisplit:pos=1,97"},
+                                  {"d", "--lua-desync=multisplit:pos=1,96"}};
+    fill(0, 30);
+    put("broken", BAD_AUTOTTL);
+    put("Upper", "--lua-desync=multisplit:pos=1,95");
+    ASSERT_EQ(409, firc_strat_add_all(dir, v, 4, &no));
+    ASSERT_STR_EQ("room", no.code);
+    ASSERT_STR_EQ("2", no.arg);
+    ASSERT_EQ(4u, (unsigned)no.at);
+    ASSERT_EQ(32, nfiles());
+    ASSERT_EQ(201, firc_strat_add_all(dir, v, 2, &no));
+    ASSERT_EQ(34, nfiles());
+    PASS();
+}
+
+TEST texts_over_512k_together_are_text_long(void)
+{
+    static firc_strat_new_t v[33];
+    char *big = malloc(16385);
+    memset(big, ' ', 16384);
+    big[16384] = 0;
+    for (int i = 0; i < 32; i++)
+        v[i] = (firc_strat_new_t){"x", big};
+    v[32] = (firc_strat_new_t){"y", " "};
+    int over = firc_strat_add_all(dir, v, 33, &no);
+    firc_strat_no_t first = no;
+    int fits = firc_strat_add_all(dir, v, 32, &no);
+    free(big);
+    ASSERT_EQ(400, over);
+    ASSERT_STR_EQ("text_long", first.code);
+    ASSERT_STR_EQ("524288", first.arg);
+    ASSERT_EQ(33u, (unsigned)first.at);
+    ASSERT_EQ(400, fits);
+    ASSERT_STR_EQ("no_tls", no.code);
+    PASS();
+}
+
+TEST every_refusal_of_an_add_has_its_code(void)
+{
+    static const struct {
+        const char *name, *text;
+        int status;
+        const char *code, *arg;
+    } t[] = {
+        {"Bad", OK_A, 400, "name", "Bad"},
+        {"x", BAD_AUTOTTL, 400, "argument", "ip_autottl"},
+        {"x", "hello", 400, "no_tls", ""},
+        {"x", OK_A " --new " OK_B, 400, "several", "2"},
+        {"x", "--blob=x:@/a/own.bin --lua-desync=fake:blob=x", 400, "file", "own.bin"},
+        {"x", G1, 409, "same", "golden:1"},
+        {"held", OK_A, 409, "taken", "held"},
+        {"x", OK_B, 409, "same", "user:held"},
+    };
+    char *big = malloc(16386);
+    put("held", OK_B);
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+        const firc_strat_new_t one = {t[i].name, t[i].text};
+        ASSERT_EQ_FMT(t[i].status, firc_strat_add_all(dir, &one, 1, &no), "%d");
+        ASSERT_STR_EQ(t[i].code, no.code);
+        ASSERT_STR_EQ(t[i].arg, no.arg);
+        ASSERT(no.why[0]);
+        ASSERT_EQ(0u, (unsigned)no.at);
+    }
+    memset(big, ' ', 16385);
+    big[16385] = 0;
+    const firc_strat_new_t one = {"x", big};
+    int rc = firc_strat_add_all(dir, &one, 1, &no);
+    free(big);
+    ASSERT_EQ(400, rc);
+    ASSERT_STR_EQ("text_long", no.code);
+    ASSERT_STR_EQ("16384", no.arg);
+    ASSERT_EQ(1, nfiles());
+    PASS();
+}
+
+TEST a_cut_argument_ends_with_a_whole_letter(void)
+{
+    char name[121];
+    for (int i = 0; i < 60; i++)
+        memcpy(name + 2 * i, "\xd0\xb6", 2);
+    name[120] = 0;
+    const firc_strat_new_t one = {name, OK_A};
+    ASSERT_EQ(400, firc_strat_add_all(dir, &one, 1, &no));
+    ASSERT_EQ(94u, (unsigned)strlen(no.arg));
+    ASSERT_EQ(0, strncmp(name, no.arg, 94));
+    PASS();
+}
+
+TEST file_copied_by_hand_with_two_strategies_says_use_the_webui(void)
+{
+    put("two", OK_A "\n--new\n" OK_B);
+    ASSERT_EQ(86 + 1, list());
+    const firc_strat_t *r = find("user:two");
+    ASSERT_STR_EQ("holds 2 strategies, add it in the WebUI", r->error);
+    ASSERT_STR_EQ("several", r->code);
+    ASSERT_STR_EQ("2", r->arg);
+    PASS();
+}
+
+TEST rows_tell_their_parts_and_their_refusal(void)
+{
+    char name[201];
+    memset(name, 'b', 200);
+    name[200] = 0;
+    put("two", "--lua-desync=fake:blob=tls_clienthello_vk_com:tcp_md5 --lua-desync=multidisorder:pos=2,midsld");
+    put("ttl", BAD_AUTOTTL);
+    put(name, OK_A);
+    ASSERT_EQ(86 + 3, list());
+    const firc_strat_t *r = find("user:two");
+    ASSERT_EQ(2u, (unsigned)r->n_parts);
+    ASSERT_STR_EQ("fake", r->parts[0].kind);
+    ASSERT_STR_EQ("vk.com", r->parts[0].arg);
+    ASSERT_STR_EQ("disorder", r->parts[1].kind);
+    ASSERT_STR_EQ("2,midsld", r->parts[1].arg);
+    ASSERT_STR_EQ("", r->code);
+    r = find("user:ttl");
+    ASSERT_EQ(0u, (unsigned)r->n_parts);
+    ASSERT_STR_EQ("argument", r->code);
+    ASSERT_STR_EQ("ip_autottl", r->arg);
+    ASSERT_STR_EQ("name", by_name(name)->code);
+    ASSERT_STR_EQ(name, by_name(name)->arg);
+    r = find("golden:1");
+    ASSERT_EQ(2u, (unsigned)r->n_parts);
+    ASSERT_STR_EQ("www.microsoft.com", r->parts[0].arg);
+    ASSERT_STR_EQ("split", r->parts[1].kind);
+    ASSERT_STR_EQ("1,midsld", r->parts[1].arg);
+    ASSERT_EQ(0u, (unsigned)find("none")->n_parts);
+    ASSERT_EQ(1u, (unsigned)find("quic:1")->n_parts);
+    PASS();
+}
+
+static firc_strat_found_t found;
+
+static int split(const char *text)
+{
+    firc_strat_found_free(&found);
+    return firc_strat_parse(dir, text, &found, &no);
+}
+
+TEST proposed_names_take_the_first_free_numbers(void)
+{
+    put("strategy-1", OK_A);
+    put("strategy-3", BAD_AUTOTTL);
+    ASSERT_EQ(200, split("--lua-desync=multisplit:pos=1,71 --new --lua-desync=oob --new --lua-desync=multisplit:pos=1,72"));
+    ASSERT_EQ(3u, (unsigned)found.n);
+    ASSERT_STR_EQ("strategy-2", found.about[0].name);
+    ASSERT_STR_EQ("strategy-4", found.about[1].name);
+    ASSERT_STR_EQ("strategy-5", found.about[2].name);
+    ASSERT_EQ(31u, (unsigned)found.free);
+    ASSERT_EQ(2, nfiles());
+    firc_strat_found_free(&found);
+    PASS();
+}
+
+TEST parse_knows_the_built_in_and_the_saved_ones(void)
+{
+    put("mine", OK_A);
+    ASSERT_EQ(200, split(G1 " --new " OK_A " --new " OK_B " --new " OK_A " --new --lua-desync=oob"));
+    ASSERT_EQ(5u, (unsigned)found.n);
+    ASSERT_STR_EQ("golden:1", found.about[0].same);
+    ASSERT_STR_EQ("user:mine", found.about[1].same);
+    ASSERT_STR_EQ("", found.about[2].same);
+    ASSERT_STR_EQ("", found.about[3].same);
+    ASSERT_STR_EQ("same", found.v[3].u.code);
+    ASSERT_STR_EQ("", found.about[4].same);
+    firc_strat_found_free(&found);
+    PASS();
+}
+
+TEST parse_of_nothing_is_refused_whole(void)
+{
+    char *big = malloc(65538);
+    memset(big, ' ', 65537);
+    big[65537] = 0;
+    int rc = split(big);
+    free(big);
+    ASSERT_EQ(400, rc);
+    ASSERT_STR_EQ("text_long", no.code);
+    ASSERT_STR_EQ("65536", no.arg);
+    ASSERT_EQ(400, split("hello"));
+    ASSERT_STR_EQ("no_tls", no.code);
+    ASSERT_EQ(400, split(""));
+    ASSERT_STR_EQ("no_tls", no.code);
+    ASSERT_EQ(400, split("--dpi-desync=fake"));
+    ASSERT_STR_EQ("nfqws1", no.code);
+    ASSERT_EQ(0u, (unsigned)found.n);
+    ASSERT_EQ(NULL, found.v);
+    PASS();
+}
+
+TEST parse_needs_the_strategies_directory(void)
+{
+    char path[256];
+    put("x", OK_A);
+    snprintf(path, sizeof path, "%s/x", dir);
+    ASSERT_EQ(500, firc_strat_parse(path, OK_B, &found, &no));
+    ASSERT_STR_EQ("io", no.code);
+    ASSERT_STR_EQ(strerror(ENOTDIR), no.why);
+    PASS();
+}
+
+TEST parse_tells_the_uploaded_file_and_its_date(void)
+{
+    struct timespec when[2] = {{1700000000, 0}, {1700000000, 0}};
+    char path[256];
+    ASSERT_EQ(200, split(WITH_FILE));
+    ASSERT_EQ(DSY_CAND_FILE, found.v[0].state);
+    ASSERT_STR_EQ("own.bin", found.v[0].u.arg);
+    ASSERT_STR_EQ("", found.about[0].file);
+    put_blob("own.bin", "abc");
+    put_blob("stun", "abc");
+    snprintf(path, sizeof path, "%s/own.bin", blobs);
+    ASSERT_EQ(0, utimensat(AT_FDCWD, path, when, 0));
+    ASSERT_EQ(200, split(WITH_FILE " --new --blob=y:@own.bin --lua-desync=multisplit:seqovl=5:seqovl_pattern=y:pos=9"
+                                   " --new --lua-desync=fake:blob=stun:tcp_md5 --lua-desync=multisplit:pos=2"));
+    ASSERT_EQ(3u, (unsigned)found.n);
+    ASSERT_STR_EQ("own.bin", found.about[0].file);
+    ASSERT_EQ(1700000000, (long)found.about[0].at);
+    ASSERT_STR_EQ("own.bin", found.about[1].file);
+    ASSERT_STR_EQ("", found.about[2].file);
+    setenv("FIRC_STRATEGY_FILES_DIR", path, 1);
+    ASSERT_EQ(200, split(WITH_FILE));
+    ASSERT_STR_EQ("io", found.v[0].u.code);
+    ASSERT_STR_EQ("", found.about[0].file);
+    firc_strat_found_free(&found);
+    PASS();
+}
+
+static void next_tick(void)
+{
+    nanosleep(&(struct timespec){0, 20000000}, NULL);
+}
+
+static int scans(void)
+{
+    int n = g_scans;
+    g_scans = 0;
+    return n;
+}
+
+TEST unchanged_directories_are_read_once(void)
+{
+    size_t n = 0;
+    firc_strat_name_t *users = NULL;
+    bool known = false;
+    put("a", WITH_FILE);
+    put("b", BAD_AUTOTTL);
+    put_blob("own.bin", "abc");
+    g_later = 10;
+    for (int i = 0; i < 2; i++) {
+        ASSERT_EQ(86 + 2, list());
+        ASSERT_STR_EQ(WITH_FILE, find("user:a")->text);
+        ASSERT_EQ(2u, (unsigned)find("user:a")->n_parts);
+        ASSERT_STR_EQ("argument", find("user:b")->code);
+        ASSERT_EQ(200, split(WITH_FILE " --new " OK_A));
+        ASSERT_STR_EQ("user:a", found.about[0].same);
+        ASSERT_STR_EQ("", found.about[1].same);
+        firc_strat_found_free(&found);
+        ASSERT_EQ(0, firc_strat_users(dir, &users, &n));
+        ASSERT_EQ(1u, (unsigned)n);
+        free(users);
+        ASSERT_EQ(0, firc_strat_resolve(dir, "user:a", false, &known));
+        ASSERT(known);
+    }
+    ASSERT_EQ(1, scans());
+    firc_strat_end();
+    ASSERT_EQ(86 + 2, list());
+    ASSERT_EQ(1, scans());
+    PASS();
+}
+
+TEST each_change_by_hand_is_seen(void)
+{
+    char path[256], to[256], other[96];
+    struct stat st;
+    put("a", "--lua-desync=multisplit:pos=1,70");
+    put("f", WITH_FILE);
+    mkdir(blobs, 0755);
+    g_later = 10;
+    ASSERT_EQ(86 + 2, list());
+    ASSERT_EQ(86 + 2, list());
+    ASSERT_EQ(1, scans());
+    next_tick();
+
+    snprintf(path, sizeof path, "%s/a", dir);
+    ASSERT_EQ(0, lstat(path, &st));
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    ASSERT_EQ(32, write(fd, "--lua-desync=multisplit:pos=1,71", 32));
+    ASSERT_EQ(0, futimens(fd, (struct timespec[2]){st.st_atim, st.st_mtim}));
+    close(fd);
+    list();
+    ASSERT_STR_EQ("--lua-desync=multisplit:pos=1,71", find("user:a")->text);
+
+    put("b", OK_B);
+    ASSERT_EQ(86 + 3, list());
+    snprintf(to, sizeof to, "%s/z", dir);
+    ASSERT_EQ(0, rename(path, to));
+    ASSERT_EQ(86 + 3, list());
+    ASSERT(find("user:z"));
+    ASSERT_EQ(0, unlink(to));
+    ASSERT_EQ(86 + 2, list());
+
+    put_blob("own.bin", "abc");
+    list();
+    ASSERT_STR_EQ("", find("user:f")->code);
+    put_blob("own.bin", "");
+    list();
+    ASSERT_STR_EQ("file", find("user:f")->code);
+    drop_blob("own.bin");
+    list();
+    ASSERT_STR_EQ("stage 1: needs the file own.bin", find("user:f")->error);
+
+    snprintf(other, sizeof other, "%s/other", root);
+    size_t n = 0;
+    firc_strat_free(rows, nrows);
+    nrows = 0;
+    ASSERT_EQ(0, firc_strat_list(other, rows, 256, &n));
+    nrows = n;
+    ASSERT_EQ(86u, (unsigned)n);
+    PASS();
+}
+
+TEST files_that_live_only_during_a_scan_are_gone_at_the_next(void)
+{
+    put("a", OK_A);
+    put("f", WITH_FILE);
+    mkdir(blobs, 0755);
+    g_later = 10;
+    next_tick();
+    g_passing = true;
+    ASSERT_EQ(86 + 3, list());
+    ASSERT_STR_EQ("", find("user:f")->code);
+    ASSERT_EQ(86 + 2, list());
+    ASSERT_STR_EQ("file", find("user:f")->code);
+    PASS();
+}
+
+TEST a_fresh_change_is_read_again_until_it_is_old_enough(void)
+{
+    put("a", OK_A);
+    put_blob("own.bin", "abc");
+    list();
+    list();
+    ASSERT_EQ(2, scans());
+    g_later = 2;
+    list();
+    list();
+    ASSERT_EQ(2, scans());
+    g_later = -100;
+    list();
+    list();
+    ASSERT_EQ(2, scans());
+    g_later = 5;
+    list();
+    list();
+    ASSERT_EQ(1, scans());
+    PASS();
+}
+
+TEST a_scan_with_a_read_error_is_not_kept(void)
+{
+    char path[256];
+    if (geteuid() == 0)
+        SKIP();
+    put("a", OK_A);
+    put_blob("own.bin", "abc");
+    snprintf(path, sizeof path, "%s/own.bin", blobs);
+    chmod(path, 0);
+    g_later = 10;
+    list();
+    ASSERT_EQ(200, split(WITH_FILE));
+    ASSERT_STR_EQ("io", found.v[0].u.code);
+    ASSERT_EQ(1, scans());
+    list();
+    ASSERT_EQ(1, scans());
+    snprintf(path, sizeof path, "%s/a", dir);
+    chmod(path, 0);
+    list();
+    list();
+    ASSERT_EQ(2, scans());
+    firc_strat_found_free(&found);
+    PASS();
+}
+
+TEST a_crowd_of_files_is_not_kept(void)
+{
+    char path[256];
+    fill(0, 65);
+    g_later = 10;
+    list();
+    list();
+    ASSERT_EQ(2, scans());
+    snprintf(path, sizeof path, "%s/s64", dir);
+    unlink(path);
+    list();
+    list();
+    ASSERT_EQ(1, scans());
+    PASS();
+}
+
+TEST files_dir_is_the_default_without_the_env_and_follows_it(void)
+{
+    unsetenv("FIRC_STRATEGY_FILES_DIR");
+    ASSERT_STR_EQ("/etc/firc/blobs", firc_strat_files_dir());
+    setenv("FIRC_STRATEGY_FILES_DIR", "/tmp/blobs-elsewhere", 1);
+    ASSERT_STR_EQ("/tmp/blobs-elsewhere", firc_strat_files_dir());
     PASS();
 }
 
@@ -638,7 +1419,38 @@ int main(int argc, char **argv)
     RUN_TEST(resolve_with_missing_dir_keeps_builtins);
     RUN_TEST(users_lists_the_valid_names_and_known_reads_them);
     RUN_TEST(users_of_a_dir_that_cannot_be_read_say_why);
+    RUN_TEST(add_needs_the_file_a_strategy_names);
+    RUN_TEST(unreadable_files_directory_is_an_error_not_no_files);
+    RUN_TEST(refused_strategy_is_not_blamed_on_another_ones_read_error);
+    RUN_TEST(pin_of_a_strategy_with_an_uploaded_file_resolves);
+    RUN_TEST(file_removed_by_hand_makes_the_row_need_it);
+    RUN_TEST(file_changed_by_hand_is_read_again);
+    RUN_TEST(files_dir_is_the_default_without_the_env_and_follows_it);
     RUN_TEST(strat_dir_is_the_default_without_the_env);
     RUN_TEST(strat_dir_follows_the_env);
+    RUN_TEST(all_or_nothing);
+    RUN_TEST(write_error_removes_what_this_call_wrote);
+    RUN_TEST(equal_ones_in_one_call_are_refused_naming_both);
+    RUN_TEST(free_slots_too_few_is_room_with_the_count);
+    RUN_TEST(texts_over_512k_together_are_text_long);
+    RUN_TEST(every_refusal_of_an_add_has_its_code);
+    RUN_TEST(a_cut_argument_ends_with_a_whole_letter);
+    RUN_TEST(file_copied_by_hand_with_two_strategies_says_use_the_webui);
+    RUN_TEST(rows_tell_their_parts_and_their_refusal);
+    RUN_TEST(proposed_names_take_the_first_free_numbers);
+    RUN_TEST(parse_knows_the_built_in_and_the_saved_ones);
+    RUN_TEST(parse_of_nothing_is_refused_whole);
+    RUN_TEST(parse_needs_the_strategies_directory);
+    RUN_TEST(parse_tells_the_uploaded_file_and_its_date);
+    RUN_TEST(a_copy_by_hand_during_an_add_wins);
+    RUN_TEST(an_add_and_a_delete_reach_the_disk);
+    RUN_TEST(a_delete_tells_whether_something_plays_differently);
+    RUN_TEST(temp_files_of_a_crash_go_with_the_next_add);
+    RUN_TEST(unchanged_directories_are_read_once);
+    RUN_TEST(each_change_by_hand_is_seen);
+    RUN_TEST(a_fresh_change_is_read_again_until_it_is_old_enough);
+    RUN_TEST(files_that_live_only_during_a_scan_are_gone_at_the_next);
+    RUN_TEST(a_scan_with_a_read_error_is_not_kept);
+    RUN_TEST(a_crowd_of_files_is_not_kept);
     GREATEST_MAIN_END();
 }

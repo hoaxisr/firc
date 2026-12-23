@@ -7,6 +7,11 @@ printf '%s\n' "$@" > "${FAKE_ARGV_OUT:-/dev/null}"
 case "${FAKE_MODE:-ok}" in
 noread) exec sleep 3600 ;;
 probenone) exit 0 ;;
+chatty) exec yes nothing ;;
+probelast)
+    awk 'BEGIN { for (i = 0; i < 900; i++) print "a line of fifty bytes that means nothing to anyone" }'
+    printf '0\tA\tok\thandshake 10 ms, first byte 20 ms\n'
+    exit 0 ;;
 closein) exec sleep 3600 <&- ;;
 stubborn) trap '' TERM; exec sleep 3600 ;;
 fds) ls -l /proc/self/fd > "${FAKE_FDS_OUT:-/dev/null}"; exec sleep 3600 ;;

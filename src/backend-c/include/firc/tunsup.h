@@ -157,6 +157,15 @@ size_t firc_tunsup_desync_snapshot(const firc_tunsup_t *s, const char *id, firc_
                                    int64_t now_s);
 size_t firc_tunsup_desync_count(const firc_tunsup_t *s, const char *id);
 
+typedef struct {
+    char id[48];
+    uint32_t tried, won;
+    char **names;
+    size_t n_names;
+} firc_dsy_own_t;
+
+const firc_dsy_own_t *firc_tunsup_own(const firc_tunsup_t *s, const char *id, size_t *n);
+
 void firc_tunsup_set_on_settle(firc_tunsup_t *s, void (*fn)(void *ud), void *ud);
 
 void firc_tunsup_set_realloc_for_test(void *(*fn)(void *p, size_t n));

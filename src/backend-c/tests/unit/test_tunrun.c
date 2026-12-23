@@ -2489,6 +2489,33 @@ TEST is_desync_device_reads_the_configured_tunnels(void)
     PASS();
 }
 
+static bool one_own_is_told(fx_t *f, const void *arg)
+{
+    (void)arg;
+    firc_tunrun_own_t own[FIRC_TUN_MAX];
+    return firc_tunrun_desync_own(f->run, own) == 1 && own[0].n == 1;
+}
+
+TEST own_strategies_are_told_of_desync_tunnels_with_a_child_only(void)
+{
+    static fx_t f;
+    firc_tunrun_own_t own[FIRC_TUN_MAX];
+    ASSERT(fx_up(&f, 0));
+    ktcp_env(&f);
+    setenv("FAKE_MODE", "desync", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"dsyown\",\"id\":\"user:mine\",\"tried\":3,\"won\":1,\"names\":[\"youtube.com\"]}", 1);
+    ASSERT_EQ_FMT((size_t)0, firc_tunrun_desync_own(f.run, own), "%zu");
+    apply_yaml(&f, "tunnels:\n" DS_TUN("off", "1", "    enable: false\n") KT_TUN("a", "2", "") DS_TUN("d", "0", ""));
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless2", 1, 3000));
+    ASSERT(run_until(&f, one_own_is_told, NULL, 3000));
+    ASSERT_EQ_FMT((size_t)1, firc_tunrun_desync_own(f.run, own), "%zu");
+    ASSERT_STR_EQ("user:mine", own[0].v[0].id);
+    ASSERT_EQ_FMT(3u, (unsigned)own[0].v[0].tried, "%u");
+    unsetenv("FAKE_EVENTS");
+    fx_down(&f);
+    PASS();
+}
+
 TEST desync_spawns_without_sources(void)
 {
     static fx_t f;
@@ -4486,7 +4513,8 @@ TEST no_fallback_no_dfb_field_same_argv(void)
     char buf[1024];
     slurp(f.argv, buf, sizeof buf);
     ASSERT_STR_EQ("--control\n-d\ntunvless0\n-a\n203.0.113.1/32\n--tcp-port\n3600\n--desync\n--desync-mem\n"
-                  FIRC_TUNNELS_CACHE_DIR "/d.desync\n--desync-strategies\n" FIRC_STRATEGIES_DIR "\n",
+                  FIRC_TUNNELS_CACHE_DIR "/d.desync\n--desync-strategies\n" FIRC_STRATEGIES_DIR "\n"
+                  "--desync-blobs\n" FIRC_STRATEGY_FILES_DIR "\n",
                   buf);
     ASSERT_EQ_FMT(0u, field_of(&f, "dfb:d"), "%u");
     ASSERT_EQ_FMT((size_t)0, fake_rtnl_count(f.kernel, RTM_NEWRULE, 0), "%zu");
@@ -7973,6 +8001,7 @@ SUITE(tunrun)
     RUN_TEST(mark_of_reports_the_uplink_mark_and_whether_a_child_holds_it);
     RUN_TEST(device_down_is_every_status_but_up);
     RUN_TEST(is_desync_device_reads_the_configured_tunnels);
+    RUN_TEST(own_strategies_are_told_of_desync_tunnels_with_a_child_only);
     RUN_TEST(device_starting_is_a_start_or_a_wait_with_its_since);
     RUN_TEST(five_minutes_without_a_node_is_an_error_for_the_device);
     RUN_TEST(twenty_no_node_retries_leave_one_warning);

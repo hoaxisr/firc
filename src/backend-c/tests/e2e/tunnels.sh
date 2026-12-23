@@ -133,6 +133,10 @@ EOF
 }
 tunnels 1 with2
 sleep 1
+ip link add quiet type dummy
+ip link set quiet up
+ip route add 1.1.1.1 dev quiet
+ip route add 8.8.8.8 dev quiet
 
 FIRC_TUNVLESS_BIN="$TV/out/tunvless" "$BE/build/host/fircd" --config /etc/firc/firc.conf > "$W/fircd.log" 2>&1 &
 FP=$!
@@ -197,6 +201,13 @@ wait_new_pid() {
 # catches: fircd never starting tunvless for a tunnel in tunnels.yaml
 wait_link tunvless0 5
 check "tunvless0 appears within 5 s" 0 "$?"
+check "fircd takes a strategy check" 202 "$(curl -s -m 5 -o "$W/check" -w '%{http_code}' --unix-socket "$SOCK" \
+    -d '{"sites":["a.test"],"text":"--lua-desync=multisplit:pos=1","pick":[1]}' "http://firc/api/v1/strategy-check")"
+check "and stops it" 204 "$(curl -s -m 5 -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" \
+    -X DELETE "http://firc/api/v1/strategy-check?id=$(tr -dc 0-9 < "$W/check")")"
+check "the stopped check says so" '"state":"stopped"' "$(curl -s -m 5 --unix-socket "$SOCK" \
+    "http://firc/api/v1/strategy-check" | grep -o '"state":"[a-z_]*"' | head -n 1)"
+ip link del quiet
 # catches: the journal missing a tunnel's first active node
 wait_ev "\"source\":\"tunvless0\",\"message\":\"active A" 15
 check "the journal names tunvless0's active node" 0 "$?"

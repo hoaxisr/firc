@@ -9,7 +9,6 @@
 
 #include "dsyblob.h"
 
-#define BLOB_MAX 16384
 #define BIT(kind) (1u << (kind))
 
 enum {
@@ -52,6 +51,7 @@ enum key {
     K_IP_TTL,
     K_PAYLOAD,
     K_DIR,
+    K_TAG,
 };
 
 static const char *const kinds[] = {"",           "fake",          "multisplit", "multidisorder", "hostfakesplit",
@@ -95,6 +95,8 @@ static const struct {
     {"ip_autottl", SENDERS, K_REFUSED},
     {"fool", SENDERS, K_REFUSED},
     {"ipfrag", SENDERS & ~(FAKED | BIT(DSY_HOSTFAKESPLIT)), K_REFUSED},
+    {"strategy", ANY, K_TAG},
+    {"final", ANY, K_TAG},
 };
 
 #define KEYS (sizeof keys / sizeof *keys)
@@ -116,8 +118,9 @@ static int put(char *dst, size_t cap, const char *s, size_t n) {
 static void whole_characters(char *s) {
     char *to = s;
     while (*s) {
-        unsigned char c = (unsigned char)*s;
+        unsigned char c = (unsigned char)*s, next = (unsigned char)s[1];
         size_t want = c < 0x80 ? 1 : c < 0xc2 ? 0 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : c < 0xf5 ? 4 : 0, n = 1;
+        if ((c == 0xe0 && next < 0xa0) || (c == 0xed && next > 0x9f) || (c == 0xf0 && next < 0x90) || (c == 0xf4 && next > 0x8f)) want = 0;
         while (n < want && ((unsigned char)s[n] & 0xc0) == 0x80) n++;
         if (n == want) {
             memmove(to, s, n);
@@ -128,64 +131,85 @@ static void whole_characters(char *s) {
     *to = 0;
 }
 
-int dsy_refuse(const struct dsy_say *to, const char *fmt, ...) {
+int dsy_refuse(struct dsy_code code, const struct dsy_say *to, const char *fmt, ...) {
     char head[24] = "", text[160];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(text, sizeof text, fmt, ap);
     va_end(ap);
     if (to->stage) snprintf(head, sizeof head, "stage %d: ", to->stage);
+    if (to->code_cap) snprintf(to->code, to->code_cap, "%s", code.name);
     if (!to->why_cap) return -1;
     snprintf(to->why, to->why_cap, "%s%s", head, text);
     whole_characters(to->why);
     return -1;
 }
 
-void dsy_note(const struct dsy_say *to, int minor, const char *fmt, ...) {
+const struct dsy_say *dsy_about(const struct dsy_say *to, const char *fmt, ...) {
+    va_list ap;
+    if (!to->arg_cap) return to;
+    va_start(ap, fmt);
+    vsnprintf(to->arg, to->arg_cap, fmt, ap);
+    va_end(ap);
+    whole_characters(to->arg);
+    return to;
+}
+
+static void leave_out(struct dsy_notes *all, const struct dsy_note *one) {
+    uint32_t h = 2166136261u;
+    size_t held = all->lost < DSY_NOTES_LOST ? all->lost : DSY_NOTES_LOST;
+    for (const char *s = one->code; *s; s++) h = (h ^ (uint8_t)*s) * 16777619u;
+    for (const char *s = one->arg; *s; s++) h = (h ^ (uint8_t)*s) * 16777619u;
+    for (size_t i = 0; i < held; i++)
+        if (all->left_out[i] == h) return;
+    if (held < DSY_NOTES_LOST) all->left_out[held] = h;
+    all->lost++;
+}
+
+void dsy_note(const struct dsy_say *to, struct dsy_note_code code, const char *fmt, ...) {
     struct dsy_notes *all = to->notes;
-    char line[96];
-    size_t n;
+    struct dsy_note one = {.code = code.name};
+    size_t at;
     va_list ap;
     if (!all) return;
     va_start(ap, fmt);
-    vsnprintf(line, sizeof line, fmt, ap);
+    vsnprintf(one.arg, sizeof one.arg, fmt, ap);
     va_end(ap);
-    whole_characters(line);
-    n = strlen(line) + 1;
-    for (size_t i = 0; i < all->len[minor]; i += strlen(all->line[minor] + i) + 1)
-        if (!strcmp(all->line[minor] + i, line)) return;
-    if (all->len[minor] + n > sizeof all->line[minor]) {
-        all->lost[minor]++;
-        return;
+    if (one.arg[0]) {
+        whole_characters(one.arg);
+        if (!one.arg[0]) return;
     }
-    memcpy(all->line[minor] + all->len[minor], line, n);
-    all->len[minor] += n;
-}
-
-static int join(const struct dsy_notes *notes, char *out, size_t cap) {
-    int lost = (int)(notes->lost[0] + notes->lost[1]);
-    size_t have = 0;
-    out[0] = 0;
-    for (int k = 0; k < 2; k++)
-        for (size_t i = 0; i < notes->len[k]; i += strlen(notes->line[k] + i) + 1) {
-            const char *line = notes->line[k] + i;
-            if (have + (have ? 2 : 0) + strlen(line) >= cap) lost++;
-            else have += (size_t)snprintf(out + have, cap - have, "%s%s", have ? "; " : "", line);
+    for (size_t i = 0; i < all->n; i++)
+        if (!strcmp(all->v[i].code, one.code) && !strcmp(all->v[i].arg, one.arg)) return;
+    if (all->n == DSY_NOTES_MAX) {
+        if (code.rank >= all->rank[all->n - 1]) {
+            leave_out(all, &one);
+            return;
         }
-    return lost;
+        leave_out(all, &all->v[--all->n]);
+    }
+    for (at = all->n++; at && all->rank[at - 1] > code.rank; at--) {
+        all->v[at] = all->v[at - 1];
+        all->rank[at] = all->rank[at - 1];
+    }
+    all->v[at] = one;
+    all->rank[at] = code.rank;
 }
 
-void dsy_notes_join(const struct dsy_notes *notes, char *out, size_t cap) {
-    char more[24];
-    int lost = join(notes, out, cap);
-    if (!lost) return;
-    lost = join(notes, out, cap - (sizeof "; and 9999 more" - 1));
-    snprintf(more, sizeof more, "; and %d more", lost);
-    strncat(out, more, cap - strlen(out) - 1);
+void dsy_notes_tell(const struct dsy_notes *notes, struct dsy_note out[DSY_NOTES_MAX]) {
+    struct dsy_note *last = &out[DSY_NOTES_MAX - 1];
+    memcpy(out, notes->v, sizeof notes->v);
+    if (!notes->lost) return;
+    last->code = DSY_NOTE_MORE.name;
+    snprintf(last->arg, sizeof last->arg, "%zu", notes->lost + 1);
 }
 
-static int not_supported(const struct dsy_say *to, const struct arg *a) {
-    return dsy_refuse(to, "%.*s is not supported", a->len > 60 ? 60 : (int)a->len, a->key);
+static const struct dsy_say *about(const struct dsy_say *to, const struct arg *a) {
+    return dsy_about(to, "%.*s", a->len > 95 ? 95 : (int)a->len, a->key);
+}
+
+static int bad_value(const struct dsy_say *to, const struct arg *a) {
+    return dsy_refuse(DSY_NO_VALUE, about(to, a), "%.*s is not supported", a->len > 60 ? 60 : (int)a->len, a->key);
 }
 
 static int num(const char *s, size_t n, long lo, long hi, long *out) {
@@ -226,52 +250,97 @@ static int one_marker(char *out, size_t cap, const struct arg *a, const struct d
     const char *end = memchr(a->v, ',', a->n);
     size_t n = end ? (size_t)(end - a->v) : a->n;
     if (!marker_ok(a->v, n) || (end && strcspn(a->v, "+-0123456789") >= n) || put(out, cap, a->v, n))
-        return not_supported(to, a);
-    if (end) dsy_note(to, 1, "stage %d: %.*s: only the first marker counts", to->stage, a->len > 40 ? 40 : (int)a->len, a->key);
+        return bad_value(to, a);
+    if (end) dsy_note(to, DSY_NOTE_ONE_MARKER, "%.*s", (int)a->len, a->key);
     return 0;
 }
 
 static int hex_ok(const char *s, size_t n, const struct dsy_say *to) {
     int show = n > 60 ? 60 : (int)n;
-    if (n == 2) return dsy_refuse(to, "%.*s: no bytes after 0x", show, s);
-    if (n % 2) return dsy_refuse(to, "%.*s: an odd number of hex digits", show, s);
-    if (2 + strspn(s + 2, "0123456789abcdefABCDEF") < n) return dsy_refuse(to, "%.*s: not hex", show, s);
-    return 0;
+    const char *why = NULL;
+    if (n == 2) why = "no bytes after 0x";
+    else if (n % 2) why = "an odd number of hex digits";
+    else if (2 + strspn(s + 2, "0123456789abcdefABCDEF") < n) why = "not hex";
+    return why ? dsy_refuse(DSY_NO_VALUE, dsy_about(to, "%.*s", show, s), "%.*s: %s", show, s, why) : 0;
 }
 
-static void put_hex(char *out, const char *s, size_t n) {
+enum { READ, LONG_HEX, FILE_OFFSET, INIT_FORM };
+
+static void put_hex(struct dsy_def *def, const char *s, size_t n) {
     if (n / 2 - 1 > DSY_HEX_MAX) {
-        snprintf(out, DSY_BLOB_NAME, "!%.16s...: over %d bytes", s, DSY_HEX_MAX);
+        def->unread = LONG_HEX;
+        snprintf(def->blob, sizeof def->blob, "%.16s", s);
         return;
     }
-    for (size_t i = 0; i < n; i++) out[i] = s[i] >= 'A' && s[i] <= 'F' ? (char)(s[i] + 32) : s[i];
-    out[n] = 0;
+    for (size_t i = 0; i < n; i++) def->blob[i] = s[i] >= 'A' && s[i] <= 'F' ? (char)(s[i] + 32) : s[i];
+    def->blob[n] = 0;
+}
+
+static int refuse_unread(const struct dsy_say *to, const struct dsy_def *def) {
+    if (def->unread == LONG_HEX)
+        return dsy_refuse(DSY_NO_HEX, dsy_about(to, "%.95s", def->blob), "%s...: over %d bytes", def->blob, DSY_HEX_MAX);
+    if (def->unread == FILE_OFFSET)
+        return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "--blob=%.80s", def->blob), "--blob=%.60s is not supported", def->blob);
+    return dsy_refuse(DSY_NO_ARGUMENT, dsy_about(to, "--lua-init"), "this --lua-init form of %.40s is not supported", def->name);
+}
+
+size_t dsy_def_find(const struct dsy_defs *d, const char *name, size_t n) {
+    size_t found = d->n;
+    for (size_t i = 0; i < d->n; i++)
+        if (is(name, n, d->v[i].name) && (found == d->n || d->v[i].live >= d->v[found].live)) found = i;
+    return found;
 }
 
 static int lookup(const struct dsy_defs *d, const char *name, size_t n, struct dsy_def *out, const struct dsy_say *to) {
-    const struct dsy_def *found = NULL;
+    const struct dsy_named_blob *b;
+    size_t at;
     memset(out, 0, sizeof *out);
-    if (!n) return dsy_refuse(to, "an empty blob name");
+    out->base = SIZE_MAX;
+    if (!n) return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "blob="), "an empty blob name");
     if (n >= 2 && !memcmp(name, "0x", 2)) {
         if (hex_ok(name, n, to)) return -1;
-        put_hex(out->blob, name, n);
-        return out->blob[0] == '!' ? dsy_refuse(to, "%s", out->blob + 1) : 0;
+        put_hex(out, name, n);
+        return out->unread ? refuse_unread(to, out) : 0;
     }
-    for (size_t i = 0; i < d->n; i++)
-        if (is(name, n, d->v[i].name) && (!found || d->v[i].live >= found->live)) found = &d->v[i];
-    if (found && found->blob[0] == '!') return dsy_refuse(to, "%s", found->blob + 1);
-    if (found) *out = *found;
-    else if (put(out->blob, sizeof out->blob, name, n)) return dsy_refuse(to, "%.60s: the blob name is too long", name);
-    if (found && out->blob[0] != '@') return 0;
-    if (!found && (!strcmp(out->blob, "reasm_data") || dsy_blob_find(out->blob))) return 0;
-    if (found) memmove(out->blob, out->blob + 1, strlen(out->blob));
-    return 1;
+    at = dsy_def_find(d, name, n);
+    if (at < d->n) {
+        *out = d->v[at];
+        out->base = at;
+        if (out->unread) return refuse_unread(to, out);
+        if (out->blob[0] != '@') return 0;
+        memmove(out->blob, out->blob + 1, strlen(out->blob));
+        return 1;
+    }
+    if (put(out->blob, sizeof out->blob, name, n))
+        return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "%.95s", name), "%.60s: the blob name is too long", name);
+    if (!strcmp(out->blob, "reasm_data")) return 0;
+    b = dsy_blob_find(out->blob);
+    if (b) snprintf(out->blob, sizeof out->blob, "%s", b->name);
+    return !b;
 }
 
 static int missing(const struct dsy_say *to, const char *file) {
-    if (!strcmp(file, "public_tls_pattern")) return dsy_refuse(to, "blob=%s without a --lua-init that sets it", file);
-    if (to->need_cap) snprintf(to->need, to->need_cap, "%s", file);
-    return dsy_refuse(to, "needs the file %.95s", file);
+    const char *why, *means = !strcmp(file, "reasm_data")  ? "this name means the client's own hello"
+                              : !strncmp(file, "0x", 2)    ? "a name that begins with 0x means bytes in hex"
+                                                           : NULL;
+    int err = dsy_file_error(file, &why);
+    if (means) return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "%.95s", file), "%.40s: %s, a file cannot have it", file, means);
+    if (!dsy_file_name_ok(file))
+        return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "%.95s", file),
+                          "%.40s: a file name is 1 to %d of A-Z a-z 0-9 . _ - and does not start with .", file,
+                          DSY_FILE_NAME_MAX);
+    if (err == ENOMEM) return -2;
+    if (err)
+        return dsy_refuse(DSY_NO_IO, dsy_about(to, "%.95s", file), "could not read the file %.64s: %s", file, strerror(err));
+    if (!strcmp(file, "public_tls_pattern"))
+        return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "blob=%s", file), "blob=%s without a --lua-init that sets it", file);
+    if (why) return dsy_refuse(DSY_NO_FILE, dsy_about(to, "%.95s", file), "the file %.64s %s", file, why);
+    return dsy_refuse(DSY_NO_FILE, dsy_about(to, "%.95s", file), "needs the file %.95s", file);
+}
+
+static int may_skip(const char *file) {
+    const char *why;
+    return !dsy_file_error(file, &why);
 }
 
 static int merge_mods(struct dsy_def *b, const char *list, size_t n, const struct dsy_say *to) {
@@ -286,15 +355,18 @@ static int merge_mods(struct dsy_def *b, const char *list, size_t n, const struc
         else if (is(list, len, "padencap")) mods |= DSY_PADENCAP;
         else if (len > 4 && !memcmp(list, "sni=", 4) && list[4] != '%') {
             if (put(sni, sizeof sni, list + 4, len - 4))
-                return dsy_refuse(to, "tls_mod=%.*s: the name is over %d characters", 40, list, (int)sizeof sni - 1);
+                return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "tls_mod=%.*s", len > 80 ? 80 : (int)len, list),
+                                  "tls_mod=%.*s: the name is over %d characters", 40, list, (int)sizeof sni - 1);
         } else if (!is(list, len, "none") && len) {
-            return dsy_refuse(to, "tls_mod=%.*s is not supported", len > 40 ? 40 : (int)len, list);
+            return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "tls_mod=%.*s", len > 80 ? 80 : (int)len, list),
+                              "tls_mod=%.*s is not supported", len > 40 ? 40 : (int)len, list);
         }
         if (!end) break;
         list += len + 1;
         n -= len + 1;
     }
-    if (b->live && (sni[0] || mods)) return dsy_refuse(to, "tls_mod on a blob made by luaexec is not supported");
+    if (b->live && (sni[0] || mods))
+        return dsy_refuse(DSY_NO_ARGUMENT, dsy_about(to, "tls_mod"), "tls_mod on a blob made by luaexec is not supported");
     if (sni[0] || mods) b->share = 0;
     if (sni[0]) {
         memcpy(b->sni, sni, sizeof sni);
@@ -309,11 +381,14 @@ static int define(struct dsy_defs *d, const char *name, size_t n, struct dsy_def
     size_t ok = 0;
     while (ok < n && strchr("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789", name[ok])) ok++;
     if (!n || ok < n || strchr("0123456789", *name) || put(def->name, sizeof def->name, name, n))
-        return dsy_refuse(to, "%.*s: not a blob name", n > 40 ? 40 : (int)n, name);
+        return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "%.*s", n > 95 ? 95 : (int)n, name), "%.*s: not a blob name",
+                          n > 40 ? 40 : (int)n, name);
+    if (!def->live && d->n == DSY_DEFS) return DSY_DEFS_FULL;
     grown = realloc(d->v, (d->n + 1) * sizeof *grown);
     if (!grown) return -2;
     d->v = grown;
-    def->share = d->n < UINT8_MAX ? (uint8_t)(d->n + 1) : 0;
+    def->share = d->n < UINT16_MAX ? (uint16_t)(d->n + 1) : 0;
+    def->src = d->src;
     d->v[d->n++] = *def;
     return 0;
 }
@@ -324,41 +399,41 @@ static int one_of(const char *s, size_t n, const char *const *words) {
     return 0;
 }
 
-static int known_name(const struct dsy_defs *d, const char *s, size_t n) {
-    for (size_t i = 0; i < d->n; i++)
-        if (is(s, n, d->v[i].name)) return 1;
-    return 0;
+static const char *base_name(const char *path) {
+    const char *base = path;
+    for (; *path; path++)
+        if (*path == '/' || *path == '\\') base = path + 1;
+    return base;
 }
 
 int dsy_define_blob(struct dsy_defs *d, const char *value, const struct dsy_say *to) {
     static const char *const served[] = {"fake_default_tls", "fake_default_http", "fake_default_quic", NULL};
-    struct dsy_def def;
+    struct dsy_def def = {.base = SIZE_MAX};
+    const struct dsy_named_blob *b;
     const char *v = strchr(value, ':'), *base;
     size_t name_n, n;
-    memset(&def, 0, sizeof def);
-    if (!v) return dsy_refuse(to, "--blob=%.60s: a name and a value expected", value);
+    if (!v)
+        return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "--blob=%.80s", value), "--blob=%.60s: a name and a value expected", value);
     name_n = (size_t)(v++ - value);
-    if (known_name(d, value, name_n) || one_of(value, name_n, served))
-        return dsy_refuse(to, "--blob=%.*s: the name is taken", name_n > 60 ? 60 : (int)name_n, value);
+    if (dsy_def_find(d, value, name_n) < d->n || one_of(value, name_n, served))
+        return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "--blob=%.*s", name_n > 80 ? 80 : (int)name_n, value),
+                          "--blob=%.*s: the name is taken", name_n > 60 ? 60 : (int)name_n, value);
     if (!strncmp(v, "0x", 2)) {
         if (hex_ok(v, strlen(v), to)) return -1;
-        put_hex(def.blob, v, strlen(v));
+        put_hex(&def, v, strlen(v));
         return define(d, value, name_n, &def, to);
     }
     if (*v == '+') {
-        snprintf(def.blob, sizeof def.blob, "!--blob=%.60s is not supported", value);
+        def.unread = FILE_OFFSET;
+        snprintf(def.blob, sizeof def.blob, "%s", value);
         return define(d, value, name_n, &def, to);
     }
-    base = strrchr(v, '/');
-    base = base ? base + 1 : v + (*v == '@');
+    base = base_name(v + (*v == '@'));
     n = strlen(base);
-    if (!n || n + 2 > sizeof def.blob) return dsy_refuse(to, "--blob=%.60s: not a file name", value);
-    memcpy(def.blob, base, n + 1);
-    if (n > 4 && !strcmp(base + n - 4, ".bin")) def.blob[n - 4] = 0;
-    if (!dsy_blob_find(def.blob)) {
-        def.blob[0] = '@';
-        memcpy(def.blob + 1, base, n + 1);
-    }
+    if (!n || n + 2 > sizeof def.blob)
+        return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "--blob=%.80s", value), "--blob=%.60s: not a file name", value);
+    b = dsy_blob_find(base);
+    snprintf(def.blob, sizeof def.blob, "%s%s", b ? "" : "@", b ? b->name : base);
     return define(d, value, name_n, &def, to);
 }
 
@@ -403,7 +478,10 @@ static const char *mod_call(const char *p, int live, const char **name, size_t *
     return p;
 }
 
-static int no_lua(const struct dsy_say *to, const char *code) { return dsy_refuse(to, "Lua code is not run: %.80s", code); }
+static int no_lua(const struct dsy_say *to, const char *code, int live) {
+    return dsy_refuse(live ? DSY_NO_FUNCTION : DSY_NO_ARGUMENT, dsy_about(to, "%s", live ? "luaexec" : "--lua-init"),
+                      "Lua code is not run: %.80s", code);
+}
 
 static int define_mod(struct dsy_defs *d, const char *code, int live, const char **end, const struct dsy_say *to) {
     const char *name, *base, *list;
@@ -421,8 +499,7 @@ static int define_mod(struct dsy_defs *d, const char *code, int live, const char
 }
 
 static int unread(struct dsy_defs *d, const char *name, size_t n, const struct dsy_say *to) {
-    struct dsy_def odd = {0};
-    snprintf(odd.blob, sizeof odd.blob, "!this --lua-init form of %.*s is not supported", n > 40 ? 40 : (int)n, name);
+    struct dsy_def odd = {.base = SIZE_MAX, .unread = INIT_FORM};
     return define(d, name, n, &odd, to);
 }
 
@@ -496,9 +573,9 @@ static int other_code(struct dsy_defs *d, const char *code, const struct dsy_say
         }
         q = p + strspn(p, " \n");
         if (*w >= '0' && *w <= '9') continue;
-        if (one_of(w, n, never) || (*q && strchr("([{'\"", *q) && !one_of(w, n, calls)) || (*q && strchr(".:[", *q) && q[1] != '.') ||
-            (*q == ',' && !depth))
-            return no_lua(to, code);
+        if (one_of(w, n, never) || (*q && strchr("([{'\"", *q) && !one_of(w, n, calls)) ||
+            (*q && strchr(".:[", *q) && q[1] != '.') || (*q == ',' && !depth))
+            return no_lua(to, code, 0);
         if (*q != '=' || q[1] == '=') continue;
         r = unread(d, w, n, to);
         if (r) return r;
@@ -512,11 +589,11 @@ static int define_init(struct dsy_defs *d, const char *typed, const struct dsy_s
     int r;
     if (!code) return -2;
     memcpy(code, typed, strlen(typed) + 1);
-    r = drop_comments(code) ? no_lua(to, typed) : plain_assignments(d, code, to);
+    r = drop_comments(code) ? no_lua(to, typed, 0) : plain_assignments(d, code, to);
     if (r > 0) r = other_code(d, code, to);
     for (size_t i = was; !r && i < d->n; i++)
         for (size_t k = 1; k < sizeof kinds / sizeof *kinds; k++)
-            if (!strcmp(d->v[i].name, kinds[k])) r = no_lua(to, typed);
+            if (!strcmp(d->v[i].name, kinds[k])) r = no_lua(to, typed, 0);
     free(code);
     return r;
 }
@@ -525,14 +602,13 @@ int dsy_define_lua(struct dsy_defs *d, const char *code, int live, const struct 
     const char *end;
     int r;
     if (!live && *code == '@') {
-        const char *file = strrchr(code, '/');
-        file = file ? file + 1 : code + 1;
-        if (strncmp(file, "zapret-", 7)) dsy_note(to, 0, "--lua-init=%.60s ignored", file);
+        const char *file = base_name(code + 1);
+        if (*file && strncmp(file, "zapret-", 7)) dsy_note(to, DSY_NOTE_INIT_IGNORED, "%s", file);
         return 0;
     }
     if (!live) return define_init(d, code, to);
     r = define_mod(d, code, 1, &end, to);
-    return r > 0 ? no_lua(to, code) : r;
+    return r > 0 ? no_lua(to, code, 1) : r;
 }
 
 int dsy_list_has(const char *list, const char *name, size_t n) {
@@ -563,11 +639,11 @@ static int blob_length(const struct dsy_defs *d, const struct arg *a, const stru
     size_t n;
     r = lookup(d, a->v + 1 + minus, a->n - 1 - (size_t)minus, &def, to);
     if (r) return r < 0 ? -1 : missing(to, def.blob);
-    if (!strcmp(def.blob, "reasm_data")) return not_supported(to, a);
-    buf = malloc(BLOB_MAX);
+    if (!strcmp(def.blob, "reasm_data")) return bad_value(to, a);
+    buf = malloc(DSY_BLOB_MAX);
     if (!buf) return -2;
     r = dsy_hello_parse(dsy_fake_default_tls, sizeof dsy_fake_default_tls, &ref) != 1 ||
-        dsy_blob(&ref, def.blob, def.sni, def.mods, buf, BLOB_MAX, &n);
+        dsy_blob(&ref, def.blob, def.sni, def.mods, buf, DSY_BLOB_MAX, &n);
     free(buf);
     if (r) return -2;
     *out = minus ? -(long)n : (long)n;
@@ -584,8 +660,9 @@ static int set_seqovl(const struct dsy_defs *d, struct dsy_stage *s, const struc
     } else if (num(a->v, a->n, -65535, 65535, &v)) {
         if (by_marker) return one_marker(s->seqovl, sizeof s->seqovl, a, to);
         if (marker_ok(a->v, a->n))
-            return dsy_refuse(to, "%.*s: %s takes a number here", a->len > 60 ? 60 : (int)a->len, a->key, kinds[s->kind]);
-        return not_supported(to, a);
+            return dsy_refuse(DSY_NO_VALUE, about(to, a), "%.*s: %s takes a number here", a->len > 60 ? 60 : (int)a->len, a->key,
+                              kinds[s->kind]);
+        return bad_value(to, a);
     }
     if (v < 0 && !by_marker) v = 0;
     snprintf(s->seqovl, sizeof s->seqovl, "%ld", v);
@@ -594,8 +671,8 @@ static int set_seqovl(const struct dsy_defs *d, struct dsy_stage *s, const struc
 
 static int set_number(const struct arg *a, int32_t *out, const struct dsy_say *to) {
     long v;
-    if (!a->n) return dsy_refuse(to, "%.*s needs a number", (int)a->klen, a->key);
-    if (num(a->v, a->n, -2147483647L, 2147483647L, &v)) return not_supported(to, a);
+    if (!a->n) return dsy_refuse(DSY_NO_VALUE, about(to, a), "%.*s needs a number", (int)a->klen, a->key);
+    if (num(a->v, a->n, -2147483647L, 2147483647L, &v)) return bad_value(to, a);
     *out = (int32_t)v;
     return 0;
 }
@@ -608,9 +685,9 @@ struct later {
 static int set_pos(struct dsy_stage *s, const struct arg *a, const struct dsy_say *to) {
     const char *second = memchr(a->v, ',', a->n);
     if (FAKED & BIT(s->kind)) return one_marker(s->pos, sizeof s->pos, a, to);
-    if (!markers_ok(a->v, a->n) || put(s->pos, sizeof s->pos, a->v, a->n)) return not_supported(to, a);
+    if (!markers_ok(a->v, a->n) || put(s->pos, sizeof s->pos, a->v, a->n)) return bad_value(to, a);
     if (s->kind == DSY_TCPSEG && (!second || memchr(second + 1, ',', a->n - (size_t)(second + 1 - a->v))))
-        return dsy_refuse(to, "%.*s: tcpseg takes two markers", a->len > 60 ? 60 : (int)a->len, a->key);
+        return dsy_refuse(DSY_NO_VALUE, about(to, a), "%.*s: tcpseg takes two markers", a->len > 60 ? 60 : (int)a->len, a->key);
     return 0;
 }
 
@@ -622,7 +699,7 @@ static int set_ip_id(struct dsy_stage *s, const struct arg *a, const struct dsy_
             s->ip_id = i;
             return 0;
         }
-    return not_supported(to, a);
+    return bad_value(to, a);
 }
 
 static const struct {
@@ -637,8 +714,8 @@ static int set_flags(const struct arg *a, uint8_t *out, const struct dsy_say *to
         while (p + n < end && p[n] != ',') n++;
         while (i < sizeof flags / sizeof *flags && (strlen(flags[i].name) != n || strncasecmp(p, flags[i].name, n))) i++;
         if (n && i == sizeof flags / sizeof *flags)
-            return dsy_refuse(to, "%.*s: %.*s is not a flag, one of FIN SYN RST PSH ACK URG ECE CWR", a->len > 48 ? 48 : (int)a->len, a->key,
-                              n > 16 ? 16 : (int)n, p);
+            return dsy_refuse(DSY_NO_VALUE, about(to, a), "%.*s: %.*s is not a flag, one of FIN SYN RST PSH ACK URG ECE CWR",
+                              a->len > 48 ? 48 : (int)a->len, a->key, n > 16 ? 16 : (int)n, p);
         if (n) *out |= flags[i].bit;
         p += n + 1;
     }
@@ -648,10 +725,10 @@ static int set_flags(const struct arg *a, uint8_t *out, const struct dsy_say *to
 static int payload_arg(const struct arg *a, const struct dsy_say *to) {
     char list[64];
     int own;
-    if (put(list, sizeof list, a->v, a->n)) return not_supported(to, a);
+    if (put(list, sizeof list, a->v, a->n)) return bad_value(to, a);
     if (dsy_payload_is_hello(list, &own)) return 0;
-    if (own) return not_supported(to, a);
-    dsy_note(to, 0, "stage %d skipped: payload %s", to->stage, list);
+    if (own) return dsy_refuse(DSY_NO_HANDSHAKE, about(to, a), "%.*s is not supported", a->len > 60 ? 60 : (int)a->len, a->key);
+    dsy_note(to, DSY_NOTE_SKIP_PAYLOAD, "%s", list);
     return 1;
 }
 
@@ -659,9 +736,12 @@ static int set(const struct dsy_defs *d, struct dsy_stage *s, enum key key, cons
                const struct dsy_say *to) {
     long v;
     if (a->n && key != K_SEQOVL && (strchr("%#\\", a->v[0]) || (a->n > 1 && a->v[0] == '-' && a->v[1] == '#')))
-        return not_supported(to, a);
+        return bad_value(to, a);
     switch (key) {
-    case K_REFUSED: return not_supported(to, a);
+    case K_REFUSED:
+        return dsy_refuse(DSY_NO_ARGUMENT, dsy_about(to, "%.*s", (int)a->klen, a->key), "%.*s is not supported",
+                          a->len > 60 ? 60 : (int)a->len, a->key);
+    case K_TAG: break;
     case K_BLOB: l->blob = *a; break;
     case K_PATTERN: l->pattern = *a; break;
     case K_TLS_MOD: l->mods = *a; break;
@@ -683,18 +763,19 @@ static int set(const struct dsy_defs *d, struct dsy_stage *s, enum key key, cons
         break;
     case K_HOST:
         if (put(s->host, sizeof s->host, a->v, a->n))
-            return dsy_refuse(to, "host= is over %d characters", (int)sizeof s->host - 1);
+            return dsy_refuse(DSY_NO_VALUE, about(to, a), "host= is over %d characters", (int)sizeof s->host - 1);
         break;
     case K_SEQOVL: return set_seqovl(d, s, a, to);
     case K_REPEATS:
         if (num(a->v, a->n, 1, DSY_REPEATS_MAX, &v))
-            return dsy_refuse(to, "%.*s out of 1..%d", a->len > 40 ? 40 : (int)a->len, a->key, DSY_REPEATS_MAX);
+            return dsy_refuse(DSY_NO_VALUE, about(to, a), "%.*s out of 1..%d", a->len > 40 ? 40 : (int)a->len, a->key,
+                              DSY_REPEATS_MAX);
         s->repeats = (uint16_t)v;
         break;
     case K_TCP_TS: return set_number(a, &s->tcp_ts, to);
     case K_TCP_SEQ: return set_number(a, &s->tcp_seq, to);
     case K_TCP_MD5:
-        if (a->n) return not_supported(to, a);
+        if (a->n) return bad_value(to, a);
         s->tcp_md5 = 1;
         break;
     case K_TCP_ACK: return set_number(a, &s->odd.ack, to);
@@ -702,13 +783,12 @@ static int set(const struct dsy_defs *d, struct dsy_stage *s, enum key key, cons
     case K_FLAGS_UNSET: return set_flags(a, &s->odd.unset, to);
     case K_BADSUM: s->odd.badsum = 1; break;
     case K_IP_TTL:
-        if (num(a->v, a->n, 1, 255, &v)) return dsy_refuse(to, "%.*s out of 1..255", a->len > 40 ? 40 : (int)a->len, a->key);
+        if (num(a->v, a->n, 1, 255, &v))
+            return dsy_refuse(DSY_NO_VALUE, about(to, a), "%.*s out of 1..255", a->len > 40 ? 40 : (int)a->len, a->key);
         s->odd.ttl = (uint8_t)v;
         break;
     case K_PAYLOAD: return payload_arg(a, to);
-    case K_DIR:
-        if (is(a->v, a->n, "in")) return not_supported(to, a);
-        break;
+    case K_DIR: break;
     }
     return 0;
 }
@@ -719,8 +799,8 @@ static int resolve(const struct dsy_defs *d, struct dsy_stage *s, const struct l
         int r = lookup(d, l->blob.v, l->blob.n, &b, to);
         if (r < 0) return -1;
         if (r) {
-            if (!l->optional) return missing(to, b.blob);
-            dsy_note(to, 0, "stage %d skipped: no blob %.40s", to->stage, b.blob);
+            if (!l->optional || !may_skip(b.blob)) return missing(to, b.blob);
+            dsy_note(to, DSY_NOTE_SKIP_BLOB, "%s", b.blob);
             return 1;
         }
         if (l->mods.key && merge_mods(&b, l->mods.v, l->mods.n, to)) return -1;
@@ -733,8 +813,8 @@ static int resolve(const struct dsy_defs *d, struct dsy_stage *s, const struct l
         int r = lookup(d, l->pattern.v, l->pattern.n, &b, to);
         if (r < 0) return -1;
         if (r) {
-            if (!l->optional) return missing(to, b.blob);
-            dsy_note(to, 0, "stage %d: no blob %.40s, zeros in its place", to->stage, b.blob);
+            if (!l->optional || !may_skip(b.blob)) return missing(to, b.blob);
+            dsy_note(to, DSY_NOTE_ZERO_BLOB, "%s", b.blob);
         } else {
             memcpy(s->pattern, b.blob, sizeof s->pattern);
             memcpy(s->pattern_sni, b.sni, sizeof s->pattern_sni);
@@ -769,47 +849,115 @@ static int is_name(const char *s, size_t n) {
     return n && !strchr("0123456789", *s) && word(&s, &at) >= n;
 }
 
+int dsy_stage_arg(const char *call, const char *key, const char **v, size_t *n) {
+    struct arg a;
+    const char *p = next(call, &a);
+    while (*p) {
+        p = next(p + 1, &a);
+        if (!is(a.key, a.klen, key)) continue;
+        *v = a.v;
+        *n = a.n;
+        return 1;
+    }
+    return 0;
+}
+
+static int called(const char *call, const char *const *names) { return one_of(call, strcspn(call, ":"), names); }
+
+int dsy_stage_takes_answers(const char *call) {
+    static const char *const both[] = {"drop", "send", "pktmod", NULL};
+    const char *v;
+    size_t n;
+    return dsy_stage_arg(call, "dir", &v, &n) ? !is(v, n, "out") : called(call, both);
+}
+
+int dsy_stage_uses(const struct dsy_defs *d, const char *call, size_t at[DSY_STAGE_DEFS]) {
+    static const char *const names[] = {"blob", "pattern", "seqovl_pattern", "seqovl"}, *const lua[] = {"luaexec", NULL};
+    const char *v, *name, *list;
+    size_t n, name_n, list_n;
+    int found = 0, payload;
+    if (called(call, lua)) {
+        if (!dsy_stage_arg(call, "code", &v, &n) || !mod_call(v, 1, &name, &name_n, &v, &n, &list, &list_n, &payload)) return 0;
+        at[0] = dsy_def_find(d, v, n);
+        return 1;
+    }
+    for (size_t i = 0; i < DSY_STAGE_DEFS; i++) {
+        if (!dsy_stage_arg(call, names[i], &v, &n)) continue;
+        if (i == 3) {
+            size_t minus = n && *v == '-';
+            if (n <= minus || v[minus] != '#') continue;
+            v += minus + 1;
+            n -= minus + 1;
+        }
+        at[found++] = dsy_def_find(d, v, n);
+    }
+    return found;
+}
+
+void dsy_defs_close(struct dsy_defs *d) {
+    for (size_t end = d->n, first; end; end = first) {
+        int used = 0;
+        for (first = end; first && d->v[first - 1].src == d->v[end - 1].src; first--) used |= d->v[first - 1].used;
+        for (size_t k = first; used && k < end; k++) {
+            d->v[k].used = 1;
+            if (d->v[k].base < d->n) d->v[d->v[k].base].used = 1;
+        }
+    }
+}
+
+static int refuse_function(const struct arg *a, const char *call, const struct dsy_say *to) {
+    static const char *const answers[] = {"synack_split", "wsize", NULL}, *const opening[] = {"syndata", "synack", "wssize",
+                                                                                              NULL};
+    struct dsy_code code = called(call, answers) ? DSY_NO_INCOMING : called(call, opening) ? DSY_NO_HANDSHAKE : DSY_NO_FUNCTION;
+    return dsy_refuse(code, about(to, a), "%.*s is not supported", a->len > 60 ? 60 : (int)a->len, a->key);
+}
+
 int dsy_parse_stage(struct dsy_defs *d, const char *call, struct dsy_stage *s, const struct dsy_say *to) {
-    const char *p;
+    const char *p, *dir;
     struct later l;
     struct arg a;
     uint64_t seen = 0;
+    size_t dir_n;
     int lua, r;
     memset(s, 0, sizeof *s);
     memset(&l, 0, sizeof l);
-    if (strstr(call, "\\:")) return dsy_refuse(to, "\\: is not supported");
+    if (strstr(call, "\\:")) return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "\\:"), "\\: is not supported");
     p = next(call, &a);
     lua = is(a.key, a.len, "luaexec");
     for (unsigned k = 1; k < sizeof kinds / sizeof *kinds; k++)
         if (is(a.key, a.len, kinds[k])) s->kind = (enum dsy_kind)k;
-    if (!a.len) return dsy_refuse(to, "--lua-desync= names no function");
-    if (!s->kind && !lua) return not_supported(to, &a);
+    if (!a.len) return dsy_refuse(DSY_NO_FUNCTION, dsy_about(to, "--lua-desync="), "--lua-desync= names no function");
+    if (dsy_stage_arg(call, "dir", &dir, &dir_n) && is(dir, dir_n, "in"))
+        return dsy_refuse(DSY_NO_INCOMING, dsy_about(to, "dir=in"), "dir=in is not supported");
+    if (!s->kind && !lua) return refuse_function(&a, call, to);
     while (*p && p[1]) {
         size_t i = 0;
         p = next(p + 1, &a);
-        if (!a.len) return dsy_refuse(to, "an empty parameter");
-        if (!is_name(a.key, a.klen)) return dsy_refuse(to, "%.*s: not a parameter name", a.len > 60 ? 60 : (int)a.len, a.key);
+        if (!a.len) return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "::"), "an empty parameter");
+        if (!is_name(a.key, a.klen))
+            return dsy_refuse(DSY_NO_VALUE, about(to, &a), "%.*s: not a parameter name", a.len > 60 ? 60 : (int)a.len, a.key);
         if (lua) {
             char code[256];
             if (!is(a.key, a.klen, "code")) continue;
-            if (put(code, sizeof code, a.v, a.n)) return no_lua(to, a.v);
+            if (seen++) return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "code"), "code given twice");
+            if (put(code, sizeof code, a.v, a.n)) return no_lua(to, a.v, 1);
             r = dsy_define_lua(d, code, 1, to);
             if (r) return r;
             continue;
         }
         while (i < KEYS && !is(a.key, a.klen, keys[i].name)) i++;
         if (i == KEYS || !(keys[i].kinds & BIT(s->kind))) {
-            dsy_note(to, 1, "stage %d: %.*s has no effect", to->stage, a.klen > 40 ? 40 : (int)a.klen, a.key);
+            dsy_note(to, DSY_NOTE_NO_EFFECT, "%.*s", (int)a.klen, a.key);
             continue;
         }
-        if (seen >> i & 1) return dsy_refuse(to, "%s given twice", keys[i].name);
+        if (seen >> i & 1) return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "%s", keys[i].name), "%s given twice", keys[i].name);
         seen |= UINT64_C(1) << i;
         r = set(d, s, keys[i].key, &a, &l, to);
         if (r) return r;
     }
     if (lua) return 1;
     if (SPLITS & BIT(s->kind) && !s->pos[0]) memcpy(s->pos, "2", 2);
-    if (s->kind == DSY_TCPSEG && !s->pos[0]) return dsy_refuse(to, "tcpseg without pos=");
+    if (s->kind == DSY_TCPSEG && !s->pos[0]) return dsy_refuse(DSY_NO_VALUE, dsy_about(to, "pos="), "tcpseg without pos=");
     if (l.conn && s->ip_id == DSY_ID_SEQ) s->ip_id = DSY_ID_CONN;
     return resolve(d, s, &l, to);
 }
@@ -823,11 +971,12 @@ struct sink {
 
 static void add(struct sink *k, const void *s, size_t n) {
     const uint8_t *b = s;
-    for (size_t i = 0; i < n; i++) {
-        k->h = (k->h ^ b[i]) * 0x100000001b3ULL;
-        if (k->n + 1 < k->cap) k->out[k->n] = (char)b[i];
-        k->n++;
-    }
+    size_t left = k->n + 1 < k->cap ? k->cap - k->n - 1 : 0;
+    uint64_t h = k->h;
+    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001b3ULL;
+    k->h = h;
+    if (left) memcpy(k->out + k->n, s, n < left ? n : left);
+    k->n += n;
 }
 
 static void add_text(struct sink *k, const char *key, const char *v) {
@@ -850,8 +999,12 @@ static void add_blob(struct sink *k, const char *key, const char *name) {
         if (!dsy_blob(NULL, name, "", 0, raw, sizeof raw, &n)) add(k, raw, n);
         return;
     }
-    if (!b || b->b == dsy_fake_default_tls) {
-        add_text(k, key, b ? "fake_default_tls" : name);
+    if (!b) {
+        add_text(k, key, name);
+        return;
+    }
+    if (b->n == sizeof dsy_fake_default_tls && !memcmp(b->b, dsy_fake_default_tls, b->n)) {
+        add_text(k, key, "fake_default_tls");
         return;
     }
     add(k, key, strlen(key));
@@ -904,7 +1057,8 @@ static void add_stage(struct sink *k, const struct dsy_stage *s) {
 
 static int drawn(const struct dsy_profile *p, int i) {
     const struct dsy_stage *s = &p->stage[i / 3];
-    const uint8_t share[] = {s->share, s->pattern_share, s->fill_share}, mods[] = {s->mods, s->pattern_mods, s->fill_mods};
+    const uint16_t share[] = {s->share, s->pattern_share, s->fill_share};
+    const uint8_t mods[] = {s->mods, s->pattern_mods, s->fill_mods};
     return mods[i % 3] & (DSY_RND | DSY_RNDSNI) ? share[i % 3] : 0;
 }
 

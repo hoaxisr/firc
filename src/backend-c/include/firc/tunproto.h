@@ -8,11 +8,14 @@
 #include "firc/log.h"
 
 #define FIRC_TUN_LINE_MAX 1024
+#define FIRC_TUN_READS 4
 #define FIRC_DSY_KEY_MAX 253
 #define FIRC_DSY_STRATEGY_MAX 37
 #define FIRC_DSY_VIA_NONE 0
 #define FIRC_DSY_VIA_DESYNC 1
 #define FIRC_DSY_VIA_FALLBACK 2
+#define FIRC_DSY_OWN_MAX 32
+#define FIRC_DSY_OWN_NAMES 32
 #define FIRC_TUN_SVC_URL_MAX 256
 #define FIRC_TUN_SVC_MAX 16
 
@@ -47,6 +50,7 @@ typedef enum {
     FIRC_TEV_IBYTES,
     FIRC_TEV_INBOUNDS,
     FIRC_TEV_DSY,
+    FIRC_TEV_DSYOWN,
     FIRC_TEV_CHECK,
     FIRC_TEV_REFUSED,
     FIRC_TEV_SVC,
@@ -101,6 +105,9 @@ typedef struct {
     uint32_t wins, losses;
     int64_t at;
     char key[FIRC_DSY_KEY_MAX + 1];
+    uint32_t own_tried, own_won;
+    size_t n_own_names;
+    char own_names[FIRC_TUN_LINE_MAX];
     char svc_url[FIRC_TUN_SVC_URL_MAX + 1];
     bool svc_ok;
     char pin_id[FIRC_DSY_STRATEGY_MAX + 1];

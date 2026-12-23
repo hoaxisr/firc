@@ -49,6 +49,18 @@ test.describe("Header Settings", () => {
     });
   }
 
+  for (const width of [701, 757, 820, 821]) {
+    test(`the Russian header fits ${width} px and shows the version`, async ({ page }) => {
+      await page.evaluate(() => localStorage.setItem("locale", JSON.stringify({ value: "ru" })));
+      await page.setViewportSize({ width, height: 600 });
+      await page.reload();
+      await expect(page.getByRole("tab").last()).toHaveText("Настройки");
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+      const version = page.locator(".version .version-text");
+      expect(await version.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+    });
+  }
+
   test("should display version", async ({ page }) => {
     const version = page.locator(".version .version-text");
     await expect(version).toBeVisible();

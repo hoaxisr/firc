@@ -3004,7 +3004,7 @@ TEST every_rule_handler_refuses_a_new_pin_without_a_desync_tunnel(void) {
     PASS();
 }
 
-TEST a_strategies_dir_that_cannot_be_read_hides_no_pin_and_refuses_a_new_one(void) {
+TEST a_strategies_dir_that_cannot_be_read_is_not_a_lost_pin(void) {
     harness_t *h = harness_start_desync();
     ASSERT(h != NULL);
     cJSON *out = NULL;
@@ -3017,23 +3017,73 @@ TEST a_strategies_dir_that_cannot_be_read_hides_no_pin_and_refuses_a_new_one(voi
     snprintf(file, sizeof(file), "%s/ok", strat_dir);
     setenv("FIRC_STRATEGIES_DIR", file, 1);
     ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2d41?with_rules=true", NULL, &out));
-    ASSERT_EQ(NULL, cJSON_GetObjectItemCaseSensitive(rule_at(out, 0), "strategyError"));
+    ASSERT_STR_EQ("could not read strategy user:ok: Not a directory",
+                  or_none(jstr(rule_at(out, 0), "strategyError")));
     cJSON_Delete(out);
     ASSERT_EQ(500, do_request("POST", "/api/v1/groups",
                               "{\"name\":\"n\",\"interface\":\"tunvless1\",\"rules\":["
                               "{\"rule\":\"b.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"user:ok\"}}]}",
                               &out));
-    ASSERT_STR_EQ("i/o error", or_none(jstr(out, "error")));
+    ASSERT_STR_EQ("could not read strategy user:ok: Not a directory", or_none(jstr(out, "error")));
     cJSON_Delete(out);
     ASSERT_EQ(500, do_request("POST", "/api/v1/groups/0a1b2d41/rules",
                               "{\"rule\":\"c.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"user:ok\"}}",
                               &out));
-    ASSERT_STR_EQ("i/o error", or_none(jstr(out, "error")));
+    ASSERT_STR_EQ("could not read strategy user:ok: Not a directory", or_none(jstr(out, "error")));
     cJSON_Delete(out);
     ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2d41/rules", NULL, &out));
     ASSERT_EQ(1, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(out, "rules")));
     cJSON_Delete(out);
     setenv("FIRC_STRATEGIES_DIR", strat_dir, 1);
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_pin_whose_file_cannot_be_read_is_not_a_lost_pin(void) {
+    static const char pinned[] = "{\"rules\":[{\"rule\":\"a.com\",\"type\":\"domain\",\"enable\":true,"
+                                 "\"strategy\":{\"tcp\":\"user:%s\"}}]}";
+    harness_t *h = harness_start_desync();
+    ASSERT(h != NULL);
+    ASSERT(strat_file_add("own", "--lua-desync=fake:blob=own.bin:tcp_md5 --lua-desync=multisplit:pos=2\n"));
+    char file[96], body[256];
+    cJSON *out = NULL;
+    snprintf(file, sizeof(file), "%s/ok", strat_dir);
+    setenv("FIRC_STRATEGY_FILES_DIR", file, 1);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2d42\",\"name\":\"d\",\"interface\":\"tunvless1\",\"rules\":[]}", &out));
+    cJSON_Delete(out);
+    snprintf(body, sizeof(body), pinned, "own");
+    ASSERT_EQ(500, do_request("PUT", "/api/v1/groups/0a1b2d42/rules", body, &out));
+    ASSERT_STR_EQ("could not read strategy user:own: Not a directory", or_none(jstr(out, "error")));
+    cJSON_Delete(out);
+    ASSERT(strat_file_add("bad", "--lua-desync=oob:urp=1\n"));
+    snprintf(body, sizeof(body), pinned, "bad");
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2d42/rules", body, &out));
+    ASSERT_STR_EQ("strategy user:bad does not exist", or_none(jstr(out, "error")));
+    cJSON_Delete(out);
+    ASSERT_EQ(400, do_request("POST", "/api/v1/groups/0a1b2d42/rules",
+                              "{\"rule\":\"b.com\",\"type\":\"domain\",\"enable\":true,\"strategy\":{\"tcp\":\"user:bad\"}}",
+                              &out));
+    ASSERT_STR_EQ("strategy user:bad does not exist", or_none(jstr(out, "error")));
+    cJSON_Delete(out);
+    strat_file_remove("bad");
+    snprintf(body, sizeof(body), pinned, "never");
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/0a1b2d42/rules", body, &out));
+    ASSERT_STR_EQ("strategy user:never does not exist", or_none(jstr(out, "error")));
+    cJSON_Delete(out);
+    snprintf(body, sizeof(body), pinned, "ok");
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups/0a1b2d42/rules", body, &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2d42?with_rules=true", NULL, &out));
+    ASSERT_EQ(NULL, cJSON_GetObjectItemCaseSensitive(rule_at(out, 0), "strategyError"));
+    cJSON_Delete(out);
+    strat_file_remove("ok");
+    snprintf(file, sizeof(file), "%s/gone", strat_dir);
+    setenv("FIRC_STRATEGY_FILES_DIR", file, 1);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2d42?with_rules=true", NULL, &out));
+    ASSERT_STR_EQ("strategy user:ok does not exist", or_none(jstr(rule_at(out, 0), "strategyError")));
+    cJSON_Delete(out);
+    unsetenv("FIRC_STRATEGY_FILES_DIR");
     harness_stop(h);
     PASS();
 }
@@ -4781,7 +4831,8 @@ int main(int argc, char **argv) {
     RUN_TEST(a_pin_on_a_desync_group_is_saved_and_read_back);
     RUN_TEST(a_rule_pinned_to_a_strategy_tunvless_lost_names_it);
     RUN_TEST(a_new_pin_needs_a_desync_tunnel_and_a_strategy_that_exists);
-    RUN_TEST(a_strategies_dir_that_cannot_be_read_hides_no_pin_and_refuses_a_new_one);
+    RUN_TEST(a_strategies_dir_that_cannot_be_read_is_not_a_lost_pin);
+    RUN_TEST(a_pin_whose_file_cannot_be_read_is_not_a_lost_pin);
     RUN_TEST(each_rule_of_a_pin_clash_names_the_clash);
     RUN_TEST(a_bad_strategy_shape_names_its_rule_through_the_api);
     RUN_TEST(an_unchanged_pin_is_saved_whatever_it_now_meets);

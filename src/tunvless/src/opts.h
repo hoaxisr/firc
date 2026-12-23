@@ -17,9 +17,10 @@ struct opts {
     int *want;
     size_t want_n, want_cap;
     int active, by, interval_s;
-    int list, probe, no_probe, no_retry, insecure, control, jobs, desync;
+    int list, probe, no_probe, no_retry, insecure, control, jobs, desync, desync_check;
     const char *desync_mem;
     const char *desync_strategies;
+    const char *desync_blobs;
     const char *ca;
     const char *fp;
     const char *bind_dev;
@@ -41,7 +42,7 @@ struct opts {
     int check_url_strict;
     struct status_spec check_status;
     int check_status_set;
-    int args_n;
+    int args_n, not_for_check;
     struct tun_cfg tc;
     struct route routes[ROUTES_MAX];
     int routes_n;

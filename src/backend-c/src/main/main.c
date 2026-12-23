@@ -70,6 +70,7 @@
 #include "firc/subhdr.h"
 #include "firc/capture.h"
 #include "firc/system.h"
+#include "firc/tstrat.h"
 #include "firc/tunnels_api.h"
 #include "firc/tunrun.h"
 #include "firc/tunsubs.h"
@@ -519,6 +520,7 @@ static void daemon_teardown(struct daemon *d)
     d->http_tcp = NULL;
     firc_httpd_destroy(d->http_unix);
     d->http_unix = NULL;
+    firc_strat_end();
 
     firc_app_destroy(d->app);
     d->app = NULL;
@@ -533,6 +535,10 @@ static void daemon_teardown(struct daemon *d)
         firc_port_remap_disable(d->port_remap);
         firc_port_remap_free(d->port_remap);
         d->port_remap = NULL;
+    }
+    if (d->tunnels_ctx != NULL) {
+        firc_stratcheck_free(d->tunnels_ctx->check);
+        d->tunnels_ctx->check = NULL;
     }
 
     firc_nl_watcher_destroy(d->watcher);
@@ -2126,6 +2132,7 @@ int main(int argc, char **argv)
         .app = d.app,
         .path = firc_tunnels_path(),
         .binary = tunvless_bin,
+        .doh = d.doh,
     };
     d.tunnels_ctx = &tunnels_ctx;
     firc_capture_ctx_t capture_ctx = {

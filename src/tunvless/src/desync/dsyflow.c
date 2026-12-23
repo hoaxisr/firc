@@ -212,6 +212,16 @@ static int send_plan(struct wire *w, uint32_t mark, size_t n, const struct dsy_p
     return rc;
 }
 
+static int failed_here(int fd) {
+    int e = errno;
+    struct tcp_info ti;
+    socklen_t l = sizeof ti;
+    memset(&ti, 0, sizeof ti);
+    int up = getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &l) == 0 && ti.tcpi_state == TCP_ESTABLISHED;
+    errno = e;
+    return up && e != EAGAIN && e != ETIMEDOUT;
+}
+
 int dsy_play(int fd, uint32_t mark, uint32_t connected, const uint8_t *flight, size_t n, const struct dsy_profile *p) {
     struct dsy_hello h;
     if (dsy_hello_parse(flight, n, &h) != 1) return DSY_ENOHOST;
@@ -221,6 +231,7 @@ int dsy_play(int fd, uint32_t mark, uint32_t connected, const uint8_t *flight, s
     struct wire w = {.fd = fd, .connected = connected, .flight = flight, .end = h.end};
     int rc = dsy_plan_build(&h, p, plan);
     if (rc == 0) rc = send_plan(&w, mark, n, plan, &h);
+    if (rc == -1 && failed_here(fd)) rc = DSY_ELOCAL;
     int e = errno;
     free(plan);
     errno = e;

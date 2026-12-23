@@ -104,6 +104,13 @@ firc_err_t firc_tunrun_restart(firc_tunrun_t *t, const char *id);
 
 size_t firc_tunrun_restart_desync(firc_tunrun_t *t);
 
+typedef struct {
+    const firc_dsy_own_t *v;
+    size_t n;
+} firc_tunrun_own_t;
+
+size_t firc_tunrun_desync_own(const firc_tunrun_t *t, firc_tunrun_own_t out[FIRC_TUN_MAX]);
+
 size_t firc_tunrun_desync_snapshot(const firc_tunrun_t *t, const char *id, firc_dsy_entry_t *out, size_t cap);
 size_t firc_tunrun_desync_count(const firc_tunrun_t *t, const char *id);
 firc_err_t firc_tunrun_desync_clear(firc_tunrun_t *t, const char *id);

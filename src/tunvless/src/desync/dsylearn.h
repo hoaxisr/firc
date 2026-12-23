@@ -1,5 +1,6 @@
 #ifndef STEER_DSYLEARN_H
 #define STEER_DSYLEARN_H
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -18,6 +19,7 @@ struct dsyl_bucket {
 
 void dsyl_bucket_init(struct dsyl_bucket *b, uint64_t now_ms);
 uint64_t dsyl_bucket_take(struct dsyl_bucket *b, uint64_t now_ms);
+int dsyl_bucket_wait(int stop_fd, pthread_mutex_t *mu, struct dsyl_bucket *b);
 
 struct dsyl_bo {
     uint8_t proto;
