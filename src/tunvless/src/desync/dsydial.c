@@ -66,7 +66,7 @@ struct dsy_voice {
     enum dsyv_kind kind;
     uint8_t first;
     uint8_t at;
-    uint8_t tried;
+    int8_t tried;
     uint8_t fall;
     uint8_t fell;
     uint8_t id[DSYV_ID];
@@ -760,7 +760,7 @@ static int dsy_flow_open(const void *ctx, void *sess, const struct flow_key *k, 
     s->voice = NULL;
     dsy_drop_tail(s);
     s->udp = (uint8_t)(udp != 0);
-    s->fresh = (uint8_t)(udp && !k->v6 && k->dport != 443);
+    s->fresh = (uint8_t)(udp && !k->v6);
     if (udp && !k->v6 && k->dport == 443) {
         s->q = malloc(sizeof *s->q);
         if (!s->q) return -1;
@@ -810,7 +810,7 @@ static int dsy_usend_raw(int fd, const unsigned char *d, size_t n) {
 
 static void dsy_vlog(const struct dsy_sess *s, const char *verdict, const char *why) {
     struct dsyv_decoy d;
-    dsyv_decoy(s->voice->at, &d);
+    dsyv_decoy(s->voice->kind, s->voice->at, &d);
     fprintf(stderr, "tunvless[debug]: desync %s: voice %s%s %s (%s) in %llu ms\n", dsyv_name(s->voice->kind),
             s->voice->fall ? "" : "strategy ", s->voice->fall ? "fallback" : d.name, verdict, why,
             (unsigned long long)(dsy_now_ms() - s->arm_ms));
@@ -841,22 +841,29 @@ static int dsy_vlost(struct dsy_sess *s, const char *why) {
     return SEND_REDIAL;
 }
 
+static int dsy_vfailed(struct dsy_sess *s, const char *why) {
+    if (s->voice->kind != DSYV_WIREGUARD) return dsy_vlost(s, why);
+    s->phase = PH_PLAYED;
+    return SEND_OK;
+}
+
 static int dsy_vplay(struct dsy_sess *s) {
     struct dsy_voice *v = s->voice;
     struct dsyv_decoy d;
     s->arm_ms = dsy_now_ms();
+    dsyv_id(v->kind, v->d, v->id);
     if (v->fall) {
         if (!dsy_fallback_up()) return dsy_vlost(s, "down");
         if (dsy_usend_raw(s->fd, v->d, v->n) == SEND_FATAL) return dsy_vlost(s, "send");
         dsy_vlog(s, "takes it", "sent");
-        dsy_vdone(s);
+        if (v->kind != DSYV_WIREGUARD) dsy_vdone(s);
+        else s->phase = PH_PLAYED;
         return SEND_OK;
     }
-    dsyv_decoy(v->at, &d);
-    dsyv_id(v->kind, v->d, v->id);
+    dsyv_decoy(v->kind, v->at, &d);
     for (int i = 0; i < d.repeats; i++)
-        if (dsy_usend_raw(s->fd, d.d, d.n) != SEND_OK) return dsy_vlost(s, "play");
-    if (dsy_usend_raw(s->fd, v->d, v->n) != SEND_OK) return dsy_vlost(s, "play");
+        if (dsy_usend_raw(s->fd, d.d, d.n) != SEND_OK) return dsy_vfailed(s, "play");
+    if (dsy_usend_raw(s->fd, v->d, v->n) != SEND_OK) return dsy_vfailed(s, "play");
     s->trial_due_ms = s->arm_ms + DSYV_WINDOW_MS;
     s->phase = PH_PLAYED;
     return SEND_OK;
@@ -879,18 +886,35 @@ static int dsy_vhold(struct dsy_sess *s, enum dsyv_kind k, const unsigned char *
     *v = (struct dsy_voice){.kind = k, .first = first, .at = first, .n = n};
     memcpy(v->d, d, n);
     s->voice = v;
+    free(s->q);
+    s->q = NULL;
+    s->dfb = 0;
+    if (s->deferred) {
+        s->deferred = 0;
+        s->replay = RP_VOICE;
+        return SEND_REDIAL_TAKEN;
+    }
     return dsy_vplay(s) == SEND_REDIAL ? SEND_REDIAL_TAKEN : SEND_OK;
 }
 
 static int dsy_vsend(struct dsy_sess *s, const unsigned char *d, size_t n) {
-    if (dsyv_asks(d, n) == s->voice->kind) {
-        memcpy(s->voice->d, d, n);
-        s->voice->n = n;
+    struct dsy_voice *v = s->voice;
+    if (dsyv_asks(d, n) != v->kind) return SEND_OK;
+    memcpy(v->d, d, n);
+    v->n = n;
+    if (v->kind != DSYV_WIREGUARD) return SEND_OK;
+    if (!v->fall && v->tried == DSYV_N - 1) {
+        v->tried = -1;
+        v->fell = 0;
     }
-    return SEND_OK;
+    return dsy_vlost(s, "silent") == SEND_REDIAL ? SEND_REDIAL_TAKEN : SEND_OK;
 }
 
 static int dsy_vdue(struct dsy_sess *s, uint64_t now_ms, int *next_ms) {
+    if (s->voice->kind == DSYV_WIREGUARD) {
+        *next_ms = -1;
+        return SEND_OK;
+    }
     if (now_ms < s->trial_due_ms) {
         *next_ms = (int)(s->trial_due_ms - now_ms);
         return SEND_OK;
@@ -902,11 +926,11 @@ static int dsy_vdue(struct dsy_sess *s, uint64_t now_ms, int *next_ms) {
 static int dsy_vread(struct dsy_sess *s, const unsigned char *d, ssize_t r, size_t *got) {
     if (r < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
-        return dsy_vlost(s, "icmp") == SEND_REDIAL ? SEND_REDIAL : 0;
+        return dsy_vfailed(s, "icmp") == SEND_REDIAL ? SEND_REDIAL : 0;
     }
     if (!dsyv_answers(s->voice->kind, s->voice->id, d, (size_t)r)) return 0;
     dsy_vlog(s, "win", "ok");
-    dsyv_won(s->voice->kind, s->voice->at);
+    if (!s->voice->fall) dsyv_won(s->voice->kind, s->voice->at);
     dsy_vdone(s);
     *got = (size_t)r;
     return 0;

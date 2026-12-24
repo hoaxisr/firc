@@ -1554,11 +1554,11 @@ stop_tun
 vpeer() {
     [ -n "$PP" ] && { kill "$PP" 2>/dev/null; wait "$PP" 2>/dev/null; }
     rm -f "$tmp/voice.out"
-    ip netns exec dsd-s python3 -I "$HERE/desync-voice-peer.py" serve 10.78.0.2 50001 "$1" >"$tmp/voice.out" 2>&1 &
+    ip netns exec dsd-s python3 -I "$HERE/desync-voice-peer.py" serve 10.78.0.2 "${2:-50001}" "$1" >"$tmp/voice.out" 2>&1 &
     PP=$!
     wait_in "$tmp/voice.out" READY
 }
-vcall() { ip netns exec dsd-c timeout 20 python3 -I "$HERE/desync-voice-peer.py" call 198.18.0.5 50001 "$@" 2>&1 | tr '\n' '|'; }
+vcall() { ip netns exec dsd-c timeout 20 python3 -I "$HERE/desync-voice-peer.py" call 198.18.0.5 "${VP:-50001}" "$@" 2>&1 | tr '\n' '|'; }
 vlog() { sed -n "s/^tunvless\[debug\]: desync $1: voice strategy \([a-z0-9:_]* [a-z]* ([a-z]*)\) in [0-9]* ms\$/\1/p" "$tmp/tun.log" | tr '\n' '|'; }
 vports() { sed -n 's/^GOT [0-9.]* \([0-9]*\) .*/\1/p' "$tmp/voice.out" | sort -u | grep -c .; }
 rm -f "$tmp/mqv.bin"
@@ -1623,6 +1623,61 @@ vpeer error
 : >"$tmp/tun.log"
 check "an_error_response_is_an_answer: the client gets it" "ANSWER 0111|" "$(vcall stun ask=1 recv=1)"
 check "an_error_response_is_an_answer: and it is a win" "stun:6 win (ok)|" "$(vlog stun)"
+
+vpeer any
+: >"$tmp/tun.log"
+check "wireguard_opens_with_zeros: the client gets the answer, then the rest" "ANSWER|ECHO|ECHO|" \
+    "$(vcall wireguard ask=1 recv=1 recv=1 say=data recv=1 | sed 's/ [^|]*//g')"
+check "wireguard_opens_with_zeros: it is logged" "zero64:6 win (ok)|" "$(vlog wireguard)"
+check "wireguard_opens_with_zeros: six decoys, one handshake, one port, nothing of QUIC" "6 1 1 0" \
+    "$(grep -c 'len=64 other' "$tmp/voice.out") $(grep -c 'wireguard$' "$tmp/voice.out") $(vports) $(grep -c 'len=1200' "$tmp/voice.out")"
+vpeer slower
+: >"$tmp/tun.log"
+check "a_slow_wireguard_server_is_waited_for: the client gets the answer" "ANSWER wireguard|" "$(vcall wireguard ask=1 recv=2)"
+check "a_slow_wireguard_server_is_waited_for: at the first attempt" "zero64:6 win (ok)|" "$(vlog wireguard)"
+vpeer big
+: >"$tmp/tun.log"
+check "a_new_handshake_plays_the_next_strategy: the fourth opens" "TIMEOUT|TIMEOUT|TIMEOUT|ANSWER wireguard|" \
+    "$(vcall wireguard ask=1 recv=0.6 ask=1 recv=0.6 ask=1 recv=0.6 ask=1 recv=1)"
+check "a_new_handshake_plays_the_next_strategy: one for each handshake" \
+    "zero64:6 loss (silent)|zero4:6 loss (silent)|stun:6 loss (silent)|quic_initial:6 win (ok)|" "$(vlog wireguard)"
+check "a_new_handshake_plays_the_next_strategy: a port for each, no handshake twice" "4 4 0 0" \
+    "$(vports) $(grep -c 'wireguard$' "$tmp/voice.out") $(grep -c '^REPLAY' "$tmp/voice.out") $(grep -c '^LOST' "$tmp/voice.out")"
+: >"$tmp/tun.log"
+check "the_wireguard_winner_is_first_next_time" "ANSWER wireguard|quic_initial:6 win (ok)|" \
+    "$(vcall wireguard ask=1 recv=1)$(vlog wireguard)"
+vpeer dead
+: >"$tmp/tun.log"
+vcall wireguard ask=1 sleep=0.1 ask=1 sleep=0.1 ask=1 sleep=0.1 ask=1 sleep=0.1 ask=1 sleep=0.1 ask=1 sleep=0.1 ask=1 sleep=0.3 >/dev/null
+check "after_every_strategy_wireguard_starts_over: in the same order" \
+    "quic_initial:6 loss (silent)|zero64:6 loss (silent)|zero4:6 loss (silent)|stun:6 loss (silent)|none loss (silent)|quic_initial:6 loss (silent)|" \
+    "$(vlog wireguard)"
+check "after_every_strategy_wireguard_starts_over: every handshake on a port of its own" "7 7 0" \
+    "$(vports) $(grep -c 'wireguard$' "$tmp/voice.out") $(grep -c '^LOST' "$tmp/voice.out")"
+kill "$PP" 2>/dev/null
+wait "$PP" 2>/dev/null
+PP=""
+: >"$tmp/tun.log"
+vcall wireguard ask=1 sleep=3 ask=1 recv=2 >"$tmp/wgr.out" &
+VC=$!
+sleep 1
+vpeer any
+wait "$VC"
+check "a_closed_port_costs_wireguard_one_strategy: the next handshake opens" "ANSWER wireguard|" "$(cat "$tmp/wgr.out")"
+check "a_closed_port_costs_wireguard_one_strategy: with the next decoy" "quic_initial:6 loss (silent)|zero64:6 win (ok)|" "$(vlog wireguard)"
+
+VP=443
+vpeer any 443
+: >"$tmp/tun.log"
+check "port_443_opens_like_any_other: stun" "ANSWER 0101|ECHO|" "$(vcall stun ask=1 recv=1 recv=1 | sed 's/ECHO [^|]*/ECHO/')"
+check "port_443_opens_like_any_other: discord" ANSWER "$(vcall discord ask=1 recv=1 | cut -d' ' -f1)"
+check "port_443_opens_like_any_other: wireguard, then its data" "ANSWER|ECHO|ECHO|" \
+    "$(vcall wireguard ask=1 recv=1 recv=1 say=data recv=1 | sed 's/ [^|]*//g')"
+check "port_443_opens_like_any_other: each with a decoy" "stun:6 win (ok)|stun:6 win (ok)|zero64:6 win (ok)|" \
+    "$(vlog stun)$(vlog discord)$(vlog wireguard)"
+vpeer any 443
+check "other_udp_to_443_is_not_held: one datagram, one echo" "ECHO 1" "$(vcall stun say=game recv=0.5 | cut -d' ' -f1) $(grep -c '^GOT' "$tmp/voice.out")"
+VP=""
 
 kill "$PP" 2>/dev/null
 wait "$PP" 2>/dev/null

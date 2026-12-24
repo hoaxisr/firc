@@ -1692,11 +1692,11 @@ case_quic_unlearned_goes_by_the_fallback_and_stays() {
     qpath_off
 }
 
-vcall() { ip netns exec dsd-c timeout 20 python3 -I "$HERE/desync-voice-peer.py" call 198.18.0.5 50001 "$@" 2>&1 | tr '\n' '|'; }
+vcall() { ip netns exec dsd-c timeout 20 python3 -I "$HERE/desync-voice-peer.py" call 198.18.0.5 "${VP:-50001}" "$@" 2>&1 | tr '\n' '|'; }
 start_vpeer() {
     [ -n "$QP" ] && { reap "$QP"; QP=""; }
     rm -f "$tmp/voice.out"
-    ip netns exec dsd-s python3 -I "$HERE/desync-voice-peer.py" serve $SRV 50001 "$1" "${2:-}" >"$tmp/voice.out" 2>&1 &
+    ip netns exec dsd-s python3 -I "$HERE/desync-voice-peer.py" serve $SRV "${VP:-50001}" "$1" "${2:-}" >"$tmp/voice.out" 2>&1 &
     QP=$!
     wait_in "$tmp/voice.out" READY
 }
@@ -1729,6 +1729,34 @@ case_voice_without_an_answer_goes_to_the_fallback() {
     check "voice_with_a_failed_fallback_goes_on: the last two strategies follow it" \
         "strategy quic_initial:6 strategy quic_initial:11 strategy stun:6 fallback strategy quic_initial:2 strategy none" \
         "$(sed -n 's/^tunvless\[debug\]: desync stun: voice \(.*\) loss (.*/\1/p' "$LOG" | oneline)"
+    stop_tun
+    qpath_off
+}
+
+case_voice_on_443_with_a_fallback() {
+    rm -f "$tmp/vq.bin"
+    start_tun "$tmp/vq.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    qpath_on
+    VP=443
+    start_vpeer any
+    check "voice_on_443_with_a_fallback: stun opens by the WAN" "ANSWER 0101|" "$(vcall stun ask=1 recv=1)"
+    check "voice_on_443_with_a_fallback: at the first attempt, nothing by the fallback" "1 0" \
+        "$(grep -c '^tunvless\[debug\]: desync stun: voice strategy quic_initial:6 win (ok)' "$LOG") $(grep -c "^GOT $DFB_SRC" "$tmp/voice.out")"
+    start_vpeer dead "$DFB_SRC"
+    check "wireguard_goes_to_the_fallback_after_three: the fourth handshake is answered" "ANSWER wireguard|" \
+        "$(vcall wireguard ask=1 sleep=0.2 ask=1 sleep=0.2 ask=1 sleep=0.2 ask=1 recv=1)"
+    check "wireguard_goes_to_the_fallback_after_three: three by the WAN, the last alone by the fallback" "3 1 0" \
+        "$(grep -c "^GOT $WAN_SRC .*wireguard\$" "$tmp/voice.out") $(grep -c "^GOT $DFB_SRC" "$tmp/voice.out") $(grep -c '^REPLAY' "$tmp/voice.out")"
+    start_vpeer dead
+    : >"$LOG"
+    vcall wireguard $(printf 'ask=1 sleep=0.2 %.0s' 1 2 3 4 5 6 7 8 9 10) >/dev/null
+    check "a_silent_fallback_gives_wireguard_back: both paths in turn, every handshake once" \
+        "wan wan wan dfb wan wan wan wan wan dfb" \
+        "$(sed -n "s/^GOT $WAN_SRC .*wireguard\$/wan/p; s/^GOT $DFB_SRC .*wireguard\$/dfb/p" "$tmp/voice.out" | oneline)"
+    check "a_silent_fallback_gives_wireguard_back: it is logged" 1 \
+        "$(grep -c '^tunvless\[debug\]: desync wireguard: voice fallback loss (silent)' "$LOG")"
+    VP=""
     stop_tun
     qpath_off
 }
@@ -2947,7 +2975,7 @@ CASES="$CASES quic_datagrams_after_the_hello_reach_the_fallback_in_order quic_le
 CASES="$CASES quic_learner_sweeps_26_ids quic_closed_name_with_failed_fallback_dial_is_refused"
 CASES="$CASES quic_fallback_down_before_the_trial_is_armed_keeps_the_name_open"
 CASES="$CASES card_rows_learning_then_desync the_learner_reports_own_strategies card_row_retry_at_after_empty_sweep no_via_without_fallback"
-CASES="$CASES closed_name_follows_the_fallback_edge voice_without_an_answer_goes_to_the_fallback"
+CASES="$CASES closed_name_follows_the_fallback_edge voice_without_an_answer_goes_to_the_fallback voice_on_443_with_a_fallback"
 CASES="$CASES the_race_dials_again_for_its_own_syn the_learner_opens_with_its_own_syn a_pin_opens_with_its_own_syn"
 CASES="$CASES a_failed_handshake_is_a_loss_of_its_own a_learned_handshake_that_stops_is_forgotten"
 CASES="$CASES a_flow_waits_for_one_handshake"

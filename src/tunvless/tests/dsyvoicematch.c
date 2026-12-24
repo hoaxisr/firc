@@ -24,6 +24,48 @@ static size_t stun(uint8_t hi, uint8_t lo, size_t body) {
     return 20 + body;
 }
 
+static size_t wireguard(uint8_t type, size_t n, size_t receiver) {
+    memset(b, 0x5a, sizeof b);
+    memcpy(b, "\0\0\0\0" "ABCD", 8);
+    b[0] = type;
+    if (receiver) memcpy(b + receiver, "abcd", 4);
+    return n;
+}
+
+static void a_wireguard_handshake_is_seen(void) {
+    size_t n = wireguard(1, 148, 0);
+    check("a handshake", DSYV_WIREGUARD, dsyv_asks(b, n));
+    check("one byte short", DSYV_NONE, dsyv_asks(b, n - 1));
+    check("one byte long", DSYV_NONE, dsyv_asks(b, n + 1));
+    for (int i = 0; i < 4; i++) {
+        n = wireguard(1, 148, 0);
+        b[i] ^= 2;
+        check("another byte in the head", DSYV_NONE, dsyv_asks(b, n));
+    }
+    check("the answer is not a request", DSYV_NONE, dsyv_asks(b, wireguard(2, 92, 0)));
+    check("data", DSYV_NONE, dsyv_asks(b, wireguard(4, 148, 0)));
+}
+
+static void a_wireguard_answer_names_our_index(void) {
+    uint8_t id[DSYV_ID];
+    wireguard(1, 148, 4);
+    dsyv_id(DSYV_WIREGUARD, b, id);
+    check("wireguard: the answer", 1, dsyv_answers(DSYV_WIREGUARD, id, b, wireguard(2, 92, 8)));
+    check("wireguard: cut", 0, dsyv_answers(DSYV_WIREGUARD, id, b, 91));
+    check("wireguard: longer", 0, dsyv_answers(DSYV_WIREGUARD, id, b, 93));
+    for (int i = 8; i < 12; i++) {
+        size_t n = wireguard(2, 92, 8);
+        b[i] ^= 1;
+        check("wireguard: another index", 0, dsyv_answers(DSYV_WIREGUARD, id, b, n));
+    }
+    check("wireguard: our index as the sender's", 0, dsyv_answers(DSYV_WIREGUARD, id, b, wireguard(2, 92, 4)));
+    check("wireguard: a cookie", 1, dsyv_answers(DSYV_WIREGUARD, id, b, wireguard(3, 64, 4)));
+    check("wireguard: a cookie of another", 0, dsyv_answers(DSYV_WIREGUARD, id, b, wireguard(3, 64, 0)));
+    check("wireguard: a cookie cut", 0, dsyv_answers(DSYV_WIREGUARD, id, b, 63));
+    check("wireguard: our handshake back", 0, dsyv_answers(DSYV_WIREGUARD, id, b, wireguard(1, 148, 4)));
+    check("wireguard: a stun answer", 0, dsyv_answers(DSYV_WIREGUARD, id, b, stun(1, 1, 72)));
+}
+
 static void a_discord_request_is_seen(void) {
     size_t n = discovery(1);
     check("a discovery request", DSYV_DISCORD, dsyv_asks(b, n));
@@ -107,13 +149,31 @@ static void the_five_decoys_in_their_order(void) {
         uint8_t head;
     } want[DSYV_N] = {{"quic_initial:6", 6, 1200, 0xc3}, {"quic_initial:11", 11, 1200, 0xc3}, {"stun:6", 6, 20, 0},
                       {"quic_initial:2", 2, 1200, 0xc3}, {"none", 0, 20, 0}};
+    for (int k = DSYV_DISCORD; k <= DSYV_STUN; k++)
+        for (int i = 0; i < DSYV_N; i++) {
+            struct dsyv_decoy d;
+            dsyv_decoy(k, i, &d);
+            check_str("the name", want[i].name, d.name);
+            check("the copies", want[i].repeats, d.repeats);
+            check("the size", (long)want[i].n, (long)d.n);
+            check("the first byte", want[i].head & 0xc0, d.d[0] & 0xc0);
+        }
+}
+
+static void wireguard_has_decoys_of_its_own(void) {
+    static const uint8_t zeros[64];
+    static const struct {
+        const char *name;
+        int repeats;
+        size_t n;
+    } want[DSYV_N] = {{"zero64:6", 6, 64}, {"zero4:6", 6, 4}, {"stun:6", 6, 20}, {"quic_initial:6", 6, 1200}, {"none", 0, 0}};
     for (int i = 0; i < DSYV_N; i++) {
         struct dsyv_decoy d;
-        dsyv_decoy(i, &d);
-        check_str("the name", want[i].name, d.name);
-        check("the copies", want[i].repeats, d.repeats);
-        check("the size", (long)want[i].n, (long)d.n);
-        check("the first byte", want[i].head & 0xc0, d.d[0] & 0xc0);
+        dsyv_decoy(DSYV_WIREGUARD, i, &d);
+        check_str("wireguard: the name", want[i].name, d.name);
+        check("wireguard: the copies", want[i].repeats, d.repeats);
+        if (want[i].repeats) check("wireguard: the size", (long)want[i].n, (long)d.n);
+        if (i < 2) check("wireguard: zeros", 0, memcmp(zeros, d.d, d.n));
     }
 }
 
@@ -124,6 +184,11 @@ static void a_win_is_first_next_time_for_its_kind_alone(void) {
     check("stun still starts with the first", 0, dsyv_first(DSYV_STUN));
     check_str("discord", "discord", dsyv_name(DSYV_DISCORD));
     check_str("stun", "stun", dsyv_name(DSYV_STUN));
+    check("wireguard still starts with the first", 0, dsyv_first(DSYV_WIREGUARD));
+    dsyv_won(DSYV_WIREGUARD, 2);
+    check("wireguard starts with the winner", 2, dsyv_first(DSYV_WIREGUARD));
+    check("discord keeps its own", 3, dsyv_first(DSYV_DISCORD));
+    check_str("wireguard", "wireguard", dsyv_name(DSYV_WIREGUARD));
 }
 
 static void after_the_winner_the_others_go_in_their_own_order(void) {
@@ -137,7 +202,10 @@ int main(void) {
     a_discord_request_is_seen();
     a_stun_request_is_seen();
     only_the_answer_to_our_request_is_an_answer();
+    a_wireguard_handshake_is_seen();
+    a_wireguard_answer_names_our_index();
     the_five_decoys_in_their_order();
+    wireguard_has_decoys_of_its_own();
     a_win_is_first_next_time_for_its_kind_alone();
     after_the_winner_the_others_go_in_their_own_order();
     return unit_done("dsyvoicematch");
