@@ -896,6 +896,43 @@ tun_case() {
 tun_case memtun 4660 tun_path_flow_desynced_and_learns
 tun_case memtun0 0 tun_path_mark0
 
+CLIENT_ONCE='
+import socket, struct
+sni = struct.pack(">BH", 0, 8) + b"tun.test"
+sni = struct.pack(">H", len(sni)) + sni
+ext = struct.pack(">HH", 0, len(sni)) + sni
+body = b"\x03\x03" + b"\x11" * 32 + b"\x00" + b"\x00\x02\x13\x01" + b"\x01\x00" + struct.pack(">H", len(ext)) + ext
+hs = b"\x01" + struct.pack(">I", len(body))[1:] + body
+rec = b"\x16\x03\x01" + struct.pack(">H", len(hs)) + hs
+s = socket.create_connection(("10.78.0.2", 443), 10)
+s.sendall(rec)
+s.settimeout(3)
+got = b""
+try:
+    while True:
+        d = s.recv(65536)
+        if not d:
+            break
+        got += d
+except Exception:
+    pass
+print("ONCE" if got == rec else "BAD %d of %d" % (len(got), len(rec)))
+'
+"$PRE" "$tmp/memonce.bin" tun.test 6 || skip "preload memonce"
+: >"$tmp/tun.log"
+start_tun "$tmp/memonce.bin"
+ip netns exec dsd-r sysctl -qw net.ipv4.conf.dsd0.rp_filter=0
+ip netns exec dsd-r ip route replace 10.78.0.0/24 dev dsd0 table 100
+start_peer plain
+ip netns exec dsd-r iptables -I OUTPUT -d 10.78.0.2 -p tcp --dport 443 -m length --length 90:65535 \
+    -m statistic --mode nth --every 100000 --packet 0 -j DROP
+check "a_failed_play_on_the_tun_path_sends_the_hello_once" ONCE \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_ONCE" 2>&1 | tail -n 1)"
+check "a_failed_play_on_the_tun_path_sends_the_hello_once: the first play did fail" 1 \
+    "$(grep -c 'desync tun.test: strategy golden:6 loss (play)' "$tmp/tun.log")"
+ip netns exec dsd-r iptables -F OUTPUT
+stop_tun
+
 rm -f "$tmp/memsink.bin"
 start_tun "$tmp/memsink.bin"
 ip netns exec dsd-r sysctl -qw net.ipv4.conf.dsd0.rp_filter=0

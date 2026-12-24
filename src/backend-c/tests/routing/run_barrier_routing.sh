@@ -145,8 +145,24 @@ zapret() {
     $2 -t mangle -D POSTROUTING 1
 }
 
+policy() {
+    $2 -t mangle -F PREROUTING
+    $2 -t mangle -A PREROUTING -i lan0 -j MARK --set-xmark 0x0ffffaaa/0xffffffff
+    $2 -t mangle -A PREROUTING -i lan0 -j CONNMARK --save-mark --nfmask 0xffffffff --ctmask 0xffffffff
+    $2 -t mangle -I POSTROUTING 1 -m mark --mark 0x40000000/0x40000000 -j CONNMARK --or-mark 0x40000000
+    send "$1: a flow of a policy device passes before zapret sends for it" "$3" "$4" 40040 yes
+    "$HELPER" inject "$4" 40040 "$3" 53 0x4ffffaaa || fail "$1: the raw packet of a policy device was not sent"
+    send "$1: a policy device's flow passes, the firmware saves its mark over zapret's bit" "$3" "$4" 40040 yes
+    $2 -t mangle -F PREROUTING
+    "$HELPER" inject "$4" 40040 "$3" 53 0x4ffffaaa || fail "$1: the second raw packet was not sent"
+    send "$1: without the firmware's save the same flow would be dropped" "$3" "$4" 40040 no
+    $2 -t mangle -D POSTROUTING 1
+}
+
 barrier v4 "$IPT" 9.9.9.9 10.10.1.2
 barrier v6 "$IPT6" 2001:db8:9::9 fd10::2
 zapret v4 "$IPT" 9.9.9.9 198.18.0.5 10.10.1.2
 zapret v6 "$IPT6" 2001:db8:9::9 fd37:9a00::5 fd10::2
+policy v4 "$IPT" 9.9.9.9 10.10.1.2
+policy v6 "$IPT6" 2001:db8:9::9 fd10::2
 echo "PASS: barrier routing"
