@@ -119,6 +119,19 @@ static int vl_has_data(const void *sess) {
     return transport_has_data(&s->t);
 }
 
+static int vl_pair_ready(const void *ctx, const void *sess, const unsigned char *data, size_t n) {
+    const struct vless_node *node = ctx;
+    const struct vl_sess *s = sess;
+    const struct transport *t = &s->t;
+    const struct tls13 *tls = &t->link.tls;
+    if (!s->established || !s->header_sent || !node->flow[0] || !s->vis.recv_done ||
+        s->vis.recv_direct || vision_filtering(&s->vis) || t->fr != &tr_tcp || t->enc ||
+        t->link.rx_direct || t->link.plain || !tls->ready || tls->fm || tls->io ||
+        strcmp(node->security, "reality")) return 0;
+    uintptr_t off = (uintptr_t)data - (uintptr_t)tls->rbuf;
+    return off < tls->rbuf_off && n <= tls->rbuf_off - off && transport_has_data(t);
+}
+
 static unsigned vl_raw_ready(const void *ctx, const void *sess) {
     const struct vless_node *node = ctx;
     const struct vl_sess *s = sess;
@@ -782,6 +795,7 @@ const struct dialer_ops vless_dialer = {
     .clear = vl_clear,
     .fd = vl_fd,
     .has_data = vl_has_data,
+    .pair_ready = vl_pair_ready,
     .raw_ready = vl_raw_ready,
     .flow_open = vl_flow_open,
     .send = vl_send,

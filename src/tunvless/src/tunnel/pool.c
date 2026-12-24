@@ -2722,6 +2722,13 @@ static unsigned pl_raw_ready(const void *ctx, const void *sess) {
     return o->raw_ready && s->node && !s->udp ? o->raw_ready(s->node, CINNER(s)) : 0;
 }
 
+static int pl_pair_ready(const void *ctx, const void *sess, const unsigned char *data, size_t n) {
+    (void)ctx;
+    const struct pl_sess *s = sess;
+    const struct dialer_ops *o = g_pl.in[PL_K(s)];
+    return o->pair_ready && s->node && !s->udp && o->pair_ready(s->node, CINNER(s), data, n);
+}
+
 static int pl_due(void *sess, uint64_t now_ms, int *next_ms) {
     struct pl_sess *s = sess;
     const struct dialer_ops *o = g_pl.in[PL_K(s)];
@@ -3277,6 +3284,7 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     g_pl_ops.clear = pl_clear;
     g_pl_ops.fd = pl_fd;
     g_pl_ops.has_data = pl_has_data;
+    g_pl_ops.pair_ready = pl_pair_ready;
     g_pl_ops.raw_ready = pl_raw_ready;
     g_pl_ops.flow_open = pl_flow_open;
     g_pl_ops.send = pl_send;

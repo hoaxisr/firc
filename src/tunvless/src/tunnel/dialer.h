@@ -173,6 +173,7 @@ struct dialer_ops {
     int  (*fd)(const void *sess);
     /* Whether the session holds data already read, which epoll will not report. */
     int  (*has_data)(const void *sess);
+    int (*pair_ready)(const void *ctx, const void *sess, const unsigned char *data, size_t n);
     unsigned (*raw_ready)(const void *ctx, const void *sess);
 
     /* ---- the client's flow ---- */

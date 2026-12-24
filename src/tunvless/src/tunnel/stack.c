@@ -40,6 +40,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 
 #include "tun.h"
 #include "rtx.h"
@@ -2053,6 +2054,21 @@ static void sock_cut(struct conn *c) {
 
 static int sock_again(void) { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR; }
 
+static int sock_queue(struct conn *c, const unsigned char *p, size_t n) {
+    if (!n) return 0;
+    if (!c->rtx.cap && rtx_init(&c->rtx, RTX_START) != 0) {
+        sock_cut(c);
+        return -1;
+    }
+    if (rtx_room(&c->rtx) < n && c->rtx.cap < RTX_CAP) rtx_grow(&c->rtx, RTX_CAP);
+    if (rtx_room(&c->rtx) < n) {
+        sock_cut(c);
+        return -1;
+    }
+    rtx_push(&c->rtx, p, (uint32_t)n);
+    return 0;
+}
+
 static int emit_sock(void *arg, const unsigned char *p, size_t n) {
     struct emit_ctx *e = arg;
     struct conn *c = e->c;
@@ -2070,18 +2086,46 @@ static int emit_sock(void *arg, const unsigned char *p, size_t n) {
             c->last = g_now_s;
         }
     }
-    if (!n) return 0;
-    if (!c->rtx.cap && rtx_init(&c->rtx, RTX_START) != 0) {
-        sock_cut(c);
-        return -1;
-    }
-    if (rtx_room(&c->rtx) < n && c->rtx.cap < RTX_CAP) rtx_grow(&c->rtx, RTX_CAP);
-    if (rtx_room(&c->rtx) < n) {
-        sock_cut(c);
-        return -1;
-    }
-    rtx_push(&c->rtx, p, (uint32_t)n);
+    return sock_queue(c, p, n);
+}
+
+struct sock_pair {
+    struct iovec v[2];
+    unsigned count;
+};
+
+static int pair_collect(void *arg, const unsigned char *p, size_t n) {
+    struct sock_pair *b = arg;
+    if (b->count >= 2 || n > RTX_START || (b->count && b->v[0].iov_len > RTX_START - n)) return -1;
+    b->v[b->count++] = (struct iovec){ .iov_base = (void *)p, .iov_len = n };
     return 0;
+}
+
+static int pair_queue_tail(struct conn *c, const struct sock_pair *b, size_t done) {
+    for (unsigned i = 0; i < b->count; i++) {
+        const unsigned char *p = b->v[i].iov_base;
+        size_t n = b->v[i].iov_len;
+        if (done >= n) { done -= n; continue; }
+        if (sock_queue(c, p + done, n - done)) return -1;
+        done = 0;
+    }
+    return 0;
+}
+
+static int pair_flush(struct conn *c, struct sock_pair *b) {
+    if (b->count == 1) {
+        struct emit_ctx e = { .c = c };
+        return emit_sock(&e, b->v[0].iov_base, b->v[0].iov_len);
+    }
+    struct msghdr msg = { .msg_iov = b->v, .msg_iovlen = 2 };
+    ssize_t w = sendmsg(c->cfd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (w < 0 && !sock_again()) { sock_cut(c); return -1; }
+    if (w > 0) {
+        kb_add(c, (uint64_t)w, 0);
+        c->last = g_now_s;
+        if ((size_t)w == b->v[0].iov_len + b->v[1].iov_len) return 0;
+    }
+    return pair_queue_tail(c, b, w > 0 ? (size_t)w : 0);
 }
 
 static void sock_flush(struct conn *c) {
@@ -2179,7 +2223,7 @@ static int conn_can_take(struct conn *c) {
 #define PUMP_DUE (-1000)
 #define PUMP_REDIAL (-1001)
 
-static int downstream_pump(struct conn *c, const struct tun_dev *tun) {
+static int downstream_pump(struct conn *c, const struct tun_dev *tun, struct sock_pair *pair) {
     unsigned char *buf = g_ls->pump;
     size_t got = 0;
     void *s = SESS(c);
@@ -2203,9 +2247,9 @@ static int downstream_pump(struct conn *c, const struct tun_dev *tun) {
     }
     TR("%zu bytes from server\n", got);
 
-    /* Parsing — response header, wrappers, datagram reassembly — is the dialer's. It delivers the
-     * payload at once, piece by piece once Vision's filter is done, not into a common buffer, which
-     * would cost a copy of all traffic and a "did not fit" limit. */
+    if (pair && (pair->count || (got <= RTX_START / 2 && g_dl->ops->pair_ready(g_dl->ctx, s, rx, got)))) {
+        return g_dl->ops->deliver(g_dl->ctx, s, 0, rx, got, pair_collect, pair) ? -1 : 0;
+    }
     struct emit_ctx e = { .c = c, .tun = tun, .total = 0 };
     if (g_dl->ops->deliver(g_dl->ctx, s, c->is_udp, rx, got,
                            c->is_udp ? (c->ib_udp ? emit_ib_dgram : emit_dgram) : c->sock ? emit_sock : emit_stream,
@@ -2958,7 +3002,18 @@ static void drain_conn_reads(struct conn *c, const struct tun_dev *tun) {
             conn_raw_drive(c, DIAL_RAW_RX, DRAIN_MAX_BYTES - (size_t)(g_rx_total - drained_from));
             return;
         }
-        int pr = downstream_pump(c, tun);
+        struct sock_pair pair = { .count = 0 };
+        int allowed = c->sock && !c->ib && !c->is_udp && !c->mux && c->no_due &&
+                      !c->rtx.len && d->pair_ready && reads + 1 < DRAIN_MAX_READS &&
+                      g_rx_total - drained_from <= DRAIN_MAX_BYTES - RTX_START;
+        int pr = downstream_pump(c, tun, allowed ? &pair : NULL);
+        if (pair.count) {
+            if (!pr) {
+                ++reads;
+                pr = downstream_pump(c, tun, &pair);
+            }
+            if (pair_flush(c, &pair)) return;
+        }
         if (pr == PUMP_REDIAL) return;
         if (pr != 0) {
             if (pr == READ_CLOSED && (c->raw & DIAL_RAW_TX)) {

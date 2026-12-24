@@ -1411,6 +1411,129 @@ static void t_tcp_workers_default(void) {
           "kernel TCP workers: an invalid value keeps the default");
 }
 
+static int pair_read(void *sess, unsigned char *buf, size_t cap, const unsigned char **data, size_t *got) {
+    (void)buf;
+    (void)cap;
+    struct tls13 *tls = &((struct vl_sess *)sess)->t.link.tls;
+    if (!g_recv_n) return READ_CLOSED;
+    *data = tls->rbuf + tls->rbuf_off;
+    *got = 3;
+    tls->rbuf_off += 3;
+    --g_recv_n;
+    return 0;
+}
+
+static void t_kernel_tcp_pair(void) {
+    int fd[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, fd)) {
+        check(0, "kernel TCP pair: socketpair");
+        return;
+    }
+    struct vless_node node = g_node;
+    snprintf(node.flow, sizeof node.flow, "xtls-rprx-vision");
+    snprintf(node.security, sizeof node.security, "reality");
+    struct dialer_ops ops = vless_dialer;
+    ops.read = pair_read;
+    struct dialer dial = { .ops = &ops, .ctx = &node };
+    const struct dialer *prev = g_dl;
+    g_dl = &dial;
+    struct conn *c = conn_take();
+    memset(c, 0, sizeof *c);
+    c->used = c->sock = c->sent_any = c->no_due = 1;
+    c->fd = -1;
+    c->cfd = fd[0];
+    live_put(c);
+    struct vl_sess *s = SESS(c);
+    memset(s, 0, sizeof *s);
+    s->t.fr = &tr_tcp;
+    s->t.link.fd = -1;
+    s->t.link.tls.ready = 1;
+    s->established = s->header_sent = s->vis.recv_done = 1;
+    memcpy(s->t.link.tls.rbuf, "abcdef", 6);
+    int held = g_held_on;
+    size_t n = g_recv_n;
+    g_held_on = 1;
+    g_recv_n = 2;
+    drain_conn_reads(c, &g_tun);
+    char out[8];
+    check(!g_recv_n && recv(fd[1], out, sizeof out, MSG_DONTWAIT) == 6 && !memcmp(out, "abcdef", 6),
+          "kernel TCP pair: two buffered records in one write");
+    g_recv_n = n;
+    g_held_on = held;
+    c->cfd = -1;
+    conn_drop(c);
+    close(fd[0]);
+    close(fd[1]);
+    g_dl = prev;
+}
+
+static void t_sock_pair(void) {
+    struct sock_pair b = {0};
+    const unsigned char data[] = "abcdefghi";
+    check(!pair_collect(&b, data, 4) && !pair_collect(&b, data + 4, 5), "pair: collect");
+    check(pair_collect(&b, data, 1) < 0, "pair: bound");
+    for (unsigned i = 0; i <= 9; i++) {
+        struct conn c = {0};
+        const unsigned char *p = NULL;
+        int ok = !pair_queue_tail(&c, &b, i) && c.rtx.len == 9 - i;
+        if (ok && i < 9) ok = rtx_peek(&c.rtx, 9, &p) == 9 - i && !memcmp(data + i, p, 9 - i);
+        check(ok, "pair: suffix intact for every short write");
+        rtx_done(&c.rtx);
+    }
+    int fd[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd)) { check(0, "pair: socket"); return; }
+    struct conn c = { .cfd = fd[0] };
+    unsigned char out[64];
+    check(!pair_flush(&c, &b) && recv(fd[1], out, sizeof out, MSG_DONTWAIT) == 9 &&
+          !memcmp(out, data, 9) && !c.rtx.len, "pair: ordered sendmsg");
+    b.count = 1;
+    check(!pair_flush(&c, &b) && recv(fd[1], out, sizeof out, MSG_DONTWAIT) == 4 &&
+          !memcmp(out, data, 4), "pair: first payload before close or alert");
+    b.count = 2;
+    while (send(fd[0], data, 9, MSG_DONTWAIT) > 0) {}
+    check(!pair_flush(&c, &b) && c.rtx.len == 9 && !c.aborted, "pair: EAGAIN queues both");
+    while (recv(fd[1], out, sizeof out, MSG_DONTWAIT) > 0) {}
+    sock_flush(&c);
+    check(!c.rtx.len && recv(fd[1], out, sizeof out, MSG_DONTWAIT) == 9 &&
+          !memcmp(out, data, 9), "pair: flush after backpressure");
+    close(fd[1]);
+    check(pair_flush(&c, &b) < 0 && c.aborted, "pair: closed client");
+    close(fd[0]);
+    rtx_done(&c.rtx);
+}
+
+static void t_vision_pair_ready(void) {
+    const unsigned char data[4] = {0};
+    struct vl_sess sess = {0};
+    struct vless_node node = {0};
+    strcpy(node.flow, "xtls-rprx-vision");
+    snprintf(node.security, sizeof node.security, "reality");
+    sess.t.fr = &tr_tcp;
+    struct tls13 *tls = &sess.t.link.tls;
+    sess.established = sess.header_sent = sess.vis.recv_done = tls->ready = 1;
+    tls->rbuf_off = 32;
+    int oldheld = g_held_on;
+    size_t oldn = g_recv_n;
+    g_held_on = 1;
+    g_recv_n = 4;
+    check(vless_dialer.pair_ready(&node, &sess, tls->rbuf, 16), "pair: ready");
+    check(!vless_dialer.pair_ready(&node, &sess, data, 4), "pair: foreign buffer");
+    check(!vless_dialer.pair_ready(&node, &sess, tls->rbuf + 30, 4), "pair: crossing buffer boundary");
+    sess.vis.recv_direct = 1;
+    check(!vless_dialer.pair_ready(&node, &sess, tls->rbuf, 16), "pair: direct excluded");
+    sess.vis.recv_direct = 0;
+    sess.vis.recv_done = 0;
+    check(!vless_dialer.pair_ready(&node, &sess, tls->rbuf, 16), "pair: Vision framing excluded");
+    sess.vis.recv_done = 1;
+    sess.vis.filter_left = 1;
+    check(!vless_dialer.pair_ready(&node, &sess, tls->rbuf, 16), "pair: active filter excluded");
+    sess.vis.filter_left = 0;
+    g_recv_n = 0;
+    check(!vless_dialer.pair_ready(&node, &sess, tls->rbuf, 16), "pair: no waiting for data");
+    g_recv_n = oldn;
+    g_held_on = oldheld;
+}
+
 static void t_vision_raw_ready(void) {
     struct vless_node node = g_node;
     struct vl_sess sess = {0};
@@ -3357,6 +3480,10 @@ static size_t f_up_write(const void *ctx, void *sess) {
     return 4321;
 }
 
+static int f_pair_ready(const void *ctx, const void *sess, const unsigned char *data, size_t n) {
+    return ctx == g_upw_ctx && sess == g_upw_sess && n == 1 && data[0] == 42;
+}
+
 static void t_pool_up_write(void) {
     /* catches: the pool handing the inner dialer its own session, or no piece size at all */
     all_alive();
@@ -3365,6 +3492,7 @@ static void t_pool_up_write(void) {
     static struct dialer_ops up_ops;
     static struct pool_proto up_proto;
     up_ops = f_ops;
+    up_ops.pair_ready = f_pair_ready;
     up_ops.up_write = f_up_write;
     up_proto = f_proto;
     up_proto.ops = &up_ops;
@@ -3380,6 +3508,12 @@ static void t_pool_up_write(void) {
     size_t w = g_pl_ops.up_write ? g_pl_ops.up_write(&g_pl, s) : 0;
     check(w == 4321 && s->node && g_upw_ctx == s->node && g_upw_sess == INNER(s),
           "pool: the piece size is the inner dialer's, asked for the inner session");
+    unsigned char data = 42;
+    check(g_pl_ops.pair_ready && g_pl_ops.pair_ready(&g_pl, s, &data, 1),
+          "pair: pool forwards inner session and payload");
+    s->udp = 1;
+    check(g_pl_ops.pair_ready && !g_pl_ops.pair_ready(&g_pl, s, &data, 1),
+          "pair: pool excludes UDP");
     g_pproto = &f_proto;
     pool_new(1, POOL_BY_CONNECTION, 1);
 }
@@ -20189,6 +20323,9 @@ int main(int argc, char **argv) {
     t_tcp_retire_counts_queued();
     t_tcp_fd_split();
     t_tcp_retire_keeps_pending();
+    t_kernel_tcp_pair();
+    t_sock_pair();
+    t_vision_pair_ready();
     t_vision_raw_ready();
     t_vision_raw_half_close(1);
     t_vision_raw_half_close(0);
