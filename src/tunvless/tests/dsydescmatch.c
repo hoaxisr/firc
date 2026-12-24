@@ -181,7 +181,7 @@ static void every_golden_and_silver_row_has_a_part_other_than_raw(void) {
 }
 
 static void every_quic_row_says_what_it_does(void) {
-    static const char *const want[DSY_QCAT_MAX] = {
+    static const char *const want[DSY_QROWS] = {
         "noise(1,1)",
         "noise(2,2)",
         "noise(3,3)",
@@ -207,7 +207,7 @@ static void every_quic_row_says_what_it_does(void) {
         "fake(www.google.com) times(2) split(sni+1)",
         "fake(www.google.com) times(2) reverse()",
     };
-    for (int k = 1; k <= DSY_QCAT_MAX; k++) {
+    for (int k = 1; k <= DSY_QROWS; k++) {
         struct dsy_qprofile q;
         char id[16];
         snprintf(id, sizeof id, "quic:%d", k);

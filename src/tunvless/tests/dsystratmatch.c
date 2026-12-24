@@ -85,7 +85,8 @@ static void ids_of_every_kind(void) {
     check_str("quic 0", "none", id_of(DSY_QUIC, 0));
     check_str("quic 1", "quic:1", id_of(DSY_QUIC, 1));
     check_str("quic 24", "quic:24", id_of(DSY_QUIC, 24));
-    check_str("quic 25", "<refused>", id_of(DSY_QUIC, 25));
+    check_str("quic 25", "quic:25", id_of(DSY_QUIC, 25));
+    check_str("quic 26", "<refused>", id_of(DSY_QUIC, 26));
     char small[9];
     check("an id longer than the buffer is refused", -1, dsystrat_id(DSY_TCP, 45, small, sizeof small));
     check("an id that fits exactly", 0, dsystrat_id(DSY_TCP, 9, small, sizeof small));
@@ -110,8 +111,8 @@ static void ids_of_every_kind(void) {
     check("tcp refuses NULL", -1, dsystrat_find(DSY_TCP, NULL));
     check("find quic none", 0, dsystrat_find(DSY_QUIC, "none"));
     check("find quic:1", 1, dsystrat_find(DSY_QUIC, "quic:1"));
-    check("find quic:24", 24, dsystrat_find(DSY_QUIC, "quic:24"));
-    const char *bad_quic[] = {"quic:0", "quic:25", "quic:03", "golden:1", "user:alpha", "silver:1"};
+    check("find quic:25", 25, dsystrat_find(DSY_QUIC, "quic:25"));
+    const char *bad_quic[] = {"quic:0", "quic:26", "quic:03", "golden:1", "user:alpha", "silver:1"};
     for (size_t i = 0; i < sizeof bad_quic / sizeof bad_quic[0]; i++) {
         char what[80];
         snprintf(what, sizeof what, "quic refuses \"%s\"", bad_quic[i]);
@@ -175,6 +176,15 @@ static void a_reload_replaces_the_users(void) {
     check("a file in place of the dir says why", ENOTDIR, errno);
     check("a dir not read leaves the built-ins only", 63, dsystrat_count());
     drop(dir);
+}
+
+static void the_last_quic_row_is_a_decoy_for_google(void) {
+    char text[256];
+    const struct dsy_profile *p = dsystrat_quic(25);
+    check("google: a whole profile", 1, p != NULL);
+    if (!p) return;
+    dsy_profile_canon(p, text, sizeof text);
+    check_str("google: what it plays", "quic\nfake:blob=quic_initial:sni=:pos=:host=:tcp_seq=0:tcp_ts=0:tcp_md5=0:nodrop=0:seqovl=0:repeats=6", text);
 }
 
 static void quic_files_are_quic_strategies(void) {
@@ -366,6 +376,7 @@ int main(void) {
     ids_of_every_kind();
     profiles_by_slot();
     a_reload_replaces_the_users();
+    the_last_quic_row_is_a_decoy_for_google();
     quic_files_are_quic_strategies();
     at_most_8_quic_files();
     at_most_32_users();

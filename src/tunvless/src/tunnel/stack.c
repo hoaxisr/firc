@@ -4435,6 +4435,7 @@ static int conn_redial(struct conn *c) {
     if (g_loop && c->fd >= 0) epoll_ctl(g_loop->ep, EPOLL_CTL_DEL, c->fd, NULL);
     c->armed = 0;
     c->fd = -1;
+    c->fm_wait = !c->no_due;
     __atomic_store_n(&c->done, 0, __ATOMIC_RELEASE);
     c->pending = 1;
     if (conn_submit(c) != 0) {

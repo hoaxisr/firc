@@ -1,6 +1,8 @@
 #include "dsyqgold.h"
 
-static const struct dsy_qprofile rows[DSY_QCAT_MAX] = {
+#include <stddef.h>
+
+static const struct dsy_qprofile rows[DSY_QROWS] = {
     {1, QF_GEN, 3, 1, 1, 0, "", 0},
     {2, QF_GEN, 3, 2, 2, 0, "", 0},
     {3, QF_GEN, 3, 3, 3, 0, "", 0},
@@ -28,7 +30,12 @@ static const struct dsy_qprofile rows[DSY_QCAT_MAX] = {
 };
 
 int dsy_qgolden(int id, struct dsy_qprofile *out) {
-    if (id < 1 || id > DSY_QCAT_MAX) return -1;
+    if (id < 1 || id > DSY_QROWS) return -1;
     *out = rows[id - 1];
     return 0;
 }
+
+static const struct dsy_profile google = {
+    .proto = DSY_QUIC, .nstages = 1, .stage = {{.kind = DSY_FAKE, .blob = "quic_initial", .repeats = 6}}};
+
+const struct dsy_profile *dsy_qbuiltin(int id) { return id == DSY_QCAT_MAX ? &google : NULL; }

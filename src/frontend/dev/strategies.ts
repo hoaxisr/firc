@@ -164,6 +164,7 @@ const QUIC: StrategyPart[][] = [
   [noise(4, 4), part("split", "midsld")],
   [...decoy(2), part("split", "sni+1")],
   [...decoy(2), part("reverse")],
+  [part("fake"), part("times", 6)],
 ];
 
 const FAKE_VK = "fake:blob=tls_clienthello_vk_com";

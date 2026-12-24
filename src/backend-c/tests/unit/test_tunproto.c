@@ -634,7 +634,7 @@ TEST parse_dsy_reads_string_ids(void)
         {"user:abcdefghijklmnopqrstuvwxyz0123456", "tcp"},
         {"quic:3", "tcp"},    {"Golden:1", "tcp"},  {"bronze:1", "tcp"},  {"", "tcp"},
         {"golden:99999999999", "tcp"},
-        {"quic:0", "quic"},   {"quic:25", "quic"},  {"quic:03", "quic"},  {"golden:1", "quic"},
+        {"quic:0", "quic"},   {"quic:26", "quic"},  {"quic:03", "quic"},  {"golden:1", "quic"},
         {"user:X", "quic"},   {"silver:1", "quic"},
     };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {

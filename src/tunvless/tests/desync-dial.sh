@@ -1080,7 +1080,7 @@ if later is not None:
 qpeer() {
     [ -n "$PP" ] && { kill "$PP" 2>/dev/null; wait "$PP" 2>/dev/null; PP=""; }
     rm -f "$tmp/peer.out"
-    ip netns exec dsd-s env DSY_QHELLO=1 python3 -I "$HERE/desync-dpi-peer.py" --udp 10.78.0.2 443 "$@" >"$tmp/peer.out" 2>"$tmp/peer.err" &
+    ip netns exec dsd-s env DSY_QHELLO=1 DSY_FIRST="${DSY_FIRST:-}" python3 -I "$HERE/desync-dpi-peer.py" --udp 10.78.0.2 443 "$@" >"$tmp/peer.out" 2>"$tmp/peer.err" &
     PP=$!
     wait_in "$tmp/peer.out" READY
 }
@@ -1117,6 +1117,8 @@ qpeer --quic-dpi q.test
 check "quic_dpi_opens_with_a_fake_row: the blocked name opens" "REPLY srv:q.test from 10.78.0.1" "$(qrun "$tmp/q.hex" 5 | tail -n 1)"
 check "quic_dpi_opens_with_a_fake_row: the plain Initial was dropped by the DPI" yes \
     "$(grep -q '^DROP' "$tmp/peer.out" && echo yes || echo no)"
+check "quic_every_attempt_leaves_from_a_port_of_its_own: nothing is sent from a port the DPI has cut off" "yes 0" \
+    "$(grep -q '^DROP' "$tmp/peer.out" && echo yes) $(grep -c '^LOST' "$tmp/peer.out")"
 check "quic_dpi_opens_with_a_fake_row: the silent attempt is logged as a loss" 1 "$(qlog 'q\.test' none loss)"
 QF="$(qfakes)"
 check "quic_dpi_opens_with_a_fake_row: TTL-3 fakes reached the server host" yes "$([ "${QF:-0}" -gt 0 ] && echo yes || echo no)"
@@ -1132,6 +1134,19 @@ stop_tun
 QTOP="$(DUMP --quic "$tmp/mq2.bin" q.test top)"
 check "quic_dpi_opens_with_a_fake_row: the memory's QUIC top is a row with a generated fake" yes \
     "$(case "$QTOP" in '"id":"quic:'[1-7]'","wins":2,'*|'"id":"quic:2'[0-2]'","wins":2,'*) echo yes;; *) echo "no $QTOP";; esac)"
+
+rm -f "$tmp/mqg.bin"
+: >"$tmp/tun.log"
+qtun "$tmp/mqg.bin"
+DSY_FIRST=1
+qpeer --quic-dpi q.test
+DSY_FIRST=""
+check "a_decoy_for_google_opens_where_the_first_packet_decides: the blocked name opens" "REPLY srv:q.test from 10.78.0.1" \
+    "$(qrun "$tmp/q.hex" 5 | tail -n 1)"
+check "a_decoy_for_google_opens_where_the_first_packet_decides: the second attempt is the decoy and it wins" "1 1" \
+    "$(qlog 'q\.test' none loss) $(qlog 'q\.test' quic:25 win)"
+check "a_decoy_for_google_opens_where_the_first_packet_decides: six decoys before the hello" 6 "$(grep -c '^DECOY' "$tmp/peer.out")"
+stop_tun
 
 rm -f "$tmp/mq3.bin"
 qtun "$tmp/mq3.bin"
@@ -1175,7 +1190,7 @@ check "server_retry_counts_as_reply: the Retry is a win" "0 1 1" "$(DUMP --quic 
 
 rm -f "$tmp/mq7.bin"
 "$PRE" "$tmp/mq7.bin" c.test quic 0:f 1:f 2:f 3:f 4:f 5:f 6:f 7:f 8:f 9:f 10:f 11:f 12:f 13:f 14:f 15:f 16:f 17:f 18:f \
-    19:f 20:f 21:f 22:f 23:f 24:f || skip "preload mq7"
+    19:f 20:f 21:f 22:f 23:f 24:f 25:f || skip "preload mq7"
 qtun "$tmp/mq7.bin"
 qpeer
 ip netns exec dsd-r python3 -I -c "$UDPCAP" "$tmp/qicmp.cap" 3 &
@@ -1201,8 +1216,8 @@ check "quic_exhausted_flow_passes_without_icmp: the client gets silence, not a r
     "$(echo "$QO" | grep -v '^SENT' | tr '\n' ' ' | sed 's/ $//')"
 check "quic_exhausted_flow_passes_without_icmp: no ICMP to the client" 0 "$(grep -vc READY "$tmp/qicmp2.cap")"
 check "quic_exhausted_flow_passes_without_icmp: every attempt was silent" 3 "$(qlog 'ex\.test' '[a-z0-9:_-]+' loss silent)"
-check "quic_window_is_250ms: consecutive attempts reach the server 0.2-0.38 s apart" "yes yes" \
-    "$(grep '^INIT' "$tmp/peer.out" | sed 's/.* t=//' | awk 'NR>1{d=$1-p; printf "%s%s", (NR>2?" ":""), (d>=0.2 && d<=0.38) ? "yes" : "no " d} {p=$1}')"
+check "quic_window_is_400ms: consecutive attempts reach the server 0.36-0.6 s apart" "yes yes" \
+    "$(awk '/^INIT/ && !seen[$2]++ { sub(/.* t=/, ""); print }' "$tmp/peer.out" | awk 'NR>1{d=$1-p; printf "%s%s", (NR>2?" ":""), (d>=0.36 && d<=0.6) ? "yes" : "no " d} {p=$1}')"
 check "quic_exhausted_flow_passes_without_icmp: the later datagram reaches the server as is" \
     "$(echo "$QO" | sed -n 's/^SENT h=\([0-9a-f]*\) .*/\1/p' | tail -n 1)" \
     "$(sed -n 's/^RAW [0-9]* len=[0-9]* ttl=[0-9]* h=\([0-9a-f]*\) .*/\1/p' "$tmp/peer.out" | tail -n 1)"
@@ -1498,11 +1513,93 @@ check "quic_pin_of_a_tls_strategy_refuses_at_once: the client is refused" REFUSE
 check "quic_pin_of_a_tls_strategy_refuses_at_once: one pinlost event" 1 \
     "$(grep -cxF '{"type":"pinlost","id":"user:seven","proto":"quic"}' "$EV")"
 stop_tun
+
+vpeer() {
+    [ -n "$PP" ] && { kill "$PP" 2>/dev/null; wait "$PP" 2>/dev/null; }
+    rm -f "$tmp/voice.out"
+    ip netns exec dsd-s python3 -I "$HERE/desync-voice-peer.py" serve 10.78.0.2 50001 "$1" >"$tmp/voice.out" 2>&1 &
+    PP=$!
+    wait_in "$tmp/voice.out" READY
+}
+vcall() { ip netns exec dsd-c timeout 20 python3 -I "$HERE/desync-voice-peer.py" call 198.18.0.5 50001 "$@" 2>&1 | tr '\n' '|'; }
+vlog() { sed -n "s/^tunvless\[debug\]: desync $1: voice strategy \([a-z0-9:_]* [a-z]* ([a-z]*)\) in [0-9]* ms\$/\1/p" "$tmp/tun.log" | tr '\n' '|'; }
+vports() { sed -n 's/^GOT [0-9.]* \([0-9]*\) .*/\1/p' "$tmp/voice.out" | sort -u | grep -c .; }
+rm -f "$tmp/mqv.bin"
+qtun "$tmp/mqv.bin"
+ip netns exec dsd-r iptables -t mangle -A OUTPUT -d 10.78.0.2 -p udp --dport 50001 -m mark --mark 0 -m comment --comment vumark
+
+vpeer any
+: >"$tmp/tun.log"
+V="$(vcall discord ask=1 recv=2 recv=1 say=rtp recv=1)"
+VPORT="$(echo "$V" | sed -n 's/^ANSWER 10\.78\.0\.1 \([0-9]*\)|.*/\1/p')"
+check "voice_opens_with_the_first_decoy: the client gets the answer to its request, then the rest from the same port" \
+    "ANSWER 10.78.0.1 $VPORT|ECHO $VPORT after|ECHO $VPORT rtp|" "$V"
+check "voice_opens_with_the_first_decoy: it is logged" "quic_initial:6 win (ok)|" "$(vlog discord)"
+check "voice_opens_with_the_first_decoy: six decoys, the request, the later datagram, one port" "6 1 1 1" \
+    "$(grep -c 'len=1200 other' "$tmp/voice.out") $(grep -c 'discord$' "$tmp/voice.out") $(grep -c 'len=3 other' "$tmp/voice.out") $(vports)"
+check "voice_opens_with_the_first_decoy: nothing leaves unmarked" 0 "$(mcount vumark)"
+
+vpeer any
+check "other_udp_is_not_held: the echo comes at once" "ECHO" "$(vcall discord say=game recv=0.2 | cut -d' ' -f1)"
+check "other_udp_is_not_held: one datagram reached the server" "1" "$(grep -c '^GOT' "$tmp/voice.out")"
+vpeer any
+check "a_request_later_in_a_flow_is_not_held: it is answered" "ECHO|ANSWER|" \
+    "$(vcall discord say=game recv=0.5 ask=1 recv=0.5 | sed 's/ [^|]*//g')"
+check "a_request_later_in_a_flow_is_not_held: it goes without a decoy" "2 1" \
+    "$(grep -c '^GOT' "$tmp/voice.out") $(grep -c 'discord$' "$tmp/voice.out")"
+
+vpeer small
+: >"$tmp/tun.log"
+check "voice_attempt_has_its_own_port: the third strategy opens" "ANSWER 0101|" "$(vcall stun ask=1 recv=3)"
+check "voice_attempt_has_its_own_port: two silent losses before it" "quic_initial:6 loss (silent)|quic_initial:11 loss (silent)|stun:6 win (ok)|" "$(vlog stun)"
+check "voice_attempt_has_its_own_port: three ports, nothing after a cut" "3 0" "$(vports) $(grep -c '^LOST' "$tmp/voice.out")"
+: >"$tmp/tun.log"
+check "the_winner_is_first_next_time: it opens" "ANSWER 0101|" "$(vcall stun ask=1 recv=0.35)"
+check "the_winner_is_first_next_time: at the first attempt" "stun:6 win (ok)|" "$(vlog stun)"
+check "the_winner_is_first_next_time: discord keeps its own" "quic_initial:6 loss (silent)|quic_initial:11 loss (silent)|stun:6 win (ok)|" \
+    "$(vcall discord ask=1 recv=3 >/dev/null; vlog discord)"
+
+vpeer slow
+: >"$tmp/tun.log"
+check "a_newer_request_does_not_hide_a_late_answer: the client gets it" "ANSWER 0101|" "$(vcall stun ask=1 sleep=0.1 ask=1 recv=1)"
+check "a_newer_request_does_not_hide_a_late_answer: at the first attempt" "stun:6 win (ok)|" "$(vlog stun)"
+
+vpeer dead
+: >"$tmp/tun.log"
+V="$(vcall stun ask=1 recv=2.5 say=late sleep=0.3)"
+check "after_every_strategy_the_flow_passes: silence, no refusal" "TIMEOUT|" "$V"
+check "after_every_strategy_the_flow_passes: each strategy once, the last winner first" \
+    "stun:6 loss (silent)|quic_initial:6 loss (silent)|quic_initial:11 loss (silent)|quic_initial:2 loss (silent)|none loss (silent)|" "$(vlog stun)"
+check "after_every_strategy_the_flow_passes: the later datagram goes to the server" 1 "$(grep -c 'len=4 other' "$tmp/voice.out")"
+ip netns exec dsd-r iptables -I OUTPUT -d 10.78.0.2 -p udp --dport 50001 -m length --length 48 -j DROP
+: >"$tmp/tun.log"
+vcall discord ask=1 recv=2.5 >/dev/null
+check "a_strategy_that_cannot_be_sent_does_not_stop_the_rest" \
+    "stun:6 loss (play)|quic_initial:6 loss (silent)|quic_initial:11 loss (silent)|quic_initial:2 loss (silent)|none loss (silent)|" "$(vlog discord)"
+ip netns exec dsd-r iptables -D OUTPUT -d 10.78.0.2 -p udp --dport 50001 -m length --length 48 -j DROP
+vpeer small
+: >"$tmp/tun.log"
+vcall stun ask=1 recv=1 >/dev/null
+check "a_dead_server_does_not_move_the_winner" "stun:6 win (ok)|" "$(vlog stun)"
+
+vpeer error
+: >"$tmp/tun.log"
+check "an_error_response_is_an_answer: the client gets it" "ANSWER 0111|" "$(vcall stun ask=1 recv=1)"
+check "an_error_response_is_an_answer: and it is a win" "stun:6 win (ok)|" "$(vlog stun)"
+
+kill "$PP" 2>/dev/null
+wait "$PP" 2>/dev/null
+PP=""
+: >"$tmp/tun.log"
+vcall stun ask=1 recv=0.5 >/dev/null
+check "a_closed_port_ends_an_attempt_early" yes "$(vlog stun | grep -qE '^stun:6 loss [(](icmp|play)[)]' && echo yes || echo no)"
+stop_tun
+ip netns exec dsd-r iptables -t mangle -D OUTPUT -d 10.78.0.2 -p udp --dport 50001 -m mark --mark 0 -m comment --comment vumark
 ip netns exec dsd-r iptables -t nat -D PREROUTING -i vr1 -d 198.18.0.5 -p udp -j DNAT --to-destination 10.78.0.2
 
 ip netns exec dsd-r iptables -A OUTPUT -o dsd0 -p udp -m mark --mark 4660 -j DROP
 "$PRE" "$tmp/udp-mem.bin" c.test quic 0:f 1:f 2:f 3:f 4:f 5:f 6:f 7:f 8:f 9:f 10:f 11:f 12:f 13:f 14:f 15:f 16:f 17:f \
-    18:f 19:f 20:f 21:f 22:f 23:f 24:f || skip "preload udp-mem"
+    18:f 19:f 20:f 21:f 22:f 23:f 24:f 25:f || skip "preload udp-mem"
 : >"$tmp/tun.log"
 start_tun "$tmp/udp-mem.bin"
 ip netns exec dsd-r ip addr add 10.99.0.1/24 dev dsd0

@@ -160,7 +160,7 @@ static void catalogue_has_24_rows_and_gt_rows(void) {
         {QF_SNI, 3, 2, 1, 0, "", 1},
     };
     struct dsy_qprofile p;
-    check("catalogue size", 24, DSY_QCAT_MAX);
+    check("catalogue size", 25, DSY_QCAT_MAX);
     check("id 0 is not a row", -1, dsy_qgolden(0, &p));
     check("id 25 is not a row", -1, dsy_qgolden(25, &p));
     check("id -1 is not a row", -1, dsy_qgolden(-1, &p));

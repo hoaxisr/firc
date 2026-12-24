@@ -34,7 +34,8 @@ int dsystrat_has(enum dsy_proto p, int slot) {
 }
 
 const struct dsy_profile *dsystrat_quic(int slot) {
-    return slot >= USER_BASE && dsystrat_has(DSY_QUIC, slot) ? &g_user[slot - USER_BASE].prof : NULL;
+    if (slot < USER_BASE) return dsy_qbuiltin(slot);
+    return dsystrat_has(DSY_QUIC, slot) ? &g_user[slot - USER_BASE].prof : NULL;
 }
 
 int dsystrat_tcp(int slot, struct dsy_profile *out) {

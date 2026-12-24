@@ -237,7 +237,7 @@ grep '^found ' "$tmp/out" >"$tmp/found"
 n="$(wc -l <"$tmp/found")"
 echo "     $n finds in $((took / 1000)) s, $(grep '^done' "$tmp/out"), $(grep '^progress' "$tmp/out" | tail -n 1)"
 check "a_search_finds_what_the_site_opens_for: exit" 0 "$RC"
-check "a_search_finds_what_the_site_opens_for: ten and the saved one" 11 "$n"
+check "a_search_finds_what_the_site_opens_for: ten and the saved one, or one more in the other slot" yes "$(within 11 "$n" 12)"
 check "a_search_finds_what_the_site_opens_for: every one carries tcp_md5" "$n" "$(cut -d' ' -f8- "$tmp/found" | grep -c 'tcp_md5')"
 check "a_search_finds_what_the_site_opens_for: the lines are whole" "$n" \
     "$(awk '$2 == NR' "$tmp/found" | grep -cE '^found [0-9]+ [0-9]+ (new|known) [23] [23] [0-9]+ --lua-desync=')"

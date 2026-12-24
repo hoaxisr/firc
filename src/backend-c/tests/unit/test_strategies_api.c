@@ -447,7 +447,7 @@ TEST an_empty_directory_lists_the_built_ins_in_order(void)
     cJSON *ans = NULL;
     ASSERT_EQ(200, call("GET", "/api/v1/strategies", NULL, &ans));
     const cJSON *rows = cJSON_GetObjectItemCaseSensitive(ans, "strategies");
-    ASSERT_EQ(87, cJSON_GetArraySize(rows));
+    ASSERT_EQ(88, cJSON_GetArraySize(rows));
     char id[24];
     ASSERT(row_is(cJSON_GetArrayItem(rows, 0), "none", "none"));
     for (int k = 1; k <= 45; k++) {
@@ -458,7 +458,7 @@ TEST an_empty_directory_lists_the_built_ins_in_order(void)
         snprintf(id, sizeof id, "silver:%d", k);
         ASSERT(row_is(cJSON_GetArrayItem(rows, 45 + k), id, "silver"));
     }
-    for (int k = 1; k <= 24; k++) {
+    for (int k = 1; k <= 25; k++) {
         snprintf(id, sizeof id, "quic:%d", k);
         ASSERT(row_is(cJSON_GetArrayItem(rows, 62 + k), id, "quic"));
     }
@@ -479,14 +479,14 @@ TEST a_user_file_follows_the_built_ins_with_its_pasted_text(void)
     cJSON *ans = NULL;
     ASSERT_EQ(200, call("GET", "/api/v1/strategies", NULL, &ans));
     const cJSON *rows = cJSON_GetObjectItemCaseSensitive(ans, "strategies");
-    ASSERT_EQ(89, cJSON_GetArraySize(rows));
-    const cJSON *bad = cJSON_GetArrayItem(rows, 87);
+    ASSERT_EQ(90, cJSON_GetArraySize(rows));
+    const cJSON *bad = cJSON_GetArrayItem(rows, 88);
     ASSERT_STR_EQ("", str_at(bad, "id"));
     ASSERT_STR_EQ("Bad", str_at(bad, "name"));
     ASSERT_STR_EQ("user", str_at(bad, "kind"));
     ASSERT_STR_EQ(OK_A, str_at(bad, "text"));
     ASSERT(str_at(bad, "error") != NULL && str_at(bad, "error")[0] != 0);
-    const cJSON *mine = cJSON_GetArrayItem(rows, 88);
+    const cJSON *mine = cJSON_GetArrayItem(rows, 89);
     ASSERT_STR_EQ("user:mine", str_at(mine, "id"));
     ASSERT_STR_EQ("mine", str_at(mine, "name"));
     ASSERT_STR_EQ("user", str_at(mine, "kind"));
@@ -726,7 +726,7 @@ TEST a_quic_file_is_listed_as_quic(void)
     strat_file(g_sx, "q", QUIC_A);
     cJSON *ans = NULL;
     ASSERT_EQ(200, call("GET", "/api/v1/strategies", NULL, &ans));
-    const cJSON *row = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(ans, "strategies"), 87);
+    const cJSON *row = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(ans, "strategies"), 88);
     ASSERT_STR_EQ("user:q", str_at(row, "id"));
     ASSERT_STR_EQ("user", str_at(row, "kind"));
     ASSERT_STR_EQ("quic", str_at(row, "proto"));

@@ -1752,7 +1752,7 @@ definitions:
         type: string
     type: object
   types.RuleStrategy:
-    description: 'The desync strategy a name rule pins, per protocol; a protocol left out stays Auto. `tcp` is `none`, `golden:1`..`golden:45`, `silver:1`..`silver:17` or `user:<name>`; `quic` is `none`, `quic:1`..`quic:24` or `user:<name>`. An object naming neither (or only empty strings) is 400 `a strategy names tcp, quic or both`, field `rules[N].strategy`; anything but an object of strings is 400 with the same field; a malformed id is 400 `not a tcp strategy id` / `not a quic strategy id`, field `rules[N].strategy.tcp` / `.quic`. Refused on a subnet rule (field `rules[N].type`) and in a group whose interface is block, dns, hosts or blackhole. A pin that is new or changed against the stored rule with the same id is also refused when no entry of the group''s interface list is a desync tunnel (`a strategy needs a desync tunnel in the group''s interfaces`) or when an id names no strategy that exists now (`strategy <id> does not exist`) or a user strategy of the other protocol (`strategy <id> is not for quic` / `is not for tcp`), both field `rules[N].strategy`; an unchanged pin is saved as it is. A list rule has none: an edit carrying one is 400 `a list rule has no strategy`.'
+    description: 'The desync strategy a name rule pins, per protocol; a protocol left out stays Auto. `tcp` is `none`, `golden:1`..`golden:45`, `silver:1`..`silver:17` or `user:<name>`; `quic` is `none`, `quic:1`..`quic:25` or `user:<name>`. An object naming neither (or only empty strings) is 400 `a strategy names tcp, quic or both`, field `rules[N].strategy`; anything but an object of strings is 400 with the same field; a malformed id is 400 `not a tcp strategy id` / `not a quic strategy id`, field `rules[N].strategy.tcp` / `.quic`. Refused on a subnet rule (field `rules[N].type`) and in a group whose interface is block, dns, hosts or blackhole. A pin that is new or changed against the stored rule with the same id is also refused when no entry of the group''s interface list is a desync tunnel (`a strategy needs a desync tunnel in the group''s interfaces`) or when an id names no strategy that exists now (`strategy <id> does not exist`) or a user strategy of the other protocol (`strategy <id> is not for quic` / `is not for tcp`), both field `rules[N].strategy`; an unchanged pin is saved as it is. A list rule has none: an edit carrying one is 400 `a list rule has no strategy`.'
     properties:
       quic:
         example: quic:2
@@ -3536,7 +3536,7 @@ definitions:
         example: 0
         type: integer
       strategy:
-        description: 'Leading strategy: none, golden:<1..45>, silver:<1..17> or user:<name> for tcp; none, quic:<1..24> or user:<name> for quic; with wins 0 the most tried one'
+        description: 'Leading strategy: none, golden:<1..45>, silver:<1..17> or user:<name> for tcp; none, quic:<1..25> or user:<name> for quic; with wins 0 the most tried one'
         example: golden:7
         type: string
       via:
@@ -5639,7 +5639,7 @@ paths:
       - tunnels
   /api/v1/strategies:
     get:
-      description: 'Lists the desync strategies: none, golden:<1..45>, silver:<1..17> and quic:<1..24> in that order, then one row per file in the strategies directory in name order, a file that cannot be used with its reason'
+      description: 'Lists the desync strategies: none, golden:<1..45>, silver:<1..17> and quic:<1..25> in that order, then one row per file in the strategies directory in name order, a file that cannot be used with its reason'
       produces:
       - application/json
       responses:

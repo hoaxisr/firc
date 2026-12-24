@@ -84,7 +84,7 @@ static void quic_walks_only_its_catalogue(void) {
     check("none slot", 0, slot);
     dsycat_verdict(&c, 1, 3, "ok", 100);
     check("qnext second", 1, dsycat_qnext(&c, &slot));
-    check("second slot", 1, slot);
+    check("second slot, the google decoy", 25, slot);
     c.tried = c.attempts;
     check("budget spent stops", 0, dsycat_qnext(&c, &slot));
     c.tried = 0;
@@ -315,7 +315,7 @@ static void user_slots_join_the_tcp_order_only(void) {
     check("users: the tcp order holds 0..64 once each", 1, once_each(c.order, c.n, 64));
     dsycat_end(&c);
     dsycat_begin(&c, m, DSY_QUIC, "u.example.com", 0);
-    check("users: the quic order holds 0..24 once each", 1, once_each(c.order, c.n, 24));
+    check("users: the quic order holds 0..25 once each", 1, once_each(c.order, c.n, 25));
     dsycat_end(&c);
     dsymem_record(m, DSY_TCP, "u.example.com", 64, 1, 10, "ok", 100);
     dsycat_begin(&c, m, DSY_TCP, "u.example.com", 100);

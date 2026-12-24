@@ -3352,7 +3352,7 @@ TEST a_bad_strategy_fails_the_load_naming_the_rule(void)
         {"tunvless1", "domain", "y.com", "{tcp: quic:1}", "config: group \"S\", rule 2: strategy.tcp: not a tcp strategy id"},
         {"tunvless1", "domain", "y.com", "{quic: golden:1}",
          "config: group \"S\", rule 2: strategy.quic: not a quic strategy id"},
-        {"tunvless1", "domain", "y.com", "{tcp: golden:3, quic: quic:25}",
+        {"tunvless1", "domain", "y.com", "{tcp: golden:3, quic: quic:26}",
          "config: group \"S\", rule 2: strategy.quic: not a quic strategy id"},
         {"hosts", "domain", "y.com", "{tcp: golden:3}",
          "config: group \"S\", rule 2: strategy: strategy is not for a rule of a group whose interface is block, dns, "

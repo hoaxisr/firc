@@ -1692,6 +1692,47 @@ case_quic_unlearned_goes_by_the_fallback_and_stays() {
     qpath_off
 }
 
+vcall() { ip netns exec dsd-c timeout 20 python3 -I "$HERE/desync-voice-peer.py" call 198.18.0.5 50001 "$@" 2>&1 | tr '\n' '|'; }
+start_vpeer() {
+    [ -n "$QP" ] && { reap "$QP"; QP=""; }
+    rm -f "$tmp/voice.out"
+    ip netns exec dsd-s python3 -I "$HERE/desync-voice-peer.py" serve $SRV 50001 "$1" "${2:-}" >"$tmp/voice.out" 2>&1 &
+    QP=$!
+    wait_in "$tmp/voice.out" READY
+}
+
+case_voice_without_an_answer_goes_to_the_fallback() {
+    rm -f "$tmp/vf.bin"
+    start_tun "$tmp/vf.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    qpath_on
+    start_vpeer dead "$DFB_SRC"
+    out="$(vcall discord ask=1 recv=3 recv=1 say=rtp recv=1)"
+    check "voice_without_an_answer_goes_to_the_fallback: the answer names the fallback's address" \
+        "ANSWER $DFB_SRC" "$(echo "$out" | cut -d'|' -f1 | cut -d' ' -f1-2)"
+    check "voice_without_an_answer_goes_to_the_fallback: the rest of the flow too" 1 \
+        "$(grep -c "^GOT $DFB_SRC [0-9]* len=3 other" "$tmp/voice.out")"
+    check "voice_without_an_answer_goes_to_the_fallback: after three strategies" 3 \
+        "$(grep -cE '^tunvless\[debug\]: desync discord: voice strategy [a-z0-9:_]+ loss \(silent\)' "$LOG")"
+    check "voice_without_an_answer_goes_to_the_fallback: no decoy goes there" 0 "$(grep -c "^GOT $DFB_SRC [0-9]* len=1200" "$tmp/voice.out")"
+    fallback_down
+    start_vpeer dead "$DFB_SRC"
+    check "voice_with_the_fallback_down_tries_every_strategy: silence" "TIMEOUT|" "$(vcall stun ask=1 recv=2.5)"
+    check "voice_with_the_fallback_down_tries_every_strategy: five ports of the WAN" "5 0" \
+        "$(sed -n "s/^GOT $WAN_SRC \([0-9]*\) .*/\1/p" "$tmp/voice.out" | sort -u | grep -c .) $(grep -c "^GOT $DFB_SRC" "$tmp/voice.out")"
+    fallback_up
+    ip netns exec dsd-r ip route replace blackhole default table 200
+    start_vpeer dead "$DFB_SRC"
+    : >"$LOG"
+    check "voice_with_a_failed_fallback_goes_on: silence" "TIMEOUT|" "$(vcall stun ask=1 recv=2.5)"
+    ip netns exec dsd-r ip route replace default via 10.79.0.2 dev fb1 table 200
+    check "voice_with_a_failed_fallback_goes_on: the last two strategies follow it" \
+        "strategy quic_initial:6 strategy quic_initial:11 strategy stun:6 fallback strategy quic_initial:2 strategy none" \
+        "$(sed -n 's/^tunvless\[debug\]: desync stun: voice \(.*\) loss (.*/\1/p' "$LOG" | oneline)"
+    stop_tun
+    qpath_off
+}
+
 case_quic_silent_fallback_closes_the_name_with_icmp() {
     quic_ready || return 0
     rm -f "$tmp/qs.bin"
@@ -1827,7 +1868,7 @@ case_quic_learned_loss_goes_to_the_fallback() {
     out="$(qc send="$tmp/ql.hex" recv=3)"
     check "quic_learned_loss_goes_to_the_fallback: the answer comes by the fallback" "REPLY srv:ql.test from $DFB_SRC" \
         "$(qline "$out" 1)"
-    check "quic_learned_loss_goes_to_the_fallback: after one 250 ms window" yes "$(qtime "$out" 1 0.24 0.45)"
+    check "quic_learned_loss_goes_to_the_fallback: after one 400 ms window" yes "$(qtime "$out" 1 0.38 0.65)"
     check "quic_learned_loss_goes_to_the_fallback: the learned id is played first and loses" "quic:11 loss (silent)" \
         "$(qstrategies_of 'ql\.test' | oneline)"
     wait_qlines 'ql\.test' 1 5
@@ -1853,8 +1894,8 @@ case_quic_learned_loss_with_fallback_down_continues_the_race() {
     out="$(qc send="$tmp/qd.hex" recv=3)"
     check "quic_learned_loss_with_fallback_down_continues_the_race: the answer comes from the WAN" \
         "REPLY srv:qd.test from $WAN_SRC" "$(qline "$out" 1)"
-    check "quic_learned_loss_with_fallback_down_continues_the_race: after one 250 ms window" yes \
-        "$(qtime "$out" 1 0.24 0.45)"
+    check "quic_learned_loss_with_fallback_down_continues_the_race: after one 400 ms window" yes \
+        "$(qtime "$out" 1 0.38 0.65)"
     check "quic_learned_loss_with_fallback_down_continues_the_race: the learned id lost, the next id won" \
         "quic:11 loss (silent) quic:1 win (ok)" "$(qstrategies_of 'qd\.test' | oneline)"
     check "quic_learned_loss_with_fallback_down_continues_the_race: nothing went to the fallback" 0 "$(seen_all $DFB_SRC)"
@@ -1862,7 +1903,7 @@ case_quic_learned_loss_with_fallback_down_continues_the_race() {
     qpath_off
 }
 
-QCLOSED="0:f 1:f 2:f 3:f 4:f 5:f 6:f 7:f 8:f 9:f 10:f 11:f 12:f 13:f 14:f 15:f 16:f 17:f 18:f 19:f 20:f 21:f 22:f 23:f 24:f"
+QCLOSED="0:f 1:f 2:f 3:f 4:f 5:f 6:f 7:f 8:f 9:f 10:f 11:f 12:f 13:f 14:f 15:f 16:f 17:f 18:f 19:f 20:f 21:f 22:f 23:f 24:f 25:f"
 
 case_quic_closed_with_fallback_up_goes_through_it() {
     quic_ready || return 0
@@ -2030,12 +2071,12 @@ case_quic_learned_extra_attempt_with_fallback_down() {
     check "quic_learned_extra_attempt_with_fallback_down: the fourth play answers from the WAN" \
         "REPLY srv:qx.test from $WAN_SRC" "$(qline "$out" 1)"
     check "quic_learned_extra_attempt_with_fallback_down: the learned id and three race ids" \
-        "quic:11 loss (silent) quic:1 loss (silent) none loss (silent) quic:2 win (ok)" "$(qstrategies_of 'qx\.test' | oneline)"
+        "quic:11 loss (silent) quic:1 loss (silent) none loss (silent) quic:25 win (ok)" "$(qstrategies_of 'qx\.test' | oneline)"
     stop_tun
     qpath_off
 }
 
-case_quic_learner_sweeps_25_ids() {
+case_quic_learner_sweeps_26_ids() {
     quic_ready || return 0
     rm -f "$tmp/qz.bin"
     qgen qz.test "$tmp/qz.hex"
@@ -2045,12 +2086,12 @@ case_quic_learner_sweeps_25_ids() {
     DSY_PROBE=icmp
     start_qpeer
     DSY_PROBE=""
-    check "quic_learner_sweeps_25_ids: the flow goes by the fallback" "REPLY srv:qz.test from $DFB_SRC" \
+    check "quic_learner_sweeps_26_ids: the flow goes by the fallback" "REPLY srv:qz.test from $DFB_SRC" \
         "$(qline "$(qc send="$tmp/qz.hex" recv=3)" 1)"
-    wait_qlines 'qz\.test' 26 15
-    check "quic_learner_sweeps_25_ids: ids 0 to 24, each refused by ICMP" "$({ echo none; seq 1 24 | sed 's/^/quic:/'; } | sed 's/$/ loss (icmp)/' | sort | oneline)" \
+    wait_qlines 'qz\.test' 27 15
+    check "quic_learner_sweeps_26_ids: ids 0 to 25, each refused by ICMP" "$({ echo none; seq 1 25 | sed 's/^/quic:/'; } | sed 's/$/ loss (icmp)/' | sort | oneline)" \
         "$(qlearner_of 'qz\.test' | sort | oneline)"
-    check "quic_learner_sweeps_25_ids: nothing skipped" 0 "$(grep -c 'desync qz\.test: learner quic strategy [a-z0-9:_-]* skipped' "$LOG")"
+    check "quic_learner_sweeps_26_ids: nothing skipped" 0 "$(grep -c 'desync qz\.test: learner quic strategy [a-z0-9:_-]* skipped' "$LOG")"
     stop_tun
     qpath_off
 }
@@ -2547,7 +2588,7 @@ case_pinned_quic_loss_goes_to_the_fallback() {
     out="$(qc send="$tmp/qn.hex" recv=3)"
     check "pinned_quic_loss_goes_to_the_fallback: the answer comes by the fallback" "REPLY srv:qn.test from $DFB_SRC" \
         "$(qline "$out" 1)"
-    check "pinned_quic_loss_goes_to_the_fallback: after the one 250 ms window" yes "$(qtime "$out" 1 0.2 1.0)"
+    check "pinned_quic_loss_goes_to_the_fallback: after the one 400 ms window" yes "$(qtime "$out" 1 0.36 1.2)"
     check "pinned_quic_loss_goes_to_the_fallback: the pinned strategy lost once on the WAN" 1 \
         "$(grep -cE '^tunvless\[debug\]: desync qn\.test: pinned quic strategy none loss \(silent\) in [0-9]+ ms$' "$LOG")"
     check "pinned_quic_loss_goes_to_the_fallback: then the fallback won" 1 \
@@ -2903,10 +2944,10 @@ CASES="$CASES quic_closed_with_fallback_down_gets_icmp quic_junk_reply_is_not_a_
 CASES="$CASES quic_failed_fallback_returns_to_the_race quic_fallback_down_unlearned_is_plain_desync"
 CASES="$CASES quic_open_name_with_udp_less_fallback_stays_open quic_fallback_edge_mid_trial_keeps_the_name_open"
 CASES="$CASES quic_datagrams_after_the_hello_reach_the_fallback_in_order quic_learned_extra_attempt_with_fallback_down"
-CASES="$CASES quic_learner_sweeps_25_ids quic_closed_name_with_failed_fallback_dial_is_refused"
+CASES="$CASES quic_learner_sweeps_26_ids quic_closed_name_with_failed_fallback_dial_is_refused"
 CASES="$CASES quic_fallback_down_before_the_trial_is_armed_keeps_the_name_open"
 CASES="$CASES card_rows_learning_then_desync the_learner_reports_own_strategies card_row_retry_at_after_empty_sweep no_via_without_fallback"
-CASES="$CASES closed_name_follows_the_fallback_edge"
+CASES="$CASES closed_name_follows_the_fallback_edge voice_without_an_answer_goes_to_the_fallback"
 CASES="$CASES the_race_dials_again_for_its_own_syn the_learner_opens_with_its_own_syn a_pin_opens_with_its_own_syn"
 CASES="$CASES a_failed_handshake_is_a_loss_of_its_own a_learned_handshake_that_stops_is_forgotten"
 CASES="$CASES a_flow_waits_for_one_handshake"

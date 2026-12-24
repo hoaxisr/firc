@@ -524,12 +524,12 @@ describe("the mock's strategy routes", () => {
     assert.deepStrictEqual([state, finds], ["uplink_changed", true]);
   });
 
-  it("the built-in QUIC strategies are the 24 of the engine, each told in words", () => {
+  it("the built-in QUIC strategies are the 25 of the engine, each told in words", () => {
     const s = store();
     const quic = s.rows([], true).strategies.filter((r) => r.kind === "quic");
     assert.deepStrictEqual(
       quic.map((r) => [r.id, r.text]),
-      Array.from({ length: 24 }, (_, i) => [`quic:${i + 1}`, ""]),
+      Array.from({ length: 25 }, (_, i) => [`quic:${i + 1}`, ""]),
     );
     assert.deepStrictEqual(
       quic.map((r) => describeParts(r.parts, tr, "ru")),
@@ -558,6 +558,7 @@ describe("the mock's strategy routes", () => {
         "по 4 мусорных пакета перед каждым из первых 4, разрез в имени сайта",
         "поддельное приветствие www.google.com, 2 раза, разрез после первой буквы имени сайта",
         "поддельное приветствие www.google.com, 2 раза, куски в обратном порядке",
+        "поддельное приветствие, 6 раз",
       ],
     );
   });

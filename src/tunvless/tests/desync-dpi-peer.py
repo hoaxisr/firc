@@ -26,11 +26,12 @@ def udp_main(args):
     s.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_RECVTTL", 12), 1)
     s.bind((ip, port))
     print("READY", flush=True)
-    bad, crypto, refused = {}, {}, set()
+    bad, crypto, refused, lost, passed = {}, {}, set(), set(), set()
     exempt = os.environ.get("DSY_EXEMPT", "")
     rules = dict(r.split("=", 1) for r in os.environ.get("DSY_NAMES", "").split(",") if "=" in r)
     probe_rule = os.environ.get("DSY_PROBE", "")
     qhello = os.environ.get("DSY_QHELLO", "")
+    first = os.environ.get("DSY_FIRST", "")
     seen = {}
 
     def qverdict(name, src, probe):
@@ -68,6 +69,9 @@ def udp_main(args):
                 ttl = struct.unpack("i", val[:4])[0]
         h = hashlib.sha256(data).hexdigest()[:16]
         print("SEEN %s %d h=%s" % (addr[0], addr[1], h), flush=True)
+        if addr in lost:
+            print("LOST %d" % addr[1], flush=True)
+            continue
         o = qi.open_initial(data)
         if o is None:
             bad[addr] = t
@@ -92,6 +96,11 @@ def udp_main(args):
         sni = qi.hello_sni(hs)
         if sni is None:
             continue
+        if sni == "www.google.com":
+            passed.add(addr)
+            crypto.pop(addr)
+            print("DECOY %d" % addr[1], flush=True)
+            continue
         probe = len(hs) >= 38 and hs[6:38] != bytes(range(0x40, 0x60))
         if probe:
             print("PROBE %d tok=%d len=%d" % (addr[1], o["token_len"], len(data)), flush=True)
@@ -112,13 +121,14 @@ def udp_main(args):
                                            "client in"), addr)
                 print("JUNK %d sni=%s" % (addr[1], sni), flush=True)
                 continue
-        if dpi_sni is not None and sni == dpi_sni and not (addr in bad and t - bad[addr] <= 0.1):
+        if dpi_sni is not None and sni == dpi_sni and not (addr in bad and t - bad[addr] <= 0.1) and not (first and addr in passed):
+            lost.add(addr)
             print("DROP %d sni=%s" % (addr[1], sni), flush=True)
             continue
         if mode in ("silent", "answers-fakes"):
             continue
-        if mode == "icmp-once" and addr not in refused:
-            refused.add(addr)
+        if mode == "icmp-once" and addr[0] not in refused:
+            refused.add(addr[0])
             unreach(addr, len(data))
             print("ICMP %d sni=%s" % (addr[1], sni), flush=True)
             continue

@@ -20,6 +20,7 @@
 #define NAME_MAX_BYTES 255
 #define KEEP_ROWS 64
 #define KEEP_AGE_S 3
+#define BUILT_N (DSY_BUILTIN_N + 1)
 
 const char *firc_strat_dir(void)
 {
@@ -132,8 +133,10 @@ static int builtins(firc_strat_t *out, size_t cap, size_t *n)
         struct dsy_part parts[DSY_PARTS_MAX] = {0};
         struct dsy_qprofile q;
         firc_strat_t *r = &out[(*n)++];
-        if (put_builtin(r, id, FIRC_STRAT_QUIC, NULL) || dsy_qgolden(k, &q) ||
-            keep_parts(r, parts, (size_t)dsy_qdescribe(&q, parts, DSY_PARTS_MAX)))
+        const struct dsy_profile *whole = dsy_qbuiltin(k);
+        if (put_builtin(r, id, FIRC_STRAT_QUIC, NULL) || (whole == NULL && dsy_qgolden(k, &q)) ||
+            (whole != NULL ? put_parts(r, whole)
+                           : keep_parts(r, parts, (size_t)dsy_qdescribe(&q, parts, DSY_PARTS_MAX))))
             return ENOMEM;
     }
     return 0;
@@ -324,21 +327,26 @@ static const struct dsy_user_file *row_of(const firc_strat_store_t *s, const cha
     return NULL;
 }
 
-static void builtin_idents(uint64_t out[DSY_BUILTIN_N])
+static void builtin_idents(uint64_t out[BUILT_N])
 {
     for (int k = 1; k <= DSY_BUILTIN_N; k++) {
         struct dsy_profile g;
         out[k - 1] = dsy_golden(k, &g) ? 0 : dsy_profile_ident(&g);
     }
+    out[DSY_BUILTIN_N] = dsy_profile_ident(dsy_qbuiltin(FIRC_DSY_QUIC_N));
 }
 
-static bool same_as(const firc_strat_store_t *s, const uint64_t built[DSY_BUILTIN_N], uint64_t ident, char *id, size_t cap)
+static bool same_as(const firc_strat_store_t *s, const uint64_t built[BUILT_N], uint64_t ident, char *id, size_t cap)
 {
     for (int k = 1; k <= DSY_BUILTIN_N; k++) {
         if (built[k - 1] == ident) {
             dsy_builtin_label(k, id, cap);
             return true;
         }
+    }
+    if (built[DSY_BUILTIN_N] == ident) {
+        snprintf(id, cap, "quic:%d", FIRC_DSY_QUIC_N);
+        return true;
     }
     for (size_t i = 0; i < s->n; i++) {
         if (s->users[i].ident == ident) {
@@ -443,7 +451,7 @@ static size_t quic_of(const firc_strat_store_t *s)
 
 static int parse_all(const firc_strat_store_t *s, const char *text, firc_strat_found_t *out, firc_strat_no_t *no)
 {
-    uint64_t built[DSY_BUILTIN_N];
+    uint64_t built[BUILT_N];
     int k = 0;
     out->v = malloc(DSY_SPLIT_MAX * sizeof *out->v);
     out->about = calloc(DSY_SPLIT_MAX, sizeof *out->about);
@@ -490,7 +498,7 @@ int firc_strat_parse(const char *dir, const char *text, firc_strat_found_t *out,
 int firc_strat_about(const char *dir, const uint64_t *idents, size_t n, firc_strat_about_t *out)
 {
     const firc_strat_store_t *s;
-    uint64_t built[DSY_BUILTIN_N];
+    uint64_t built[BUILT_N];
     int k = 0, err = firc_strat_store_open(dir, &s);
     if (err != 0)
         return err;
@@ -512,7 +520,7 @@ void firc_strat_found_free(firc_strat_found_t *f)
     memset(f, 0, sizeof *f);
 }
 
-static int judge(const firc_strat_store_t *s, const uint64_t built[DSY_BUILTIN_N], const firc_strat_new_t *v, size_t at,
+static int judge(const firc_strat_store_t *s, const uint64_t built[BUILT_N], const firc_strat_new_t *v, size_t at,
                  uint64_t *idents, size_t *quic, firc_strat_no_t *no)
 {
     struct dsy_user u;
@@ -548,7 +556,7 @@ static int judge(const firc_strat_store_t *s, const uint64_t built[DSY_BUILTIN_N
 
 static int judge_all(const firc_strat_store_t *s, const firc_strat_new_t *v, size_t n, firc_strat_no_t *no)
 {
-    uint64_t built[DSY_BUILTIN_N], idents[DSY_USER_MAX] = {0};
+    uint64_t built[BUILT_N], idents[DSY_USER_MAX] = {0};
     int rc = 201;
     if (s->n + n > DSY_USER_MAX) {
         char over[24];

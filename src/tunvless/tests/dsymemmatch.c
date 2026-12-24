@@ -15,7 +15,8 @@
 
 #define TCP_SLOTS 63
 #define OOB 62
-#define QUIC_SLOTS 25
+#define QUIC_SLOTS 26
+#define GOOGLE 25
 #include "../src/desync/dsymem.h"
 #include "../src/desync/dsyqgold.h"
 #include "../src/desync/dsystrat.h"
@@ -1367,10 +1368,12 @@ static void a_closing_host_leaves_id0_first_for_the_next(void) {
     qfeed(m, "blocked-a.org", 1, 0, 11);
     uint8_t order[QUIC_SLOTS], want[QUIC_SLOTS];
     int k = 0;
-    fill(want, &k, 0, QUIC_SLOTS - 1);
+    want[k++] = 0;
+    want[k++] = GOOGLE;
+    fill(want, &k, 1, 24);
     check("rank count", QUIC_SLOTS, dsymem_rank(m, DSY_QUIC, "open-b.org", order, QUIC_SLOTS, 12));
     check("an unseen host tries id 0 first", 0, order[0]);
-    check_mem("an unseen host ranks in id order", want, order, QUIC_SLOTS);
+    check_mem("an unseen host tries the plain hello, the google decoy, then 1..24", want, order, QUIC_SLOTS);
     double sc = 0;
     dsymem_peek(m, DSY_QUIC, "open-b.org", 2, &sc, 12);
     checkf("global id 2 untouched", 0.5, sc);
@@ -1491,18 +1494,20 @@ static void a_live_entry_keeps_accumulating(void) {
 
 static void quic_untried_ids_lead_a_hosts_losses(void) {
     struct dsy_mem *m = dsymem_new(0);
-    qfeed(m, "blocked-a.org", DSY_QCAT_MAX, 1, 9);
-    for (int id = 0; id < DSY_QCAT_MAX; id++) qfeed(m, "blocked-a.org", id, 0, 10);
+    qfeed(m, "blocked-a.org", 24, 1, 9);
+    for (int id = 0; id < 24; id++) qfeed(m, "blocked-a.org", id, 0, 10);
     uint8_t order[QUIC_SLOTS], want[QUIC_SLOTS];
     int k = 0;
-    fill(want, &k, DSY_QCAT_MAX, QUIC_SLOTS - 1);
-    fill(want, &k, 0, DSY_QCAT_MAX - 1);
+    want[k++] = 24;
+    want[k++] = GOOGLE;
+    fill(want, &k, 0, 23);
     dsymem_rank(m, DSY_QUIC, "blocked-b.org", order, QUIC_SLOTS, 11);
     check_mem("b before its own tries: a's win, unknown, then a's losses", want, order, QUIC_SLOTS);
     for (int id = 0; id < 3; id++) qfeed(m, "blocked-b.org", id, 0, 12);
     k = 0;
-    fill(want, &k, DSY_QCAT_MAX, QUIC_SLOTS - 1);
-    fill(want, &k, 3, DSY_QCAT_MAX - 1);
+    want[k++] = 24;
+    want[k++] = GOOGLE;
+    fill(want, &k, 3, 23);
     fill(want, &k, 0, 2);
     dsymem_rank(m, DSY_QUIC, "blocked-b.org", order, QUIC_SLOTS, 13);
     check_mem("b tries a's lower-scored losses before its own lost 0 1 2", want, order, QUIC_SLOTS);
@@ -1705,7 +1710,7 @@ static void closed_quic_host_is_listed_closed(void) {
     check("emitted as quic", DSY_QUIC, t[0].proto);
     check("emitted closed", 1, t[0].closed);
     check("the tie still lists the lowest id", 0, t[0].id);
-    check("the closing row counts all 25 losses", 25, (long)t[0].losses);
+    check("the closing row counts all 26 losses", 26, (long)t[0].losses);
     check("the closing row has no win", 0, (long)t[0].wins);
     qfeed(m, "q.example", 9, 0, 100);
     memset(t, 0, sizeof t);
@@ -1714,7 +1719,7 @@ static void closed_quic_host_is_listed_closed(void) {
     check("quic row", DSY_QUIC, t[0].proto);
     check("closed", 1, t[0].closed);
     check("most tried", 9, t[0].id);
-    check("losses", 26, (long)t[0].losses);
+    check("losses", 27, (long)t[0].losses);
     qfeed(m, "o.example", 4, 0, 101);
     memset(t, 0, sizeof t);
     dsymem_recent(m, t, 4, 101);
@@ -1942,7 +1947,7 @@ static void sweep_keeps_losers_last_not_excluded(void) {
     dsymem_free(m);
 }
 
-static void sweep_quic_has_25_ids(void) {
+static void sweep_quic_has_26_ids(void) {
     struct dsy_mem *m = dsymem_new(0);
     char sni[64];
     for (int i = 0; i < 5; i++) {
@@ -1958,13 +1963,15 @@ static void sweep_quic_has_25_ids(void) {
     want[n++] = 3;
     want[n++] = 0;
     want[n++] = 7;
+    want[n++] = GOOGLE;
     n = span(want, n, 1, 24, 1ull << 3 | 1ull << 7);
-    check("25 quic ids", 25, n);
+    check("26 quic ids", 26, n);
     check_sweep("quic host sweep", m, DSY_QUIC, "q.com", DSY_QCAT_MAX, want, n, 10);
     n = 0;
     want[n++] = 0;
     want[n++] = 7;
     want[n++] = 3;
+    want[n++] = GOOGLE;
     n = span(want, n, 1, 24, 1ull << 3 | 1ull << 7);
     check_sweep("quic new name sweep", m, DSY_QUIC, "n.com", DSY_QCAT_MAX, want, n, 10);
     dsymem_free(m);
@@ -2256,7 +2263,7 @@ static void name_closes_after_every_quic_id_failed(void) {
         struct dsy_mem *m = dsymem_new(0);
         uint8_t order[DSY_MEM_MAX];
         int n = dsymem_rank(m, DSY_QUIC, "all.example", order, DSY_MEM_MAX, 100), foreign = 0;
-        check("quic closing: every quic slot is ranked", 25 + own, n);
+        check("quic closing: every quic slot is ranked", 26 + own, n);
         for (int i = 0; i < n; i++) foreign += order[i] > DSY_QCAT_MAX && order[i] < 65;
         check("quic closing: no tls slot is ranked", 0, foreign);
         if (own) check_mem("quic closing: the untried own ones go behind the plain hello", ((uint8_t[]){0, 65, 66}), order, 3);
@@ -2293,8 +2300,8 @@ static void untried_user_slot_goes_before_global_winners(void) {
                (uint8_t[]){0, 63, 64, 7, OOB, 1, 2}, 7, 10);
     feed(m, "new.org", 0, 0, 0, 11);
     check_rank("own first: a plain hello lost here is no longer ahead", m, "new.org", (uint8_t[]){63, 64, 7, OOB, 1, 2}, 6, 11);
-    check("own first: quic has no own slots", 25, dsymem_rank(m, DSY_QUIC, "new.org", order, DSY_MEM_MAX, 11));
-    check_mem("own first: quic order is as it was", ((uint8_t[]){0, 1, 2, 3}), order, 4);
+    check("own first: quic has no own slots", 26, dsymem_rank(m, DSY_QUIC, "new.org", order, DSY_MEM_MAX, 11));
+    check_mem("own first: quic order is as it was", ((uint8_t[]){0, GOOGLE, 1, 2}), order, 4);
     dsymem_free(m);
     users(0);
 }
@@ -2672,7 +2679,7 @@ int main(void) {
     live_win_resets_the_loser_run();
     sweep_skips_plain_first_when_the_host_lost_it_and_never_won();
     sweep_keeps_losers_last_not_excluded();
-    sweep_quic_has_25_ids();
+    sweep_quic_has_26_ids();
     learn_records_leave_last_loser_alone();
     last_loser_not_saved();
     clear_and_afresh_forget_last_loser();

@@ -124,7 +124,7 @@ typedef struct {
 void firc_tun_event_parse(const char *line, size_t len, firc_tev_t *out);
 
 bool firc_tun_code_ok(const char *s);
-#define FIRC_DSY_QUIC_N 24
+#define FIRC_DSY_QUIC_N 25
 
 bool firc_dsy_strategy_ok(const char *id, bool quic);
 bool firc_dsy_user_name_ok(const char *name);
