@@ -44,6 +44,7 @@ struct dsyl_job {
     char name[DSYMEM_HOST_MAX + 1];
     uint8_t addr[4];
     uint16_t port;
+    uint8_t tried;
     uint32_t gen;
 };
 
@@ -55,6 +56,8 @@ struct dsyl_queue {
 };
 
 int dsyl_queue_push(struct dsyl_queue *q, const struct dsyl_job *j);
+struct dsyl_job dsyl_queue_pop(struct dsyl_queue *q);
+int dsyl_queue_fresh(const struct dsyl_queue *q);
 
 struct dsy_dialed;
 int dsyl_play_bounded(int fd, uint32_t mark, const struct dsy_dialed *at, const uint8_t *hello, size_t n, const struct dsy_profile *prof);

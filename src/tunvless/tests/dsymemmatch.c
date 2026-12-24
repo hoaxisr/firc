@@ -2678,14 +2678,15 @@ static void a_freeze_is_forgiven_after_a_day(void) {
     dsymem_free(m);
 }
 
-static void neighbours_are_warned_for_an_hour(void) {
+static void neighbours_are_warned_for_a_day(void) {
     struct dsy_mem *m = dsymem_new(0);
     uint8_t v[DSY_MEM_MAX];
     dsymem_froze(m, DSY_TCP, "a.x.com", 0, 1000);
-    int n = dsymem_sweep(m, DSY_TCP, "c.x.com", DSY_MEM_MAX - 1, v, DSY_MEM_MAX, 999 + DSYMEM_NEAR_S);
-    check("within the hour it is last", TCP_SLOTS - 1, place_of(v, n, 0));
-    n = dsymem_sweep(m, DSY_TCP, "c.x.com", DSY_MEM_MAX - 1, v, DSY_MEM_MAX, 1000 + DSYMEM_NEAR_S);
-    check("after the hour it is first", 0, place_of(v, n, 0));
+    int n = dsymem_sweep(m, DSY_TCP, "c.x.com", DSY_MEM_MAX - 1, v, DSY_MEM_MAX, 1000 + DSYMEM_TTL_S);
+    check("within the day it is last", TCP_SLOTS - 1, place_of(v, n, 0));
+    feed(m, "b.x.com", 4, 1, 30, 1000 + DSYMEM_TTL_S);
+    n = dsymem_sweep(m, DSY_TCP, "c.x.com", DSY_MEM_MAX - 1, v, DSY_MEM_MAX, 1001 + DSYMEM_TTL_S);
+    check("after the day it is first", 0, place_of(v, n, 0));
     dsymem_free(m);
 }
 
@@ -2841,7 +2842,7 @@ int main(void) {
     a_frozen_win_is_no_longer_learned();
     a_freeze_warns_the_neighbours();
     a_freeze_is_forgiven_after_a_day();
-    neighbours_are_warned_for_an_hour();
+    neighbours_are_warned_for_a_day();
     a_name_where_everything_freezes_is_left_alone();
     a_freeze_shows_as_one_loss();
     a_freeze_is_saved();

@@ -446,7 +446,7 @@ static void thaw(struct entry *e, uint64_t now_s) {
 static int frozen_nearby(struct dsy_mem *m, const struct keys *ks, int id, uint64_t now_s) {
     for (int i = 1; i < ks->n - 1; i++) {
         const struct entry *e = find(m, ks->k[i], fnv(ks->k[i]));
-        if (e && !expired(e, now_s) && frozen(&e->slot[id], now_s) && now_s < (uint64_t)e->slot[id].frozen + DSYMEM_NEAR_S) return 1;
+        if (e && !expired(e, now_s) && frozen(&e->slot[id], now_s)) return 1;
     }
     return 0;
 }

@@ -31,6 +31,8 @@
 #define DSYL_BACKOFF_FIRST_MS 1800000ull
 #define DSYL_BACKOFF_MAX_MS 28800000ull
 #define DSYL_STACK (128 * 1024)
+#define DSYL_SLICE_MS 15000
+#define DSYL_YIELD 2
 
 void dsyl_bucket_init(struct dsyl_bucket *b, uint64_t now_ms) {
     b->mt = DSYL_BURST_MT;
@@ -116,6 +118,22 @@ int dsyl_queue_push(struct dsyl_queue *q, const struct dsyl_job *j) {
     if (q->n >= DSYL_JOBS) return -1;
     q->v[q->n++] = *j;
     return 1;
+}
+
+int dsyl_queue_fresh(const struct dsyl_queue *q) {
+    for (int i = 0; i < q->n; i++)
+        if (!q->v[i].tried) return i;
+    return -1;
+}
+
+struct dsyl_job dsyl_queue_pop(struct dsyl_queue *q) {
+    int i = dsyl_queue_fresh(q);
+    if (i < 0) i = 0;
+    struct dsyl_job j = q->v[i];
+    q->n--;
+    memmove(q->v + i, q->v + i + 1, sizeof q->v[0] * (size_t)(q->n - i));
+    q->run[q->nrun++] = j;
+    return j;
 }
 
 struct dsyl_state {
@@ -232,7 +250,14 @@ int dsyl_play_bounded(int fd, uint32_t mark, const struct dsy_dialed *at, const 
     return rc;
 }
 
-static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
+static int others_wait(struct dsyl_state *l) {
+    pthread_mutex_lock(&l->mu);
+    int w = dsyl_queue_fresh(&l->q) >= 0;
+    pthread_mutex_unlock(&l->mu);
+    return w;
+}
+
+static int sweep(struct dsyl_state *l, struct dsyl_job *j, int *stale) {
     uint8_t order[DSY_MEM_MAX];
     int quic = j->proto == DSY_QUIC;
     int n = dsymem_sweep(l->mem, (enum dsy_proto)j->proto, j->name, DSY_MEM_MAX - 1, order, DSY_MEM_MAX, wall_s());
@@ -247,7 +272,12 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
     uint8_t unheard = 0;
     struct dsy_dialed at = {0};
     char h[DSYMEM_HOST_MAX + 1], sid[48];
-    for (int i = 0; i < n && !stopping(l); i++) {
+    uint64_t slice_ms = dsyt_now_ms() + DSYL_SLICE_MS;
+    for (int i = 0; i < n && j->tried < n && !stopping(l); i++) {
+        if (j->tried && dsyt_now_ms() >= slice_ms && others_wait(l)) {
+            won = DSYL_YIELD;
+            break;
+        }
         uint8_t id = order[i];
         struct dsy_profile prof;
         if (!quic && id && dsystrat_tcp(id, &prof) != 0) continue;
@@ -320,6 +350,7 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
                 reason = "play";
             }
             uint32_t lat = (uint32_t)(dsyt_now_ms() - t0);
+            j->tried++;
             if (record_if_current(l, j, id, v == 1, lat, v == 1 ? "ok" : reason, 0)) {
                 log_verdict(j, id, v == 1 ? "win" : "loss", v == 1 ? "ok" : reason, lat);
             } else {
@@ -365,6 +396,7 @@ static int sweep(struct dsyl_state *l, const struct dsyl_job *j, int *stale) {
             if (v == -2) break;
         }
         uint32_t lat = (uint32_t)(dsyt_now_ms() - t0);
+        j->tried++;
         if (record_if_current(l, j, id, v == 1, lat, v == 1 ? "ok" : reason, 0)) {
             log_verdict(j, id, v == 1 ? "win" : "loss", v == 1 ? "ok" : reason, lat);
         } else {
@@ -393,11 +425,7 @@ static void *worker(void *arg) {
     for (;;) {
         while (!l->stop && l->q.n == 0) pthread_cond_wait(&l->cv, &l->mu);
         if (l->stop) break;
-        struct dsyl_job j = l->q.v[0];
-        l->q.n--;
-        memmove(l->q.v, l->q.v + 1, sizeof l->q.v[0] * (size_t)l->q.n);
-        int slot = l->q.nrun++;
-        l->q.run[slot] = j;
+        struct dsyl_job j = dsyl_queue_pop(&l->q);
         pthread_mutex_unlock(&l->mu);
         int stale = 0;
         int won = sweep(l, &j, &stale);
@@ -408,6 +436,7 @@ static void *worker(void *arg) {
                 break;
             }
         if (j.gen != l->gen) stale = 1;
+        if (won == DSYL_YIELD && !stale && !l->stop) dsyl_queue_push(&l->q, &j);
         if (!stale) changed_locked(l, j.proto, j.name);
         char line[DSYMEM_HOST_MAX + 96];
         line[0] = 0;

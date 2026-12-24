@@ -1403,6 +1403,26 @@ case_empty_sweep_backs_off_30_min() {
     ip netns exec dsd-s iptables -F INPUT
 }
 
+case_hopeless_names_do_not_hold_the_learner() {
+    rm -f "$tmp/hl.bin"
+    start_tun "$tmp/hl.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv "one.test=silent-all,two.test=silent-all"
+    client one.test >/dev/null
+    client two.test >/dev/null
+    client open.test >/dev/null
+    wait_lines 'open\.test' 1 25
+    check "hopeless_names_do_not_hold_the_learner: another name is learned meanwhile" "none win (ok)" \
+        "$(learner_of 'open\.test' | oneline)"
+    wait_lines 'one\.test' 6 40
+    wait_lines 'two\.test' 6 10
+    check "hopeless_names_do_not_hold_the_learner: they go on from where they stopped" 0 \
+        "$(for i in one two; do learner_of "$i\.test" | cut -d' ' -f1 | sort | uniq -d; done | wc -l)"
+    check "hopeless_names_do_not_hold_the_learner: both of them" yes \
+        "$([ "$(learner_of 'one\.test' | wc -l)" -ge 6 ] && [ "$(learner_of 'two\.test' | wc -l)" -ge 6 ] && echo yes || echo no)"
+    stop_tun
+}
+
 case_two_connect_failures_end_a_sweep() {
     rm -f "$tmp/tc.bin"
     syn_counters
@@ -3059,7 +3079,7 @@ CASES="$CASES an_answer_to_the_decoy_is_a_loss an_answer_to_the_decoy_moves_a_le
 CASES="$CASES an_answer_to_the_decoy_fails_a_pin an_answer_to_our_hello_is_a_win"
 CASES="$CASES a_held_answer_reaches_a_client_that_uploads an_answer_cut_short_is_a_loss"
 CASES="$CASES only_an_old_acknowledgment_keeps_the_flow_awake"
-CASES="$CASES a_frozen_name_is_learned_again"
+CASES="$CASES a_frozen_name_is_learned_again hopeless_names_do_not_hold_the_learner"
 CASES="$CASES pinned_quic_wan_dial_failure_goes_to_the_fallback unloaded_quic_pin_dials_nothing_with_a_fallback"
 for c in ${CASE:-$CASES}; do
     case " $CASES " in

@@ -1195,6 +1195,30 @@ static void backoff_forget_restarts_the_doubling(void) {
     check("backoff_forget: forgetting TCP keeps the QUIC block", 1, dsyl_backoff_blocked(&g_bo, DSY_QUIC, "f.test", 1, &until));
 }
 
+static void a_name_tried_before_waits_for_the_new_ones(void) {
+    static struct dsyl_queue q;
+    memset(&q, 0, sizeof q);
+    struct dsyl_job a = job_of(DSY_TCP, "a.test"), b = job_of(DSY_TCP, "b.test"), c = job_of(DSY_TCP, "c.test"), d = job_of(DSY_TCP, "d.test");
+    a.tried = 3;
+    c.tried = 1;
+    dsyl_queue_push(&q, &a);
+    check("queue_turns: nobody new waits", -1, dsyl_queue_fresh(&q));
+    dsyl_queue_push(&q, &b);
+    dsyl_queue_push(&q, &c);
+    dsyl_queue_push(&q, &d);
+    struct dsyl_job got = dsyl_queue_pop(&q);
+    check("queue_turns: the first new one", 0, strcmp(got.name, "b.test"));
+    check("queue_turns: it is running", 1, q.nrun == 1 && strcmp(q.run[0].name, "b.test") == 0);
+    q.nrun = 0;
+    got = dsyl_queue_pop(&q);
+    check("queue_turns: the next new one", 0, strcmp(got.name, "d.test"));
+    q.nrun = 0;
+    got = dsyl_queue_pop(&q);
+    check("queue_turns: then the oldest", 0, strcmp(got.name, "a.test"));
+    check("queue_turns: with its count", 3, got.tried);
+    check("queue_turns: one is left", 1, q.n == 1 && strcmp(q.v[0].name, "c.test") == 0);
+}
+
 static void queue_ignores_a_running_job_of_an_old_generation(void) {
     static struct dsyl_queue q;
     memset(&q, 0, sizeof q);
@@ -1621,6 +1645,7 @@ int main(void) {
     backoff_resets_on_epoch_clear_and_fallback_down();
     epoch_and_clear_bump_the_generation_and_drop_the_queue();
     backoff_forget_restarts_the_doubling();
+    a_name_tried_before_waits_for_the_new_ones();
     queue_ignores_a_running_job_of_an_old_generation();
     a_win_forgets_the_backoff();
     a_local_failure_neither_backs_off_nor_records();
