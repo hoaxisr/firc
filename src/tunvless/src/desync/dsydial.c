@@ -48,6 +48,11 @@
 #define DSYQ_HOLD_MS 50
 #define DSYQ_WINDOW_MS 400
 #define DSYV_WINDOW_MS 400
+#define DSY_WATCH_MS 30000
+#define DSY_WATCH_TICK_MS 500
+#define DSY_FROZEN_RTOS 4
+#define DSY_FROZEN_PROVEN 3
+#define DSY_LISTEN_MS 50
 
 enum dsy_phase { PH_HOLD, PH_PASS, PH_PLAYED, PH_RELAY, PH_SEAL, PH_DEAD, PH_WAIT, PH_REFUSE };
 enum dsy_replay { RP_NONE, RP_PLAY, RP_PASS, RP_DIAL, RP_FALL, RP_VOICE };
@@ -115,6 +120,14 @@ struct dsy_sess {
     uint64_t flow_due_ms;
     uint64_t arm_ms;
     uint64_t dial_ms;
+    uint8_t watch;
+    uint8_t won;
+    uint8_t rtos;
+    uint8_t proven;
+    uint8_t proven_at;
+    uint32_t line;
+    uint64_t won_ms;
+    uint64_t look_ms;
 };
 
 static struct dsy_mem *g_mem;
@@ -127,6 +140,8 @@ static char g_mem_path[4096];
 static int g_mem_keep;
 static pthread_mutex_t g_emit_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_own_due;
+static uint32_t g_heard_ms;
+static uint32_t g_line;
 static uint64_t g_own_ms;
 
 static uint64_t dsy_now_ms(void) {
@@ -295,9 +310,68 @@ static void dsy_cat_fail(struct dsy_sess *s, const char *reason) {
     if (s->path == DP_LEARNED) dsy_relearn(s);
 }
 
+static void dsy_heard(uint64_t at_ms) {
+    if ((int32_t)((uint32_t)at_ms - __atomic_load_n(&g_heard_ms, __ATOMIC_RELAXED)) > 0)
+        __atomic_store_n(&g_heard_ms, (uint32_t)at_ms, __ATOMIC_RELAXED);
+}
+
+static uint64_t dsy_next_look(uint64_t now_ms) { return (now_ms / DSY_WATCH_TICK_MS + 1) * DSY_WATCH_TICK_MS; }
+
 static void dsy_cat_win(struct dsy_sess *s, uint32_t latency_ms) {
     dsy_log_attempt(s, "win", "ok", latency_ms);
+    if (s->cat.proto == DSY_TCP) {
+        s->watch = 1;
+        s->won = s->path == DP_PINNED ? s->cat.order[0] : dsy_cur_id(s);
+        s->rtos = s->proven = s->proven_at = 0;
+        s->line = __atomic_load_n(&g_line, __ATOMIC_RELAXED);
+        s->won_ms = dsy_now_ms();
+        s->look_ms = dsy_next_look(s->won_ms);
+        dsy_heard(s->won_ms);
+    }
     dsycat_verdict(&s->cat, 1, latency_ms, "ok", dsy_now_s());
+}
+
+static int dsy_tcp_info(int fd, struct tcp_info *ti) {
+    socklen_t tl = sizeof *ti;
+    memset(ti, 0, sizeof *ti);
+    return getsockopt(fd, IPPROTO_TCP, TCP_INFO, ti, &tl);
+}
+
+static void dsy_listen(const struct dsy_sess *s, uint64_t now_ms) {
+    static __thread uint64_t due_ms;
+    struct tcp_info ti;
+    if (now_ms < due_ms) return;
+    if (dsy_tcp_info(s->fd, &ti) == 0) dsy_heard(now_ms - ti.tcpi_last_ack_recv);
+    due_ms = now_ms + DSY_LISTEN_MS;
+}
+
+static int dsy_frozen(struct dsy_sess *s, uint64_t now_ms) {
+    struct tcp_info ti;
+    if (dsy_tcp_info(s->fd, &ti) != 0 || s->line != __atomic_load_n(&g_line, __ATOMIC_RELAXED)) return s->watch = 0;
+    dsy_heard(now_ms - ti.tcpi_last_ack_recv);
+    uint32_t sent_ms = (uint32_t)now_ms - ti.tcpi_last_data_sent;
+    if (ti.tcpi_retransmits < s->rtos) s->proven = s->proven_at = 0;
+    s->rtos = ti.tcpi_retransmits;
+    if (!s->rtos) {
+        if (now_ms >= s->won_ms + DSY_WATCH_MS) s->watch = 0;
+        return 0;
+    }
+    if (s->proven_at != s->rtos && (int32_t)(__atomic_load_n(&g_heard_ms, __ATOMIC_RELAXED) - sent_ms) > 0) {
+        s->proven_at = s->rtos;
+        s->proven++;
+    }
+    return s->rtos >= DSY_FROZEN_RTOS && s->proven >= DSY_FROZEN_PROVEN;
+}
+
+static int dsy_froze(struct dsy_sess *s) {
+    int pinned = s->path == DP_PINNED;
+    s->watch = 0;
+    dsy_log_line(s->cat.sni, pinned ? "pinned " : "", DSY_TCP, s->won, "loss", "freeze", dsy_now_ms() - s->won_ms);
+    if (pinned) return SEND_OK;
+    dsymem_froze(g_mem, DSY_TCP, s->cat.sni, s->won, dsy_now_s());
+    dsy_relearn(s);
+    s->phase = PH_DEAD;
+    return SEND_FATAL;
 }
 
 static enum dsy_act dsy_step(struct dsy_sess *s, enum dsy_ev ev) {
@@ -734,6 +808,7 @@ static void dsy_clear(void *sess) {
     s->opened = 0;
     s->hs_failed = 0;
     s->hs_off = 0;
+    s->watch = 0;
     s->udp = 0;
     s->q = NULL;
     s->voice = NULL;
@@ -817,6 +892,7 @@ static void dsy_vlog(const struct dsy_sess *s, const char *verdict, const char *
 }
 
 static void dsy_vdone(struct dsy_sess *s) {
+    if (s->voice->fall) s->path = DP_FALLBACK;
     free(s->voice);
     s->voice = NULL;
     s->phase = PH_PASS;
@@ -1238,6 +1314,7 @@ static int dsy_qheard(const struct dsy_sess *s, const unsigned char *d, size_t n
 
 static int dsy_uread(struct dsy_sess *s, unsigned char *buf, size_t cap, size_t *got) {
     ssize_t r = recv(s->fd, buf, cap, 0);
+    if (r > 0 && s->path != DP_FALLBACK && !(s->voice && s->voice->fall)) dsy_heard(dsy_now_ms());
     if (s->voice) return dsy_vread(s, buf, r, got);
     if (s->phase == PH_REFUSE) {
         *got = 0;
@@ -1409,6 +1486,7 @@ static int dsy_finish(const void *ctx, void *sess) {
     if (s->deferred && !s->flight_n) s->deferred = 0;
     if (s->phase == PH_HOLD || s->udp) return SEND_OK;
     if (dsy_out_pending(s)) return SEND_AGAIN;
+    s->watch = 0;
     return shutdown(s->fd, SHUT_WR) == 0 ? SEND_OK : SEND_FATAL;
 }
 
@@ -1430,6 +1508,17 @@ static int dsy_due(void *sess, uint64_t now_ms, int *next_ms) {
             *next_ms = -2;
             return SEND_FATAL;
         }
+    }
+    if (s->phase == PH_RELAY && s->watch) {
+        if (now_ms >= s->look_ms) {
+            s->look_ms = dsy_next_look(now_ms);
+            if (dsy_frozen(s, now_ms) && dsy_froze(s) != SEND_OK) {
+                *next_ms = -2;
+                return SEND_FATAL;
+            }
+        }
+    } else if (s->phase == PH_RELAY && s->path != DP_FALLBACK) {
+        dsy_listen(s, now_ms);
     }
     if (s->out_off < s->out_end) {
         int fr = dsy_flush_out(s);
@@ -1476,6 +1565,10 @@ static int dsy_due(void *sess, uint64_t now_ms, int *next_ms) {
             return dsy_after_loss(s, DSY_EV_DEADLINE);
         }
         *next_ms = (int)(s->trial_due_ms - now_ms);
+        return SEND_OK;
+    }
+    if (s->phase == PH_RELAY && s->watch) {
+        *next_ms = s->look_ms > now_ms ? (int)(s->look_ms - now_ms) : 0;
         return SEND_OK;
     }
     *next_ms = s->phase == PH_DEAD ? -2 : -1;
@@ -1675,6 +1768,7 @@ void desync_tunnel_snapshot(void) {
 
 void desync_tunnel_epoch(const char *token) {
     if (!g_mem) return;
+    __atomic_fetch_add(&g_line, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_emit_mu);
     char was[DSYMEM_TOKEN_MAX + 1];
     dsymem_token(g_mem, was);
@@ -1695,6 +1789,7 @@ void desync_tunnel_epoch(const char *token) {
 
 void desync_tunnel_clear(void) {
     if (!g_mem) return;
+    __atomic_fetch_add(&g_line, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_emit_mu);
     if (g_fallback_mark)
         dsylearn_clear(g_mem);

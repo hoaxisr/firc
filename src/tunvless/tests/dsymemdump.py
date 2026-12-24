@@ -11,7 +11,7 @@ def parse(path):
     o = 4
     (version,) = struct.unpack_from("<H", b, o)
     o += 2
-    if version != 4:
+    if version != 5:
         return None, [], ""
     (tl,) = struct.unpack_from("<B", b, o)
     o += 1
@@ -40,7 +40,7 @@ def parse(path):
             (sid,) = struct.unpack_from("<B", b, o)
             o += 1
             s, n, ew = struct.unpack_from("<III", b, o)
-            o += 12
+            o += 16
             (rl,) = struct.unpack_from("<B", b, o)
             o += 1 + rl
             slots[sid] = (s, n, ew / 1000.0)

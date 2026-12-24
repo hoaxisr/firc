@@ -405,7 +405,7 @@ static size_t craft(uint8_t *b, uint32_t id, uint32_t s, uint32_t nn) {
     const char *key = "global|route:";
     size_t o = 0;
     memcpy(b + o, "DSYM", 4); o += 4;
-    b[o++] = 4; b[o++] = 0;
+    b[o++] = 5; b[o++] = 0;
     b[o++] = 0;
     b[o++] = 0;
     put32(b + o, 1); o += 4;
@@ -418,6 +418,7 @@ static size_t craft(uint8_t *b, uint32_t id, uint32_t s, uint32_t nn) {
     b[o++] = (uint8_t)id;
     put32(b + o, s); o += 4;
     put32(b + o, nn); o += 4;
+    put32(b + o, 0); o += 4;
     put32(b + o, 0); o += 4;
     b[o++] = 0;
     o += 4;
@@ -515,6 +516,10 @@ static size_t build_ids(uint8_t *b, uint16_t ver, uint32_t gen, uint32_t cnt,
             o += 4;
             put32(b + o, 0);
             o += 4;
+            if (ver >= 5) {
+                put32(b + o, 0);
+                o += 4;
+            }
             b[o++] = 0;
         }
     }
@@ -543,30 +548,30 @@ static void loader_rejections(void) {
     struct tent ok1 = {"global|route:0", 50, 0, {0}, 1, {3}, {1}, {2}};
 
     tmp_path();
-    size_t n = build_file(b, 5, 0, 1, &ok1, 1, 0);
+    size_t n = build_file(b, 6, 0, 1, &ok1, 1, 0);
     check("version mismatch rejected", 0, load_count_now(b, n, 0, 100));
 
     tmp_path();
-    n = build_file(b, 4, 0, 1, &ok1, 1, 0);
+    n = build_file(b, 5, 0, 1, &ok1, 1, 0);
     check("current version control loads", 1, load_count_now(b, n, 0, 100));
 
     tmp_path();
-    n = build_file(b, 4, 0, 1, &ok1, 1, 3);
+    n = build_file(b, 5, 0, 1, &ok1, 1, 3);
     check("trailing bytes rejected", 0, load_count_now(b, n, 0, 100));
 
     tmp_path();
     struct tent dup2[2] = {ok1, ok1};
-    n = build_file(b, 4, 0, 2, dup2, 2, 0);
+    n = build_file(b, 5, 0, 2, dup2, 2, 0);
     check("duplicate key rejected", 0, load_count_now(b, n, 0, 100));
 
     tmp_path();
     struct tent dupid = {"global|route:0", 50, 0, {0}, 2, {3, 3}, {1, 1}, {2, 2}};
-    n = build_file(b, 4, 0, 1, &dupid, 1, 0);
+    n = build_file(b, 5, 0, 1, &dupid, 1, 0);
     check("duplicate id rejected", 0, load_count_now(b, n, 0, 100));
 
     tmp_path();
     struct tent nzero = {"global|route:0", 50, 0, {0}, 1, {3}, {0}, {0}};
-    n = build_file(b, 4, 0, 1, &nzero, 1, 0);
+    n = build_file(b, 5, 0, 1, &nzero, 1, 0);
     check("slot n==0 rejected", 0, load_count_now(b, n, 0, 100));
 
     tmp_path();
@@ -575,14 +580,14 @@ static void loader_rejections(void) {
         {"host:a.com|route:0", 50, 0, {0}, 1, {3}, {1}, {2}},
         {"host:b.com|route:0", 50, 0, {0}, 1, {3}, {1}, {2}},
     };
-    n = build_file(b, 4, 0, 3, three, 3, 0);
+    n = build_file(b, 5, 0, 3, three, 3, 0);
     check("cnt over max rejected", 0, load_count_now(b, n, 2, 100));
 
     tmp_path();
     struct tent nh9 = {"global|route:0", 50, 9,
                        {"h:0", "h:1", "h:2", "h:3", "h:4", "h:5", "h:6", "h:7", "h:8"},
                        1, {3}, {1}, {2}};
-    n = build_file(b, 4, 0, 1, &nh9, 1, 0);
+    n = build_file(b, 5, 0, 1, &nh9, 1, 0);
     check("nhosts over max rejected", 0, load_count_now(b, n, 0, 100));
 
     uint64_t now = 1000 + DSYMEM_TTL_S + 10;
@@ -591,31 +596,31 @@ static void loader_rejections(void) {
         {"host:fresh.com|route:0", now, 0, {0}, 1, {3}, {1}, {2}},
         {"host:stale.com|route:0", 1, 0, {0}, 1, {3}, {1}, {2}},
     };
-    n = build_file(b, 4, 0, 2, twostale, 2, 0);
+    n = build_file(b, 5, 0, 2, twostale, 2, 0);
     check("stale entry skipped on load", 1, load_count_now(b, n, 0, now));
 
     tmp_path();
     struct tids id46 = {1, {46}, {7}};
-    n = build_ids(b, 4, 0, 1, &ok1, 1, 0, &id46);
+    n = build_ids(b, 5, 0, 1, &ok1, 1, 0, &id46);
     check("an ident of slot 46 loads", 1, load_count_now(b, n, 0, 100));
 
     tmp_path();
     struct tids id45 = {1, {45}, {7}};
-    n = build_ids(b, 4, 0, 1, &ok1, 1, 0, &id45);
+    n = build_ids(b, 5, 0, 1, &ok1, 1, 0, &id45);
     check("an ident of a golden slot rejected", 0, load_count_now(b, n, 0, 100));
 
     tmp_path();
     struct tids id95 = {1, {95}, {7}};
-    n = build_ids(b, 4, 0, 1, &ok1, 1, 0, &id95);
+    n = build_ids(b, 5, 0, 1, &ok1, 1, 0, &id95);
     check("an ident past the last slot rejected", 0, load_count_now(b, n, 0, 100));
 
     tmp_path();
     struct tids iddup = {2, {50, 50}, {7, 8}};
-    n = build_ids(b, 4, 0, 1, &ok1, 1, 0, &iddup);
+    n = build_ids(b, 5, 0, 1, &ok1, 1, 0, &iddup);
     check("a slot named twice rejected", 0, load_count_now(b, n, 0, 100));
 
     tmp_path();
-    n = build_ids(b, 4, 0, 1, &ok1, 1, 0, &id46);
+    n = build_ids(b, 5, 0, 1, &ok1, 1, 0, &id46);
     b[7] = 2;
     put_crc(b, 8 + 9 + 4);
     check("an ident table cut short rejected", 0, load_count_now(b, 8 + 9 + 4, 0, 100));
@@ -680,7 +685,7 @@ static void throttle_and_force(void) {
     struct stat st;
     stat(tpath, &st);
     check("mode 0600", 0600, (int)(st.st_mode & 0777));
-    check("size by hand 140", 140, (int)st.st_size);
+    check("size by hand 148", 148, (int)st.st_size);
     unlink(tpath);
     feed(m, "a.com", 3, 1, 0, 51);
     check("throttled", 0, dsymem_save_due(m, tpath, 1300, 0, 0));
@@ -831,6 +836,9 @@ static void old_version_file_loads_empty(void) {
     tmp_path();
     n = build_file(b, 3, 0, 1, &ok1, 1, 0);
     check("version 3 file loads empty", 0, load_count_now(b, n, 0, 100));
+    tmp_path();
+    n = build_file(b, 4, 0, 1, &ok1, 1, 0);
+    check("version 4 file loads empty", 0, load_count_now(b, n, 0, 100));
     unlink(tpath);
 }
 
@@ -878,7 +886,7 @@ static void header_lists_every_silver_and_user_ident(void) {
     save_user_rows();
     size_t n = 0;
     uint8_t *f = slurp_file(&n);
-    check("version 4", 4, f[4] | f[5] << 8);
+    check("version 5", 5, f[4] | f[5] << 8);
     check("empty token", 0, f[6]);
     check("slots 46 to 64 named", 19, f[7]);
     check("first named slot", 46, f[8]);
@@ -948,7 +956,7 @@ static void a_row_of_an_unnamed_slot_is_dropped(void) {
     uint8_t b[512];
     struct tent two = {"host:a.com|route:", 20, 0, {0}, 2, {3, 50}, {1, 1}, {1, 1}};
     struct tids none = {0, {0}, {0}};
-    size_t n = build_ids(b, 4, 0, 1, &two, 1, 0, &none);
+    size_t n = build_ids(b, 5, 0, 1, &two, 1, 0, &none);
     spew(b, n);
     struct dsy_mem *r = dsymem_new(0);
     uint64_t v[DSY_MEM_MAX] = {0};
@@ -967,7 +975,7 @@ static void two_rows_of_one_ident_rejected(void) {
     uint8_t b[512];
     struct tent two = {"host:a.com|route:", 20, 0, {0}, 3, {3, 50, 51}, {1, 1, 1}, {1, 1, 1}};
     struct tids same = {2, {50, 51}, {7, 7}};
-    size_t n = build_ids(b, 4, 0, 1, &two, 1, 0, &same);
+    size_t n = build_ids(b, 5, 0, 1, &two, 1, 0, &same);
     spew(b, n);
     struct dsy_mem *r = dsymem_new(0);
     uint64_t v[DSY_MEM_MAX] = {0};
@@ -1003,7 +1011,7 @@ static void quic_rows_follow_their_ident(void) {
     unlink(tpath);
 }
 
-static void a_v3_file_loads_empty_and_is_rewritten_as_v4(void) {
+static void a_v3_file_loads_empty_and_is_rewritten_as_v5(void) {
     tmp_path();
     spew(dsymem_stage3, dsymem_stage3_len);
     struct dsy_mem *m = dsymem_new(0);
@@ -1012,7 +1020,7 @@ static void a_v3_file_loads_empty_and_is_rewritten_as_v4(void) {
     check("rewritten unforced", 0, dsymem_save_due(m, tpath, 0, 1700000010, 0));
     size_t n = 0;
     uint8_t *f = slurp_file(&n);
-    check("as version 4", 4, n > 6 ? f[4] | f[5] << 8 : -1);
+    check("as version 5", 5, n > 6 ? f[4] | f[5] << 8 : -1);
     free(f);
     dsymem_free(m);
     unlink(tpath);
@@ -2595,6 +2603,134 @@ static void own_stats_are_due_after_a_change_or_ten_minutes(void) {
     check("own stats due: unchanged, after ten minutes", 1, dsy_own_due(0, 600000));
 }
 
+static int place_of(const uint8_t *v, int n, int id) {
+    for (int i = 0; i < n; i++)
+        if (v[i] == id) return i;
+    return -1;
+}
+
+static int learned_id(struct dsy_mem *m, const char *sni, uint64_t now) {
+    uint8_t id = 0;
+    return dsymem_learned(m, DSY_TCP, sni, now, &id) ? id : -1;
+}
+
+static void a_frozen_win_is_no_longer_learned(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    uint8_t v[DSY_MEM_MAX];
+    feed(m, "a.x.com", 0, 1, 30, 1000);
+    check("plain is learned", 0, learned_id(m, "a.x.com", 1001));
+    dsymem_froze(m, DSY_TCP, "A.x.com", 0, 1002);
+    check("nothing is learned", -1, learned_id(m, "a.x.com", 1003));
+    int n = dsymem_rank(m, DSY_TCP, "a.x.com", v, DSY_MEM_MAX, 1003);
+    check("the flow tries it last", n - 1, place_of(v, n, 0));
+    feed(m, "a.x.com", 7, 0, 0, 1003);
+    n = dsymem_rank(m, DSY_TCP, "a.x.com", v, DSY_MEM_MAX, 1003);
+    check("but before one that never opened", n - 2, place_of(v, n, 0));
+    n = dsymem_sweep(m, DSY_TCP, "a.x.com", DSY_MEM_MAX - 1, v, DSY_MEM_MAX, 1003);
+    check("the learner does not try it", -1, place_of(v, n, 0));
+    check("the learner tries all the rest", TCP_SLOTS - 1, n);
+    dsymem_record_learn(m, DSY_TCP, "a.x.com", 0, 1, 30, "ok", 1004, 0);
+    feed(m, "a.x.com", 0, 1, 30, 1004);
+    check("a first answer does not bring it back", -1, learned_id(m, "a.x.com", 1005));
+    feed(m, "a.x.com", 4, 1, 30, 1006);
+    check("another one is learned", 4, learned_id(m, "a.x.com", 1007));
+    check("quic is not touched", 0, dsymem_rank(m, DSY_QUIC, "a.x.com", v, DSY_MEM_MAX, 1007) ? v[0] : -1);
+    dsymem_free(m);
+}
+
+static void a_freeze_warns_the_neighbours(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    uint8_t v[DSY_MEM_MAX];
+    feed(m, "won.x.com", 0, 1, 30, 1000);
+    dsymem_froze(m, DSY_TCP, "a.x.com", 0, 1000);
+    int n = dsymem_sweep(m, DSY_TCP, "b.x.com", DSY_MEM_MAX - 1, v, DSY_MEM_MAX, 1001);
+    check("the learner tries it last for a neighbour", TCP_SLOTS - 1, place_of(v, n, 0));
+    n = dsymem_rank(m, DSY_TCP, "b.x.com", v, DSY_MEM_MAX, 1001);
+    check("so does a flow", TCP_SLOTS - 1, place_of(v, n, 0));
+    check("a neighbour that won with it keeps it", 0, learned_id(m, "won.x.com", 1001));
+    dsymem_rank(m, DSY_TCP, "won.x.com", v, DSY_MEM_MAX, 1001);
+    check("and has it first", 0, v[0]);
+    dsymem_rank(m, DSY_TCP, "b.y.com", v, DSY_MEM_MAX, 1001);
+    check("another domain starts with it", 0, v[0]);
+    feed(m, "b.x.com", 0, 1, 30, 1002);
+    check("a neighbour may still win with it", 0, learned_id(m, "b.x.com", 1003));
+    dsymem_free(m);
+}
+
+static void a_freeze_is_forgiven_after_a_day(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    uint8_t v[DSY_MEM_MAX];
+    double w = 0;
+    for (int i = 0; i < 100; i++) feed(m, "a.x.com", 0, 1, 30, 1000);
+    dsymem_froze(m, DSY_TCP, "a.x.com", 0, 1000);
+    feed(m, "a.x.com", 7, 0, 0, 1000 + DSYMEM_TTL_S);
+    feed(m, "a.x.com", 0, 1, 30, 1000 + DSYMEM_TTL_S);
+    int n = dsymem_sweep(m, DSY_TCP, "a.x.com", DSY_MEM_MAX - 1, v, DSY_MEM_MAX, 1000 + DSYMEM_TTL_S);
+    check("within the day it is not tried", -1, place_of(v, n, 0));
+    n = dsymem_sweep(m, DSY_TCP, "a.x.com", DSY_MEM_MAX - 1, v, DSY_MEM_MAX, 1001 + DSYMEM_TTL_S);
+    check("after the day the learner starts with it", 0, place_of(v, n, 0));
+    n = dsymem_rank(m, DSY_TCP, "a.x.com", v, DSY_MEM_MAX, 1001 + DSYMEM_TTL_S);
+    check("and so does a flow", 0, place_of(v, n, 0));
+    dsymem_peek(m, DSY_TCP, "a.x.com", 0, &w, 1001 + DSYMEM_TTL_S);
+    check("its old losses are gone", 1, w >= 0.5);
+    feed(m, "a.x.com", 0, 1, 30, 1001 + DSYMEM_TTL_S);
+    check("and it may win again", 0, learned_id(m, "a.x.com", 1002 + DSYMEM_TTL_S));
+    dsymem_free(m);
+}
+
+static void neighbours_are_warned_for_an_hour(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    uint8_t v[DSY_MEM_MAX];
+    dsymem_froze(m, DSY_TCP, "a.x.com", 0, 1000);
+    int n = dsymem_sweep(m, DSY_TCP, "c.x.com", DSY_MEM_MAX - 1, v, DSY_MEM_MAX, 999 + DSYMEM_NEAR_S);
+    check("within the hour it is last", TCP_SLOTS - 1, place_of(v, n, 0));
+    n = dsymem_sweep(m, DSY_TCP, "c.x.com", DSY_MEM_MAX - 1, v, DSY_MEM_MAX, 1000 + DSYMEM_NEAR_S);
+    check("after the hour it is first", 0, place_of(v, n, 0));
+    dsymem_free(m);
+}
+
+static void a_name_where_everything_freezes_is_left_alone(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    uint8_t v[DSY_MEM_MAX];
+    for (int id = 0; id < DSYMEM_FROZEN_MAX - 1; id++) dsymem_froze(m, DSY_TCP, "a.x.com", (uint8_t)id, 1000);
+    check("four frozen: the learner goes on", TCP_SLOTS - 4, dsymem_sweep(m, DSY_TCP, "a.x.com", DSY_MEM_MAX - 1, v, DSY_MEM_MAX, 1001));
+    dsymem_froze(m, DSY_TCP, "a.x.com", 9, 1000);
+    check("five frozen: it stops", 0, dsymem_sweep(m, DSY_TCP, "a.x.com", DSY_MEM_MAX - 1, v, DSY_MEM_MAX, 1001));
+    check("a flow still has them all", TCP_SLOTS, dsymem_rank(m, DSY_TCP, "a.x.com", v, DSY_MEM_MAX, 1001));
+    feed(m, "a.x.com", 12, 1, 30, 1000);
+    feed(m, "a.x.com", 13, 0, 30, 1000);
+    check("what has worked there is still tried", 1, dsymem_sweep(m, DSY_TCP, "a.x.com", DSY_MEM_MAX - 1, v, DSY_MEM_MAX, 1001));
+    check("and nothing else", 12, v[0]);
+    dsymem_free(m);
+}
+
+static void a_freeze_shows_as_one_loss(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    struct dsy_top t;
+    for (int i = 0; i < 9; i++) feed(m, "a.x.com", 0, 1, 30, 1000);
+    dsymem_froze(m, DSY_TCP, "a.x.com", 0, 1000);
+    dsymem_top(m, DSY_TCP, "a.x.com", &t, 1001);
+    check("no wins", 0, (long)t.wins);
+    check("one loss", 1, (long)t.losses);
+    dsymem_free(m);
+}
+
+static void a_freeze_is_saved(void) {
+    tmp_path();
+    struct dsy_mem *m = dsymem_new(0), *r = dsymem_new(0);
+    uint8_t v[DSY_MEM_MAX];
+    feed(m, "a.x.com", 4, 1, 30, 1000);
+    dsymem_froze(m, DSY_TCP, "a.x.com", 0, 1000);
+    check("saved unforced", 0, dsymem_save_due(m, tpath, 0, 1001, 0));
+    check("loaded", 0, dsymem_load(r, tpath, 1002));
+    int n = dsymem_sweep(r, DSY_TCP, "a.x.com", DSY_MEM_MAX - 1, v, DSY_MEM_MAX, 1003);
+    check("still not tried", -1, place_of(v, n, 0));
+    check("the winner next to it is kept", 4, learned_id(r, "a.x.com", 1003));
+    dsymem_free(m);
+    dsymem_free(r);
+    unlink(tpath);
+}
+
 int main(void) {
     first_qualifying_level_wins();
     host_gate_level_via_peek();
@@ -2633,7 +2769,7 @@ int main(void) {
     a_row_of_an_unnamed_slot_is_dropped();
     two_rows_of_one_ident_rejected();
     quic_rows_follow_their_ident();
-    a_v3_file_loads_empty_and_is_rewritten_as_v4();
+    a_v3_file_loads_empty_and_is_rewritten_as_v5();
     every_record_marks_pending();
     recent_lists_newest_oldest_first();
     non_hostname_not_listed();
@@ -2702,5 +2838,12 @@ int main(void) {
     parent_and_global_keys_do_not_count();
     a_name_that_is_no_host_name_counts_unnamed();
     own_stats_are_due_after_a_change_or_ten_minutes();
+    a_frozen_win_is_no_longer_learned();
+    a_freeze_warns_the_neighbours();
+    a_freeze_is_forgiven_after_a_day();
+    neighbours_are_warned_for_an_hour();
+    a_name_where_everything_freezes_is_left_alone();
+    a_freeze_shows_as_one_loss();
+    a_freeze_is_saved();
     return unit_done("dsymemmatch");
 }

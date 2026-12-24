@@ -1571,9 +1571,9 @@ V="$(vcall discord ask=1 recv=2 recv=1 say=rtp recv=1)"
 VPORT="$(echo "$V" | sed -n 's/^ANSWER 10\.78\.0\.1 \([0-9]*\)|.*/\1/p')"
 check "voice_opens_with_the_first_decoy: the client gets the answer to its request, then the rest from the same port" \
     "ANSWER 10.78.0.1 $VPORT|ECHO $VPORT after|ECHO $VPORT rtp|" "$V"
-check "voice_opens_with_the_first_decoy: it is logged" "quic_initial:6 win (ok)|" "$(vlog discord)"
+check "voice_opens_with_the_first_decoy: it is logged" "zero64:6 win (ok)|" "$(vlog discord)"
 check "voice_opens_with_the_first_decoy: six decoys, the request, the later datagram, one port" "6 1 1 1" \
-    "$(grep -c 'len=1200 other' "$tmp/voice.out") $(grep -c 'discord$' "$tmp/voice.out") $(grep -c 'len=3 other' "$tmp/voice.out") $(vports)"
+    "$(grep -c 'len=64 other' "$tmp/voice.out") $(grep -c 'discord$' "$tmp/voice.out") $(grep -c 'len=3 other' "$tmp/voice.out") $(vports)"
 check "voice_opens_with_the_first_decoy: nothing leaves unmarked" 0 "$(mcount vumark)"
 
 vpeer any
@@ -1593,7 +1593,7 @@ check "voice_attempt_has_its_own_port: three ports, nothing after a cut" "3 0" "
 : >"$tmp/tun.log"
 check "the_winner_is_first_next_time: it opens" "ANSWER 0101|" "$(vcall stun ask=1 recv=0.35)"
 check "the_winner_is_first_next_time: at the first attempt" "stun:6 win (ok)|" "$(vlog stun)"
-check "the_winner_is_first_next_time: discord keeps its own" "quic_initial:6 loss (silent)|quic_initial:11 loss (silent)|stun:6 win (ok)|" \
+check "the_winner_is_first_next_time: discord keeps its own" "zero64:6 loss (silent)|stun:6 win (ok)|" \
     "$(vcall discord ask=1 recv=3 >/dev/null; vlog discord)"
 
 vpeer slow
@@ -1612,7 +1612,7 @@ ip netns exec dsd-r iptables -I OUTPUT -d 10.78.0.2 -p udp --dport 50001 -m leng
 : >"$tmp/tun.log"
 vcall discord ask=1 recv=2.5 >/dev/null
 check "a_strategy_that_cannot_be_sent_does_not_stop_the_rest" \
-    "stun:6 loss (play)|quic_initial:6 loss (silent)|quic_initial:11 loss (silent)|quic_initial:2 loss (silent)|none loss (silent)|" "$(vlog discord)"
+    "stun:6 loss (play)|zero64:6 loss (silent)|quic_initial:6 loss (silent)|quic_initial:11 loss (silent)|none loss (silent)|" "$(vlog discord)"
 ip netns exec dsd-r iptables -D OUTPUT -d 10.78.0.2 -p udp --dport 50001 -m length --length 48 -j DROP
 vpeer small
 : >"$tmp/tun.log"
@@ -2381,6 +2381,96 @@ UR="$(ip netns exec dsd-c timeout 240 python3 -I -c "$CLIENT_SRV" other.test 40 
 check "another_name_still_learns: repeated connects end opened" "srv:other.test from 10.78.0.1" "${UR% after *}"
 sleep 2.5
 check "another_name_still_learns: the name has a row" yes "$([ "$(dsy_n other.test)" -ge 1 ] && echo yes || echo no)"
+stop_tun
+
+CLIENT_FREEZE='
+import socket, ssl, sys, time
+name, idle, wait = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
+more = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+t = ctx.wrap_socket(socket.create_connection(("198.18.0.5", 443), 10), server_hostname=name)
+t.sendall(b"a")
+t.recv(1)
+print("OPEN", flush=True)
+time.sleep(idle)
+t0 = time.time()
+t.settimeout(wait)
+try:
+    t.sendall(bytes(1130))
+    if more:
+        t.sendall(bytes(more))
+    n = 0
+    while n < 1130 + more:
+        d = t.recv(65536)
+        if not d:
+            raise ConnectionResetError
+        n += len(d)
+    print("ECHO")
+except (socket.timeout, TimeoutError):
+    print("SILENT")
+except OSError:
+    print("CLOSED %s" % ("soon" if 1 < time.time() - t0 < 8 else "late"))
+'
+CLIENT_CHAT='
+import socket, ssl, time
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+t = ctx.wrap_socket(socket.create_connection(("198.18.0.5", 443), 10), server_hostname="chat.test")
+while True:
+    t.sendall(b"a")
+    t.recv(1)
+    time.sleep(0.1)
+'
+fcall() { ip netns exec dsd-c timeout 60 python3 -I -c "$CLIENT_FREEZE" "$@" 2>&1 | tail -n 1; }
+flog() { sed -n "s/^tunvless\[debug\]: desync $1: \(.* [a-z]* ([a-z]*)\) in [0-9]* ms\$/\1/p" "$tmp/tun.log" | tr '\n' '|'; }
+freeze() { ip netns exec dsd-s iptables "$1" INPUT -p tcp --dport 443 -m length --length 1190:1220 -j DROP; }
+rm -f "$tmp/memz.bin"
+: >"$tmp/tun.log"
+start_tun "$tmp/memz.bin"
+start_peer echo
+freeze -I
+ip netns exec dsd-c timeout 60 python3 -I -c "$CLIENT_FREEZE" old.test 31 8 >"$tmp/old.out" 2>&1 &
+OLD=$!
+check "a_quiet_line_is_not_a_freeze: with nobody else heard the flow stays" SILENT "$(fcall quiet.test 0 8)"
+check "a_quiet_line_is_not_a_freeze: no loss" "strategy none win (ok)|" "$(flog quiet.test)"
+ip netns exec dsd-c timeout 120 python3 -I -c "$CLIENT_CHAT" >/dev/null 2>&1 &
+CHAT=$!
+sleep 0.5
+check "a_freeze_after_the_answer_is_a_loss: the client is let go at once" "CLOSED soon" "$(fcall ice.test 0 20)"
+check "a_freeze_after_the_answer_is_a_loss: the win is taken back" "strategy none win (ok)|strategy none loss (freeze)|" "$(flog ice.test)"
+(sleep 1; freeze -D) &
+check "a_short_loss_is_not_a_freeze: the data arrives" ECHO "$(fcall short.test 0 10)"
+check "a_short_loss_is_not_a_freeze: no loss" "strategy none win (ok)|" "$(flog short.test)"
+: >"$tmp/tun.log"
+check "a_frozen_strategy_is_not_played_again: the next flow opens" ECHO "$(fcall ice.test 0 10)"
+check "a_frozen_strategy_is_not_played_again: with another strategy" "strategy silver:17 win (ok)|" "$(flog ice.test)"
+freeze -I
+check "a_frozen_upload_is_seen: a full queue does not hide it" "CLOSED soon" "$(fcall load.test 0 20 16777216)"
+push_pins 'pin.test tcp=none'
+check "a_frozen_pin_is_left_alone: nothing is better for it" SILENT "$(fcall pin.test 0 8)"
+check "a_frozen_pin_is_left_alone: the loss is logged" "pinned strategy none win (ok)|pinned strategy none loss (freeze)|" "$(flog pin.test)"
+wait "$OLD"
+check "an_old_flow_is_not_judged: it stays" SILENT "$(tail -n 1 "$tmp/old.out")"
+check "an_old_flow_is_not_judged: no loss" 0 "$(flog old.test | grep -c loss)"
+(sleep 2; printf 'epoch wan2\n' >&7) &
+check "a_change_of_the_line_ends_the_judgment: the flow stays" SILENT "$(fcall roam.test 3 8)"
+check "a_change_of_the_line_ends_the_judgment: no loss" "strategy none win (ok)|" "$(flog roam.test)"
+fcall late.test 1 12 >"$tmp/late.out" &
+LATE=$!
+sleep 1.5
+ip netns exec dsd-s iptables -I INPUT -p tcp --dport 443 -j DROP
+sleep 5
+ip netns exec dsd-s iptables -D INPUT -p tcp --dport 443 -j DROP
+freeze -D
+fcall fresh.test 0 10 >/dev/null
+wait "$LATE"
+check "an_outage_is_not_a_freeze: the flow waits for its next try" ECHO "$(cat "$tmp/late.out")"
+check "an_outage_is_not_a_freeze: no loss" "strategy none win (ok)|" "$(flog late.test)"
+kill "$CHAT" 2>/dev/null
+wait "$CHAT" 2>/dev/null
 stop_tun
 
 echo "desync-dial: $pass passed, $fail failed"

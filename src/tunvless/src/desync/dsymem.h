@@ -9,6 +9,8 @@
 #define DSY_MEM_MAX (1 + DSY_BUILTIN_N + DSY_USER_MAX)
 #define DSYMEM_MAX_CONCURRENT 2
 #define DSYMEM_TTL_S (24 * 3600)
+#define DSYMEM_NEAR_S 3600
+#define DSYMEM_FROZEN_MAX 5
 
 #define DSYMEM_TOKEN_MAX 15
 #define DSYMEM_HOST_MAX 253
@@ -56,6 +58,7 @@ void dsymem_record_host(struct dsy_mem *m, enum dsy_proto p, const char *sni, ui
                         uint32_t latency_ms, const char *reason, uint64_t now_s);
 void dsymem_record_learn(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t id, int success,
                          uint32_t latency_ms, const char *reason, uint64_t now_s, int host_only);
+void dsymem_froze(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t id, uint64_t now_s);
 int dsymem_learned(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint64_t now_s, uint8_t *id);
 int dsymem_sweep(struct dsy_mem *m, enum dsy_proto p, const char *sni, int ncat, uint8_t *order, int cap,
                  uint64_t now_s);

@@ -981,6 +981,76 @@ case_learned_name_plays_its_strategy_on_the_wan() {
     ip netns exec dsd-s iptables -F INPUT
 }
 
+CLIENT_ECHO='
+import socket, ssl, sys, time
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+t = ctx.wrap_socket(socket.create_connection(("198.18.0.5", 443), 10), server_hostname=sys.argv[1])
+size = int(sys.argv[2])
+try:
+    for _ in range(int(sys.argv[3])):
+        t.sendall(bytes(size))
+        n = 0
+        while n < size:
+            d = t.recv(65536)
+            if not d:
+                raise ConnectionResetError
+            n += len(d)
+        time.sleep(0.1)
+    print("ECHO")
+except (socket.timeout, TimeoutError):
+    print("SILENT")
+except OSError:
+    print("CLOSED")
+'
+echo_client() { ip netns exec dsd-c timeout 60 python3 -I -c "$CLIENT_ECHO" "$@" 2>&1 | tail -n 1; }
+
+case_a_frozen_name_is_learned_again() {
+    rm -f "$tmp/fz.bin"
+    "$PRE" "$tmp/fz.bin" ice.test 0:w || skip "preload fz"
+    "$PRE" "$tmp/fz.bin" chat.test 0:w || skip "preload fz"
+    start_tun "$tmp/fz.bin" 4660 --desync-fallback-mark $DFB
+    start_peer echo
+    qpath_on
+    start_vpeer dead "$DFB_SRC"
+    ip netns exec dsd-s iptables -I INPUT -i vs -p tcp --dport 443 -m length --length 1190:1220 -j DROP
+    fallback_up
+    echo_client by.test 1 400 >/dev/null &
+    chat=$!
+    sleep 0.5
+    check "a_quiet_wan_is_not_a_freeze: a flow by the fallback does not prove the line" SILENT "$(echo_client ice.test 1130 1)"
+    check "a_quiet_wan_is_not_a_freeze: no loss" "none win (ok)" "$(strategies_of ice.test | oneline)"
+    kill "$chat" 2>/dev/null
+    wait "$chat" 2>/dev/null
+    vcall stun ask=1 recv=3 $(yes 'say=rtp recv=1 recv=0.1' | head -n 130) >"$tmp/fz.voice" &
+    chat=$!
+    sleep 2
+    check "a_quiet_wan_is_not_a_freeze: nor does a call by the fallback" SILENT "$(echo_client ice.test 1130 1)"
+    check "a_quiet_wan_is_not_a_freeze: still no loss" 0 "$(strategies_of ice.test | grep -c loss)"
+    wait "$chat" 2>/dev/null
+    check "a_quiet_wan_is_not_a_freeze: the call went on all the while" yes \
+        "$([ "$(tr '|' '\n' <"$tmp/fz.voice" | grep -c '^ECHO')" -ge 100 ] && echo yes || echo no)"
+    : >"$LOG"
+    echo_client chat.test 1 400 >/dev/null &
+    chat=$!
+    sleep 0.5
+    check "a_frozen_name_is_learned_again: the learned flow is let go" CLOSED "$(echo_client ice.test 1130 1)"
+    check "a_frozen_name_is_learned_again: the plain hello lost its win" "none win (ok) none loss (freeze)" \
+        "$(strategies_of ice.test | oneline)"
+    wait_lines 'ice\.test' 1 5
+    check "a_frozen_name_is_learned_again: the learner takes another strategy" "silver:17 win (ok)" \
+        "$(learner_of 'ice\.test' | oneline)"
+    check "a_frozen_name_is_learned_again: it freezes too" CLOSED "$(echo_client ice.test 1130 1)"
+    wait_lines 'ice\.test' 2 5
+    check "a_frozen_name_is_learned_again: the next is a third one" "silver:17 golden:1" \
+        "$(learner_of 'ice\.test' | cut -d' ' -f1 | oneline)"
+    kill "$chat" 2>/dev/null
+    wait "$chat" 2>/dev/null
+    stop_tun
+    qpath_off
+}
+
 case_learned_loss_goes_to_the_fallback() {
     rm -f "$tmp/ll.bin"
     "$PRE" "$tmp/ll.bin" lost.test 6:w || skip "preload ll"
@@ -1714,7 +1784,7 @@ case_voice_without_an_answer_goes_to_the_fallback() {
         "$(grep -c "^GOT $DFB_SRC [0-9]* len=3 other" "$tmp/voice.out")"
     check "voice_without_an_answer_goes_to_the_fallback: after three strategies" 3 \
         "$(grep -cE '^tunvless\[debug\]: desync discord: voice strategy [a-z0-9:_]+ loss \(silent\)' "$LOG")"
-    check "voice_without_an_answer_goes_to_the_fallback: no decoy goes there" 0 "$(grep -c "^GOT $DFB_SRC [0-9]* len=1200" "$tmp/voice.out")"
+    check "voice_without_an_answer_goes_to_the_fallback: no decoy goes there" 0 "$(grep -cE "^GOT $DFB_SRC [0-9]* len=(64|20|1200) " "$tmp/voice.out")"
     fallback_down
     start_vpeer dead "$DFB_SRC"
     check "voice_with_the_fallback_down_tries_every_strategy: silence" "TIMEOUT|" "$(vcall stun ask=1 recv=2.5)"
@@ -2989,6 +3059,7 @@ CASES="$CASES an_answer_to_the_decoy_is_a_loss an_answer_to_the_decoy_moves_a_le
 CASES="$CASES an_answer_to_the_decoy_fails_a_pin an_answer_to_our_hello_is_a_win"
 CASES="$CASES a_held_answer_reaches_a_client_that_uploads an_answer_cut_short_is_a_loss"
 CASES="$CASES only_an_old_acknowledgment_keeps_the_flow_awake"
+CASES="$CASES a_frozen_name_is_learned_again"
 CASES="$CASES pinned_quic_wan_dial_failure_goes_to_the_fallback unloaded_quic_pin_dials_nothing_with_a_fallback"
 for c in ${CASE:-$CASES}; do
     case " $CASES " in

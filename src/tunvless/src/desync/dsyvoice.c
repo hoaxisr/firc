@@ -21,7 +21,13 @@ struct row {
     int repeats;
 };
 
-static const struct row voice[DSYV_N] = {{"quic_initial:6", NULL, 0, 6},
+static const struct row discord[DSYV_N] = {{"zero64:6", zeros, 64, 6},
+                                           {"stun:6", stun_decoy, sizeof stun_decoy, 6},
+                                           {"quic_initial:6", NULL, 0, 6},
+                                           {"quic_initial:11", NULL, 0, 11},
+                                           {"none", zeros, 0, 0}};
+
+static const struct row stun[DSYV_N] = {{"quic_initial:6", NULL, 0, 6},
                                          {"quic_initial:11", NULL, 0, 11},
                                          {"stun:6", stun_decoy, sizeof stun_decoy, 6},
                                          {"quic_initial:2", NULL, 0, 2},
@@ -74,7 +80,7 @@ const char *dsyv_name(enum dsyv_kind k) {
 }
 
 void dsyv_decoy(enum dsyv_kind k, int at, struct dsyv_decoy *out) {
-    const struct row *r = &(k == DSYV_WIREGUARD ? wireguard : voice)[at];
+    const struct row *r = &(k == DSYV_DISCORD ? discord : k == DSYV_STUN ? stun : wireguard)[at];
     const struct dsy_named_blob *b = r->d ? NULL : dsy_blob_find("quic_initial");
     out->name = r->name;
     out->repeats = r->repeats;

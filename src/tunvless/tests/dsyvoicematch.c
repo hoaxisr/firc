@@ -147,16 +147,18 @@ static void the_five_decoys_in_their_order(void) {
         int repeats;
         size_t n;
         uint8_t head;
-    } want[DSYV_N] = {{"quic_initial:6", 6, 1200, 0xc3}, {"quic_initial:11", 11, 1200, 0xc3}, {"stun:6", 6, 20, 0},
-                      {"quic_initial:2", 2, 1200, 0xc3}, {"none", 0, 20, 0}};
+    } want[2][DSYV_N] = {{{"zero64:6", 6, 64, 0}, {"stun:6", 6, 20, 0}, {"quic_initial:6", 6, 1200, 0xc3},
+                          {"quic_initial:11", 11, 1200, 0xc3}, {"none", 0, 0, 0}},
+                         {{"quic_initial:6", 6, 1200, 0xc3}, {"quic_initial:11", 11, 1200, 0xc3}, {"stun:6", 6, 20, 0},
+                          {"quic_initial:2", 2, 1200, 0xc3}, {"none", 0, 20, 0}}};
     for (int k = DSYV_DISCORD; k <= DSYV_STUN; k++)
         for (int i = 0; i < DSYV_N; i++) {
             struct dsyv_decoy d;
             dsyv_decoy(k, i, &d);
-            check_str("the name", want[i].name, d.name);
-            check("the copies", want[i].repeats, d.repeats);
-            check("the size", (long)want[i].n, (long)d.n);
-            check("the first byte", want[i].head & 0xc0, d.d[0] & 0xc0);
+            check_str("the name", want[k - DSYV_DISCORD][i].name, d.name);
+            check("the copies", want[k - DSYV_DISCORD][i].repeats, d.repeats);
+            check("the size", (long)want[k - DSYV_DISCORD][i].n, (long)d.n);
+            check("the first byte", want[k - DSYV_DISCORD][i].head & 0xc0, d.d[0] & 0xc0);
         }
 }
 
