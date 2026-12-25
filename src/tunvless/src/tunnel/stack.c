@@ -15,10 +15,6 @@
  * Retransmission TOWARDS THE CLIENT is required: without it one lost segment hangs the connection
  * for good (the client keeps acknowledging the old data, we keep sending new). It costs a ring of
  * up to RTX_CAP bytes per connection that carries data.
- *
- * There is no REASSEMBLY buffer: an out-of-order segment from the client is dropped, and the
- * client, which has a full stack, retransmits it. Retransmitting is the sender's job and filling
- * holes the receiver's; we pass received data on at once, so only the first is needed.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -44,6 +40,7 @@
 
 #include "tun.h"
 #include "rtx.h"
+#include "oooq.h"
 #include "rawrelay.h"
 #include "dialer.h"
 #include "stack.h"
@@ -138,8 +135,6 @@ struct conn {
      * our buffer — so without this flag it would wait for the next data from the server, and the
      * tail of a response could sit until the client's retransmission timeout. */
     uint8_t rx_ready;
-    /* The client is owed an ACK, deferred to the end of the batch of TUN packets: one ACK with
-     * the last number acknowledges the whole batch, instead of a device write per packet. */
     uint8_t ack_due;
     /* The ACK is due but held: a DC_ACK_PACED dialer (dialer.h) cannot take more — its queue to
      * the node is above the low-water mark — and the client, without the ACK, stops at its
@@ -247,12 +242,10 @@ struct conn {
     uint8_t no_due;
     uint8_t fin_up;
     uint8_t raw;
+    struct oooq *ooo;
 };
 
-/* The hot record must stay small: that is the whole point of the split. A build check rather
- * than a promise: a buffer added here "for debugging" would bring the table back to megabytes,
- * and only the speed on a router would show it. */
-typedef char conn_hot_size_check[sizeof(struct conn) <= 224 ? 1 : -1];
+typedef char conn_hot_size_check[sizeof(struct conn) <= 240 ? 1 : -1];
 
 #define ARM_IN  1
 #define ARM_OUT 2
@@ -344,22 +337,6 @@ _Static_assert(EARLY_CAP <= 65535, "EARLY_CAP fits the unscaled window field of 
  * scales it — we would keep up to 128 times too much in flight, and the receiver drops whatever
  * lies beyond its window.
  *
- * THE CEILING. The stack holds no client data: what arrives goes to the node in the same pass.
- * But it sits in kernel memory twice: in the TUN queue until the loop reads it, and in the send
- * buffer of the socket to the node until the node acknowledges it. So the window promises no
- * more than the kernel would give a real TCP receiver or sender: the smaller of the third values
- * of net.ipv4.tcp_rmem and tcp_wmem. The kernel derives them from memory (tcp_init in
- * net/ipv4/tcp.c: 1/128 of the pressure threshold; 128 KB to 6 MB for receive, 64 KB to 4 MB for
- * send): 4 MB on a desktop, about 700 KB on a 128 MB router (computed, not checked on one). The
- * owner changes it with a sysctl, or directly with STEER_TUN_RCVWND=N (0 — 65535 unscaled). If
- * the files cannot be read, 65535.
- *
- * THE COST. Behind a narrow link to the node the client fills the whole window, and the backlog
- * sits in the TUN queue and the socket buffer. Measured with a 50 Mbit/s link to the node, a
- * 4 MiB ceiling and 6 ms to the client: the upload uses the whole link, but the connection's RTT
- * at the client is 534-547 ms instead of 6. A short queue would need tracking the rate at which
- * the node accepts, which is not done here.
- *
  * NOT HERE. A window of "free space in the socket's send buffer" (SO_SNDBUF minus SIOCOUTQ)
  * follows the round trip to the NODE, not to the client (the kernel grows that buffer with the
  * node's congestion window): with a fast close node it stuck at 100-200 KB (148, 151 and 1382
@@ -367,9 +344,6 @@ _Static_assert(EARLY_CAP <= 65535, "EARLY_CAP fits the unscaled window field of 
  * unsent in the socket" (SIOCOUTQNSD) made the window flap (1079 Mbit/s instead of 1404).
  * Behind a narrow link the loop, shared by all its connections, blocks in the write to the node
  * (SO_SNDTIMEO) and other connections' ACKs wait in the TUN queue; that happens with any window.
- * There is no reassembly buffer and no SACK (the SYN-ACK offers MSS and window scale only), so
- * the larger the window, the more the client resends after one loss (0.3% loss at 6 ms: 23
- * Mbit/s and 400 TCP retransmits with 65535, 24 Mbit/s and 3000-12000 with the large window).
  * The client's window towards us (client_room) is unaffected.
  */
 #define RCV_WND_MIN 65535u        /* what fits in the window field unscaled */
@@ -390,24 +364,10 @@ static void rcv_window_set(uint32_t wnd) {
     g_rcv_wnd = wnd < room ? wnd : (uint32_t)room;
 }
 
-/* The window field of a packet to the client: what the early buffer still holds while the flow
- * waits for its link, then 65535 to a client without scaling, otherwise the window divided by
- * the shift named in the SYN-ACK. Rounded up because the window need not be a
- * multiple of 2^shift (a ceiling set by number, or the dialer's limit): rounding down, a limit
- * of 65535 at shift 7 would become 65408. */
 static long conn_room(const struct conn *c);
 
-/* The loop is behind the device: the last TUN batch hit TUN_DRAIN_MAX, so packets wait in the
- * kernel's queue. Set per loop thread after each batch (worker_loop).
- *
- * While it is, clients get at most RCV_WND_BACKLOG of window. What a client may send unacknowledged
- * is what waits in that queue, and the clients' ACKs for downloads wait behind it: with a window of
- * megabytes, two uploads kept the queue full and the ACKs late, and a download, which may have only
- * RTX_CAP in flight, moved RTX_CAP per queue wait (xhttp stream-one, 20 s: 0.6 GB down against
- * 10.3 GB up; 2.8 GB against 7.4 GB with this cap). Only while behind: a client on Wi-Fi with a few
- * milliseconds of round trip needs the full window to upload fast, and when the loop keeps up the
- * queue is empty and costs nothing. */
 #define RCV_WND_BACKLOG (64u * 1024)
+#define OOO_BUSY (2u * 1024 * 1024)
 static __thread uint8_t g_tun_backlog;
 
 static uint16_t rcv_win_field(const struct conn *c) {
@@ -415,15 +375,10 @@ static uint16_t rcv_win_field(const struct conn *c) {
         uint32_t e = EARLY_CAP - c->early_n;
         return (uint16_t)(c->ws_on ? e >> g_rcv_shift : e);
     }
-    /* The dialer's limit (dialer_ops.rcv_wnd_max): with DC_ACK_PACED the window must fit the
-     * queue to the node, and the ceiling, chosen by machine memory, would overflow it. */
     uint32_t cap = g_rcv_wnd_max;
     uint32_t w = c->ws_on ? g_rcv_wnd : RCV_WND_MIN;
     if (cap && w > cap) w = cap;
-    if (g_tun_backlog && w > RCV_WND_BACKLOG) w = RCV_WND_BACKLOG;
-    /* What the node can take now (dialer_ops.room): more would come back as SEND_AGAIN and cost
-     * the client a retransmission timeout. Rounded DOWN, unlike the ceiling: a window a few
-     * bytes past the room is a refused segment. */
+    if ((g_tun_backlog || oooq_total() > OOO_BUSY) && w > RCV_WND_BACKLOG) w = RCV_WND_BACKLOG;
     long room = conn_room(c);
     if (room >= 0 && (uint32_t)room < w) {
         w = (uint32_t)room;
@@ -445,15 +400,13 @@ static uint64_t sysctl_max_of_three(const char *path) {
     return n == 3 ? m : 0;
 }
 
-/* The window ceiling: the smaller of tcp_rmem and tcp_wmem (third numbers), or STEER_TUN_RCVWND.
- * Called from stack_run before the threads start. */
 static void rcv_window_init(void) {
     uint64_t rmem = sysctl_max_of_three("/proc/sys/net/ipv4/tcp_rmem");
     uint64_t wmem = sysctl_max_of_three("/proc/sys/net/ipv4/tcp_wmem");
-    uint64_t cap = rmem < wmem ? rmem : wmem;            /* a file missing: 0, i.e. 65535 */
+    uint64_t cap = rmem < wmem ? rmem : wmem;
     const char *e = getenv("STEER_TUN_RCVWND");
     if (e && *e) cap = strtoull(e, NULL, 10);
-    if (cap > ((uint64_t)RCV_WND_MIN << RCV_SHIFT_MAX)) cap = (uint64_t)RCV_WND_MIN << RCV_SHIFT_MAX;
+    if (cap > OOO_CONN) cap = OOO_CONN;
     rcv_window_set((uint32_t)cap);
     fprintf(stderr, LOG_I "receive window: up to %u KB, scale %u%s\n", (g_rcv_wnd + 1023) / 1024,
             g_rcv_shift, e && *e ? " (STEER_TUN_RCVWND)" : " (from tcp_rmem and tcp_wmem)");
@@ -1651,7 +1604,7 @@ static void conn_drop(struct conn *c) {
         conn_raw_close(c);
     }
     if (c->ib_udp) ib_udp_forget(c);
-    if (g_ls->up.c == c) g_ls->up.c = NULL;                 /* gathered bytes: never acknowledged */
+    if (g_ls->up.c == c) g_ls->up.c = NULL;
     if (c->sock && c->cfd >= 0) sock_rst(c->cfd);
     if (c->used) {
         g_dl->ops->close(SESS(c));
@@ -1659,10 +1612,8 @@ static void conn_drop(struct conn *c) {
         g_freelist[g_free_n++] = (uint16_t)(c - g_conns);
     }
     rtx_done(&c->rtx);
+    oooq_free(&c->ooo);
     free(c->early);
-    /* The bulky half is NOT wiped whole: tens of kilobytes of memset per close would push zeros
-     * through the cache that the next connect overwrites anyway. The dialer prepares the session
-     * for the next connection (clear, in conn_take), touching only its start. */
     memset(c, 0, sizeof(*c));
     c->fd = -1;
     c->cfd = -1;
@@ -1707,23 +1658,30 @@ static int upstream_send(struct conn *c, const unsigned char *data, size_t n) {
     return sr;
 }
 
-/* SYN-ACK to the client. The ISN is always 1 and is not kept in our_seq: our_seq starts at 2 (the
- * next data byte), so resending the SYN-ACK is literally the same packet and moves no counter. */
 static void send_synack(struct conn *c, const struct tun_dev *tun) {
-    unsigned char sa[80];
-    size_t sl;
+    const struct flow_key *k = &c->key;
+    unsigned mss = k->v6 ? TUN6_MSS : TUN_MSS;
+    unsigned char sa[80], opt[12] = { 2, 4, (unsigned char)(mss >> 8), (unsigned char)mss };
+    size_t on = 4, sl;
     uint16_t win = c->pending ? EARLY_CAP : RCV_WND_MIN;
-    if (c->key.v6) {
-        unsigned char opt[8] = { 2, 4, TUN6_MSS >> 8, TUN6_MSS & 0xFF, 1, 3, 3, g_rcv_shift };
-        sl = tcp6_build(sa, sizeof(sa), c->key.dst.b, c->key.src.b, c->key.dport, c->key.sport,
-                        1, c->client_seq, TCP_SYN | TCP_ACK, win, opt,
-                        c->ws_on ? 8 : 4, NULL, 0);
-    } else {
-        sl = tcp_build(sa, sizeof(sa), c->key.dst.v4, c->key.src.v4,
-                       c->key.dport, c->key.sport,
-                       1, c->client_seq, TCP_SYN | TCP_ACK,
-                       NULL, 0, win, TUN_MSS, c->ws_on ? (int)g_rcv_shift : -1);
+    if (c->ws_on) {
+        opt[on++] = 1;
+        opt[on++] = 3;
+        opt[on++] = 3;
+        opt[on++] = g_rcv_shift;
     }
+    if (k->sack_ok) {
+        opt[on++] = 1;
+        opt[on++] = 1;
+        opt[on++] = 4;
+        opt[on++] = 2;
+    }
+    if (k->v6)
+        sl = tcp6_build(sa, sizeof sa, k->dst.b, k->src.b, k->dport, k->sport, 1, c->client_seq,
+                        TCP_SYN | TCP_ACK, win, opt, on, NULL, 0);
+    else
+        sl = tcp_build_opt(sa, sizeof sa, k->dst.v4, k->src.v4, k->dport, k->sport, 1, c->client_seq,
+                           TCP_SYN | TCP_ACK, win, opt, on);
     if (sl) tun_write_ctl(tun, sa, sl);
     TR("SYN-ACK sent (ack=%u)\n", c->client_seq);
 }
@@ -1960,7 +1918,7 @@ static int send_client_bytes(struct conn *c, const struct tun_dev *tun,
         if (c->our_seq == c->client_ack) { c->rtx_at = g_now_ns; c->rto_ms = rto_floor(); }
         c->our_seq += (uint32_t)chunk;
         sent += chunk;
-        c->ack_due = 0;
+        if (!c->ooo || !c->key.sack_ok) c->ack_due = 0;
     }
     return 0;
 }
@@ -2606,18 +2564,13 @@ static void up_flush(const struct tun_dev *tun) {
     }
 }
 
-/* Gather the in-order segment (seq, d, n) of c (the caller checked the order). Sends what was
- * gathered first when the segment would not fit after it. 0 — the segment is gathered
- * (g_ls->up.c == c), or too big to gather and the caller sends it itself; -1 — it does not go now:
- * c closed, or the send before it failed and it no longer lines up (not acknowledged, the client
- * resends it). */
 static int up_add(struct conn *c, const struct tun_dev *tun, uint32_t seq, const unsigned char *d,
                   size_t n) {
     long room = conn_room(c);
     if (g_ls->up.c == c && (g_ls->up.n + n > UP_MAX || (room >= 0 && g_ls->up.n + n > (size_t)room)))
         up_flush(tun);
     if (g_ls->up.c && g_ls->up.c != c) up_flush(tun);
-    if (!c->used || c->srv_closed || c->aborted) return -1;
+    if (!c->used || c->pending || c->srv_closed || c->aborted) return -1;
     if (g_ls->up.c != c && seq != c->client_seq) return -1;
     if (n > UP_MAX) return 0;
     if (!g_ls->up.c) {
@@ -2629,6 +2582,86 @@ static int up_add(struct conn *c, const struct tun_dev *tun, uint32_t seq, const
     memcpy(g_ls->up.buf + g_ls->up.n, d, n);
     g_ls->up.n += (uint32_t)n;
     return 0;
+}
+
+static int ack_must_wait(struct conn *c) {
+    if (!(g_dl->ops->caps & DC_ACK_PACED) || c->is_udp || c->pending || c->mux || c->fd < 0) return 0;
+    struct pollfd p = { .fd = c->fd, .events = POLLOUT };
+    if (poll(&p, 1, 0) != 0) { c->ack_hold = 0; return 0; }
+    if (!c->ack_hold && g_stats) g_st.acks_held++;
+    c->ack_hold = 1;
+    return 1;
+}
+
+static void ack_send(struct conn *c, const struct tun_dev *tun, const uint32_t dup[2]) {
+    const struct flow_key *k = &c->key;
+    unsigned char pkt[96], opt[36];
+    size_t on = k->sack_ok ? oooq_sack(c->ooo, dup, opt) : 0, l;
+    long r = conn_room(c);
+    if (r >= 0) c->room_seen = r > 0x7FFFFFFF ? 0x7FFFFFFFu : (uint32_t)r;
+    c->ack_due = 0;
+    if (!on) {
+        ctl_reply(tun, k, c->our_seq, c->client_seq, TCP_ACK, rcv_win_field(c));
+        return;
+    }
+    if (k->v6)
+        l = tcp6_build(pkt, sizeof pkt, k->dst.b, k->src.b, k->dport, k->sport, c->our_seq, c->client_seq,
+                       TCP_ACK, rcv_win_field(c), opt, on, NULL, 0);
+    else
+        l = tcp_build_opt(pkt, sizeof pkt, k->dst.v4, k->src.v4, k->dport, k->sport, c->our_seq,
+                          c->client_seq, TCP_ACK, rcv_win_field(c), opt, on);
+    if (l) tun_write_ctl(tun, pkt, l);
+}
+
+static uint32_t rcv_next(const struct conn *c) {
+    return c->client_seq + (g_ls->up.c == c ? g_ls->up.n : 0);
+}
+
+static int client_data(struct conn *c, const struct tun_dev *tun, uint32_t seq, const unsigned char *p,
+                       size_t n, int fin) {
+    if (c->early) {
+        int fr = early_flush(c, tun);
+        if (fr < 0) conn_reset(c, tun);
+        if (fr) return -1;
+    }
+    if (n && !fin) {
+        if (up_add(c, tun, seq, p, n) != 0) return -1;
+        if (g_ls->up.c == c) return 0;
+    } else if (g_ls->up.c == c) {
+        up_flush(tun);
+        if (!c->used || c->pending || seq != c->client_seq) return -1;
+    }
+
+    TR("client data %zu bytes -> server%s\n", n, fin ? " (and FIN)" : "");
+    int sr = n ? send_or_wait(c, tun, p, n) : SEND_OK;
+    if (sr == SEND_REDIAL || sr == SEND_CLOSED) return -1;
+    if (sr == SEND_AGAIN) {
+        TR("window closed, packet not acknowledged — the client will resend\n");
+        return -1;
+    }
+    if (sr != SEND_OK && sr != SEND_REDIAL_TAKEN) {
+        TR("send to server failed\n");
+        conn_node_lost(c);
+        conn_reset(c, tun);
+        return -1;
+    }
+    c->client_seq += (uint32_t)n;
+    if (fin) { c->client_seq += 1; c->client_fin = 1; }
+    c->ack_due = 1;
+    return 0;
+}
+
+static void client_take(struct conn *c, const struct tun_dev *tun, uint32_t seq, const unsigned char *p,
+                        size_t n, int fin) {
+    if (client_data(c, tun, seq, p, n, fin) != 0) return;
+    while (c->ooo && !c->client_fin) {
+        uint32_t qn;
+        seq = rcv_next(c);
+        oooq_drop_to(&c->ooo, seq);
+        if (!oooq_next(c->ooo, seq, &p, &qn, &fin)) return;
+        if (client_data(c, tun, seq, p, qn, fin) != 0) break;
+    }
+    oooq_free(&c->ooo);
 }
 
 static void handle_packet(const struct tun_dev *tun, const unsigned char *pkt, size_t n) {
@@ -2855,96 +2888,33 @@ static void handle_packet(const struct tun_dev *tun, const unsigned char *pkt, s
     if (!data_n && !fin && k.seq == c->client_seq - 1) { c->ack_due = 1; return; }
     if (!data_n && !fin) return;                    /* pure ACK */
 
-    /* Out of order: dropped. A reassembly buffer per connection is exactly the memory a weak box
-     * does not have; the client retransmits.
-     *
-     * But not silently: answer with an ACK of the expected number. A segment beyond a hole means
-     * the one before it was lost, and duplicate ACKs trigger the client's fast retransmit;
-     * without them the hole closes only on timeout. A repeat of data already taken means our ACK
-     * was lost, and without an answer the client would retry until it gives up. */
-    uint32_t exp = c->client_seq + (g_ls->up.c == c ? g_ls->up.n : 0);
+    uint32_t exp = rcv_next(c), dup[2] = { k.seq, k.seq + (uint32_t)data_n };
+    int ahead = (int32_t)(k.seq - exp) > 0;
+    int rep = c->key.sack_ok && data_n && exp - k.seq - 1 < OOO_CONN;
+    if (rep && (int32_t)(dup[1] - exp) > 0) dup[1] = exp;
     if ((int32_t)(k.seq - exp) < 0 && (int32_t)(k.seq + (uint32_t)data_n + (uint32_t)fin - exp) > 0) {
         uint32_t head = exp - k.seq;
         off += head;
         data_n -= head;
         k.seq = exp;
     }
-    if (k.seq != exp) { c->ack_due = 1; return; }
-
-    /* The early data tail has not gone yet (the HTTP/2 window was closed when the flow became
-     * ready): fresh data must not go ahead of it, or bytes swap places. Do not acknowledge, the
-     * client retransmits; the same trick as SEND_AGAIN below. */
-    if (c->early) {
-        int fr = early_flush(c, tun);
-        if (fr == SEND_REDIAL) return;
-        if (fr < 0) { conn_reset(c, tun); return; }
-        if (fr > 0) return;
+    if (k.seq == exp) {
+        client_take(c, tun, exp, pkt + off, data_n, fin);
+        if (!rep) return;
+        up_flush(tun);
+        if (!c->used) return;
     }
-
-    /* Plain data, no FIN: gather it with the segments after it (see g_ls->up). */
-    if (data_n && !fin) {
-        if (up_add(c, tun, k.seq, pkt + off, data_n) != 0) return;
-        if (g_ls->up.c == c) return;                    /* gathered: sent and acknowledged later */
-        /* Larger than the gathering buffer: on its own, below. */
-    }
-
-    TR("client data %zu bytes -> server%s\n", data_n, fin ? " (and FIN)" : "");
-    int sr = data_n ? send_or_wait(c, tun, pkt + off, data_n) : SEND_OK;
-    if (sr == SEND_REDIAL) return;
-    if (sr == SEND_CLOSED) return;                  /* the packet did not go and never will */
-    if (sr == SEND_AGAIN) {
-        /* Still not possible: do not acknowledge and do not move the counter, as if the packet
-         * never came. The client resends it; this is the only way to hold the flow back without
-         * storing unsent data. */
-        TR("window closed, packet not acknowledged — the client will resend\n");
-        return;
-    }
-    if (sr != SEND_OK && sr != SEND_REDIAL_TAKEN) {
-        /* RST, not silence: otherwise the application waits on a connection that is gone. */
-        TR("send to server failed\n");
-        conn_node_lost(c);
-        conn_reset(c, tun);
-        return;
-    }
-    c->client_seq += (uint32_t)data_n;
-    if (fin) { c->client_seq += 1; c->client_fin = 1; }
-
-    /* The ACK is DEFERRED to the end of the TUN batch: up to 64 packets come per pass, and one
-     * ACK with the last number acknowledges them all. */
-    c->ack_due = 1;
+    if (ahead && !c->srv_closed) rep = oooq_put(&c->ooo, exp, k.seq, pkt + off, (uint32_t)data_n, fin);
+    if (!c->pending && (c->key.sack_ok ? rep : ahead) && !ack_must_wait(c)) ack_send(c, tun, dup);
+    else c->ack_due = 1;
 }
 
-/* Whether to hold the ACK to the client (DC_ACK_PACED, dialer.h): the queue to the node is above
- * its low-water mark, i.e. the session's descriptor is not writable. Decided here, at the ACK, not
- * per packet: a poll costs a syscall, and there is one ACK per TUN batch anyway. A batch (up to
- * TUN_DRAIN_MAX packets, about a hundred kilobytes) cannot overflow the queue while the client is
- * bound by the window (for DC_ACK_PACED at most rcv_wnd_max, rcv_win_field) and gets no ACKs.
- *
- * Not held when there is no descriptor (the connector is still working: early data), for a UDP
- * flow (no ACKs), and when poll itself reports an error or a socket error: a broken connection
- * must break on its own path, not hang on an ACK. */
-static int ack_must_wait(struct conn *c) {
-    if (!(g_dl->ops->caps & DC_ACK_PACED) || c->is_udp || c->pending || c->mux || c->fd < 0) return 0;
-    struct pollfd p = { .fd = c->fd, .events = POLLOUT };
-    if (poll(&p, 1, 0) != 0) { c->ack_hold = 0; return 0; }
-    if (!c->ack_hold && g_stats) g_st.acks_held++;
-    c->ack_hold = 1;
-    return 1;
-}
-
-/* Send the deferred ACKs. Called after a batch of TUN packets, and after a connection holding
- * its ACK became writable (ARM_OUT). */
 static void flush_acks(const struct tun_dev *tun) {
     for (int li = 0; li < g_live_n; li++) {
         struct conn *c = &g_conns[g_live[li]];
         if (!c->ack_due) continue;
         if (ack_must_wait(c)) continue;
-        c->ack_due = 0;
-        if (!c->is_udp) {
-            long r = conn_room(c);
-            if (r >= 0) c->room_seen = r > 0x7FFFFFFF ? 0x7FFFFFFFu : (uint32_t)r;
-        }
-        ctl_reply(tun, &c->key, c->our_seq, c->client_seq, TCP_ACK, rcv_win_field(c));
+        ack_send(c, tun, NULL);
     }
 }
 
@@ -3238,6 +3208,8 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     }
 
     room_watch(c);
+
+    if (c->srv_closed || oooq_stuck(c->ooo, c->client_seq, g_now_s)) oooq_free(&c->ooo);
 
     /* Expired timers: resend. After packet handling, not before: an ACK that came in this turn may
      * have made it unnecessary. */
@@ -4486,6 +4458,7 @@ static int mux_watch(unsigned idx, int fd, unsigned ev) {
 }
 
 static int conn_redial(struct conn *c) {
+    oooq_free(&c->ooo);
     if (c->raw & RAW_ACTIVE) conn_raw_close(c);
     if (g_loop && c->fd >= 0) epoll_ctl(g_loop->ep, EPOLL_CTL_DEL, c->fd, NULL);
     c->armed = 0;

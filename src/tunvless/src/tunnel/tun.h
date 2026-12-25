@@ -42,6 +42,7 @@ struct flow_key {
      * would silently reach the server truncated (stack.c reassembles UDP fragments before
      * parsing). */
     uint8_t frag;
+    uint8_t sack_ok;
 };
 
 #define TCP_FIN 0x01
@@ -257,6 +258,11 @@ size_t tcp_build(unsigned char *out, size_t cap,
                  uint32_t seq, uint32_t ack, unsigned char flags,
                  const unsigned char *data, size_t data_n, uint16_t window,
                  unsigned mss, int wscale);
+
+size_t tcp_build_opt(unsigned char *out, size_t cap,
+                     uint32_t src, uint32_t dst, uint16_t sport, uint16_t dport,
+                     uint32_t seq, uint32_t ack, unsigned char flags, uint16_t window,
+                     const unsigned char *opt, size_t opt_n);
 
 #define TUN6_HDR_LEN 60
 #define TUN6_MSS 1440

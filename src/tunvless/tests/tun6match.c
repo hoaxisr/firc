@@ -113,6 +113,10 @@ static void test_v4_still(void) {
     check("v4 upper src bytes zero", 0, k.src.b[4] | k.src.b[15] | k.dst.b[4] | k.dst.b[15]);
     check("v4 sport", 40000, k.sport);
     check("v4 payload_off", 40, (long)off);
+    p[9] = 17;
+    memset(&k, 0xAA, sizeof k);
+    check("v4 udp parses", 0, ip_parse(p, 40, &k, &off));
+    check("udp leaves no sack flag", 0, k.sack_ok);
 }
 
 static void test_tcp6_build(void) {
@@ -356,26 +360,35 @@ static void test_tcp_hdr_id(void) {
     check("v4 total length", 140, be16(h + 2));
 }
 
-static void syn_opts_case(const char *name, int v6, const unsigned char *o, size_t n,
-                          unsigned want_mss, unsigned want_ws, unsigned want_seen) {
-    size_t hl = v6 ? 40 : 20, total = hl + 20 + n;
-    unsigned char *p = calloc(1, total);
-    struct flow_key k;
-    size_t off = 0;
-    char w[80];
+static unsigned char *opt_pkt(int v6, unsigned char flags, const unsigned char *o, size_t n,
+                              size_t tail, size_t *total) {
+    size_t hl = v6 ? 40 : 20;
+    *total = hl + 20 + n + tail;
+    unsigned char *p = calloc(1, *total);
     if (v6) {
-        p[0] = 0x60; p[4] = (unsigned char)((20 + n) >> 8); p[5] = (unsigned char)(20 + n);
+        p[0] = 0x60; p[4] = (unsigned char)((*total - 40) >> 8); p[5] = (unsigned char)(*total - 40);
         p[6] = 6; p[7] = 64;
         memcpy(p + 8, A, 16); memcpy(p + 24, B, 16);
     } else {
-        p[0] = 0x45; p[2] = (unsigned char)(total >> 8); p[3] = (unsigned char)total;
+        p[0] = 0x45; p[2] = (unsigned char)(*total >> 8); p[3] = (unsigned char)*total;
         p[8] = 64; p[9] = 6;
         p[12] = 10; p[15] = 1; p[16] = 10; p[19] = 2;
     }
     p[hl] = 0x9C; p[hl + 1] = 0x40; p[hl + 2] = 0x01; p[hl + 3] = 0xBB;
     p[hl + 12] = (unsigned char)(((20 + n) / 4) << 4);
-    p[hl + 13] = TCP_SYN;
+    p[hl + 13] = flags;
     memcpy(p + hl + 20, o, n);
+    if (tail) memset(p + hl + 20 + n, 2, tail);
+    return p;
+}
+
+static void syn_opts_case(const char *name, int v6, const unsigned char *o, size_t n,
+                          unsigned want_mss, unsigned want_ws, unsigned want_seen) {
+    size_t total;
+    unsigned char *p = opt_pkt(v6, TCP_SYN, o, n, 0, &total);
+    struct flow_key k;
+    size_t off = 0;
+    char w[80];
     memset(&k, 0xAA, sizeof k);
     snprintf(w, sizeof w, "%s parses", name);
     check(w, 0, ip_parse(p, total, &k, &off));
@@ -414,6 +427,94 @@ static void test_syn_mss_read(void) {
     }
 }
 
+static long sack_flag(int v6, unsigned char flags, const unsigned char *o, size_t n, size_t tail) {
+    size_t total;
+    unsigned char *p = opt_pkt(v6, flags, o, n, tail, &total);
+    struct flow_key k;
+    size_t off = 0;
+    memset(&k, 0xAA, sizeof k);
+    long r = ip_parse(p, total, &k, &off) == 0 ? (long)k.sack_ok : -1;
+    free(p);
+    return r;
+}
+
+static void t_sack_option_parsed(void) {
+    static const unsigned char with[8] = {2, 4, 5, 0xB4, 1, 1, 4, 2};
+    static const unsigned char without[8] = {2, 4, 5, 0xB4, 1, 3, 3, 7};
+    static const unsigned char len3[4] = {1, 4, 3, 1};
+    static const unsigned char cut[4] = {1, 1, 1, 4};
+    static const unsigned char nop_end[4] = {1, 0, 4, 2};
+    static const unsigned char zero_len[4] = {1, 1, 4, 0};
+    static const unsigned char sack_data[4] = {1, 1, 5, 2};
+    for (int v6 = 0; v6 < 2; v6++) {
+        const char *t = v6 ? "v6" : "v4";
+        char name[48];
+        snprintf(name, sizeof name, "%s syn with sack permitted", t);
+        check(name, 1, sack_flag(v6, TCP_SYN, with, 8, 0));
+        snprintf(name, sizeof name, "%s syn without sack", t);
+        check(name, 0, sack_flag(v6, TCP_SYN, without, 8, 0));
+        snprintf(name, sizeof name, "%s ack carrying sack permitted", t);
+        check(name, 0, sack_flag(v6, TCP_ACK, with, 8, 0));
+        snprintf(name, sizeof name, "%s sack length 3", t);
+        check(name, 0, sack_flag(v6, TCP_SYN, len3, 4, 0));
+        snprintf(name, sizeof name, "%s option cut by the header end", t);
+        check(name, 0, sack_flag(v6, TCP_SYN, cut, 4, 2));
+        snprintf(name, sizeof name, "%s option cut at the buffer end", t);
+        check(name, 0, sack_flag(v6, TCP_SYN, cut, 4, 0));
+        snprintf(name, sizeof name, "%s end of list stops the parse", t);
+        check(name, 0, sack_flag(v6, TCP_SYN, nop_end, 4, 0));
+        snprintf(name, sizeof name, "%s zero length option stops the parse", t);
+        check(name, 0, sack_flag(v6, TCP_SYN, zero_len, 4, 0));
+        snprintf(name, sizeof name, "%s kind 5 is not sack permitted", t);
+        check(name, 0, sack_flag(v6, TCP_SYN, sack_data, 4, 0));
+        snprintf(name, sizeof name, "%s syn ack with sack permitted", t);
+        check(name, 1, sack_flag(v6, TCP_SYN | TCP_ACK, with, 8, 0));
+    }
+}
+
+static void t_build_opt(void) {
+    static const unsigned char opt[12] = {2, 4, 0x05, 0xB4, 1, 1, 4, 2, 1, 3, 3, 7};
+    static const unsigned char want[52] = {
+        0x45, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00, 0x00, 0x40, 0x06, 0x66, 0xC2,
+        0x0A, 0x00, 0x00, 0x01, 0x0A, 0x00, 0x00, 0x02,
+        0x01, 0xBB, 0x9C, 0x40, 0x11, 0x22, 0x33, 0x44, 0x01, 0x02, 0x03, 0x05,
+        0x80, 0x12, 0x10, 0x00, 0x64, 0x96, 0x00, 0x00,
+        0x02, 0x04, 0x05, 0xB4, 0x01, 0x01, 0x04, 0x02, 0x01, 0x03, 0x03, 0x07};
+    static const unsigned char sb[4] = {10, 0, 0, 1}, db[4] = {10, 0, 0, 2};
+    unsigned char out[128], plain[128];
+    uint32_t s, d;
+    memcpy(&s, sb, 4);
+    memcpy(&d, db, 4);
+    size_t n = tcp_build_opt(out, sizeof out, s, d, 443, 40000, 0x11223344, 0x01020305,
+                             TCP_SYN | TCP_ACK, 0x1000, opt, 12);
+    check("build_opt length", 52, (long)n);
+    check_mem("build_opt packet", want, out, 52);
+    check("build_opt cap one short", 0, (long)tcp_build_opt(out, 51, s, d, 443, 40000, 1, 2,
+                                                            TCP_ACK, 1, opt, 12));
+    check("build_opt cap exact", 52, (long)tcp_build_opt(out, 52, s, d, 443, 40000, 1, 2,
+                                                         TCP_ACK, 1, opt, 12));
+    check("build_opt unaligned length", 0, (long)tcp_build_opt(out, sizeof out, s, d, 1, 2, 1, 2,
+                                                               TCP_ACK, 1, opt, 6));
+    check("build_opt 44 bytes", 0, (long)tcp_build_opt(out, sizeof out, s, d, 1, 2, 1, 2,
+                                                       TCP_ACK, 1, opt, 44));
+    unsigned char big[40];
+    memset(big, 1, sizeof big);
+    check("build_opt 40 bytes", 80, (long)tcp_build_opt(out, sizeof out, s, d, 1, 2, 1, 2,
+                                                        TCP_ACK, 1, big, 40));
+    check("build_opt 40 bytes offset", 15, out[32] >> 4);
+    size_t pn = tcp_build(plain, sizeof plain, s, d, 443, 40000, 0x11223344, 0x01020305,
+                          TCP_SYN | TCP_ACK, NULL, 0, 0x1000, 0x05B4, 7);
+    static const unsigned char mw[8] = {2, 4, 0x05, 0xB4, 1, 3, 3, 7};
+    check("tcp_build length", 48, (long)pn);
+    check("tcp_build offset", 7, plain[32] >> 4);
+    check_mem("tcp_build options", mw, plain + 40, 8);
+    n = tcp_build_opt(out, sizeof out, s, d, 443, 40000, 0x11223344, 0x01020305,
+                      TCP_SYN | TCP_ACK, 0x1000, mw, 8);
+    check("tcp_build equals build_opt", 1, n == pn && memcmp(out, plain, pn) == 0);
+    check("tcp_build ack with data", 45, (long)tcp_build(plain, sizeof plain, s, d, 1, 2, 1, 2,
+                                                         TCP_ACK, big, 5, 1, 0, -1));
+}
+
 int main(void) {
     test_parse();
     test_syn_mss_read();
@@ -424,5 +525,7 @@ int main(void) {
     test_data6();
     test_data4_mss();
     test_pieces();
+    t_sack_option_parsed();
+    t_build_opt();
     return unit_done("tun6match");
 }

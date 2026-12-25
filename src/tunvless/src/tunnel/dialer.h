@@ -75,15 +75,13 @@ enum dialer_cap {
      *
      * Without this, the ACK goes out as soon as data is queued, the client sends far faster than
      * the queue drains, and send returns SEND_AGAIN. On SEND_AGAIN the stack neither acknowledges
-     * nor advances, so every later segment of that window arrives out of order and is dropped (no
-     * reorder buffer, no SACK, one duplicate ACK per batch), and the client falls back to RTO
-     * retransmits, one segment each.
+     * nor advances, and the client falls back to RTO retransmits.
      * Pacing the ACK by the queue makes the client window the room in the queue, with no loss.
      *
      * The dialer's queue must hold the client window above the low mark (for a unix socket a
      * quarter of the send buffer), or what the client sends before the next ACK still hits
      * SEND_AGAIN. The stack's window is sized by the machine's memory (rcv_window_init: up to
-     * megabytes), so such a dialer sets rcv_wnd_max below. No effect on UDP: datagrams have no
+     * 1 MiB), so such a dialer sets rcv_wnd_max below. No effect on UDP: datagrams have no
      * ACKs. */
     DC_ACK_PACED = 1 << 2,
     DC_REACH = 1 << 3,

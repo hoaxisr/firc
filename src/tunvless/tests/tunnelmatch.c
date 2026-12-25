@@ -108,6 +108,7 @@ void *__wrap_calloc(size_t k, size_t n) {
 #include "vldial.h"
 #include "trxmux.h"
 #include "client.h"
+#include "oooq.h"
 #include "../src/tunnel/pool.c"
 #include "../src/tunnel/pool_bw.c"
 
@@ -977,7 +978,6 @@ static void t_up_cut_partial(void) {
 }
 
 static void t_up_cut_resend_whole(void) {
-    /* catches: a resent segment that straddles the partial ACK dropped instead of trimmed to its tail */
     up_stream_fill();
     struct conn *c = up_open();
     if (!c) { check(0, "up cut resend: test connection did not open"); up_close(NULL); return; }
@@ -996,17 +996,19 @@ static void t_up_cut_resend_whole(void) {
     cli_send(seq + 7000, 2, TCP_ACK, 65535, g_up_stream + 7000, 1000);
     check(g_send_szn == 0 && c->client_seq == seq + 8192 && c->ack_due && g_wire_n == 8192,
           "up cut resend: a segment wholly below the ACK is dropped and acknowledged again");
-    c->ack_due = 0;
     cli_send(seq + 9000, 2, TCP_ACK, 65535, g_up_stream + 9000, 1000);
-    check(g_send_szn == 0 && c->client_seq == seq + 8192 && c->ack_due && g_wire_n == 8192,
-          "up cut resend: a segment past the ACK is dropped and acknowledged");
+    struct flow_key last;
+    memset(&last, 0, sizeof last);
+    int acks = dev_drain(&last);
+    check(g_send_szn == 0 && c->client_seq == seq + 8192 && acks == 1 && last.ack == seq + 8192 && g_wire_n == 8192,
+          "up cut resend: a segment past the ACK is kept and the ACK repeated");
     cli_send(seq + 8000, 2, TCP_ACK, 65535, g_up_stream + 8000, 1000);
-    check(g_send_szn == 1 && g_send_sz[0] == 808 && c->client_seq == seq + 9000 &&
-              g_wire_n == 9000 && !memcmp(g_wire, g_up_stream, 9000),
-          "up cut resend: the whole segment across the ACK sends its 808-byte tail only");
-    cli_send(seq + 8000, 2, TCP_ACK | TCP_FIN, 65535, g_up_stream + 8000, 1001);
-    check(g_send_szn == 2 && g_send_sz[1] == 1 && c->client_seq == seq + 9002 && c->client_fin &&
-              g_wire_n == 9001 && !memcmp(g_wire, g_up_stream, 9001),
+    check(g_send_szn == 1 && g_send_sz[0] == 1808 && c->client_seq == seq + 10000 &&
+              g_wire_n == 10000 && !memcmp(g_wire, g_up_stream, 10000),
+          "up cut resend: the segment across the ACK sends its 808-byte tail, then the kept 1000");
+    cli_send(seq + 9000, 2, TCP_ACK | TCP_FIN, 65535, g_up_stream + 9000, 1001);
+    check(g_send_szn == 2 && g_send_sz[1] == 1 && c->client_seq == seq + 10002 && c->client_fin &&
+              g_wire_n == 10001 && !memcmp(g_wire, g_up_stream, 10001),
           "up cut resend: a FIN on a trimmed segment stays with its tail");
     up_close(c);
     c = up_open();
@@ -2053,35 +2055,6 @@ static void t_sendagain_eof(void) {
     g_send_again_n = 0;
     g_recv_rc = 0;
     if (c) conn_drop(c);
-    dev_drain(NULL);
-}
-
-/* An out-of-order segment is dropped (there is no reordering buffer), but it must be answered
- * with an ACK of the expected number: without duplicate ACKs the client's fast retransmit does
- * not fire, and the hole closes only on a timeout. A retransmit of data already taken needs the
- * same answer, or a lost ACK of ours is never recovered. */
-static void t_out_of_order_dupack(void) {
-    struct conn *c = open_conn(65535);
-    if (!c) { check(0, "dup ACK: test connection did not open"); return; }
-    const unsigned char d[100] = { 0 };
-    struct flow_key last;
-    cli_send(1001 + 500, 2, TCP_ACK | TCP_PSH, 65535, d, sizeof(d));
-    flush_acks(&g_tun);
-    memset(&last, 0, sizeof(last));
-    int n = dev_drain(&last);
-    check(n == 1 && (last.tcp_flags & TCP_ACK) && last.ack == 1001 && c->client_seq == 1001,
-          "segment past a hole: not taken, ACK of the expected number sent");
-
-    cli_send(1001, 2, TCP_ACK | TCP_PSH, 65535, d, sizeof(d));      /* in order */
-    flush_acks(&g_tun);
-    dev_drain(NULL);
-    cli_send(1001, 2, TCP_ACK | TCP_PSH, 65535, d, sizeof(d));      /* the same again */
-    flush_acks(&g_tun);
-    memset(&last, 0, sizeof(last));
-    n = dev_drain(&last);
-    check(n == 1 && last.ack == 1101 && c->client_seq == 1101,
-          "retransmit of taken data: not taken twice, ACK of the current number");
-    conn_drop(c);
     dev_drain(NULL);
 }
 
@@ -13113,9 +13086,6 @@ static void t_ack_paced(void) {
           "queue: connection opened, its fd is the SEQPACKET pair");
     if (!c) return;
 
-    /* The client's window. The stack's ceiling is megabytes (rcv_window_set), more than the
-     * pair's queue holds, so the dialer names its own limit: a client with window scaling is
-     * offered that, not the ceiling; without scaling, 65535 as with any dialer. */
     uint32_t save_wnd = g_rcv_wnd;
     uint8_t save_shift = g_rcv_shift;
     rcv_window_set(4u << 20);
@@ -13158,11 +13128,20 @@ static void t_ack_paced(void) {
     check(h_acks(NULL) == 0 && c->ack_hold && c->ack_due,
           "queue above the low mark: ACK held until writable");
 
-    /* More data while the ACK is held: still no ACK (the client is bound by its window). */
     pm_send(41000, SRV_IP, seq, 2, TCP_ACK | TCP_PSH, d, sizeof d);
     seq += sizeof d;
     flush_acks(&g_tun);
     check(h_acks(NULL) == 0 && c->ack_hold, "  still held until the multiplexer drains the queue");
+    c->ack_due = 0;
+    pm_send(41000, SRV_IP, seq + 5000, 2, TCP_ACK | TCP_PSH, d, sizeof d);
+    check(h_acks(NULL) == 0 && c->ack_hold && c->ack_due, "  nor is a segment past a hole answered before that");
+    c->key.sack_ok = 1;
+    c->ack_due = 0;
+    pm_send(41000, SRV_IP, seq - 1000, 2, TCP_ACK | TCP_PSH, d, sizeof d);
+    check(h_acks(NULL) == 0 && c->ack_hold && c->ack_due, "  nor a repeat of taken data from a client with SACK");
+    c->ack_due = 0;
+    pm_send(41000, SRV_IP, seq + 5000, 2, TCP_ACK | TCP_PSH, d, sizeof d);
+    check(h_acks(NULL) == 0 && c->ack_hold && c->ack_due, "  nor its repeat of a segment past the hole");
 
     /* The multiplexer drains the queue: writable, and the ACK goes out covering all data taken. */
     unsigned char sink[4096];
@@ -13171,6 +13150,8 @@ static void t_ack_paced(void) {
     flush_acks(&g_tun);
     check(h_acks(&ack) == 1 && ack == seq && !c->ack_hold && !c->ack_due,
           "writable: ACK sent covering all data taken, no longer held");
+    pm_send(41000, SRV_IP, seq - 1000, 2, TCP_ACK | TCP_PSH, d, sizeof d);
+    check(h_acks(&ack) == 1 && ack == seq && !c->ack_due, "writable: a repeat is answered at once");
 
     conn_drop(c);
     close(g_hpeer);
@@ -13294,6 +13275,858 @@ static struct conn *p6_ready(struct conn *c, const unsigned char *src, const uns
 
 static struct conn *p6_open(const unsigned char *src, const unsigned char *dst, uint16_t sport) {
     return p6_ready(p6_syn(src, dst, sport, NULL, 0), src, dst, sport);
+}
+
+static struct { int rc[8]; int calls, fins; size_t cut, n; } g_oq;
+static unsigned char g_oq_src[1 << 20], g_oq_got[1 << 20];
+static int g_oq6;
+static uint16_t g_oq_port;
+static uint32_t g_oq_isn;
+static const char *const g_fam[2] = { "v4", "v6" };
+
+static int oq_send(const void *ctx, void *sess, const struct flow_key *k, int udp, const unsigned char *d, size_t n) {
+    (void)ctx; (void)sess; (void)k; (void)udp;
+    if (!n) return SEND_OK;
+    int rc = g_oq.calls < 8 ? g_oq.rc[g_oq.calls] : SEND_OK;
+    g_oq.calls++;
+    if ((rc == SEND_OK || rc == SEND_REDIAL_TAKEN) && g_oq.n + n <= sizeof g_oq_got) {
+        memcpy(g_oq_got + g_oq.n, d, n);
+        g_oq.n += n;
+    }
+    return rc;
+}
+
+static int oq_finish(const void *ctx, void *sess) {
+    (void)ctx; (void)sess;
+    g_oq.fins++;
+    return SEND_OK;
+}
+
+static size_t oq_cut(const void *ctx, void *sess) {
+    (void)ctx; (void)sess;
+    return g_oq.cut;
+}
+
+static void oq_check(int ok, const char *what) {
+    char b[200];
+    snprintf(b, sizeof b, "ooo %s: %s", g_fam[g_oq6], what);
+    check(ok, b);
+}
+
+static void oq_in(uint32_t seq, uint32_t ack, unsigned char flags, const unsigned char *opt, size_t on,
+                  const unsigned char *d, size_t n) {
+    unsigned char p[2048];
+    size_t l = g_oq6 ? tcp6_build(p, sizeof p, CLI6, SRV6, g_oq_port, 443, seq, ack, flags, 65535, opt, on, d, n)
+               : on  ? tcp_build_opt(p, sizeof p, CLI_IP, SRV_IP, g_oq_port, SRV_PORT, seq, ack, flags, 65535, opt, on)
+                     : tcp_build(p, sizeof p, CLI_IP, SRV_IP, g_oq_port, SRV_PORT, seq, ack, flags, d, n, 65535, 0, -1);
+    handle_packet(&g_tun, p, l);
+}
+
+static uint32_t oq_seq(uint32_t off) { return g_oq_isn + 1 + off; }
+
+static void oq_seg(uint32_t from, uint32_t to, int fin) {
+    oq_in(oq_seq(from), 2, (unsigned char)(TCP_ACK | (fin ? TCP_FIN : 0)), NULL, 0, g_oq_src + from, to - from);
+}
+
+static void oq_end(void) {
+    up_flush(&g_tun);
+    flush_acks(&g_tun);
+}
+
+static void oq_one(uint32_t from, uint32_t to, int fin) {
+    oq_seg(from, to, fin);
+    oq_end();
+}
+
+static int oq_got(size_t n) { return g_oq.n == n && !memcmp(g_oq_got, g_oq_src, n); }
+
+static int oq_pure_ack(int i, uint32_t off, const unsigned char *opt, size_t on) {
+    size_t th = g_oq6 ? 40 : 20;
+    return i < 16 && g_pk_k[i].proto == 6 && g_pk_k[i].tcp_flags == TCP_ACK && g_pk_k[i].ack == oq_seq(off) &&
+           g_pk_n[i] == th + 20 + on && (size_t)(g_pk[i][th + 12] >> 4) * 4 == 20 + on &&
+           (!on || !memcmp(g_pk[i] + th + 20, opt, on));
+}
+
+static struct conn *oq_syn(int sack, int ws, uint32_t isn) {
+    unsigned char opt[12] = { 2, 4, 0x05, 0x78 };
+    size_t on = 4;
+    if (ws >= 0) {
+        const unsigned char w[4] = { 1, 3, 3, (unsigned char)ws };
+        memcpy(opt + on, w, 4);
+        on += 4;
+    }
+    if (sack) {
+        memcpy(opt + on, "\1\1\4\2", 4);
+        on += 4;
+    }
+    struct flow_key k = g_oq6 ? key6(CLI6, SRV6, g_oq_port) : cli_key();
+    k.sport = g_oq_port;
+    g_oq_isn = isn;
+    oq_in(isn, 0, TCP_SYN, opt, on, NULL, 0);
+    return conn_find(&k);
+}
+
+static struct conn *oq_open(int sack, int ws, uint32_t isn) {
+    dev_take();
+    struct conn *c = oq_syn(sack, ws, isn);
+    if (!c || !c->pending || wait_ready(c, 2000) != 0) {
+        oq_check(0, "fixture connection did not open");
+        return NULL;
+    }
+    oq_in(isn + 1, 2, TCP_ACK, NULL, 0, NULL, 0);
+    oq_end();
+    dev_take();
+    return c;
+}
+
+static void oq_script(int a, int b, int c) {
+    memset(&g_oq, 0, sizeof g_oq);
+    g_oq.rc[0] = a;
+    g_oq.rc[1] = b;
+    g_oq.rc[2] = c;
+}
+
+static void oq_begin(int v6) {
+    static struct dialer_ops fo;
+    static struct dialer fd = { .ops = &fo, .ctx = &g_node };
+    fo = vless_dialer;
+    fo.send = oq_send;
+    fo.finish = oq_finish;
+    fo.up_write = oq_cut;
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    stack_setup(&fd);
+    for (size_t i = 0; i < sizeof g_oq_src; i++) g_oq_src[i] = (unsigned char)(i * 167 + (i >> 8) * 13);
+    oq_script(0, 0, 0);
+    g_recv_rc = 0;
+    g_recv_n = 0;
+    g_oq6 = v6;
+    g_oq_port = 42000;
+}
+
+static void oq_over(void) {
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    g_recv_rc = 0;
+    stack_setup(&g_dial);
+    dev_take();
+}
+
+static void t_out_of_order_dupack(void) {
+    oq_begin(0);
+    struct conn *c = oq_open(0, -1, 1000);
+    if (c) {
+        oq_one(500, 600, 0);
+        int n = dev_take();
+        oq_check(n == 1 && oq_pure_ack(0, 0, NULL, 0) && c->client_seq == 1001 && !g_oq.calls,
+                 "a segment past a hole: kept, the expected number acknowledged");
+        oq_one(0, 500, 0);
+        n = dev_take();
+        oq_check(n == 1 && oq_pure_ack(0, 600, NULL, 0) && c->client_seq == 1601 && oq_got(600),
+                 "the fill takes both, 600 bytes in order");
+        oq_one(0, 500, 0);
+        n = dev_take();
+        oq_check(n == 1 && oq_pure_ack(0, 600, NULL, 0) && c->client_seq == 1601 && oq_got(600),
+                 "a repeat of taken data: not taken twice, the current number acknowledged");
+    }
+    oq_over();
+}
+
+static void t_ooo_sack_ack(int v6) {
+    uint32_t keep_wnd = g_rcv_wnd;
+    uint8_t keep_shift = g_rcv_shift;
+    rcv_window_set(1u << 20);
+    oq_begin(v6);
+    size_t at = v6 ? 60 : 40;
+    unsigned char want[12] = { 2, 4, 0x05, (unsigned char)(v6 ? 0xa0 : 0xb4), 1, 3, 3, 5, 1, 1, 4, 2 };
+    dev_take();
+    struct conn *c = oq_syn(1, 7, 1000);
+    int n = dev_take();
+    oq_check(n == 1 && g_pk_k[0].tcp_flags == (TCP_SYN | TCP_ACK) && g_pk_n[0] == at + 12 &&
+                 g_pk[0][at - 8] == 0x80 && !memcmp(g_pk[0] + at, want, 12),
+             "SYN with scale and SACK: MSS, scale, SACK permitted");
+    if (c) wait_ready(c, 2000);
+    g_oq_port++;
+    memcpy(want + 4, want + 8, 4);
+    c = oq_syn(1, -1, 1000);
+    n = dev_take();
+    oq_check(n == 1 && g_pk_n[0] == at + 8 && g_pk[0][at - 8] == 0x70 && !memcmp(g_pk[0] + at, want, 8),
+             "SYN with SACK alone: MSS, SACK permitted");
+    if (c) wait_ready(c, 2000);
+    g_oq_port++;
+    c = oq_open(1, -1, 1000);
+    if (c) {
+        static const unsigned char one[12] = { 1, 1, 5, 10, 0, 0, 0x05, 0xdd, 0, 0, 0x06, 0x41 };
+        static const unsigned char two[20] = { 1, 1, 5, 18, 0, 0, 0x07, 0xd1, 0, 0, 0x08, 0x35,
+                                               0, 0, 0x05, 0xdd, 0, 0, 0x06, 0x41 };
+        oq_one(500, 600, 0);
+        n = dev_take();
+        oq_check(n == 1 && oq_pure_ack(0, 0, one, 12), "a segment past a hole: ACK 1001, SACK 1501-1601");
+        oq_seg(1000, 1050, 0);
+        oq_seg(1050, 1100, 0);
+        oq_end();
+        n = dev_take();
+        oq_check(n == 1 && oq_pure_ack(0, 0, two, 20), "two in one batch: one ACK, the newest block first");
+        oq_one(0, 500, 0);
+        n = dev_take();
+        memcpy(want, two, 12);
+        want[3] = 10;
+        oq_check(n == 1 && oq_pure_ack(0, 600, want, 12), "the first hole filled: ACK 1601, the second block stays");
+        oq_one(600, 1000, 0);
+        n = dev_take();
+        oq_check(n == 1 && oq_pure_ack(0, 1100, NULL, 0) && oq_got(1100) && !oooq_total(),
+                 "all filled: an ACK without options, 1100 bytes in order, nothing held");
+    }
+    oq_over();
+    rcv_window_set(keep_wnd);
+    g_rcv_shift = keep_shift;
+}
+
+static void t_ooo_no_sack_client(int v6) {
+    oq_begin(v6);
+    size_t at = v6 ? 60 : 40;
+    const unsigned char want[4] = { 2, 4, 0x05, (unsigned char)(v6 ? 0xa0 : 0xb4) };
+    dev_take();
+    struct conn *c = oq_syn(0, -1, 1000);
+    int n = dev_take();
+    oq_check(n == 1 && g_pk_n[0] == at + 4 && !memcmp(g_pk[0] + at, want, 4), "SYN without SACK: MSS alone");
+    if (c) wait_ready(c, 2000);
+    g_oq_port++;
+    c = oq_open(0, -1, 1000);
+    if (c) {
+        oq_seg(500, 600, 0);
+        oq_seg(600, 700, 0);
+        oq_seg(700, 800, 0);
+        n = dev_take();
+        oq_check(n == 3 && oq_pure_ack(0, 0, NULL, 0) && oq_pure_ack(1, 0, NULL, 0) && oq_pure_ack(2, 0, NULL, 0),
+                 "no SACK: three segments past a hole, three ACKs of 1001 at once");
+        oq_end();
+        oq_check(dev_take() == 0, "no SACK: the end of the batch adds none");
+    }
+    oq_over();
+}
+
+static void t_ooo_ack_with_data(int v6) {
+    static const unsigned char blk[12] = { 1, 1, 5, 10, 0, 0, 0x05, 0xdd, 0, 0, 0x06, 0x41 };
+    oq_begin(v6);
+    struct conn *c = oq_open(1, -1, 1000);
+    if (c) {
+        oq_seg(500, 600, 0);
+        int r = emit_to_client(c, &g_tun, g_oq_src, 100);
+        oq_end();
+        int n = dev_take();
+        oq_check(!r && n == 2 && g_pk_n[0] - g_pk_off[0] == 100 && oq_pure_ack(1, 0, blk, 12),
+                 "data to the client carries no SACK, the ACK with it still goes");
+        oq_one(0, 500, 0);
+        dev_take();
+        c->ack_due = 1;
+        emit_to_client(c, &g_tun, g_oq_src, 100);
+        oq_end();
+        oq_check(dev_take() == 1, "without a queue the data is the ACK");
+    }
+    g_oq_port++;
+    c = oq_open(0, -1, 1000);
+    if (c) {
+        oq_seg(500, 600, 0);
+        dev_take();
+        c->ack_due = 1;
+        emit_to_client(c, &g_tun, g_oq_src, 100);
+        oq_end();
+        oq_check(dev_take() == 1, "a client without SACK: the data is the ACK");
+    }
+    oq_over();
+}
+
+static void t_ooo_fin(int v6) {
+    oq_begin(v6);
+    struct conn *c = oq_open(1, -1, 1000);
+    if (c) {
+        oq_one(500, 600, 1);
+        oq_check(!c->client_fin && c->client_seq == 1001, "FIN past a hole: not taken yet");
+        oq_one(0, 500, 0);
+        oq_check(c->client_fin && c->client_seq == 1602 && oq_got(600) && !oooq_total(),
+                 "FIN past a hole: taken after the fill and the tail, byte for byte");
+        dev_take();
+        oq_one(500, 600, 1);
+        conn_deadlines(c, &g_tun, g_now_ns);
+        conn_deadlines(c, &g_tun, g_now_ns);
+        oq_check(g_oq.fins == 1 && oq_got(600) && dev_take() == 1 && oq_pure_ack(0, 601, NULL, 0),
+                 "FIN past a hole: the half-close once, a repeat only acknowledged");
+    }
+    g_oq_port++;
+    oq_script(0, 0, 0);
+    c = oq_open(1, -1, 1000);
+    if (c) {
+        oq_one(500, 500, 1);
+        int before = !c->client_fin && c->client_seq == 1001;
+        oq_one(0, 500, 0);
+        oq_check(before && c->client_fin && c->client_seq == 1502 && oq_got(500) && !oooq_total(),
+                 "a bare FIN past a hole: taken after the fill");
+    }
+    g_oq_port++;
+    oq_script(SEND_AGAIN, SEND_AGAIN, SEND_OK);
+    c = oq_open(1, -1, 1000);
+    if (c) {
+        oq_one(500, 600, 1);
+        oq_one(0, 500, 0);
+        oq_check(!c->client_fin && c->client_seq == 1001 && !g_oq.n && !oooq_total(),
+                 "the fill refused: neither it nor the FIN behind it is taken");
+        oq_one(0, 500, 0);
+        oq_one(500, 600, 1);
+        oq_check(c->client_fin && c->client_seq == 1602 && oq_got(600), "the fill refused: the repeat is taken");
+    }
+    g_oq_port++;
+    oq_script(SEND_OK, SEND_AGAIN, SEND_AGAIN);
+    g_oq.cut = 250;
+    c = oq_open(1, -1, 1000);
+    if (c) {
+        oq_one(500, 600, 1);
+        oq_one(0, 500, 0);
+        oq_check(!c->client_fin && c->client_seq == 1251 && oq_got(250) && !oooq_total(),
+                 "half of the fill refused: the FIN behind it is not taken");
+        oq_one(250, 500, 0);
+        oq_one(500, 600, 1);
+        oq_check(c->client_fin && c->client_seq == 1602 && oq_got(600), "half of the fill refused: the repeat is taken");
+    }
+    oq_over();
+}
+
+static void t_ooo_refused(int v6) {
+    oq_begin(v6);
+    oq_script(SEND_OK, SEND_AGAIN, SEND_AGAIN);
+    g_oq.cut = 500;
+    struct conn *c = oq_open(1, -1, 1000);
+    if (c) {
+        oq_one(500, 1000, 0);
+        dev_take();
+        oq_one(0, 500, 0);
+        int n = dev_take();
+        oq_check(n == 1 && oq_pure_ack(0, 500, NULL, 0) && c->client_seq == 1501 && oq_got(500) && !oooq_total(),
+                 "queued data refused: only what the node took is acknowledged, the queue is empty");
+        oq_one(500, 1000, 0);
+        oq_check(c->client_seq == 2001 && oq_got(1000), "queued data refused: the repeat is taken");
+    }
+    g_oq_port++;
+    oq_script(SEND_AGAIN, SEND_AGAIN, SEND_OK);
+    c = oq_open(1, -1, 1000);
+    if (c) {
+        for (uint32_t o = 1000; o < 20000; o += 1000) oq_seg(o, o + 1000, 0);
+        oq_one(0, 1000, 0);
+        oq_check(c->client_seq == 1001 && !g_oq.n && !oooq_total(),
+                 "more than one gathering refused: nothing after it is taken, the queue is empty");
+        for (uint32_t o = 0; o < 20000; o += 1000) oq_one(o, o + 1000, 0);
+        oq_check(c->client_seq == 21001 && oq_got(20000), "more than one gathering refused: the repeat is taken");
+    }
+    oq_over();
+}
+
+static void t_ooo_fill_refused(int v6) {
+    static const unsigned char blk[12] = { 1, 1, 5, 10, 0, 0, 0x46, 0x51, 0, 0, 0x4a, 0x39 };
+    static const int rc[3] = { SEND_AGAIN, SEND_REDIAL, SEND_FATAL };
+    oq_begin(v6);
+    for (int i = 0; i < 3; i++, g_oq_port++) {
+        oq_script(rc[i], rc[i], SEND_OK);
+        struct conn *c = oq_open(1, -1, 1000);
+        if (!c) break;
+        oq_one(17000, 18000, 1);
+        dev_take();
+        for (uint32_t o = 0; o < 17000; o += 1000) oq_seg(o, o + 1000, 0);
+        if (i) {
+            oq_check(!oooq_total() && !g_oq.n && (i == 1 ? c->pending : !c->used),
+                     i == 1 ? "a redial instead of the client's own packet: the queue is gone"
+                            : "the node lost on the client's own packet: the queue is gone");
+            if (i == 1) wait_ready(c, 2000);
+            continue;
+        }
+        c->ack_due = 1;
+        oq_end();
+        int n = dev_take();
+        oq_check(n == 1 && oq_pure_ack(0, 0, blk, 12) && oooq_total() == 1064 && !g_oq.n,
+                 "the client's own packet refused: the queue stays, its block above the ACK");
+        for (uint32_t o = 0; o < 17000; o += 1000) oq_one(o, o + 1000, 0);
+        oq_check(c->client_fin && c->client_seq == 19002 && oq_got(18000) && !oooq_total(),
+                 "the client's own packet refused: its repeat alone completes all, each byte once");
+    }
+    oq_over();
+}
+
+static void t_ooo_node_lost(int v6) {
+    oq_begin(v6);
+    oq_script(SEND_FATAL, SEND_OK, SEND_OK);
+    struct conn *c = oq_open(1, -1, 0u - 16001u);
+    if (c) {
+        struct flow_key k = c->key;
+        for (uint32_t o = 1000; o < 20000; o += 1000) oq_seg(o, o + 1000, 0);
+        oq_end();
+        dev_take();
+        oq_seg(0, 1000, 0);
+        int held = g_ls->up.c != NULL;
+        oq_end();
+        int n = dev_take();
+        oq_check(n == 1 && (g_pk_k[0].tcp_flags & TCP_RST) && g_pk_k[0].ack == oq_seq(0),
+                 "the node lost while the queue is read: RST");
+        oq_check(!held && !c->used && !conn_find(&k) && !oooq_total() && g_oq.calls == 1,
+                 "the node lost while the queue is read: the flow and the queue are gone, no further send");
+    }
+    oq_over();
+}
+
+static void t_ooo_srv_closed(int v6) {
+    static const unsigned char blk[12] = { 1, 1, 5, 10, 0, 0, 0x05, 0xdd, 0, 0, 0x06, 0x41 };
+    oq_begin(v6);
+    struct conn *c = oq_open(1, -1, 1000);
+    if (c) {
+        emit_to_client(c, &g_tun, g_oq_src, 100);
+        dev_take();
+        oq_one(500, 600, 0);
+        int n = dev_take();
+        int had = n == 1 && oq_pure_ack(0, 0, blk, 12) && oooq_total() == 164;
+        g_recv_rc = -1;
+        drain_conn(c, &g_tun);
+        g_recv_rc = 0;
+        int closed = c->srv_closed && !c->aborted;
+        int gone = conn_deadlines(c, &g_tun, g_now_ns);
+        oq_check(had && closed && !gone && c->rtx.len == 100 && !oooq_total(),
+                 "the server closed, the client still reads: the queue is freed");
+        dev_take();
+        oq_one(500, 600, 0);
+        n = dev_take();
+        oq_check(!oooq_total() && n == 1 && oq_pure_ack(0, 0, NULL, 0),
+                 "the server closed: a segment past a hole is acknowledged, not kept");
+    }
+    oq_over();
+}
+
+static void t_ooo_redial(int v6) {
+    oq_begin(v6);
+    oq_script(SEND_REDIAL_TAKEN, SEND_OK, SEND_OK);
+    struct conn *c = oq_open(1, -1, 1000);
+    if (c) {
+        oq_one(3000, 3100, 0);
+        oq_one(500, 600, 1);
+        oq_one(0, 500, 0);
+        oq_check(c->pending && g_oq.calls == 1 && c->client_seq == 1501 && !c->client_fin && oq_got(500) &&
+                     !oooq_total(),
+                 "a redial that took the fill: nothing more goes, the queue is gone");
+        oq_one(3000, 3100, 0);
+        oq_check(g_oq.calls == 1 && !oooq_total(), "a flow that waits for its link queues nothing");
+        int r = wait_ready(c, 2000);
+        oq_one(500, 600, 1);
+        oq_check(r == 0 && c->client_fin && c->client_seq == 1602 && oq_got(600),
+                 "the link ready: the client's repeat is taken");
+    }
+    g_oq_port++;
+    oq_script(SEND_REDIAL_TAKEN, SEND_OK, SEND_OK);
+    c = oq_open(1, -1, 1000);
+    if (c) {
+        for (uint32_t o = 1000; o < 18000; o += 1000) oq_seg(o, o + 1000, 0);
+        oq_seg(0, 1000, 0);
+        int held = g_ls->up.c != NULL;
+        oq_end();
+        oq_check(c->pending && !held && g_oq.calls == 1 && c->client_seq == 17001 && oq_got(16000) && !oooq_total(),
+                 "a redial in the middle of the queue: nothing is gathered for the waiting flow");
+        int r = wait_ready(c, 2000);
+        oq_one(16000, 17000, 0);
+        oq_one(17000, 18000, 0);
+        oq_check(r == 0 && oq_got(18000), "a redial in the middle of the queue: the repeat is taken");
+    }
+    g_oq_port++;
+    oq_script(SEND_REDIAL_TAKEN, SEND_OK, SEND_OK);
+    c = oq_open(1, -1, 1000);
+    if (c) {
+        oq_one(500, 600, 0);
+        int held = oooq_total() == 164;
+        oq_one(0, 400, 0);
+        oq_check(held && c->pending && c->client_seq == 1401 && !oooq_total(),
+                 "a redial with the hole still open: the queue is gone");
+        wait_ready(c, 2000);
+    }
+    g_oq_port++;
+    oq_script(SEND_REDIAL, SEND_OK, SEND_OK);
+    c = oq_open(1, -1, 1000);
+    if (c) {
+        oq_one(500, 600, 0);
+        oq_one(0, 500, 0);
+        oq_check(c->pending && g_oq.calls == 1 && c->client_seq == 1001 && !g_oq.n && !oooq_total(),
+                 "a redial that did not take the fill: nothing acknowledged, the queue is gone");
+        int r = wait_ready(c, 2000);
+        oq_one(0, 500, 0);
+        oq_one(500, 600, 0);
+        oq_check(r == 0 && c->client_seq == 1601 && oq_got(600), "a redial that did not take the fill: the repeat is taken");
+    }
+    oq_over();
+}
+
+static void t_ooo_overlap(int v6) {
+    oq_begin(v6);
+    struct conn *c = oq_open(1, -1, 1000);
+    if (c) {
+        oq_one(500, 700, 0);
+        oq_one(900, 1000, 0);
+        oq_one(1100, 1400, 0);
+        oq_one(300, 1200, 0);
+        oq_one(1300, 1500, 0);
+        int held = c->client_seq == 1001 && !g_oq.calls;
+        oq_one(0, 600, 0);
+        oq_check(held && c->client_seq == 2501 && oq_got(1500) && !oooq_total(),
+                 "repeats across queued segments: every byte once, in order");
+    }
+    g_oq_port++;
+    oq_script(0, 0, 0);
+    c = oq_open(1, -1, 1000);
+    if (c) {
+        oq_one(500, 600, 0);
+        oq_one(700, 800, 0);
+        oq_one(1200, 1300, 0);
+        dev_take();
+        oq_one(0, 1000, 0);
+        static const unsigned char blk[12] = { 1, 1, 5, 10, 0, 0, 0x08, 0x99, 0, 0, 0x08, 0xfd };
+        int n = dev_take();
+        oq_check(n == 1 && oq_pure_ack(0, 1000, blk, 12) && oq_got(1000),
+                 "a fill over whole queued segments: they are dropped, the next stays reported");
+        oq_one(1000, 1200, 0);
+        oq_check(c->client_seq == 2301 && oq_got(1300) && !oooq_total(), "a fill over whole queued segments: then the rest");
+    }
+    oq_over();
+}
+
+static void t_ooo_wrap(int v6) {
+    static const uint32_t isn[3] = { 0xFFFFFFFFu - 300, 0xFFFFFFFFu - 500, 0xFFFFFFFFu - 700 };
+    static const uint32_t end[3] = { 700, 500, 300 };
+    int ok = 1;
+    oq_begin(v6);
+    for (int i = 0; i < 3; i++, g_oq_port++) {
+        oq_script(0, 0, 0);
+        struct conn *c = oq_open(1, -1, isn[i]);
+        if (!c) break;
+        oq_one(800, 1000, 0);
+        oq_one(500, 850, 0);
+        ok &= !g_oq.calls && c->client_seq == isn[i] + 1;
+        oq_one(0, 500, 0);
+        ok &= c->client_seq == end[i] && oq_got(1000) && !oooq_total();
+    }
+    oq_check(ok, "numbers past 2^32 before, at and inside the queued data: all 1000 bytes in order");
+    oq_over();
+}
+
+static int oq_dup_ack(int i, uint32_t off, const uint32_t (*b)[2], int nb) {
+    unsigned char o[36] = { 1, 1, 5, (unsigned char)(2 + 8 * nb) };
+    for (int j = 0; j < 2 * nb; j++) {
+        uint32_t v = oq_seq(b[j / 2][j % 2]);
+        for (int s = 0; s < 4; s++) o[4 + 4 * j + s] = (unsigned char)(v >> (24 - 8 * s));
+    }
+    return oq_pure_ack(i, off, o, 4 + 8 * (size_t)nb);
+}
+
+static void t_dsack_taken(int v6) {
+    oq_begin(v6);
+    struct conn *c = oq_open(1, -1, 1000);
+    if (c) {
+        oq_one(0, 500, 0);
+        dev_take();
+        oq_seg(100, 300, 0);
+        oq_seg(300, 500, 0);
+        int n = dev_take();
+        oq_check(n == 2 && oq_dup_ack(0, 500, (const uint32_t[][2]){ { 100, 300 } }, 1) &&
+                     oq_dup_ack(1, 500, (const uint32_t[][2]){ { 300, 500 } }, 1) && oq_got(500),
+                 "two repeats of taken data: each reported at once by an ACK of its own");
+        oq_end();
+        int more = dev_take();
+        oq_one(500, 600, 0);
+        n = dev_take();
+        oq_check(!more && n == 1 && oq_pure_ack(0, 600, NULL, 0), "a repeat is reported once: the next ACK has no options");
+        oq_seg(400, 700, 0);
+        n = dev_take();
+        oq_check(n == 1 && oq_dup_ack(0, 700, (const uint32_t[][2]){ { 400, 600 } }, 1) && oq_got(700),
+                 "a repeat with new bytes behind: they are taken and acknowledged, the old part reported");
+        oq_one(900, 1000, 0);
+        dev_take();
+        oq_seg(600, 800, 0);
+        n = dev_take();
+        oq_check(n == 1 && oq_dup_ack(0, 800, (const uint32_t[][2]){ { 600, 700 }, { 900, 1000 } }, 2),
+                 "a repeat below the ACK with a queue: the repeat, then the queued block");
+        oq_one(800, 900, 0);
+        dev_take();
+        oq_seg(100, 100, 1);
+        int bare = dev_take();
+        oq_end();
+        n = dev_take();
+        oq_check(!bare && !c->client_fin && n == 1 && oq_pure_ack(0, 1000, NULL, 0), "an old FIN without data: a plain ACK");
+        oq_seg(950, 1000, 1);
+        n = dev_take();
+        oq_check(n == 1 && c->client_fin && oq_dup_ack(0, 1001, (const uint32_t[][2]){ { 950, 1000 } }, 1),
+                 "a repeat with a new FIN: the FIN is acknowledged, the data reported");
+        oq_one(100, 300, 0);
+        int quiet = dev_take();
+        oq_one(950, 1000, 1);
+        n = dev_take();
+        oq_check(!quiet && n == 1 && oq_pure_ack(0, 1001, NULL, 0),
+                 "after the FIN a repeat of data is not answered, a repeated FIN by a plain ACK");
+    }
+    g_oq_port++;
+    c = oq_open(0, -1, 1000);
+    if (c) {
+        oq_one(0, 500, 0);
+        dev_take();
+        oq_seg(100, 300, 0);
+        oq_seg(400, 600, 0);
+        int now = dev_take(), held = g_ls->up.c == c;
+        oq_end();
+        int n = dev_take();
+        oq_check(!now && held && n == 1 && oq_pure_ack(0, 600, NULL, 0), "a client without SACK: one plain ACK at the end of the batch");
+        oq_one(800, 900, 0);
+        dev_take();
+        oq_seg(800, 900, 0);
+        n = dev_take();
+        oq_check(n == 1 && oq_pure_ack(0, 600, NULL, 0), "a client without SACK repeats a queued segment: a plain ACK");
+    }
+    oq_over();
+}
+
+static void t_dsack_gathered(int v6) {
+    oq_begin(v6);
+    struct conn *c = oq_open(1, -1, 1000);
+    if (c) {
+        oq_seg(0, 500, 0);
+        oq_seg(500, 800, 0);
+        int held = g_ls->up.c == c && !g_oq.calls;
+        oq_seg(500, 800, 0);
+        int n = dev_take();
+        oq_check(held && n == 1 && oq_got(800) && oq_dup_ack(0, 800, (const uint32_t[][2]){ { 500, 800 } }, 1),
+                 "a repeat of gathered bytes: they go to the node first, the ACK covers the repeat");
+    }
+    g_oq_port++;
+    oq_script(SEND_AGAIN, SEND_AGAIN, SEND_OK);
+    c = oq_open(1, -1, 1000);
+    if (c) {
+        oq_seg(0, 500, 0);
+        oq_seg(0, 500, 0);
+        int now = dev_take();
+        oq_end();
+        int n = dev_take();
+        oq_check(!now && n == 1 && oq_pure_ack(0, 500, NULL, 0) && oq_got(500),
+                 "a repeat of gathered bytes the node refused: it is taken, not reported");
+    }
+    g_oq_port++;
+    oq_script(SEND_OK, SEND_AGAIN, SEND_AGAIN);
+    c = oq_open(1, -1, 1000);
+    if (c) {
+        oq_one(0, 500, 0);
+        dev_take();
+        oq_seg(300, 700, 0);
+        int n = dev_take();
+        oq_check(n == 1 && oq_got(500) && oq_dup_ack(0, 500, (const uint32_t[][2]){ { 300, 500 } }, 1),
+                 "new bytes behind a repeat refused: not acknowledged, the old part reported");
+    }
+    static const int rc[2] = { SEND_REDIAL, SEND_FATAL };
+    for (int i = 0; i < 2; i++) {
+        g_oq_port++;
+        oq_script(SEND_OK, rc[i], SEND_OK);
+        c = oq_open(1, -1, 1000);
+        if (!c) break;
+        oq_one(0, 500, 0);
+        dev_take();
+        oq_seg(300, 700, 0);
+        int n = dev_take();
+        if (i) {
+            oq_check(n == 1 && (g_pk_k[0].tcp_flags & TCP_RST) && !c->used && !c->ack_due,
+                     "new bytes behind a repeat lose the node: RST and nothing more");
+        } else {
+            oq_check(!n && c->pending && c->ack_due, "new bytes behind a repeat start a redial: no report");
+            wait_ready(c, 2000);
+        }
+    }
+    oq_over();
+}
+
+static void t_dsack_queued(int v6) {
+    oq_begin(v6);
+    struct conn *c = oq_open(1, -1, 1000);
+    if (c) {
+        oq_one(1000, 1100, 0);
+        oq_one(1200, 1300, 0);
+        oq_one(1400, 1500, 0);
+        dev_take();
+        oq_seg(1220, 1280, 0);
+        int n = dev_take();
+        oq_check(n == 1 && oq_dup_ack(0, 0, (const uint32_t[][2]){ { 1220, 1280 }, { 1200, 1300 }, { 1000, 1100 }, { 1400, 1500 } }, 4),
+                 "a repeat of queued bytes: reported at once, then the block that holds it, then the rest");
+        oq_end();
+        int more = dev_take();
+        oq_seg(1250, 1350, 0);
+        int now = dev_take();
+        oq_end();
+        n = dev_take();
+        oq_check(!more && !now && n == 1 && oq_dup_ack(0, 0, (const uint32_t[][2]){ { 1200, 1350 }, { 1000, 1100 }, { 1400, 1500 } }, 3),
+                 "queued bytes with new ones behind: an ordinary ACK at the end of the batch");
+    }
+    oq_over();
+}
+
+static void t_dsack_numbers(int v6) {
+    oq_begin(v6);
+    struct conn *c = oq_open(1, -1, 0xFFFFFFFFu - 300);
+    if (c) {
+        oq_one(0, 1000, 0);
+        dev_take();
+        oq_seg(200, 500, 0);
+        int n = dev_take();
+        oq_check(n == 1 && oq_dup_ack(0, 1000, (const uint32_t[][2]){ { 200, 500 } }, 1), "a repeat across 2^32 is reported");
+    }
+    g_oq_port++;
+    c = oq_open(1, -1, 0xFFFFFFFFu - 600);
+    if (c) {
+        oq_one(500, 800, 0);
+        dev_take();
+        oq_seg(500, 800, 0);
+        int n = dev_take();
+        oq_check(n == 1 && oq_dup_ack(0, 0, (const uint32_t[][2]){ { 500, 800 }, { 500, 800 } }, 2),
+                 "a repeat of queued bytes across 2^32 is reported");
+    }
+    g_oq_port++;
+    c = oq_open(1, -1, 1000);
+    if (c) {
+        uint32_t far = 0u - 1048576u;
+        oq_in(oq_seq(far), 2, TCP_ACK, NULL, 0, g_oq_src, 100);
+        int n = dev_take();
+        oq_check(n == 1 && oq_dup_ack(0, 0, (const uint32_t[][2]){ { far, far + 100 } }, 1), "a repeat 1 MiB below the ACK is reported");
+        oq_in(oq_seq(far - 1), 2, TCP_ACK, NULL, 0, g_oq_src, 100);
+        int now = dev_take();
+        oq_end();
+        n = dev_take();
+        oq_check(!now && n == 1 && oq_pure_ack(0, 0, NULL, 0), "one byte lower: a plain ACK");
+    }
+    oq_over();
+}
+
+static void t_ooo_early(void) {
+    oq_begin(0);
+    struct conn *c = oq_open(1, -1, 1000);
+    if (c && (c->early = malloc(EARLY_CAP))) {
+        memset(c->early, 'e', 10);
+        c->early_n = 10;
+        oq_script(SEND_AGAIN, SEND_OK, SEND_OK);
+        oq_one(500, 600, 1);
+        oq_one(0, 500, 0);
+        oq_check(c->early && !g_oq.n && c->client_seq == 1001 && !c->client_fin,
+                 "early data still waiting: neither the fill nor the queue goes ahead of it");
+        oq_one(0, 500, 0);
+        oq_check(!c->early && c->client_fin && g_oq.n == 610 && !memcmp(g_oq_got, "eeeeeeeeee", 10) &&
+                     !memcmp(g_oq_got + 10, g_oq_src, 600),
+                 "early data gone: then the fill, then the queue");
+    }
+    oq_over();
+}
+
+static void t_ooo_stuck(void) {
+    oq_begin(0);
+    struct conn *c = oq_open(1, -1, 1000);
+    if (c) {
+        time_t keep = g_now_s;
+        uint32_t held[7];
+        oq_one(500, 600, 0);
+        for (int s = 0; s < 7; s++, g_now_s++) {
+            oq_one(0, 0, 0);
+            conn_deadlines(c, &g_tun, g_now_ns);
+            held[s] = oooq_total();
+        }
+        oq_check(held[4] == 164 && !held[5] && !held[6] && c->used,
+                 "a client that sends only bare ACKs: the queue is freed 5 s after the hole last moved");
+        oq_one(0, 600, 0);
+        oq_check(c->client_seq == 1601 && oq_got(600), "after that the client's repeat is taken");
+        oq_one(1100, 1200, 0);
+        for (int s = 0; s < 7; s++, g_now_s++) {
+            oq_one(600 + (uint32_t)s * 10, 610 + (uint32_t)s * 10, 0);
+            conn_deadlines(c, &g_tun, g_now_ns);
+            held[s] = oooq_total();
+        }
+        oq_check(held[6] == 164, "a client that fills the hole slowly: the queue is kept");
+        g_now_s = keep;
+    }
+    oq_over();
+}
+
+static void t_ooo_drop_frees(void) {
+    oq_begin(0);
+    struct conn *c = oq_open(1, -1, 1000);
+    if (c) {
+        oq_one(500, 600, 0);
+        int held = oooq_total() == 164;
+        conn_drop(c);
+        oq_check(held && !oooq_total(), "conn_drop frees the queue");
+        c = oq_open(1, -1, 1000);
+        if (c) {
+            oq_one(0, 500, 0);
+            oq_check(c->client_seq == 1501 && oq_got(500), "the next connection of the slot starts without a queue");
+        }
+    }
+    oq_over();
+}
+
+static void t_window_fits_queue(void) {
+    uint32_t keep_wnd = g_rcv_wnd;
+    uint8_t keep_shift = g_rcv_shift;
+    setenv("STEER_TUN_RCVWND", "16777216", 1);
+    rcv_window_init();
+    unsetenv("STEER_TUN_RCVWND");
+    check(g_rcv_wnd == 1048576 && g_rcv_shift == 5, "window: 16 MiB asked, 1 MiB given, what the queue holds");
+    oq_begin(0);
+    struct conn *c = oq_open(1, 7, 1000);
+    if (c) {
+        struct oooq *q[3] = { NULL, NULL, NULL };
+        oooq_put(&q[0], 0, 1, g_oq_src, 1048512, 0);
+        oooq_put(&q[1], 0, 1, g_oq_src, 1048512, 0);
+        uint32_t half = oooq_total(), at = (uint32_t)rcv_win_field(c) << g_rcv_shift;
+        oooq_put(&q[2], 0, 1, g_oq_src, 1, 0);
+        uint32_t over = (uint32_t)rcv_win_field(c) << g_rcv_shift;
+        for (int i = 0; i < 3; i++) oooq_free(&q[i]);
+        uint32_t back = (uint32_t)rcv_win_field(c) << g_rcv_shift;
+        check(half == 2097152 && at == 1048576, "window: 2 MiB queued on the thread, still 1 MiB");
+        check(over == 65536, "window: more than 2 MiB queued, 64 KiB");
+        check(back == 1048576, "window: the queues gone, 1 MiB again");
+    }
+    oq_over();
+    rcv_window_set(keep_wnd);
+    g_rcv_shift = keep_shift;
+}
+
+#define OQ_FLOWS 6
+#define OQ_SEGS 700
+#define OQ_SEG 1400u
+
+static void t_ooo_many(void) {
+    struct conn *c[OQ_FLOWS];
+    uint32_t keep_wnd = g_rcv_wnd;
+    uint8_t keep_shift = g_rcv_shift;
+    int open = 1, repeats = 0, whole = 0, over = 0;
+    rcv_window_set(1u << 20);
+    oq_begin(0);
+    for (int f = 0; f < OQ_FLOWS; f++, g_oq_port++) open &= (c[f] = oq_open(1, 7, 1000)) != NULL;
+    for (uint32_t s = 1; open && s < OQ_SEGS; s++) {
+        for (int f = 0; f < OQ_FLOWS; f++) {
+            g_oq_port = (uint16_t)(42000 + f);
+            oq_seg(s * OQ_SEG, (s + 1) * OQ_SEG, 0);
+        }
+        oq_end();
+        dev_take();
+        over |= oooq_total() > 4u << 20;
+    }
+    uint32_t full = oooq_total(), wnd = open ? (uint32_t)rcv_win_field(c[0]) << g_rcv_shift : 0;
+    oq_check(!g_oq.calls && !over && full > (4u << 20) - (OQ_SEG + 64) && wnd == 65536,
+             "six lossy uploads: the queues stop at 4 MiB, the window at 64 KiB");
+    for (int f = 0; open && f < OQ_FLOWS; f++) {
+        g_oq_port = (uint16_t)(42000 + f);
+        oq_script(0, 0, 0);
+        for (uint32_t at = 0; at < OQ_SEGS * OQ_SEG && repeats < OQ_FLOWS * OQ_SEGS; repeats++) {
+            oq_one(at, at + OQ_SEG, 0);
+            dev_take();
+            at = c[f]->client_seq - 1001;
+        }
+        whole += oq_got(OQ_SEGS * OQ_SEG);
+    }
+    oq_check(whole == OQ_FLOWS && !oooq_total(), "six lossy uploads: every one completes, the memory is given back");
+    oq_check(repeats <= OQ_FLOWS * OQ_SEGS - 2864, "six lossy uploads: nothing the queues hold is sent again");
+    oq_over();
+    rcv_window_set(keep_wnd);
+    g_rcv_shift = keep_shift;
 }
 
 /* catches: a client without window scaling offered the scaled-down space, a v6 SYN-ACK still at 65535, a SYN-ACK of a flow with its link up cut to the early buffer */
@@ -19072,7 +19905,7 @@ static void sock_part(int workers_only) {
     int fl = fcntl(g_tun.fd, F_GETFL, 0);
     fcntl(g_tun.fd, F_SETFL, fl | O_NONBLOCK);
     signal(SIGPIPE, SIG_IGN);
-    check(sizeof(struct conn) <= 224, "the hot record stays within 224 bytes");
+    check(sizeof(struct conn) <= 240, "the hot record stays within 240 bytes");
 
     int busy = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in ba = { .sin_family = AF_INET };
@@ -20260,6 +21093,28 @@ int main(int argc, char **argv) {
     t_sendagain_retry();
     t_sendagain_eof();
     t_out_of_order_dupack();
+    for (int v6 = 0; v6 < 2; v6++) {
+        t_ooo_sack_ack(v6);
+        t_ooo_no_sack_client(v6);
+        t_ooo_ack_with_data(v6);
+        t_ooo_fin(v6);
+        t_ooo_refused(v6);
+        t_ooo_fill_refused(v6);
+        t_ooo_node_lost(v6);
+        t_ooo_srv_closed(v6);
+        t_ooo_redial(v6);
+        t_ooo_overlap(v6);
+        t_ooo_wrap(v6);
+        t_dsack_taken(v6);
+        t_dsack_gathered(v6);
+        t_dsack_queued(v6);
+        t_dsack_numbers(v6);
+    }
+    t_ooo_early();
+    t_ooo_stuck();
+    t_ooo_drop_frees();
+    t_window_fits_queue();
+    t_ooo_many();
     t_window_scale();
     t_small_download_window();
     t_small_window_ack_bounds();

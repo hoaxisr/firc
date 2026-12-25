@@ -1,29 +1,4 @@
 #!/usr/bin/env python3
-"""A fake VLESS node for tests/sigpipe.sh: it closes connections the way a real server under load
-does — before the client has finished writing.
-
-The tunnel carries a LAN client's bytes to the node as they arrive from TUN. When the node closes
-a connection, the client's TUN queue may still hold packets the stack then writes into the
-closed socket. The node closes in two steps: FIN, then RST for every following segment (a closed
-socket with unread input answers with a reset). A write to a socket that got both is EPIPE, and
-unless SIGPIPE is ignored the process dies. A real node (Xray) does the same when the server
-behind it, e.g. iperf3, closes its streams at the end of a test.
-
-The destination port the client names in the VLESS header decides what happens (the address
-itself is parsed and dropped, as in tests/fake-vless.py):
-
-    7    line echo: the VLESS response, then reads a line up to \\n, answers "PONG <line>" and
-         closes normally — checks that the tunnel is alive;
-    80   a sink that closes early: the VLESS response, reads a random number of bytes in
-         --early-min..--early-max and closes as described above (shutdown(WR), then close with
-         unread input — FIN and an RST right after);
-    81   a source: the VLESS response and a data stream until the client leaves;
-    82   a sink that does not close: reads to the end of the stream.
-
-security=none and security=tls (TLS 1.3 from the ssl module; the test certificate is
-self-signed, the client uses insecure: true). Counters are printed to stderr every second, so
-the test sees the load reached the node.
-"""
 import argparse
 import os
 import socket
@@ -82,6 +57,27 @@ def read_request(sock):
     return uuid, cmd, port
 
 
+def check_offsets(sock):
+    size = int.from_bytes(recv_exactly(sock, 4) or b"", "big")
+    want = bytearray(b"".join(i.to_bytes(4, "big") for i in range(0, 65536, 4)))
+    buf = bytearray(65536)
+    view = memoryview(buf)
+    got = 0
+    while got < size:
+        n = 0
+        while n < min(65536, size - got):
+            r = sock.recv_into(view[n:])
+            if not r:
+                raise ConnectionError
+            n += r
+        want[0::4] = bytes([got >> 24]) * 16384
+        want[1::4] = bytes([got >> 16 & 255]) * 16384
+        if buf[:n] != want[:n]:
+            return "bad %d\n" % (got + next(i for i in range(n) if buf[i] != want[i]))
+        got += n
+    return "ok %d\n" % got
+
+
 def close_like_a_busy_server(sock):
     """FIN, then RST: shutdown(WR) sends FIN, close with unread input sends a reset. The client
     first sees end of stream (CLOSE_WAIT), its next segment gets an RST, and the write after
@@ -100,6 +96,7 @@ class Node:
     def __init__(self, a):
         self.uuid = bytes.fromhex(a.uuid.replace("-", ""))
         self.early_min, self.early_max = a.early_min, a.early_max
+        self.answer_probes = a.answer_probes
         self.ctx = None
         if a.tls:
             self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -131,6 +128,9 @@ class Node:
                 sock.sendall(b"PONG " + buf)
                 bump("echo")
                 time.sleep(0.2)
+            elif port == 80 and self.answer_probes:
+                sock.recv(4096)
+                sock.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
             elif port == 80:
                 span = self.early_max - self.early_min
                 want = self.early_min + int.from_bytes(self.rand(4), "big") % max(span, 1)
@@ -164,6 +164,8 @@ class Node:
                     got += len(c)
                 bump("sink-drained")
                 bump("bytes-in", got)
+            elif port == 83:
+                sys.stderr.write(check_offsets(sock))
         except (OSError, ssl.SSLError):
             bump("broken")
         finally:
@@ -182,6 +184,7 @@ def main():
     ap.add_argument("--tls", nargs=2, metavar=("CERT", "KEY"))
     ap.add_argument("--early-min", type=int, default=64 * 1024)
     ap.add_argument("--early-max", type=int, default=1024 * 1024)
+    ap.add_argument("--answer-probes", action="store_true")
     a = ap.parse_args()
     node = Node(a)
     ls = socket.socket()

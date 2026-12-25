@@ -485,7 +485,9 @@ jobs:
         run: make -C src/tunvless O=out-asan SANITIZE=address test
 
       - name: Tunnel tests in namespaces
-        run: sudo make -C src/tunvless e2e
+        run: |
+          sudo modprobe -a sch_netem tcp_bbr
+          sudo make -C src/tunvless e2e
 
   daemon_tunvless:
     name: The daemon with a real tunvless
@@ -575,7 +577,7 @@ jobs:
         run: |
           set -eu
           tests="h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq tungromatch tunnelmatch \
-                 rtxmatch grpcmatch vlinkmatch ctlmatch nodesmatch ctlnodesmatch tunnamematch xhoptsmatch xmuxmatch tun6match vreqmatch \
+                 rtxmatch oooqmatch grpcmatch vlinkmatch ctlmatch nodesmatch ctlnodesmatch tunnamematch xhoptsmatch xmuxmatch tun6match vreqmatch \
                  scryptomatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch dialmatch probematch xconnmatch \
                  fmaskmatch fmlinkmatch tscratchmatch gorandmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch \
                  dsygoldenmatch dsyframematch dsyttlmatch dsyflowmatch dsyconfmatch \

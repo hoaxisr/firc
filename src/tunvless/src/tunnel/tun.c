@@ -368,6 +368,7 @@ int ip_parse(const unsigned char *p, size_t n, struct flow_key *k, size_t *paylo
 
     memset(k->src.b, 0, sizeof k->src.b);
     memset(k->dst.b, 0, sizeof k->dst.b);
+    k->sack_ok = 0;
     if (ver == 6) {
         if (n < 40) return -1;
         size_t plen = ((size_t)p[4] << 8) | p[5];
@@ -399,7 +400,7 @@ int ip_parse(const unsigned char *p, size_t n, struct flow_key *k, size_t *paylo
         k->frag = (frag & 0x2000) ? 1 : 0;               /* MF: more fragments follow */
     }
 
-    if (k->proto == 6) {                             /* TCP */
+    if (k->proto == 6) {
         if (n < ihl + 20) return -1;
         const unsigned char *t = p + ihl;
         k->sport = (uint16_t)((t[0] << 8) | t[1]);
@@ -408,14 +409,6 @@ int ip_parse(const unsigned char *p, size_t n, struct flow_key *k, size_t *paylo
         if (doff < 20 || n < ihl + doff) return -1;
         k->tcp_flags = t[13];
         k->window = (uint16_t)((t[14] << 8) | t[15]);
-        /* Window scale from the SYN options (kind 3, RFC 7323).
-         *
-         * Without it the advertised window reads as 16 bits, at most 64 KB, while a modern client
-         * sends 65535 with a scale and means megabytes. Taken literally, it caps the data in
-         * flight at 64 KB: with ACKs every 5 ms, a ceiling of 13 MB/s.
-         *
-         * Options are parsed only in a SYN: the scale option appears nowhere else and is fixed for
-         * the whole connection. */
         k->wscale = 0;
         k->ws_seen = 0;
         k->mss = 0;
@@ -423,8 +416,8 @@ int ip_parse(const unsigned char *p, size_t n, struct flow_key *k, size_t *paylo
             size_t o = ihl + 20, end = ihl + doff;
             while (o < end && o < n) {
                 unsigned char kind = p[o];
-                if (kind == 0) break;                 /* end of option list */
-                if (kind == 1) { o++; continue; }     /* NOP */
+                if (kind == 0) break;
+                if (kind == 1) { o++; continue; }
                 if (o + 1 >= end) break;
                 unsigned char olen = p[o + 1];
                 if (olen < 2 || o + olen > end) break;
@@ -434,6 +427,7 @@ int ip_parse(const unsigned char *p, size_t n, struct flow_key *k, size_t *paylo
                 }
                 if (kind == 2 && olen == 4)
                     k->mss = (uint16_t)((p[o + 2] << 8) | p[o + 3]);
+                if (kind == 4 && olen == 2) k->sack_ok = 1;
                 o += olen;
             }
         }
@@ -902,25 +896,20 @@ int icmp6_rate_take(struct icmp6_rate *r, uint64_t now_ns) {
     return 1;
 }
 
-size_t tcp_build(unsigned char *out, size_t cap,
-                 uint32_t src, uint32_t dst, uint16_t sport, uint16_t dport,
-                 uint32_t seq, uint32_t ack, unsigned char flags,
-                 const unsigned char *data, size_t data_n, uint16_t window,
-                 unsigned mss, int wscale) {
-    /* Options: MSS takes 4 bytes and window scale 3, 7 together, while the TCP header length
-     * counts 32-bit words: a NOP pads them to eight. */
-    size_t opt_n = 0;
-    if (mss) opt_n += 4;
-    if (wscale >= 0) opt_n += 4;                     /* NOP + kind + len + shift */
+static size_t tcp_emit(unsigned char *out, size_t cap,
+                       uint32_t src, uint32_t dst, uint16_t sport, uint16_t dport,
+                       uint32_t seq, uint32_t ack, unsigned char flags,
+                       const unsigned char *data, size_t data_n, uint16_t window,
+                       const unsigned char *opt, size_t opt_n) {
     size_t total = 20 + 20 + opt_n + data_n;
     if (total > cap) return 0;
     memset(out, 0, 40 + opt_n);
 
-    out[0] = 0x45;                                   /* IPv4, ihl=5 */
+    out[0] = 0x45;
     out[2] = (unsigned char)(total >> 8);
     out[3] = (unsigned char)total;
-    out[8] = 64;                                     /* TTL */
-    out[9] = 6;                                      /* TCP */
+    out[8] = 64;
+    out[9] = 6;
     memcpy(out + 12, &src, 4);
     memcpy(out + 16, &dst, 4);
     out[10] = 0; out[11] = 0;
@@ -935,22 +924,10 @@ size_t tcp_build(unsigned char *out, size_t cap,
     t[6] = (unsigned char)(seq >> 8);  t[7] = (unsigned char)seq;
     t[8] = (unsigned char)(ack >> 24); t[9] = (unsigned char)(ack >> 16);
     t[10] = (unsigned char)(ack >> 8); t[11] = (unsigned char)ack;
-    t[12] = (unsigned char)(((20 + opt_n) / 4) << 4); /* data offset in 32-bit words */
+    t[12] = (unsigned char)(((20 + opt_n) / 4) << 4);
     t[13] = flags;
     t[14] = (unsigned char)(window >> 8); t[15] = (unsigned char)window;
-    size_t o = 20;
-    if (mss) {
-        t[o++] = 2;                                  /* kind: MSS */
-        t[o++] = 4;                                  /* option length */
-        t[o++] = (unsigned char)(mss >> 8);
-        t[o++] = (unsigned char)mss;
-    }
-    if (wscale >= 0) {
-        t[o++] = 1;                                  /* NOP: pad to a word */
-        t[o++] = 3;                                  /* kind: window scale */
-        t[o++] = 3;                                  /* option length */
-        t[o++] = (unsigned char)wscale;
-    }
+    if (opt_n) memcpy(t + 20, opt, opt_n);
     if (data_n) memcpy(t + 20 + opt_n, data, data_n);
 
     uint32_t acc = tcp_pseudo_sum(src, dst, 20 + opt_n + data_n);
@@ -959,6 +936,38 @@ size_t tcp_build(unsigned char *out, size_t cap,
     t[16] = (unsigned char)(tsum >> 8);
     t[17] = (unsigned char)tsum;
     return total;
+}
+
+size_t tcp_build(unsigned char *out, size_t cap,
+                 uint32_t src, uint32_t dst, uint16_t sport, uint16_t dport,
+                 uint32_t seq, uint32_t ack, unsigned char flags,
+                 const unsigned char *data, size_t data_n, uint16_t window,
+                 unsigned mss, int wscale) {
+    unsigned char opt[8];
+    size_t opt_n = 0;
+    if (mss) {
+        opt[opt_n++] = 2;
+        opt[opt_n++] = 4;
+        opt[opt_n++] = (unsigned char)(mss >> 8);
+        opt[opt_n++] = (unsigned char)mss;
+    }
+    if (wscale >= 0) {
+        opt[opt_n++] = 1;
+        opt[opt_n++] = 3;
+        opt[opt_n++] = 3;
+        opt[opt_n++] = (unsigned char)wscale;
+    }
+    return tcp_emit(out, cap, src, dst, sport, dport, seq, ack, flags, data, data_n, window,
+                    opt, opt_n);
+}
+
+size_t tcp_build_opt(unsigned char *out, size_t cap,
+                     uint32_t src, uint32_t dst, uint16_t sport, uint16_t dport,
+                     uint32_t seq, uint32_t ack, unsigned char flags, uint16_t window,
+                     const unsigned char *opt, size_t opt_n) {
+    if ((opt_n & 3) || opt_n > 40) return 0;
+    return tcp_emit(out, cap, src, dst, sport, dport, seq, ack, flags, NULL, 0, window,
+                    opt, opt_n);
 }
 
 /* ---- UDP to the client ---------------------------------------------------- */
