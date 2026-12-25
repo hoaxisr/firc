@@ -5971,13 +5971,19 @@ TEST snapshot_keeps_via_and_retry_at(void)
     PASS();
 }
 
-TEST snapshot_opens_a_closed_row_a_day_old(void)
+TEST forgotten_rows_give_their_places_to_new_names(void)
 {
     env_setup("desync");
     g_dsy_ev[0] = 0;
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"old.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":300,\"proto\":\"quic\",\"closed\":true,\"keys\":3}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"boot.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":0,\"proto\":\"quic\",\"closed\":true,\"keys\":3}");
-    dsy_raw("{\"type\":\"dsy\",\"key\":\"late.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":200000,\"proto\":\"quic\",\"closed\":true,\"keys\":3}");
+    char line[256];
+    for (int i = 0; i < 31; i++) {
+        snprintf(line, sizeof line,
+                 "{\"type\":\"dsy\",\"key\":\"old%d.example\",\"id\":\"golden:3\",\"wins\":1,\"losses\":0,\"at\":300,\"seen\":300,\"keys\":33}", i);
+        dsy_raw(line);
+    }
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"edge.example\",\"id\":\"golden:3\",\"wins\":1,\"losses\":0,\"at\":300,\"seen\":301,\"keys\":33}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"plain.example\",\"id\":\"none\",\"wins\":1,\"losses\":0,\"at\":86701,\"seen\":86701,\"keys\":33}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"won.example\",\"id\":\"golden:4\",\"wins\":1,\"losses\":0,\"at\":86701,\"seen\":86701,\"keys\":33}");
     setenv("FAKE_EVENTS", g_dsy_ev, 1);
     firc_tunnel_t t;
     firc_tunnels_t set;
@@ -5985,24 +5991,53 @@ TEST snapshot_opens_a_closed_row_a_day_old(void)
     static rec_t r;
     rec_open(&r);
     ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
-    run_until_dsy(&r, 3, "late.example", 3000);
-    firc_dsy_entry_t e[4];
-    ASSERT_EQ(3, firc_tunsup_desync_snapshot(r.s, "a", e, 4, 300 + 86400));
-    ASSERT_STR_EQ("old.example", e[2].key);
-    ASSERT(e[2].closed);
-    ASSERT_EQ(3, firc_tunsup_desync_snapshot(r.s, "a", e, 4, 300 + 86401));
-    ASSERT_STR_EQ("late.example", e[0].key);
-    ASSERT(e[0].closed);
-    ASSERT_STR_EQ("boot.example", e[1].key);
+    run_until_dsy(&r, 3, "won.example", 3000);
+    static firc_dsy_entry_t e[40];
+    ASSERT_EQ(3, firc_tunsup_desync_snapshot(r.s, "a", e, 40, 86701));
+    ASSERT_STR_EQ("won.example", e[0].key);
+    ASSERT_STR_EQ("edge.example", e[1].key);
+    ASSERT_STR_EQ("plain.example", e[2].key);
+    ASSERT_FALSE(firc_tunsup_desync_full(r.s, "a"));
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST snapshot_drops_rows_the_engine_forgot(void)
+{
+    env_setup("desync");
+    g_dsy_ev[0] = 0;
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"lost.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":300,\"seen\":300,\"proto\":\"quic\",\"closed\":true,\"keys\":3}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"won.example\",\"id\":\"golden:3\",\"wins\":4,\"losses\":0,\"at\":200,\"seen\":300,\"via\":\"desync\",\"keys\":3}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"plain.example\",\"id\":\"none\",\"wins\":4,\"losses\":0,\"at\":300,\"seen\":300,\"keys\":3}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"fb.example\",\"id\":\"golden:4\",\"wins\":3,\"losses\":1,\"at\":300,\"seen\":301,\"via\":\"fallback\",\"keys\":3}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"refused.example\",\"id\":\"quic:4\",\"wins\":3,\"losses\":1,\"at\":300,\"seen\":301,\"proto\":\"quic\",\"closed\":true,\"keys\":3}");
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"unseen.example\",\"id\":\"golden:5\",\"wins\":0,\"losses\":3,\"at\":300,\"keys\":3}");
+    setenv("FAKE_EVENTS", g_dsy_ev, 1);
+    firc_tunnel_t t;
+    firc_tunnels_t set;
+    desync_one(&t, &set);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_until_dsy(&r, 6, "unseen.example", 3000);
+    firc_dsy_entry_t e[8];
+    ASSERT_EQ(6, firc_tunsup_desync_snapshot(r.s, "a", e, 8, 300 + 86400));
+    ASSERT_STR_EQ("unseen.example", e[0].key);
+    ASSERT_STR_EQ("refused.example", e[1].key);
+    ASSERT_STR_EQ("fb.example", e[2].key);
+    ASSERT_STR_EQ("won.example", e[3].key);
+    ASSERT_STR_EQ("lost.example", e[4].key);
+    ASSERT_STR_EQ("plain.example", e[5].key);
+    ASSERT_EQ(3, firc_tunsup_desync_snapshot(r.s, "a", e, 8, 300 + 86401));
+    ASSERT_STR_EQ("unseen.example", e[0].key);
+    ASSERT_STR_EQ("refused.example", e[1].key);
     ASSERT(e[1].closed);
-    ASSERT_STR_EQ("old.example", e[2].key);
-    ASSERT_FALSE(e[2].closed);
-    ASSERT(e[2].quic);
+    ASSERT_STR_EQ("fb.example", e[2].key);
+    ASSERT_EQ(3u, e[2].wins);
     ASSERT_EQ(300, e[2].at);
-    ASSERT_EQ(25u, e[2].losses);
-    firc_dsy_entry_t again[4];
-    ASSERT_EQ(3, firc_tunsup_desync_snapshot(r.s, "a", again, 4, 300 + 86400));
-    ASSERT(again[2].closed);
+    ASSERT_EQ(301, e[2].seen);
     rec_close(&r);
     ASSERT(no_children());
     env_teardown();
@@ -7206,7 +7241,8 @@ int main(int argc, char **argv)
     RUN_TEST(snapshot_lists_failing_id0_rows_by_age);
     RUN_TEST(full_table_evicts_a_none_row_before_a_failing_one);
     RUN_TEST(full_table_keeps_a_closed_quic_row);
-    RUN_TEST(snapshot_opens_a_closed_row_a_day_old);
+    RUN_TEST(snapshot_drops_rows_the_engine_forgot);
+    RUN_TEST(forgotten_rows_give_their_places_to_new_names);
     RUN_TEST(a_fallback_row_is_never_none);
     RUN_TEST(snapshot_keeps_via_and_retry_at);
     RUN_TEST(full_table_keeps_a_failing_nonzero_id_row);

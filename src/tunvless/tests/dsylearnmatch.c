@@ -726,7 +726,7 @@ static void backoff_expires_after_30_min(void) {
     dsyl_backoff_reset(&g_bo);
     uint64_t until = 0;
     check("backoff: an unknown name is free", 0, dsyl_backoff_blocked(&g_bo, DSY_TCP, "a.test", 1000, &until));
-    dsyl_backoff_fail(&g_bo, DSY_TCP, "a.test", 1000);
+    dsyl_backoff_fail(&g_bo, DSY_TCP, "a.test", 1000, true);
     check("backoff: blocked at 1 799 999 ms", 1, dsyl_backoff_blocked(&g_bo, DSY_TCP, "a.test", 1000 + 1799999, &until));
     check("backoff: until is 1 800 000 ms after the fail", 1000 + 1800000, (long)until);
     check("backoff: free at 1 800 000 ms", 0, dsyl_backoff_blocked(&g_bo, DSY_TCP, "a.test", 1000 + 1800000, &until));
@@ -740,7 +740,7 @@ static void backoff_doubles_to_8_h(void) {
     static const long dur_s[] = {1800, 3600, 7200, 14400, 28800, 28800};
     uint64_t t = 0, until = 0;
     for (int i = 0; i < 6; i++) {
-        dsyl_backoff_fail(&g_bo, DSY_TCP, "d.test", t);
+        dsyl_backoff_fail(&g_bo, DSY_TCP, "d.test", t, true);
         char what[80];
         snprintf(what, sizeof what, "backoff: fail %d blocks %ld s", i + 1, dur_s[i]);
         int b = dsyl_backoff_blocked(&g_bo, DSY_TCP, "d.test", t, &until);
@@ -750,7 +750,7 @@ static void backoff_doubles_to_8_h(void) {
         t += (uint64_t)dur_s[i] * 1000;
     }
     dsyl_backoff_reset(&g_bo);
-    dsyl_backoff_fail(&g_bo, DSY_TCP, "d.test", t);
+    dsyl_backoff_fail(&g_bo, DSY_TCP, "d.test", t, true);
     dsyl_backoff_blocked(&g_bo, DSY_TCP, "d.test", t, &until);
     check("backoff: after a reset the first fail is 1800 s again", 1800000, (long)(until - t));
 }
@@ -761,9 +761,9 @@ static void backoff_table_evicts_the_soonest(void) {
     uint64_t until = 0;
     for (int i = 0; i < DSYL_BACKOFF_NAMES; i++) {
         snprintf(name, sizeof name, "n%d.test", i);
-        dsyl_backoff_fail(&g_bo, DSY_TCP, name, i == 5 ? 0 : 10000);
+        dsyl_backoff_fail(&g_bo, DSY_TCP, name, i == 5 ? 0 : 10000, true);
     }
-    dsyl_backoff_fail(&g_bo, DSY_TCP, "late.test", 20000);
+    dsyl_backoff_fail(&g_bo, DSY_TCP, "late.test", 20000, true);
     check("backoff: a full table takes a new name", 1, dsyl_backoff_blocked(&g_bo, DSY_TCP, "late.test", 20000, &until));
     check("backoff: the soonest expiring name made room", 0,
           dsyl_backoff_blocked(&g_bo, DSY_TCP, "n5.test", 20000, &until));
@@ -783,16 +783,16 @@ static void queue_dedupes_by_proto_and_name(void) {
     static struct dsyl_queue q;
     memset(&q, 0, sizeof q);
     struct dsyl_job a = job_of(DSY_TCP, "a.test"), aq = job_of(DSY_QUIC, "a.test"), b = job_of(DSY_TCP, "b.test");
-    check("queue: a new job queues", 1, dsyl_queue_push(&q, &a));
-    check("queue: the same proto and name is a duplicate", 0, dsyl_queue_push(&q, &a));
-    check("queue: QUIC of the same name queues", 1, dsyl_queue_push(&q, &aq));
-    check("queue: another name queues", 1, dsyl_queue_push(&q, &b));
+    check("queue: a new job queues", 1, dsyl_queue_push(&q, &a, NULL));
+    check("queue: the same proto and name is a duplicate", 0, dsyl_queue_push(&q, &a, NULL));
+    check("queue: QUIC of the same name queues", 1, dsyl_queue_push(&q, &aq, NULL));
+    check("queue: another name queues", 1, dsyl_queue_push(&q, &b, NULL));
     check("queue: three queued", 3, q.n);
     q.run[0] = job_of(DSY_TCP, "c.test");
     q.nrun = 1;
     struct dsyl_job c = job_of(DSY_TCP, "c.test"), cq = job_of(DSY_QUIC, "c.test");
-    check("queue: a running name is a duplicate", 0, dsyl_queue_push(&q, &c));
-    check("queue: the other proto of a running name queues", 1, dsyl_queue_push(&q, &cq));
+    check("queue: a running name is a duplicate", 0, dsyl_queue_push(&q, &c, NULL));
+    check("queue: the other proto of a running name queues", 1, dsyl_queue_push(&q, &cq, NULL));
     check("queue: oldest first", 0, strcmp(q.v[0].name, "a.test"));
 }
 
@@ -804,13 +804,55 @@ static void queue_full_at_16(void) {
     for (int i = 0; i < 16; i++) {
         snprintf(name, sizeof name, "q%d.test", i);
         struct dsyl_job j = job_of(DSY_TCP, name);
-        ok += dsyl_queue_push(&q, &j) == 1;
+        ok += dsyl_queue_push(&q, &j, NULL) == 1;
     }
     check("queue: sixteen queue", 16, ok);
     struct dsyl_job x = job_of(DSY_TCP, "x.test"), d = job_of(DSY_TCP, "q3.test");
-    check("queue: the seventeenth is refused", -1, dsyl_queue_push(&q, &x));
-    check("queue: a duplicate of a queued name is still a duplicate", 0, dsyl_queue_push(&q, &d));
+    check("queue: the seventeenth is refused", -1, dsyl_queue_push(&q, &x, NULL));
+    check("queue: a duplicate of a queued name is still a duplicate", 0, dsyl_queue_push(&q, &d, NULL));
     check("queue: holds sixteen", 16, q.n);
+}
+
+static void a_new_job_takes_the_place_of_a_tried_one(void) {
+    static struct dsyl_queue q;
+    memset(&q, 0, sizeof q);
+    char name[32];
+    for (int i = 0; i < 16; i++) {
+        snprintf(name, sizeof name, "t%d.test", i);
+        struct dsyl_job j = job_of(DSY_TCP, name);
+        j.tried = i != 15;
+        dsyl_queue_push(&q, &j, NULL);
+    }
+    struct dsyl_job out = {0}, old = job_of(DSY_TCP, "old.test"), one = job_of(DSY_QUIC, "one.test");
+    old.tried = 1;
+    check("queue_room: a tried job gets none", -1, dsyl_queue_push(&q, &old, &out));
+    check("queue_room: and drops none", 0, out.name[0]);
+    check("queue_room: a new job gets a place", 1, dsyl_queue_push(&q, &one, &out));
+    check("queue_room: of the last tried one", 0, strcmp(out.name, "t14.test"));
+    check("queue_room: sixteen are queued", 16, q.n);
+    check("queue_room: a job in the queue drops nobody", 0, dsyl_queue_push(&q, &one, NULL));
+    check("queue_room: the new one is there", 1, q.v[15].proto == DSY_QUIC && strcmp(q.v[15].name, "one.test") == 0);
+    check("queue_room: behind the one that waited before it", 0, strcmp(q.v[14].name, "t15.test"));
+    check("queue_room: the first tried one keeps its place", 0, strcmp(q.v[0].name, "t0.test"));
+}
+
+static void a_backoff_that_runs_out_is_a_change_once(void) {
+    static struct dsyl_changes c;
+    memset(&c, 0, sizeof c);
+    dsyl_backoff_reset(&g_bo);
+    dsyl_backoff_fail(&g_bo, DSY_QUIC, "a.test", 1000, true);
+    dsyl_backoff_lapse(&g_bo, 1000 + 1799999, &c);
+    check("lapse: not before 1800 s", 0, c.n);
+    dsyl_backoff_lapse(&g_bo, 1000 + 1800000, &c);
+    check("lapse: at 1800 s the name changed", 1, c.n == 1 && c.v[0].proto == DSY_QUIC && strcmp(c.v[0].name, "a.test") == 0);
+    c.n = 0;
+    dsyl_backoff_lapse(&g_bo, 1000 + 1801000, &c);
+    check("lapse: once", 0, c.n);
+    dsyl_backoff_fail(&g_bo, DSY_QUIC, "a.test", 2000000, true);
+    dsyl_backoff_lapse(&g_bo, 2000000 + 3599999, &c);
+    check("lapse: the next wait is 3600 s", 0, c.n);
+    dsyl_backoff_lapse(&g_bo, 2000000 + 3600000, &c);
+    check("lapse: and ends with a change of its own", 1, c.n);
 }
 
 static const uint8_t LO[4] = {127, 0, 0, 1};
@@ -1087,6 +1129,49 @@ static void via_follows_the_queue_the_sweep_and_the_backoff(void) {
     stop_listener(s);
 }
 
+static void only_a_sweep_that_tried_something_spends_a_name(void) {
+    int s;
+    uint16_t port = start_listener(&s);
+    struct dsy_mem *m = dsymem_new(64);
+    bool learning = false;
+    uint64_t retry = 0;
+    dsymem_epoch_token(m, "b1");
+    for (int id = 10; id < 10 + DSYMEM_FROZEN_MAX; id++) dsymem_froze(m, DSY_TCP, "e.test", (uint8_t)id, wall_s());
+    dsymem_record(m, DSY_TCP, "e.test", 0, 1, 5, "ok", wall_s());
+    __atomic_store_n(&g_mishear, HEARS_ANOTHER_HOST, __ATOMIC_SEQ_CST);
+    gate(1);
+    check("spent: the learner starts", 0, dsylearn_start(m, 0));
+    check("spent: an unknown name is not", 0, dsylearn_spent(DSY_TCP, "e.test", mono_ms()));
+    dsylearn_submit(DSY_TCP, "u.test", LO, closed_port(), mono_ms());
+    check("spent: the refused sweep ends", 1, wait_score(m, "u.test", 0.25));
+    check("u.test: its sweep ends", 1, wait_ended("u.test"));
+    check("spent: it waits for its next sweep", 1, dsylearn_via(DSY_TCP, "u.test", mono_ms(), &learning, &retry) && retry);
+    check("spent: but it tried nothing", 0, dsylearn_spent(DSY_TCP, "u.test", mono_ms()));
+    uint64_t before = mono_ms();
+    dsylearn_submit(DSY_TCP, "e.test", LO, port, before);
+    check("spent: the one strategy left loses", 1, wait_score(m, "e.test", 2.0 / 4.0));
+    check("e.test: its sweep ends", 1, wait_ended("e.test"));
+    uint64_t after = mono_ms();
+    check("spent: that name is", 1, dsylearn_spent(DSY_TCP, "e.test", after));
+    check("spent: until 1800 s have passed", 1, dsylearn_spent(DSY_TCP, "e.test", before + 1799999));
+    check("spent: not after them", 0, dsylearn_spent(DSY_TCP, "e.test", after + 1800000));
+    check("spent: the other protocol of the name is not", 0, dsylearn_spent(DSY_QUIC, "e.test", after));
+    gate(0);
+    dsylearn_submit(DSY_TCP, "k.test", LO, port, mono_ms());
+    check("spent: the first try waits on the server", 1, wait_held(1));
+    stop_listener(s);
+    gate(1);
+    check("k.test: its sweep ends", 1, wait_ended("k.test"));
+    check("spent: the first try and two refused dials", 1, wait_score(m, "k.test", 1.0 / 5.0));
+    check("spent: a sweep cut short waits too", 1, dsylearn_via(DSY_TCP, "k.test", mono_ms(), &learning, &retry) && retry);
+    check("spent: but it did not try them all", 0, dsylearn_spent(DSY_TCP, "k.test", mono_ms()));
+    dsylearn_clear(m);
+    check("spent: a clear lifts it", 0, dsylearn_spent(DSY_TCP, "e.test", mono_ms()));
+    dsylearn_stop();
+    __atomic_store_n(&g_mishear, HEARS_US, __ATOMIC_SEQ_CST);
+    dsymem_free(m);
+}
+
 static void a_clear_or_epoch_drops_the_changes(void) {
     static struct dsyl_changed c[DSYL_BACKOFF_NAMES];
     struct dsy_mem *m = dsymem_new(64);
@@ -1165,13 +1250,13 @@ static void card_takes_learner_changes_before_memory(void) {
     dsylearn_submit(DSY_TCP, "a.test", LO, g_hook_port, mono_ms());
     dsylearn_submit(DSY_TCP, "b.test", LO, g_hook_port, mono_ms());
     check("card order: both workers wait on the server", 1, wait_held(2));
-    dsylearn_card(m, rows, 256, 64, wall_s());
+    dsylearn_card(m, rows, 256, 64, wall_s(), mono_ms());
     dsymem_record(m, DSY_TCP, "x.test", 4, 0, 0, "reset", wall_s());
     dsyl_card_hook = submit_x;
-    size_t n = dsylearn_card(m, rows, 256, 64, wall_s());
+    size_t n = dsylearn_card(m, rows, 256, 64, wall_s(), mono_ms());
     dsyl_card_hook = NULL;
     check("card order: the memory row is emitted", 1, has_row(rows, n, "x.test"));
-    n = dsylearn_card(m, rows, 256, 64, wall_s());
+    n = dsylearn_card(m, rows, 256, 64, wall_s(), mono_ms());
     check("card order: a learner change made during the take reaches the next tick", 1, has_row(rows, n, "x.test"));
     gate(1);
     dsylearn_stop();
@@ -1179,18 +1264,35 @@ static void card_takes_learner_changes_before_memory(void) {
     stop_listener(s);
 }
 
+static void the_card_shows_a_backoff_that_ran_out(void) {
+    static struct dsy_top rows[256];
+    struct dsy_mem *m = dsymem_new(64);
+    dsymem_epoch_token(m, "l1");
+    check("card lapse: the learner starts", 0, dsylearn_start(m, 0));
+    dsylearn_submit(DSY_TCP, "e.test", LO, closed_port(), mono_ms());
+    check("card lapse: the refused sweep ends", 1, wait_score(m, "e.test", 0.25));
+    check("e.test: its sweep ends", 1, wait_ended("e.test"));
+    dsylearn_card(m, rows, 256, 64, wall_s(), mono_ms());
+    check("card lapse: no row while it waits", 0, (long)dsylearn_card(m, rows, 256, 64, wall_s(), mono_ms()));
+    uint64_t later = mono_ms() + 1800000;
+    check("card lapse: a row when the wait is over", 1, has_row(rows, dsylearn_card(m, rows, 256, 64, wall_s(), later), "e.test"));
+    check("card lapse: once", 0, (long)dsylearn_card(m, rows, 256, 64, wall_s(), later + 1000));
+    dsylearn_stop();
+    dsymem_free(m);
+}
+
 static void backoff_forget_restarts_the_doubling(void) {
     dsyl_backoff_reset(&g_bo);
     uint64_t until = 0;
-    dsyl_backoff_fail(&g_bo, DSY_TCP, "f.test", 0);
-    dsyl_backoff_fail(&g_bo, DSY_TCP, "o.test", 0);
+    dsyl_backoff_fail(&g_bo, DSY_TCP, "f.test", 0, true);
+    dsyl_backoff_fail(&g_bo, DSY_TCP, "o.test", 0, true);
     dsyl_backoff_forget(&g_bo, DSY_TCP, "f.test");
     check("backoff_forget: a forgotten name is free at once", 0, dsyl_backoff_blocked(&g_bo, DSY_TCP, "f.test", 1, &until));
     check("backoff_forget: another name keeps its block", 1, dsyl_backoff_blocked(&g_bo, DSY_TCP, "o.test", 1, &until));
-    dsyl_backoff_fail(&g_bo, DSY_TCP, "f.test", 1800000);
+    dsyl_backoff_fail(&g_bo, DSY_TCP, "f.test", 1800000, true);
     dsyl_backoff_blocked(&g_bo, DSY_TCP, "f.test", 1800000, &until);
     check("backoff_forget: fail, forget, fail blocks 1800 s again", 1800000, (long)(until - 1800000));
-    dsyl_backoff_fail(&g_bo, DSY_QUIC, "f.test", 0);
+    dsyl_backoff_fail(&g_bo, DSY_QUIC, "f.test", 0, true);
     dsyl_backoff_forget(&g_bo, DSY_TCP, "f.test");
     check("backoff_forget: forgetting TCP keeps the QUIC block", 1, dsyl_backoff_blocked(&g_bo, DSY_QUIC, "f.test", 1, &until));
 }
@@ -1201,11 +1303,11 @@ static void a_name_tried_before_waits_for_the_new_ones(void) {
     struct dsyl_job a = job_of(DSY_TCP, "a.test"), b = job_of(DSY_TCP, "b.test"), c = job_of(DSY_TCP, "c.test"), d = job_of(DSY_TCP, "d.test");
     a.tried = 3;
     c.tried = 1;
-    dsyl_queue_push(&q, &a);
+    dsyl_queue_push(&q, &a, NULL);
     check("queue_turns: nobody new waits", -1, dsyl_queue_fresh(&q));
-    dsyl_queue_push(&q, &b);
-    dsyl_queue_push(&q, &c);
-    dsyl_queue_push(&q, &d);
+    dsyl_queue_push(&q, &b, NULL);
+    dsyl_queue_push(&q, &c, NULL);
+    dsyl_queue_push(&q, &d, NULL);
     struct dsyl_job got = dsyl_queue_pop(&q);
     check("queue_turns: the first new one", 0, strcmp(got.name, "b.test"));
     check("queue_turns: it is running", 1, q.nrun == 1 && strcmp(q.run[0].name, "b.test") == 0);
@@ -1227,9 +1329,9 @@ static void queue_ignores_a_running_job_of_an_old_generation(void) {
     q.nrun = 1;
     struct dsyl_job j = job_of(DSY_TCP, "old.test");
     j.gen = 4;
-    check("queue_old_generation: a running job of this generation is a duplicate", 0, dsyl_queue_push(&q, &j));
+    check("queue_old_generation: a running job of this generation is a duplicate", 0, dsyl_queue_push(&q, &j, NULL));
     j.gen = 5;
-    check("queue_old_generation: a running job of an old generation does not dedupe", 1, dsyl_queue_push(&q, &j));
+    check("queue_old_generation: a running job of an old generation does not dedupe", 1, dsyl_queue_push(&q, &j, NULL));
 }
 
 static void a_win_forgets_the_backoff(void) {
@@ -1641,6 +1743,8 @@ int main(void) {
     backoff_table_evicts_the_soonest();
     queue_dedupes_by_proto_and_name();
     queue_full_at_16();
+    a_new_job_takes_the_place_of_a_tried_one();
+    a_backoff_that_runs_out_is_a_change_once();
     submit_after_stop_is_a_noop();
     backoff_resets_on_epoch_clear_and_fallback_down();
     epoch_and_clear_bump_the_generation_and_drop_the_queue();
@@ -1652,10 +1756,12 @@ int main(void) {
     stop_leaves_no_learner_thread();
     bounded_play_gives_up_after_1s();
     via_follows_the_queue_the_sweep_and_the_backoff();
+    only_a_sweep_that_tried_something_spends_a_name();
     a_clear_or_epoch_drops_the_changes();
     changes_overflow_sets_a_flag_the_take_clears();
     card_rows_after_overflow_add_the_recent_rows();
     card_takes_learner_changes_before_memory();
+    the_card_shows_a_backoff_that_ran_out();
     learner_plays_a_user_slot();
     skipped_strategy_reuses_the_connection();
     the_learner_takes_no_answer_to_a_decoy();

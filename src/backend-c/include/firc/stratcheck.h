@@ -57,6 +57,8 @@ typedef enum {
     FIRC_SC_END_N
 } firc_sc_end_t;
 
+typedef enum { FIRC_SC_QUICK, FIRC_SC_FULL, FIRC_SC_QUIC, FIRC_SC_SET_N } firc_sc_set_t;
+
 typedef struct {
     uint8_t state, opened, tried, played;
 } firc_sc_cell_t;
@@ -78,6 +80,7 @@ typedef struct {
     firc_sc_state_t state;
     bool find, plays[2];
     firc_sc_end_t end;
+    char tunnel[16];
     unsigned found, done, total, left_s;
     size_t n_sites, n_rows;
     firc_sc_site_t site[FIRC_STRATCHECK_SITES];
@@ -95,7 +98,8 @@ typedef struct {
 typedef struct {
     uint32_t id;
     char site[254];
-    bool full;
+    char tunnel[16];
+    firc_sc_set_t set;
     size_t n;
     firc_sc_find_t v[FIRC_STRATCHECK_FINDS];
 } firc_sc_finds_t;
@@ -111,9 +115,10 @@ typedef struct {
     const char *files;
     const char *strategies;
     uint32_t mark;
+    char tunnel[16];
     const char *resolver[FIRC_STRATCHECK_RESOLVERS];
     const firc_fakeip_t *pool;
-    uint32_t (*uplink)(void *ud);
+    uint32_t (*uplink)(void *ud, const char *tunnel);
     void *ud;
 } firc_stratcheck_opts_t;
 
@@ -123,6 +128,7 @@ extern const char *const firc_sc_state_names[FIRC_SC_STATE_N];
 extern const char *const firc_sc_site_names[FIRC_SC_SITE_N];
 extern const char *const firc_sc_cell_names[FIRC_SC_CELL_N];
 extern const char *const firc_sc_end_names[FIRC_SC_END_N];
+extern const char *const firc_sc_set_names[FIRC_SC_SET_N];
 
 bool firc_stratcheck_host_ok(const char *host);
 
@@ -130,7 +136,7 @@ firc_stratcheck_t *firc_stratcheck_new(firc_loop_t *loop, firc_doh_t *doh);
 void firc_stratcheck_free(firc_stratcheck_t *c);
 firc_err_t firc_stratcheck_start(firc_stratcheck_t *c, const firc_stratcheck_opts_t *o, const char *const *sites,
                                  size_t n_sites, const firc_sc_strategy_t *strategies, size_t n, uint32_t *id);
-firc_err_t firc_stratcheck_find(firc_stratcheck_t *c, const firc_stratcheck_opts_t *o, const char *site, bool full,
+firc_err_t firc_stratcheck_find(firc_stratcheck_t *c, const firc_stratcheck_opts_t *o, const char *site, firc_sc_set_t set,
                                 uint32_t *id);
 void firc_stratcheck_stop(firc_stratcheck_t *c, uint32_t id);
 const firc_stratcheck_view_t *firc_stratcheck_view(firc_stratcheck_t *c);

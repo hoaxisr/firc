@@ -45,6 +45,7 @@
 #define DSY_TICK_KEYS 64
 #define DSY_CARD_ROWS (DSY_TICK_KEYS + DSYL_BACKOFF_NAMES + DSYL_RECENT)
 #define DSY_TICK_MS 1000
+#define DSY_STALE_MS 60000
 #define DSYQ_HOLD_MS 50
 #define DSYQ_WINDOW_MS 400
 #define DSYV_WINDOW_MS 400
@@ -138,6 +139,7 @@ static uint32_t g_fallback_gen;
 static int g_fallback_mark_told;
 static char g_mem_path[4096];
 static int g_mem_keep;
+static int g_pins_new;
 static pthread_mutex_t g_emit_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_own_due;
 static uint32_t g_heard_ms;
@@ -367,7 +369,10 @@ static int dsy_froze(struct dsy_sess *s) {
     int pinned = s->path == DP_PINNED;
     s->watch = 0;
     dsy_log_line(s->cat.sni, pinned ? "pinned " : "", DSY_TCP, s->won, "loss", "freeze", dsy_now_ms() - s->won_ms);
-    if (pinned) return SEND_OK;
+    if (pinned) {
+        if (g_fallback_mark) dsymem_pin_froze(g_mem, s->cat.sni, s->won, dsy_now_s());
+        return SEND_OK;
+    }
     dsymem_froze(g_mem, DSY_TCP, s->cat.sni, s->won, dsy_now_s());
     dsy_relearn(s);
     s->phase = PH_DEAD;
@@ -1128,6 +1133,20 @@ static int dsy_qfall_send(struct dsy_sess *s, uint64_t t0) {
     return SEND_OK;
 }
 
+static int dsy_quic_spent(const char *name) {
+    return dsymem_closed(g_mem, name, dsy_now_s()) || dsylearn_spent(DSY_QUIC, name, dsy_now_ms());
+}
+
+static int dsy_quic_yields(const char *name) {
+    uint8_t slot;
+    if (!dsy_fallback_up() || dsy_pin(DSY_QUIC, name, &slot) || dsymem_fb_silent_on(g_mem, name)) return 0;
+    if (dsymem_learned(g_mem, DSY_QUIC, name, dsy_now_s(), &slot) || !dsy_quic_spent(name)) return 0;
+    if (dsy_pin(DSY_TCP, name, &slot))
+        return slot != DSYPIN_LOST && slot != DSYPIN_CLASH && !dsymem_pin_frozen(g_mem, name, slot, dsy_now_s());
+    return !dsymem_any_frozen(g_mem, DSY_TCP, name, dsy_now_s()) &&
+           dsymem_learned(g_mem, DSY_TCP, name, dsy_now_s(), &slot);
+}
+
 static int dsy_qchoose(struct dsy_sess *s, const char *sni) {
     memset(&s->cat, 0, sizeof s->cat);
     s->cat.proto = DSY_QUIC;
@@ -1137,6 +1156,10 @@ static int dsy_qchoose(struct dsy_sess *s, const char *sni) {
     uint8_t id;
     int learned = 0;
     if (dsymem_fb_silent_on(g_mem, s->cat.sni)) return dsy_qrefuse(s, sni);
+    if (dsy_quic_yields(s->cat.sni)) {
+        dsylearn_submit(DSY_QUIC, s->cat.sni, s->addr, s->port, dsy_now_ms());
+        return dsy_qrefuse(s, sni);
+    }
     if (dsymem_closed(g_mem, s->cat.sni, dsy_now_s())) {
         if (!up) return dsy_qrefuse(s, sni);
     } else {
@@ -1144,6 +1167,9 @@ static int dsy_qchoose(struct dsy_sess *s, const char *sni) {
     }
     if (!learned && up) {
         dsylearn_submit(DSY_QUIC, s->cat.sni, s->addr, s->port, dsy_now_ms());
+        if (dsy_quic_spent(s->cat.sni) && !dsy_pin(DSY_TCP, s->cat.sni, &id) &&
+            !dsymem_learned(g_mem, DSY_TCP, s->cat.sni, dsy_now_s(), &id))
+            dsylearn_submit(DSY_TCP, s->cat.sni, s->addr, s->port, dsy_now_ms());
         dsy_to_fallback(s);
         return dsy_qsettle(s, RP_FALL);
     }
@@ -1580,7 +1606,10 @@ static void dsy_emit_top(const struct dsy_top *t, size_t keys) {
     bool learning = false;
     bool closed = t->closed;
     uint64_t retry_at = 0;
-    if (g_fallback_mark) {
+    bool yields = t->proto == DSY_QUIC && dsy_quic_yields(t->host);
+    if (yields) {
+        closed = true;
+    } else if (g_fallback_mark) {
         int up = dsy_fallback_up();
         if (closed && up && !dsymem_fb_silent_on(g_mem, t->host)) closed = false;
         uint8_t id;
@@ -1593,13 +1622,39 @@ static void dsy_emit_top(const struct dsy_top *t, size_t keys) {
     }
     char sid[48];
     if (dsystrat_id((enum dsy_proto)t->proto, t->id, sid, sizeof sid) != 0) return;
-    ctl_emit_dsy(t->host, sid, t->wins, t->losses, t->at, t->proto == DSY_QUIC, closed, via, learning, retry_at,
-                 keys);
+    if (t->proto == DSY_QUIC) dsymem_tell_yields(g_mem, t->host, yields);
+    ctl_emit_dsy(t->host, sid, t->wins, t->losses, t->at, t->seen, t->proto == DSY_QUIC, closed, via, learning,
+                 retry_at, keys);
+}
+
+static void dsy_emit_turned(const struct dsy_top *t, size_t n) {
+    struct dsy_top quic;
+    size_t keys = 0;
+    for (size_t i = 0; dsy_fallback_up() && i < n; i++) {
+        if (dsy_quic_yields(t[i].host) == dsymem_told_yields(g_mem, t[i].host) ||
+            dsymem_top(g_mem, DSY_QUIC, t[i].host, &quic, dsy_now_s()) != 1)
+            continue;
+        if (!keys) keys = dsymem_keys(g_mem, dsy_now_s());
+        dsy_emit_top(&quic, keys);
+    }
+}
+
+static void dsy_emit_stale(struct dsy_top *t, uint64_t now_ms) {
+    static uint64_t began;
+    static size_t at;
+    if (!dsy_fallback_up()) return;
+    if (!at) {
+        if (!__atomic_exchange_n(&g_pins_new, 0, __ATOMIC_SEQ_CST) && now_ms - began < DSY_STALE_MS) return;
+        began = now_ms;
+    }
+    size_t n = dsymem_told_rows(g_mem, &at, t, DSY_TICK_KEYS, dsy_now_s());
+    dsy_emit_turned(t, n);
 }
 
 static void dsy_emit_tops(const struct dsy_top *t, size_t n) {
     size_t keys = n ? dsymem_keys(g_mem, dsy_now_s()) : 0;
     for (size_t i = 0; i < n; i++) dsy_emit_top(&t[i], keys);
+    dsy_emit_turned(t, n);
     if (n) g_own_due = 1;
 }
 
@@ -1631,7 +1686,10 @@ static void dsy_tick(uint64_t now_ms) {
     if (g_fallback_mark) {
         static struct dsy_top *card;
         if (!card) card = malloc(sizeof *card * DSY_CARD_ROWS);
-        if (card) dsy_emit_tops(card, dsylearn_card(g_mem, card, DSY_CARD_ROWS, DSY_TICK_KEYS, dsy_now_s()));
+        if (card) {
+            dsy_emit_tops(card, dsylearn_card(g_mem, card, DSY_CARD_ROWS, DSY_TICK_KEYS, dsy_now_s(), dsy_now_ms()));
+            dsy_emit_stale(card, now_ms);
+        }
     } else {
         struct dsy_top t[DSY_TICK_KEYS];
         dsy_emit_tops(t, dsymem_take_changed(g_mem, t, DSY_TICK_KEYS, dsy_now_s()));
@@ -1676,6 +1734,10 @@ static int dsy_read(void *sess, unsigned char *buf, size_t cap, const unsigned c
                 return 0;
             }
             enum dsy_ev ev = buf[0] == 0x15 ? DSY_EV_SRV_ALERT : DSY_EV_SRV_DATA;
+            if (ev == DSY_EV_SRV_ALERT && s->path == DP_LEARNED && dsy_fallback_up()) {
+                dsy_cat_fail(s, "alert");
+                return dsy_to_fallback(s);
+            }
             uint32_t lat = (uint32_t)(dsy_now_ms() - s->arm_ms);
             enum dsy_act act = dsy_fsm_step(&s->fsm, ev);
             if (act == DSY_ACT_WIN) {
@@ -1800,6 +1862,10 @@ void desync_tunnel_clear(void) {
     dsy_emit_own(1);
     pthread_mutex_unlock(&g_emit_mu);
     desync_tunnel_save();
+}
+
+void desync_tunnel_pins_changed(void) {
+    __atomic_store_n(&g_pins_new, 1, __ATOMIC_SEQ_CST);
 }
 
 void desync_tunnel_fallback(int up) {

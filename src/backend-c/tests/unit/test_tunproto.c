@@ -688,6 +688,20 @@ TEST parse_dsy_reads_proto_and_closed(void)
     PASS();
 }
 
+TEST parse_dsy_reads_seen(void)
+{
+    firc_tev_t e = parse("{\"type\":\"dsy\",\"key\":\"s.example\",\"id\":\"golden:3\",\"wins\":2,\"losses\":0,\"at\":9,\"seen\":4294967295,\"keys\":3}");
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_EQ(9, e.at);
+    ASSERT_EQ(4294967295LL, e.seen);
+    e = parse("{\"type\":\"dsy\",\"key\":\"s.example\",\"id\":\"golden:3\",\"wins\":2,\"losses\":0,\"at\":9,\"keys\":3}");
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_EQ(0, e.seen);
+    ASSERT_EQ(FIRC_TEV_BAD,
+              parse("{\"type\":\"dsy\",\"key\":\"s.example\",\"id\":\"golden:3\",\"wins\":2,\"losses\":0,\"at\":9,\"seen\":\"9\",\"keys\":3}").kind);
+    PASS();
+}
+
 TEST parse_dsy_reads_via_learning_retry_at(void)
 {
     firc_tev_t e = parse("{\"type\":\"dsy\",\"key\":\"v.example\",\"id\":\"golden:3\",\"wins\":2,\"losses\":0,\"at\":9,\"via\":\"desync\",\"keys\":3}");
@@ -1264,6 +1278,7 @@ int main(int argc, char **argv)
     RUN_TEST(tunproto_parses_dsy_reset);
     RUN_TEST(parse_dsy_reads_proto_and_closed);
     RUN_TEST(parse_dsy_defaults_tcp_open);
+    RUN_TEST(parse_dsy_reads_seen);
     RUN_TEST(parse_dsy_reads_via_learning_retry_at);
     RUN_TEST(parse_dsy_refuses_learning_without_fallback);
     RUN_TEST(tunproto_rejects_bad_dsy);

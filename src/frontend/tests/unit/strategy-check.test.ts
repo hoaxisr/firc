@@ -801,7 +801,7 @@ describe("the paste dialog's state", () => {
   it("a start refused because another check runs shows that one", async () => {
     const imp = await pasted();
     answers["POST /strategy-check"] = refuse(409, { error: "a check is running", id: 3 });
-    answers["GET /strategy-check"] = run({ id: 3, mode: "find", done: 120, total: 270 });
+    answers["GET /strategy-check"] = run({ id: 3, mode: "find", done: 120, total: 331 });
     await imp.start();
     assert.deepStrictEqual([imp.other?.mode, imp.other?.done, imp.check], ["find", 120, null]);
     assert.deepStrictEqual([imp.busy, imp.problem], [false, null]);

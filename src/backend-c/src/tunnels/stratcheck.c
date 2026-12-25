@@ -38,6 +38,7 @@ const char *const firc_sc_site_names[FIRC_SC_SITE_N] = {"wait", "closed", "open"
                                                           "no_address", "no_dns"};
 const char *const firc_sc_cell_names[FIRC_SC_CELL_N] = {"wait", "run", "end", "unsent", "noconn"};
 const char *const firc_sc_end_names[FIRC_SC_END_N] = {"none", "enough", "turned", "silent", "unsent"};
+const char *const firc_sc_set_names[FIRC_SC_SET_N] = {"quick", "full", "quic"};
 
 static const char *const doh_whys[] = {
     [FIRC_DOH_OK] = "a bad answer",
@@ -337,6 +338,9 @@ static void on_line(const char *line, size_t len, void *ud)
     char host[254], state[16];
     int n = 0, at = -1, skip = c->v.plays[1] && line[0] == 'q';
     unsigned opened = 0, tried = 0;
+    if (line[0] == 's' && !c->v.plays[0]) {
+        return;
+    }
     if (!c->v.find && strcmp(line, "done") == 0) {
         c->said_done = true;
         return;
@@ -462,7 +466,7 @@ static void watch_cb(firc_loop_t *loop, void *ud)
 {
     (void)loop;
     firc_stratcheck_t *c = ud;
-    if (c->o.uplink(c->o.ud) != c->uplink) {
+    if (c->o.uplink(c->o.ud, c->o.tunnel) != c->uplink) {
         end(c, FIRC_SC_UPLINK_CHANGED);
     }
 }
@@ -472,7 +476,7 @@ static bool watch_uplink(firc_stratcheck_t *c)
     if (c->o.uplink == NULL || c->watcher != 0) {
         return true;
     }
-    c->uplink = c->o.uplink(c->o.ud);
+    c->uplink = c->o.uplink(c->o.ud, c->o.tunnel);
     return firc_loop_add_timer(c->loop, WATCH_MS, WATCH_MS, watch_cb, c, &c->watcher) == FIRC_OK;
 }
 
@@ -606,6 +610,7 @@ static void begin(firc_stratcheck_t *c, const firc_stratcheck_opts_t *o, char *t
     memset(&c->v, 0, sizeof c->v);
     c->v.id = ++c->last_id;
     c->v.state = FIRC_SC_RUNNING;
+    snprintf(c->v.tunnel, sizeof c->v.tunnel, "%s", o->tunnel);
 }
 
 static void name_site(char out[254], const char *site)
@@ -654,24 +659,27 @@ firc_err_t firc_stratcheck_start(firc_stratcheck_t *c, const firc_stratcheck_opt
     return FIRC_OK;
 }
 
-firc_err_t firc_stratcheck_find(firc_stratcheck_t *c, const firc_stratcheck_opts_t *o, const char *site, bool full,
+firc_err_t firc_stratcheck_find(firc_stratcheck_t *c, const firc_stratcheck_opts_t *o, const char *site, firc_sc_set_t set,
                                 uint32_t *id)
 {
     if (c->v.state == FIRC_SC_RUNNING) {
         return FIRC_ERR_STATE;
     }
-    char *texts = strdup(full ? "find full\n" : "find quick\n");
+    char line[16];
+    snprintf(line, sizeof line, "find %s\n", firc_sc_set_names[set]);
+    char *texts = strdup(line);
     if (texts == NULL) {
         return FIRC_ERR_NOMEM;
     }
     begin(c, o, texts, strlen(texts));
     *id = c->v.id;
     c->v.find = true;
-    c->v.plays[0] = true;
+    c->v.plays[set == FIRC_SC_QUIC] = true;
     drop_finds(c);
     c->finds.id = c->v.id;
     name_site(c->finds.site, site);
-    c->finds.full = full;
+    c->finds.set = set;
+    snprintf(c->finds.tunnel, sizeof c->finds.tunnel, "%s", o->tunnel);
     ask_all(c, &site, 1);
     return FIRC_OK;
 }

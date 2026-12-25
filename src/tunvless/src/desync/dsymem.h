@@ -24,6 +24,7 @@ struct dsy_top {
     uint8_t id;
     uint32_t wins, losses;
     uint64_t at;
+    uint64_t seen;
     uint8_t proto;
     bool closed;
 };
@@ -59,6 +60,9 @@ void dsymem_record_learn(struct dsy_mem *m, enum dsy_proto p, const char *sni, u
                          uint32_t latency_ms, const char *reason, uint64_t now_s, int host_only);
 void dsymem_froze(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t id, uint64_t now_s);
 int dsymem_learned(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint64_t now_s, uint8_t *id);
+void dsymem_pin_froze(struct dsy_mem *m, const char *sni, uint8_t id, uint64_t now_s);
+bool dsymem_pin_frozen(struct dsy_mem *m, const char *sni, uint8_t id, uint64_t now_s);
+bool dsymem_any_frozen(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint64_t now_s);
 int dsymem_sweep(struct dsy_mem *m, enum dsy_proto p, const char *sni, int ncat, uint8_t *order, int cap,
                  uint64_t now_s);
 int dsymem_peek(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t id, double *score, uint64_t now_s);
@@ -73,5 +77,8 @@ bool dsymem_closed(struct dsy_mem *m, const char *sni, uint64_t now_s);
 void dsymem_fb_silent(struct dsy_mem *m, const char *sni, uint64_t now_s);
 bool dsymem_fb_silent_on(struct dsy_mem *m, const char *sni);
 void dsymem_fb_silent_reset(struct dsy_mem *m);
+void dsymem_tell_yields(struct dsy_mem *m, const char *sni, bool yields);
+bool dsymem_told_yields(struct dsy_mem *m, const char *sni);
+size_t dsymem_told_rows(struct dsy_mem *m, size_t *at, struct dsy_top *out, size_t cap, uint64_t now_s);
 
 #endif

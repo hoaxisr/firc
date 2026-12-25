@@ -18,6 +18,8 @@ const {
   unsentText,
   searchLine,
   searchResult,
+  lastSearch,
+  nextSet,
   alikeText,
 } = await import("../../src/modules/tunnels/strategy-check-text.ts");
 
@@ -268,11 +270,11 @@ describe("the words of the strategy check", () => {
   });
 
   it("another check and a running search are told apart", () => {
-    const check = { sites: [site("closed", "rutracker.org")], done: 120, total: 270 } as any;
+    const check = { sites: [site("closed", "rutracker.org")], done: 120, total: 331 } as any;
     assert.strictEqual(otherText(check, tr), "Идёт другая проверка");
     assert.strictEqual(
       otherText({ ...check, mode: "find" }, tr),
-      "Идёт подбор для rutracker.org: 120 из 270",
+      "Идёт подбор для rutracker.org: 120 из 331",
     );
     assert.strictEqual(otherKind(check, tr), "Идёт другая проверка");
     assert.strictEqual(otherKind({ ...check, mode: "find" }, tr), "Идёт подбор для rutracker.org");
@@ -283,7 +285,7 @@ describe("the words of the strategy check", () => {
       mode: "find",
       state: "running",
       done: 120,
-      total: 270,
+      total: 331,
       sites: [site("closed", "rutracker.org")],
       ...extra,
     }) as any;
@@ -291,11 +293,11 @@ describe("the words of the strategy check", () => {
   it("a running search says its site, how far it is and how many it found", () => {
     assert.strictEqual(
       searchLine(hunt(), 3, tr),
-      "Идёт подбор для rutracker.org: 120 из 270, найдено 3",
+      "Идёт подбор для rutracker.org: 120 из 331, найдено 3",
     );
     assert.strictEqual(
       searchLine(hunt(), 3, en),
-      "A search for rutracker.org is running: 120 of 270, 3 found",
+      "A search for rutracker.org is running: 120 of 331, 3 found",
     );
     assert.strictEqual(
       searchLine(hunt({ done: 0, total: 0 }), 0, tr),
@@ -306,21 +308,21 @@ describe("the words of the strategy check", () => {
 
   it("each end of a search has words of its own", () => {
     const said = (found: number, extra: object, t = tr) =>
-      searchResult(hunt({ state: "done", ...extra }), found, t);
-    const all = { done: 270 };
-    assert.strictEqual(said(0, { ...all, end: "none" }), "Прошли все 270, ничего не подошло");
-    assert.strictEqual(said(2, { ...all, end: "none" }), "Прошли все 270, найдено 2");
+      searchResult(hunt({ state: "done", found, ...extra }), t);
+    const all = { done: 331 };
+    assert.strictEqual(said(0, { ...all, end: "none" }), "Прошли все 331, ничего не подошло");
+    assert.strictEqual(said(2, { ...all, end: "none" }), "Прошли все 331, найдено 2");
     assert.strictEqual(
       said(12, { end: "enough" }),
       "Нашлись стратегии 10 разных видов, этого достаточно, найдено 12",
     );
     assert.strictEqual(
       said(3, { end: "turned" }),
-      "Сайт перестал отвечать даже на то, что раньше работало. Проверено 120 из 270, найдено 3",
+      "Сайт перестал отвечать даже на то, что раньше работало. Проверено 120 из 331, найдено 3",
     );
     assert.strictEqual(
       said(1, { end: "unsent" }),
-      "Роутер не смог отправить десять стратегий подряд. Проверено 120 из 270, найдено 1",
+      "Роутер не смог отправить десять стратегий подряд. Проверено 120 из 331, найдено 1",
     );
     assert.strictEqual(
       said(0, { end: "unsent", sites: [site("unsent")] }),
@@ -328,31 +330,109 @@ describe("the words of the strategy check", () => {
     );
     assert.strictEqual(
       said(0, { end: "silent" }),
-      "Сайт не отвечает, соединения с ним не открываются. Проверено 120 из 270",
+      "Сайт не отвечает, соединения с ним не открываются. Проверено 120 из 331",
     );
     assert.strictEqual(
       said(3, { state: "stopped" }),
-      "Подбор остановлен. Проверено 120 из 270, найдено 3",
+      "Подбор остановлен. Проверено 120 из 331, найдено 3",
     );
     assert.strictEqual(
       said(0, { state: "timeout" }),
-      "Подбор не уложился в срок. Проверено 120 из 270",
+      "Подбор не уложился в срок. Проверено 120 из 331",
     );
-    assert.strictEqual(said(0, { state: "failed" }), "Подбор прервался. Проверено 120 из 270");
+    assert.strictEqual(said(0, { state: "failed" }), "Подбор прервался. Проверено 120 из 331");
     assert.strictEqual(
       said(3, { state: "uplink_changed" }),
-      "Подбор прервался: десинк-туннель выключили или сменился его выход. Проверено 120 из 270, найдено 3",
+      "Подбор прервался: десинк-туннель выключили или сменился его выход. Проверено 120 из 331, найдено 3",
     );
     assert.strictEqual(said(0, { state: "stopped", done: 0, total: 0 }), "Подбор остановлен");
-    assert.strictEqual(said(0, { ...all, end: "none" }, en), "All 270 were tried, none helped");
+    assert.strictEqual(said(0, { ...all, end: "none" }, en), "All 331 were tried, none helped");
+  });
+
+  it("a QUIC search is told by its QUIC column, and a site that never answers may have no HTTP/3", () => {
+    const said = (state: string, end: string, found = 0, t = tr) =>
+      searchResult(
+        hunt({ state: "done", end, found, done: 105, total: 105, sites: [quic(state, "a.ru")] }),
+        t,
+      );
+    const why = "a.ru не отвечает по QUIC. Возможно, у сайта просто нет HTTP/3, ищите по HTTPS";
+    assert.strictEqual(said("silent", "silent"), why);
+    assert.strictEqual(said("closed", "none"), why);
+    assert.strictEqual(
+      said("closed", "none", 0, en),
+      "a.ru does not answer over QUIC. The site may just have no HTTP/3, search over HTTPS",
+    );
+    assert.strictEqual(said("closed", "silent"), why);
+    assert.strictEqual(
+      said("closed", "silent", 4),
+      "Сайт не отвечает, соединения с ним не открываются. Проверено 105 из 105, найдено 4",
+    );
+    assert.strictEqual(said("closed", "none", 2), "Прошли все 105, найдено 2");
+    assert.strictEqual(
+      said("open", "none"),
+      "a.ru открывается и без стратегии. Выберите другой сайт, который у вас не открывается",
+    );
+    assert.strictEqual(said("no_address", "none"), "Адрес a.ru не найден. Проверьте имя сайта");
+    assert.strictEqual(said("unsent", "unsent"), "Роутер не смог ничего отправить этому сайту");
+    assert.strictEqual(
+      searchResult(
+        hunt({ state: "stopped", found: 1, done: 40, total: 105, sites: [quic("closed", "a.ru")] }),
+        tr,
+      ),
+      "Подбор остановлен. Проверено 40 из 105, найдено 1",
+    );
+  });
+
+  it("the next search is by the other protocol or by the full set, else there is none", () => {
+    const next = (set: any, sites: any[], extra: object = {}) =>
+      nextSet(hunt({ state: "done", end: "none", found: 0, sites, ...extra }), set);
+    assert.strictEqual(next("quick", [site("closed", "a.ru")]), "full");
+    assert.strictEqual(next("quick", [site("closed", "a.ru")], { found: 1 }), "");
+    assert.strictEqual(next("full", [site("closed", "a.ru")]), "");
+    assert.strictEqual(next("quic", [quic("silent", "a.ru")], { end: "silent" }), "quick");
+    assert.strictEqual(next("quic", [quic("closed", "a.ru")]), "quick");
+    for (const set of ["quick", "full"]) {
+      assert.strictEqual(next(set, [site("open", "a.ru")]), "quic", set);
+    }
+    assert.strictEqual(next("quic", [quic("open", "a.ru")]), "");
+    assert.strictEqual(next("quick", [site("open", "a.ru")], { state: "failed" }), "");
+    assert.strictEqual(next("quick", [site("silent", "a.ru")], { end: "silent" }), "");
+    assert.strictEqual(next("quick", [{ host: "a.ru" }], { state: "failed" }), "");
+  });
+
+  it("a search cut before its first try has no column, and is told by its state", () => {
+    const said = (state: string) =>
+      searchResult(hunt({ state, found: 0, done: 0, total: 0, sites: [{ host: "a.ru" }] }), tr);
+    assert.strictEqual(said("failed"), "Подбор прервался");
+    assert.strictEqual(
+      said("uplink_changed"),
+      "Подбор прервался: десинк-туннель выключили или сменился его выход",
+    );
+  });
+
+  it("the last search is named by its site, and by QUIC when it was one", () => {
+    assert.strictEqual(lastSearch("a.ru", false, tr), "Прошлый подбор для a.ru");
+    assert.strictEqual(lastSearch("a.ru", true, tr), "Прошлый подбор для a.ru по QUIC");
+    assert.strictEqual(lastSearch("a.ru", true, en), "The last search for a.ru over QUIC");
+  });
+
+  it("the last search names its tunnel when it is told", () => {
+    assert.strictEqual(
+      lastSearch("a.ru", false, tr, "Второй"),
+      "Прошлый подбор для a.ru через туннель Второй",
+    );
+    assert.strictEqual(
+      lastSearch("a.ru", true, en, "Second"),
+      "The last search for a.ru over QUIC through the tunnel Second",
+    );
   });
 
   it("a site that opens anyway or has no address ends the search with that", () => {
     const said = (state: string, end: string) =>
-      searchResult(hunt({ state: "done", end, sites: [site(state, "a.ru")] }), 0, tr);
+      searchResult(hunt({ state: "done", end, sites: [site(state, "a.ru")] }), tr);
     assert.strictEqual(
       said("open", "none"),
-      "a.ru открывается и без стратегии. Выберите другой сайт, который у вас не открывается",
+      "a.ru открывается по HTTPS и без стратегии. Поищите по QUIC или выберите другой сайт, который у вас не открывается",
     );
     assert.strictEqual(said("no_address", "none"), "Адрес a.ru не найден. Проверьте имя сайта");
     assert.strictEqual(

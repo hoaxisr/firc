@@ -2954,10 +2954,11 @@ definitions:
     description: 'A check has text and pick; a search has find instead and exactly one site'
     properties:
       find:
-        description: 'Search for strategies that open the site: quick plays about 230 of them in 1 to 12 minutes, full about 2500 in 11 minutes to 2 hours; 3 hours at most'
+        description: 'Search for strategies that open the site: quick plays about 330 TLS strategies in about 1 to 12 minutes, full about 3000 in about 11 minutes to 2 hours, quic about 105 QUIC strategies in about 1 to 6 minutes; 3 hours at most'
         enum:
         - quick
         - full
+        - quic
         type: string
       pick:
         description: 'The numbers of the strategies to check, as POST /api/v1/strategies/parse numbers them in this text; ones it calls ok or known, none twice'
@@ -2978,6 +2979,10 @@ definitions:
       text:
         description: 'The whole paste the numbers are of, as in StrategyParseReq'
         example: '--filter-tcp=443 --lua-desync=multisplit:pos=1,midsld'
+        type: string
+      tunnel:
+        description: 'The id of the desync tunnel the check or the search goes out through, enabled; without it the first enabled desync tunnel'
+        example: dsy1
         type: string
     required:
     - sites
@@ -3022,7 +3027,7 @@ definitions:
         type: integer
     type: object
   types.StrategyCheckSite:
-    description: 'The site without any strategy: tcp when a TLS strategy or a search is played, quic when a QUIC strategy is'
+    description: 'The site without any strategy: tcp when a TLS strategy or a quick or full search is played, quic when a QUIC strategy or a quic search is'
     properties:
       host:
         example: rutracker.org
@@ -3112,7 +3117,7 @@ definitions:
           $ref: '#/definitions/types.StrategyCheckSite'
         type: array
       state:
-        description: 'idle: no check since the start; done: every attempt is over; timeout: it took too long; failed: the checking process ended early; uplink_changed: the first enabled desync tunnel got another uplink, is gone, or another one took its place. The rows stay until the next check'
+        description: 'idle: no check since the start; done: every attempt is over; timeout: it took too long; failed: the checking process ended early; uplink_changed: its desync tunnel got another uplink or is gone. The rows stay until the next check'
         enum:
         - idle
         - running
@@ -3125,6 +3130,9 @@ definitions:
       total:
         description: 'Attempts made and left, counting one for a strategy not tried on a site yet: grows when it opens the site, shrinks when a site needs no check. Of a search, strategies in the set, 0 while they are counted: shrinks when a family with a find is left'
         type: integer
+      tunnel:
+        description: 'The desync tunnel the check or the search really goes out through, also when the request named none; absent before the first check, or when no desync tunnel was enabled at its start'
+        type: string
     type: object
   types.StrategyErrorRes:
     properties:
@@ -3318,9 +3326,13 @@ definitions:
         - ''
         - quick
         - full
+        - quic
         type: string
       site:
         example: rutracker.org
+        type: string
+      tunnel:
+        description: 'The desync tunnel the search went out through; absent when there was none or no desync tunnel was enabled'
         type: string
     type: object
   types.StrategyParseReq:
@@ -3496,11 +3508,16 @@ definitions:
     type: object
   types.DesyncMemoryRes:
     properties:
+      full:
+        description: 'Only when true: the table of 32 rows is full, names may be missing from it'
+        example: true
+        type: boolean
       groups:
         items:
           $ref: '#/definitions/types.DesyncMemoryGroup'
         type: array
       keys:
+        description: 'A row the engine forgot (a day since at) without a win, through the fallback or closed is left out'
         items:
           $ref: '#/definitions/types.DesyncMemoryRow'
         type: array
@@ -3512,7 +3529,7 @@ definitions:
         example: 1791300000
         type: integer
       closed:
-        description: 'QUIC only: every QUIC strategy failed, the name goes over TCP until the memory expires; false once at is more than 24 hours past'
+        description: 'QUIC only: the name is refused over QUIC and goes over TCP. Every QUIC strategy failed and no fallback takes the name, or the fallback did not answer it, or the fallback is up, no QUIC strategy was found and the name opens over TCP'
         example: false
         type: boolean
       key:
@@ -3525,6 +3542,10 @@ definitions:
       losses:
         example: 1
         type: integer
+      pinned:
+        description: 'Only on a name some rule of a group on the tunnel pins for the row''s protocol: the strategy id the rule names, whether or not it exists; empty when groups pin the name differently, nothing plays then'
+        example: golden:7
+        type: string
       proto:
         enum:
         - tcp
@@ -3540,7 +3561,7 @@ definitions:
         example: golden:7
         type: string
       via:
-        description: 'Only on a desync tunnel with a fallback: desync when a strategy is learned for the name, fallback when its flows go through the fallback'
+        description: 'Only on a desync tunnel with a fallback: desync when a strategy is learned for the name, fallback when its flows go through the fallback; absent while the fallback is down and no strategy is learned, and on a closed name that opens over TCP'
         enum:
         - desync
         - fallback
@@ -5792,7 +5813,7 @@ paths:
     post:
       consumes:
       - application/json
-      description: 'Tries the picked strategies of a paste on up to 5 sites, 3 attempts each, from the router itself over the uplink of the first enabled desync tunnel, or the default route. Each site is tried without a strategy first. With find it searches one site for strategies that open it, and ends when the set runs out, at finds in 10 families, or when the site turns away; the page may be closed meanwhile. One check or search runs at a time. Stores nothing'
+      description: 'Tries the picked strategies of a paste on up to 5 sites, 3 attempts each, from the router itself over the uplink of the first enabled desync tunnel, or the default route; tunnel names another enabled desync tunnel to go out through. Each site is tried without a strategy first. With find it searches one site for strategies that open it, and ends when the set runs out, at finds in 10 families, or when the site turns away; the page may be closed meanwhile. One check or search runs at a time. Stores nothing'
       parameters:
       - description: 'Sites, the paste and the picked numbers, or a site and find'
         in: body
@@ -5808,7 +5829,7 @@ paths:
           schema:
             $ref: '#/definitions/types.StrategyCheckStartRes'
         "400":
-          description: 'Bad Request -- a bad or repeated site (value, arg is the site), a bad list or a number the text does not have (value, arg is sites, pick, text or find), a picked strategy that cannot run (its own code), or a text that parse refuses as a whole'
+          description: 'Bad Request -- a bad or repeated site (value, arg is the site), a bad list or a number the text does not have (value, arg is sites, pick, text, find or tunnel), a tunnel that is unknown, disabled or not a desync tunnel (value, arg is tunnel), a picked strategy that cannot run (its own code), or a text that parse refuses as a whole'
           schema:
             $ref: '#/definitions/types.StrategyErrorRes'
         "409":
@@ -5820,7 +5841,7 @@ paths:
           schema:
             $ref: '#/definitions/types.StrategyErrorRes'
         "503":
-          description: 'Service Unavailable -- DNS over HTTPS did not start (no_doh), or the rule and table of the uplink of the first enabled desync tunnel could not be set up (no_uplink, arg is its device)'
+          description: 'Service Unavailable -- DNS over HTTPS did not start (no_doh), or the rule and table of the uplink of the desync tunnel could not be set up (no_uplink, arg is its device)'
           schema:
             $ref: '#/definitions/types.StrategyErrorRes'
       summary: 'Check strategies on sites'

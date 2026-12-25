@@ -241,8 +241,8 @@ void ctl_emit_no_node(int retry_s) {
     emit(l, (size_t)n);
 }
 
-void ctl_emit_dsy(const char *host, const char *id, uint32_t wins, uint32_t losses, uint64_t at, bool quic, bool closed,
-                  const char *via, bool learning, uint64_t retry_at, size_t keys) {
+void ctl_emit_dsy(const char *host, const char *id, uint32_t wins, uint32_t losses, uint64_t at, uint64_t seen,
+                  bool quic, bool closed, const char *via, bool learning, uint64_t retry_at, size_t keys) {
     char k[300], l[600], v[64] = "";
     if (!ctl_json_str(k, sizeof k, host)) return;
     bool fb = via && strcmp(via, "fallback") == 0;
@@ -254,8 +254,8 @@ void ctl_emit_dsy(const char *host, const char *id, uint32_t wins, uint32_t loss
         snprintf(v, sizeof v, ",\"via\":\"%s\"", fb ? "fallback" : "desync");
     int n = snprintf(l, sizeof l,
                      "{\"type\":\"dsy\",\"key\":%s,\"id\":\"%s\",\"wins\":%" PRIu32 ",\"losses\":%" PRIu32
-                     ",\"at\":%" PRIu64 "%s%s%s,\"keys\":%zu}\n",
-                     k, id, wins, losses, at, quic ? ",\"proto\":\"quic\"" : "",
+                     ",\"at\":%" PRIu64 ",\"seen\":%" PRIu64 "%s%s%s,\"keys\":%zu}\n",
+                     k, id, wins, losses, at, seen, quic ? ",\"proto\":\"quic\"" : "",
                      quic && closed ? ",\"closed\":true" : "", v, keys);
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
 }

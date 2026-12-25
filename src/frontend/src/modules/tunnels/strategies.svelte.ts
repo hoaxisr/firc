@@ -114,8 +114,8 @@ export async function uploadStrategyFile(name: string, file: Blob): Promise<void
 export const removeStrategyFile = (name: string) =>
   change(fetcher.delete(`/strategy-files/${encodeURIComponent(name)}`, { quiet: true }));
 
-const worded = (reason: typeof refusalReason) => (error: unknown) =>
-  error instanceof HttpError ? reason(error.message, t) : t("Request failed");
+const worded = (reason: typeof refusalReason) => (error: unknown, tunnel?: string) =>
+  error instanceof HttpError ? reason(error.message, t, tunnel) : t("Request failed");
 
 export const strategyFailure = worded(refusalReason);
 export const fileFailure = worded(fileReason);

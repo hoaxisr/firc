@@ -113,6 +113,7 @@ size_t firc_tunrun_desync_own(const firc_tunrun_t *t, firc_tunrun_own_t out[FIRC
 
 size_t firc_tunrun_desync_snapshot(const firc_tunrun_t *t, const char *id, firc_dsy_entry_t *out, size_t cap);
 size_t firc_tunrun_desync_count(const firc_tunrun_t *t, const char *id);
+bool firc_tunrun_desync_full(const firc_tunrun_t *t, const char *id);
 firc_err_t firc_tunrun_desync_clear(firc_tunrun_t *t, const char *id);
 
 /* See firc_tunsup_start_seq, firc_tunsup_started and firc_tunsup_updated. */

@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -18,7 +19,8 @@ typedef struct {
     size_t n_sites;
     int pick[FIRC_STRATCHECK_STRATEGIES];
     size_t n_pick;
-    bool full;
+    firc_sc_set_t set;
+    const char *tunnel;
 } asked_t;
 
 static bool refuse_value(firc_http_res_t *res, const char *error, const char *arg)
@@ -76,10 +78,15 @@ static bool read_pick(const cJSON *list, asked_t *a, firc_http_res_t *res)
 
 static bool read_find(const cJSON *find, asked_t *a, firc_http_res_t *res)
 {
-    a->full = cJSON_IsString(find) && strcmp(find->valuestring, "full") == 0;
-    if (!a->full && (!cJSON_IsString(find) || strcmp(find->valuestring, "quick") != 0)) {
-        return refuse_value(res, "find is quick or full", "find");
+    const char *name = cJSON_IsString(find) ? find->valuestring : "";
+    int set = 0;
+    while (set < FIRC_SC_SET_N && strcmp(name, firc_sc_set_names[set]) != 0) {
+        set++;
     }
+    if (set == FIRC_SC_SET_N) {
+        return refuse_value(res, "find is quick, full or quic", "find");
+    }
+    a->set = (firc_sc_set_t)set;
     return a->n_sites == 1 || refuse_value(res, "a search takes one site", "sites");
 }
 
@@ -103,32 +110,45 @@ static bool take_picked(const asked_t *a, const firc_strat_found_t *found, firc_
     return true;
 }
 
-static const firc_tunnel_t *first_desync(const firc_tunrun_t *run)
+static const firc_tunnel_t *desync_named(const firc_tunrun_t *run, const char *id)
 {
     const firc_tunnels_t *all = run != NULL ? firc_tunrun_config(run) : NULL;
     for (size_t i = 0; all != NULL && i < all->n; i++) {
-        if (all->t[i].enable && all->t[i].desync) {
+        if (all->t[i].enable && all->t[i].desync && (id[0] == 0 || strcmp(all->t[i].id, id) == 0)) {
             return &all->t[i];
         }
     }
     return NULL;
 }
 
-static uint32_t desync_mark(const firc_tunrun_t *run)
+static bool read_tunnel(const firc_tunrun_t *run, const cJSON *body, asked_t *a, firc_http_res_t *res)
 {
-    const firc_tunnel_t *t = first_desync(run);
+    const cJSON *tunnel = cJSON_GetObjectItemCaseSensitive(body, "tunnel");
+    if (tunnel == NULL) {
+        return true;
+    }
+    if (!cJSON_IsString(tunnel) || tunnel->valuestring[0] == 0 || desync_named(run, tunnel->valuestring) == NULL) {
+        return refuse_value(res, "tunnel is an enabled desync tunnel", "tunnel");
+    }
+    a->tunnel = tunnel->valuestring;
+    return true;
+}
+
+static uint32_t desync_mark(const firc_tunrun_t *run, const char *id)
+{
+    const firc_tunnel_t *t = desync_named(run, id);
     uint32_t mark = 0;
     bool held = false;
     return t != NULL && firc_tunrun_mark_of(run, t->id, &mark, &held) ? mark : 0;
 }
 
-static uint32_t uplink_now(void *run)
+static uint32_t uplink_now(void *run, const char *tunnel)
 {
-    const firc_tunnel_t *t = first_desync(run);
+    const firc_tunnel_t *t = desync_named(run, tunnel);
     if (t == NULL) {
         return 0;
     }
-    uint32_t way = 2166136261U ^ desync_mark(run);
+    uint32_t way = 2166136261U ^ desync_mark(run, tunnel);
     const char *dev = firc_tunnet_uplink_device(t, firc_tunrun_config(run));
     for (; dev != NULL && *dev != 0; dev++) {
         way = (way ^ (uint8_t)*dev) * 16777619U;
@@ -148,8 +168,9 @@ static void write_id(firc_http_res_t *res, int status, cJSON *o, uint32_t id)
 
 static void start(firc_tunnels_ctx_t *ctx, firc_http_res_t *res, const asked_t *a, const firc_sc_strategy_t *picked)
 {
-    const firc_tunnel_t *t = first_desync(ctx->run);
-    const uint32_t mark = desync_mark(ctx->run);
+    const char *asked = a->tunnel != NULL ? a->tunnel : "";
+    const firc_tunnel_t *t = desync_named(ctx->run, asked);
+    const uint32_t mark = desync_mark(ctx->run, asked);
     if (t != NULL && t->uplink != FIRC_UPLINK_AUTO && mark == 0) {
         write_refusal(res, 503, "the uplink of the desync tunnel is not set up", "no_uplink", t->device, NULL);
         return;
@@ -159,7 +180,7 @@ static void start(firc_tunnels_ctx_t *ctx, firc_http_res_t *res, const asked_t *
     if (ctx->check == NULL) {
         ctx->check = firc_stratcheck_new(firc_http_res_loop(res), ctx->doh);
     }
-    const firc_stratcheck_opts_t o = {
+    firc_stratcheck_opts_t o = {
         .binary = ctx->binary,
         .files = firc_strat_files_dir(),
         .strategies = firc_strat_dir(),
@@ -169,9 +190,12 @@ static void start(firc_tunnels_ctx_t *ctx, firc_http_res_t *res, const asked_t *
         .uplink = t != NULL ? uplink_now : NULL,
         .ud = ctx->run,
     };
+    if (t != NULL) {
+        snprintf(o.tunnel, sizeof o.tunnel, "%s", t->id);
+    }
     if (ctx->check != NULL) {
         err = picked != NULL ? firc_stratcheck_start(ctx->check, &o, a->site, a->n_sites, picked, a->n_pick, &id)
-                             : firc_stratcheck_find(ctx->check, &o, a->site[0], a->full, &id);
+                             : firc_stratcheck_find(ctx->check, &o, a->site[0], a->set, &id);
     }
     if (err != FIRC_OK) {
         firc_http_res_write_error(res, 500, "out of memory");
@@ -201,7 +225,7 @@ static void read_check(firc_tunnels_ctx_t *ctx, firc_http_res_t *res, const cJSO
     const cJSON *text = cJSON_GetObjectItemCaseSensitive(body, "text");
     const cJSON *find = cJSON_GetObjectItemCaseSensitive(body, "find");
     asked_t a = {.n_sites = 0};
-    if (!read_sites(cJSON_GetObjectItemCaseSensitive(body, "sites"), &a, res)) {
+    if (!read_sites(cJSON_GetObjectItemCaseSensitive(body, "sites"), &a, res) || !read_tunnel(ctx->run, body, &a, res)) {
         return;
     }
     if (find != NULL) {
@@ -255,6 +279,7 @@ static bool add_view(cJSON *o, const firc_stratcheck_view_t *v)
     if (cJSON_AddNumberToObject(o, "id", v->id) == NULL ||
         cJSON_AddStringToObject(o, "state", firc_sc_state_names[v->state]) == NULL ||
         cJSON_AddStringToObject(o, "mode", v->find ? "find" : "check") == NULL ||
+        (v->tunnel[0] != 0 && cJSON_AddStringToObject(o, "tunnel", v->tunnel) == NULL) ||
         (v->find && v->state == FIRC_SC_DONE &&
          cJSON_AddStringToObject(o, "end", firc_sc_end_names[v->end]) == NULL) ||
         (v->find && cJSON_AddNumberToObject(o, "found", v->found) == NULL) ||
@@ -331,10 +356,10 @@ static bool add_find(cJSON *list, const firc_sc_find_t *f, const firc_strat_abou
 static cJSON *finds_json(const firc_sc_finds_t *f, const firc_strat_about_t *about)
 {
     cJSON *o = cJSON_CreateObject();
-    const char *set = f->full ? "full" : "quick";
     cJSON *list = cJSON_AddNumberToObject(o, "id", f->id) != NULL &&
                           cJSON_AddStringToObject(o, "site", f->site) != NULL &&
-                          cJSON_AddStringToObject(o, "set", f->site[0] != 0 ? set : "") != NULL
+                          cJSON_AddStringToObject(o, "set", f->site[0] != 0 ? firc_sc_set_names[f->set] : "") != NULL &&
+                          (f->tunnel[0] == 0 || cJSON_AddStringToObject(o, "tunnel", f->tunnel) != NULL)
                       ? cJSON_AddArrayToObject(o, "found")
                       : NULL;
     bool ok = list != NULL;

@@ -19,7 +19,10 @@ The packets in dsyblobs.c that a strategy may name as a blob come from:
   files/fake, and the three built-in defaults fake_default_tls,
   fake_default_http and fake_default_quic;
 - nfqws/nfqws2-keenetic, revision 65bf522639ab2bf7e295cdbac47b59177ba92805
-  (MIT, Copyright (c) 2026 nfqws, the same terms as below): etc/nfqws2/blobs.
+  (MIT, Copyright (c) 2026 nfqws, the same terms as below): etc/nfqws2/blobs;
+- the same project, revision 9b8416a8a2b8e47edfe21a8912e537f968abbe23:
+  quic_initial6, quic_initial7, quic_initial8, tls_clienthello7 and
+  tls_clienthello8 of etc/nfqws2/blobs.
 
 The strategies a search plays come from:
 - zemidala/nfqws2-strategies, revision 52899adb36322d0910116da807030c97428b23f4
@@ -27,7 +30,10 @@ The strategies a search plays come from:
   dsyfindcat.c;
 - zemidala/nfqws2-ui, revision 7c36a57bd489181acf12c20bda561c37b71886f2 (MIT,
   Copyright (c) 2026 zemidala, the same terms as below): the rules of its
-  strategy generator, written anew in dsyfind.c.
+  strategy generator and its QUIC lines, written anew in dsyfind.c;
+- the blockcheck2 tests and the stock configuration of bol-van/zapret2 (MIT,
+  below) and the stock configuration of nfqws/nfqws2-keenetic (MIT, the same
+  terms as below), the revisions above: the other QUIC lines of dsyfind.c.
 
 The strategy lines and packets in tests/dsy-vectors.txt are not part of the
 programs. The packets were recorded from bol-van/zapret2 v1.0.9

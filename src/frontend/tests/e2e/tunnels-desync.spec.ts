@@ -1,7 +1,8 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { MockStrategies } from "../../dev/strategies";
 import { answerConfirm } from "./pages/confirm";
+import { setup } from "./pages/StrategiesPage";
 import { state, stubDaemon, tunnel, TunnelsPage, type Daemon } from "./pages/TunnelsPage";
 
 const AT = Math.floor(Date.parse("2026-06-01T12:00:00Z") / 1000);
@@ -33,6 +34,7 @@ const desyncTunnel = (id: string, device: string, extra: Record<string, unknown>
 type Memory = {
   rows: Record<string, unknown>[];
   groups?: { id: string; name: string; keys: string[] }[];
+  full?: true;
   gets: number;
   clears: number;
 };
@@ -41,7 +43,7 @@ async function memory(page: Page, rows: Record<string, unknown>[] = ROWS): Promi
   const seen: Memory = { rows, gets: 0, clears: 0 };
   await page.route(/\/tunnels\/[^/]+\/desync$/, (route) => {
     seen.gets++;
-    return route.fulfill({ json: { keys: seen.rows, groups: seen.groups } });
+    return route.fulfill({ json: { keys: seen.rows, groups: seen.groups, full: seen.full } });
   });
   await page.route(/\/tunnels\/[^/]+\/desync\/clear$/, (route) => {
     seen.clears++;
@@ -1205,4 +1207,347 @@ test.describe("Desync fallback", () => {
     await expect(verdicts.nth(1)).toHaveText("нет стратегии");
     await expect(card.getByRole("button", { name: "Запасной путь", exact: true })).toBeVisible();
   });
+});
+
+test.describe("Domains without a strategy", () => {
+  const known = (key: string, extra: Record<string, unknown> = {}) => ({
+    key,
+    strategy: "golden:7",
+    wins: 3,
+    losses: 1,
+    at: AT - 600,
+    proto: "tcp",
+    closed: false,
+    ...extra,
+  });
+  const lost = (key: string, extra: Record<string, unknown> = {}) =>
+    known(key, { strategy: "none", wins: 0, losses: 4, ...extra });
+  const away = { via: "fallback", learning: false, retryAt: AT + 1200 };
+  const many = (n: number, extra: Record<string, unknown> = {}) =>
+    Array.from({ length: n }, (_, i) => lost(`n${i}.example`, extra));
+
+  type Setup = NonNullable<Parameters<typeof setup>[1]> & {
+    groups?: Memory["groups"];
+    card?: string;
+  };
+
+  async function start(page: Page, rows: Record<string, unknown>[], options: Setup = {}) {
+    const { groups, card: id = "d", ...rest } = options;
+    const seen = await memory(page, rows);
+    seen.groups = groups;
+    const ui = await setup(page, {
+      steps: 0,
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      ...rest,
+    });
+    const tunnels = new TunnelsPage(page);
+    const card = tunnels.card(id);
+    await card.getByRole("button", { name: /^(Expand|Развернуть)$/ }).click();
+    await tunnels.stillAfterAnimation(id);
+    return {
+      ...ui,
+      seen,
+      card,
+      line: card.locator("[data-desync-lost]"),
+      find: card.locator("[data-desync-find]"),
+      group: (key: string) => card.locator(`[data-desync-group="${key}"]`),
+      site: ui.dialog.locator("input.site"),
+      radio: (name: string | RegExp) => ui.dialog.getByRole("radio", { name }),
+    };
+  }
+
+  test("a group tells its number folded and has the line when it is open", async ({ page }) => {
+    const rows = [
+      ...many(12, away),
+      known("won.example"),
+      lost("quiet.example", { ...away, learning: true }),
+      lost("alone.example", away),
+    ];
+    const ui = await start(page, rows, {
+      locale: "ru",
+      groups: [
+        { id: "a1", name: "YouTube", keys: rows.slice(0, 14).map((r) => r.key) },
+        { id: "a2", name: "Discord", keys: ["won.example"] },
+        { id: "a3", name: "Один", keys: ["alone.example"] },
+      ],
+    });
+    const first = ui.group("a1");
+    await expect(first.locator("[data-desync-lost-count]")).toHaveText("без стратегии 12");
+    await expect(ui.group("a2").locator("[data-desync-lost-count]")).toHaveCount(0);
+    await expect(ui.group("a3").locator("[data-desync-lost-count]")).toHaveText("без стратегии 1");
+    await expect(ui.line).toHaveCount(0);
+    await first.locator(".group-toggle").click();
+    await expect(first.locator("[data-desync-lost]")).toContainText(
+      "Без стратегии: 12 доменов, идут через запасной путь",
+    );
+    await expect(first.locator("[data-desync-find]")).toHaveText("Подобрать");
+    await ui.group("a2").locator(".group-toggle").click();
+    await expect(ui.group("a2").locator("[data-desync-row]")).toHaveCount(1);
+    await expect(ui.line).toHaveCount(1);
+    await ui.group("a3").locator(".group-toggle").click();
+    await expect(ui.group("a3").locator("[data-desync-lost]")).toContainText(
+      "Без стратегии: 1 домен, идёт через запасной путь",
+    );
+  });
+
+  test("a table without groups has the line above it until every name has a strategy", async ({
+    page,
+  }) => {
+    const ui = await start(page, [lost("a.example"), lost("b.example"), known("c.example")]);
+    await expect(ui.line.locator("span")).toHaveText("No strategy: 2 domains");
+    await expect(ui.find).toHaveText("Find");
+    const above = await ui.line.boundingBox();
+    const table = await ui.card.locator("[data-desync-memory] table").boundingBox();
+    expect(above!.y + above!.height).toBeLessThanOrEqual(table!.y + 1);
+    ui.seen.rows = [known("a.example"), known("b.example"), known("c.example")];
+    await expect(ui.line).toHaveCount(0);
+    await expect(ui.card.locator("[data-desync-row]")).toHaveCount(3);
+  });
+
+  test("the number is a floor when the router says the table is full", async ({ page }) => {
+    const rows = [
+      ...many(12, away),
+      ...Array.from({ length: 20 }, (_, i) => known(`w${i}.example`)),
+    ];
+    const ui = await start(page, rows, {
+      groups: [
+        { id: "a1", name: "YouTube", keys: rows.slice(0, 12).map((r) => r.key) },
+        { id: "a2", name: "Other", keys: [] },
+      ],
+    });
+    const count = ui.group("a1").locator("[data-desync-lost-count]");
+    await expect(count).toHaveText("no strategy 12");
+    ui.seen.rows = rows.slice(0, 29);
+    ui.seen.full = true;
+    await expect(count).toHaveText("no strategy 12+");
+    await ui.group("a1").locator(".group-toggle").click();
+    await expect(ui.line.locator("span")).toHaveText(
+      "No strategy: 12+ domains, they go through the fallback",
+    );
+  });
+
+  test("the button opens the search for the last lost name through this tunnel", async ({
+    page,
+  }) => {
+    const rows = [
+      lost("old.example", { ...away, at: AT - 900 }),
+      lost("rutracker.org", { ...away, proto: "quic", at: AT - 60 }),
+      known("won.example", { at: AT }),
+    ];
+    const ui = await start(page, rows, {
+      card: "e",
+      tunnels: [
+        desyncTunnel("d", "tunvless0", { description: "First" }),
+        desyncTunnel("e", "tunvless1", { description: "Second" }),
+      ],
+    });
+    await ui.find.click();
+    await expect(ui.site).toHaveValue("rutracker.org");
+    await expect(ui.radio(/^HTTPS/)).toBeChecked();
+    await expect(ui.radio(/^Quick/)).toBeChecked();
+    await expect(ui.dialog.locator("[data-through]")).toContainText("Second");
+    await ui.dialog.locator("[data-find-button]").click();
+    await expect
+      .poll(() => ui.asked("POST", "/strategy-check").map((r) => r.body))
+      .toEqual([{ sites: ["rutracker.org"], find: "quick", tunnel: "e" }]);
+  });
+
+  test("the button in a group searches for a name of that group", async ({ page }) => {
+    const ui = await start(
+      page,
+      [lost("new.example", { at: AT - 60 }), lost("old.example", { at: AT - 900 })],
+      {
+        groups: [
+          { id: "a1", name: "New", keys: ["new.example"] },
+          { id: "a2", name: "Old", keys: ["old.example"] },
+        ],
+      },
+    );
+    await ui.group("a2").locator(".group-toggle").click();
+    await ui.group("a2").locator("[data-desync-find]").click();
+    await expect(ui.site).toHaveValue("old.example");
+  });
+
+  test("a name that opens over TCP is searched for over QUIC", async ({ page }) => {
+    const ui = await start(page, [
+      known("youtube.com"),
+      lost("youtube.com", { proto: "quic", at: AT - 60 }),
+    ]);
+    await ui.find.click();
+    await expect(ui.site).toHaveValue("youtube.com");
+    await expect(ui.radio(/^QUIC/)).toBeChecked();
+    await ui.dialog.locator("[data-find-button]").click();
+    await expect
+      .poll(() => ui.asked("POST", "/strategy-check").map((r) => r.body))
+      .toEqual([{ sites: ["youtube.com"], find: "quic", tunnel: "d" }]);
+  });
+
+  test("the_line_during_a_search_opens_it_as_it_is", async ({ page }) => {
+    const ui = await start(page, [lost("a.example")], { locale: "ru" });
+    await expect(ui.find).toHaveText("Подобрать");
+    ui.begin({ sites: ["rutracker.org"], find: "full" });
+    await ui.enter();
+    await ui.card.getByRole("button", { name: "Развернуть", exact: true }).click();
+    await expect(ui.find).toHaveText("Идёт подбор");
+    await ui.find.click();
+    await expect(ui.site).toHaveValue("rutracker.org");
+    await expect(ui.radio("Полностью")).toBeChecked();
+    await expect(ui.dialog.locator("[data-find-button]")).toHaveText("Остановить");
+    expect(ui.asked("POST", "/strategy-check")).toEqual([]);
+    expect(ui.asked("DELETE", "/strategy-check")).toEqual([]);
+  });
+
+  test("the button is off while the tunnel is off on the router", async ({ page }) => {
+    const ui = await start(page, [lost("a.example")], {
+      tunnels: [desyncTunnel("d", "tunvless0", { enable: false })],
+    });
+    await expect(ui.find).toHaveAttribute("aria-disabled", "true");
+    await ui.find.click({ force: true });
+    await expect(ui.dialog).toHaveCount(0);
+    await ui.card.locator(".enable-tunnel").click();
+    await expect(ui.card.getByRole("switch", { name: "Switch the tunnel off" })).toBeVisible();
+    await expect(ui.find).toHaveAttribute("aria-disabled", "true");
+    await new TunnelsPage(page).save.click();
+    await expect(ui.find).toHaveAttribute("aria-disabled", "false");
+    await ui.find.click();
+    await expect(ui.site).toHaveValue("a.example");
+  });
+
+  test("focus returns to the button of the line", async ({ page }) => {
+    const ui = await start(page, [lost("a.example")]);
+    await ui.find.click();
+    await expect(ui.site).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(ui.dialog).toHaveCount(0);
+    await expect(ui.find).toBeFocused();
+  });
+
+  test("a pinned name shows its pin and is not in the number", async ({ page }) => {
+    const ui = await start(page, [
+      lost("a.example", { ...away, pinned: "golden:5" }),
+      known("b.example", { pinned: "" }),
+      lost("c.example", { pinned: "user:gone" }),
+      lost("d.example", away),
+    ]);
+    const cell = (key: string) =>
+      ui.card.locator(`[data-desync-row="${key}"] [data-desync-verdict]`);
+    await ui.section.getByRole("button", { name: /^Built-in for sites/ }).click();
+    const told = await ui.section.locator('[data-strategy-row="golden:5"] .about').innerText();
+    expect(told).not.toBe("");
+    await expect(cell("a.example").locator(".how")).toHaveText(told);
+    await expect(cell("a.example")).toHaveText(`pinned: Golden #5${told}`);
+    await expect(cell("a.example")).not.toHaveClass(/\boff\b/);
+    await expect(cell("b.example")).toHaveText("the groups pin it differently");
+    await expect(cell("b.example")).toHaveClass(/\boff\b/);
+    await expect(cell("c.example")).toHaveText("pinned: gone, there is no such strategy");
+    await expect(cell("c.example")).toHaveClass(/\boff\b/);
+    await expect(ui.card.locator("[data-desync-via]")).toHaveCount(1);
+    await expect(ui.card.locator('[data-desync-row="a.example"]')).toContainText("4");
+    await expect(ui.line.locator("span")).toHaveText(
+      "No strategy: 1 domain, it goes through the fallback",
+    );
+    await ui.find.click();
+    await expect(ui.site).toHaveValue("d.example");
+  });
+
+  test("a pin the router cannot use is grey, and is judged only by a list that came", async ({
+    page,
+  }) => {
+    const ui = await start(
+      page,
+      [known("a.example", { pinned: "user:no-file" }), known("b.example", { pinned: "user:gone" })],
+      { own: [{ name: "no-file", text: "--lua-desync=fake:blob=absent" }] },
+    );
+    const cell = (key: string) =>
+      ui.card.locator(`[data-desync-row="${key}"] [data-desync-verdict]`);
+    await expect(cell("a.example")).toHaveText("pinned: no-file, the router cannot use it");
+    await expect(cell("a.example")).toHaveClass(/\boff\b/);
+    await expect(cell("b.example")).toHaveText("pinned: gone, there is no such strategy");
+    ui.daemon.answer = (method, path) =>
+      method === "GET" && path === "/strategies" ? { status: 500, body: { error: "x" } } : null;
+    for (const [key, text] of [
+      ["a.example", "pinned: no-file"],
+      ["b.example", "pinned: gone"],
+    ]) {
+      await expect(cell(key)).toHaveText(text, { timeout: 30000 });
+      await expect(cell(key)).not.toHaveClass(/\boff\b/);
+    }
+  });
+
+  test("focus goes to the strategies block when the line has gone", async ({ page }) => {
+    const ui = await start(page, [lost("a.example")]);
+    await ui.find.click();
+    await expect(ui.site).toBeFocused();
+    ui.seen.rows = [known("a.example")];
+    await expect(ui.line).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(ui.dialog).toHaveCount(0);
+    await expect(ui.section.locator("[data-strategies-find]")).toBeFocused();
+  });
+
+  test("only a working button answers the pointer", async ({ page }) => {
+    const ui = await start(page, [lost("a.example")], {
+      tunnels: [desyncTunnel("d", "tunvless0"), desyncTunnel("e", "tunvless1", { enable: false })],
+    });
+    await page.addStyleTag({ content: "* { transition: none !important; }" });
+    const look = (button: Locator) =>
+      button.evaluate((el) => {
+        const { backgroundColor, borderColor, color } = getComputedStyle(el);
+        return [backgroundColor, borderColor, color];
+      });
+    const off = page.locator('[data-tunnel="e"] [data-desync-find]');
+    await page.locator('[data-tunnel="e"]').getByRole("button", { name: "Expand" }).click();
+    await new TunnelsPage(page).stillAfterAnimation("e");
+    for (const button of [ui.find, ui.section.locator("[data-strategies-find]")]) {
+      await page.mouse.move(0, 0);
+      const still = await look(button);
+      await button.hover();
+      expect((await look(button))[0]).not.toBe(still[0]);
+    }
+    await page.mouse.move(0, 0);
+    const still = await look(off);
+    await off.hover({ force: true });
+    expect(await off.evaluate((el) => el.matches(":hover"))).toBe(true);
+    expect(await look(off)).toEqual(still);
+  });
+
+  test("a closed name is off even when the fallback is up", async ({ page }) => {
+    const ui = await start(page, [lost("a.example", { ...away, proto: "quic", closed: true })]);
+    const verdict = ui.card.locator("[data-desync-verdict]");
+    await expect(verdict).toHaveText("closed, via TCP");
+    await expect(verdict).toHaveClass(/\boff\b/);
+    await expect(verdict.locator("[data-desync-via]")).toHaveCount(0);
+    await expect(ui.line).toHaveCount(0);
+  });
+
+  for (const groups of [true, false]) {
+    test(`the line fits 320 px ${groups ? "in a group" : "without groups"}`, async ({ page }) => {
+      await page.setViewportSize({ width: 320, height: 800 });
+      const rows = [...many(31, away), known("won.example")];
+      const ui = await start(page, rows, {
+        locale: "ru",
+        phone: true,
+        groups: groups
+          ? [
+              { id: "a1", name: "g".repeat(64), keys: rows.map((r) => r.key) },
+              { id: "a2", name: "Other", keys: [] },
+            ]
+          : [],
+      });
+      ui.seen.full = true;
+      if (groups) await ui.group("a1").locator(".group-toggle").click();
+      await expect(ui.line).toContainText("31+ доменов");
+      const wide = await ui.card
+        .locator("[data-desync-memory]")
+        .evaluate((root) =>
+          [document.documentElement, root, ...root.querySelectorAll("*")]
+            .filter((el) => el.clientWidth > 0 && el.scrollWidth > el.clientWidth)
+            .map((el) => `${el.tagName}.${el.className}`),
+        );
+      expect(wide).toEqual([]);
+      const box = (await ui.find.boundingBox())!;
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(320);
+    });
+  }
 });

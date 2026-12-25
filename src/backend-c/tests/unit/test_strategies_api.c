@@ -65,9 +65,9 @@ firc_err_t __real_firc_stratcheck_start(firc_stratcheck_t *c, const firc_stratch
                                         size_t n_sites, const firc_sc_strategy_t *strategies, size_t n, uint32_t *id);
 firc_err_t __wrap_firc_stratcheck_start(firc_stratcheck_t *c, const firc_stratcheck_opts_t *o, const char *const *sites,
                                         size_t n_sites, const firc_sc_strategy_t *strategies, size_t n, uint32_t *id);
-firc_err_t __real_firc_stratcheck_find(firc_stratcheck_t *c, const firc_stratcheck_opts_t *o, const char *site, bool full,
+firc_err_t __real_firc_stratcheck_find(firc_stratcheck_t *c, const firc_stratcheck_opts_t *o, const char *site, firc_sc_set_t set,
                                        uint32_t *id);
-firc_err_t __wrap_firc_stratcheck_find(firc_stratcheck_t *c, const firc_stratcheck_opts_t *o, const char *site, bool full,
+firc_err_t __wrap_firc_stratcheck_find(firc_stratcheck_t *c, const firc_stratcheck_opts_t *o, const char *site, firc_sc_set_t set,
                                        uint32_t *id);
 const firc_sc_finds_t *__real_firc_stratcheck_finds(const firc_stratcheck_t *c);
 const firc_sc_finds_t *__wrap_firc_stratcheck_finds(const firc_stratcheck_t *c);
@@ -137,14 +137,15 @@ static firc_stratcheck_opts_t local_opts(const firc_stratcheck_opts_t *o)
     return local;
 }
 
-firc_err_t __wrap_firc_stratcheck_find(firc_stratcheck_t *c, const firc_stratcheck_opts_t *o, const char *site, bool full,
+firc_err_t __wrap_firc_stratcheck_find(firc_stratcheck_t *c, const firc_stratcheck_opts_t *o, const char *site, firc_sc_set_t set,
                                        uint32_t *id)
 {
     size_t at = note_opts(o);
-    snprintf(g_asked + at, sizeof g_asked - at, "%s %s %s\n", site, full ? "full" : "quick",
+    static const char *const sets[] = {"quick", "full", "quic"};
+    snprintf(g_asked + at, sizeof g_asked - at, "%s %s %s\n", site, sets[set],
              strcmp(o->strategies, g_sx->strat) == 0 ? "own" : o->strategies);
     firc_stratcheck_opts_t local = local_opts(o);
-    return __real_firc_stratcheck_find(c, &local, site, full, id);
+    return __real_firc_stratcheck_find(c, &local, site, set, id);
 }
 
 const firc_sc_finds_t *__wrap_firc_stratcheck_finds(const firc_stratcheck_t *c)
@@ -1693,6 +1694,113 @@ TEST a_check_without_the_uplink_of_its_tunnel_is_refused(void)
     PASS();
 }
 
+static firc_tunnel_t g_pair[4];
+
+static void set_pair(void)
+{
+    static const struct {
+        const char *id;
+        bool enable, desync;
+    } row[] = {{"off", false, true}, {"n1", true, false}, {"d1", true, true}, {"d2", true, true}};
+    memset(g_pair, 0, sizeof g_pair);
+    for (int i = 0; i < 4; i++) {
+        snprintf(g_pair[i].id, sizeof g_pair[i].id, "%s", row[i].id);
+        g_pair[i].enable = row[i].enable;
+        g_pair[i].desync = row[i].desync;
+    }
+    g_tunnels.t = g_pair;
+    g_tunnels.n = 4;
+    g_held = true;
+}
+
+TEST a_search_names_its_tunnel_and_set(void)
+{
+    set_pair();
+    ASSERT(sx_start(NULL) != NULL);
+    uint32_t id = 0;
+    ASSERT_EQ(202, start_check("{\"sites\":[\"a.test\"],\"find\":\"quic\",\"tunnel\":\"d2\"}", &id));
+    ASSERT_STR_EQ("the-tunvless files 0x60000 https://1.1.1.1/dns-query https://8.8.8.8/dns-query\na.test quic own\n",
+                  g_asked);
+    char want[512];
+    snprintf(want, sizeof want,
+             "{\"id\":%u,\"state\":\"running\",\"mode\":\"find\",\"tunnel\":\"d2\",\"found\":0,\"done\":0,\"total\":0,"
+             "\"leftS\":0,\"sites\":[{\"host\":\"a.test\",\"quic\":{\"state\":\"wait\",\"opened\":0,\"tried\":0}}],"
+             "\"pick\":[],\"rows\":[]}",
+             id);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call("GET", CHECK, NULL, &ans));
+    ASSERT(answer_is(ans, want));
+    ASSERT_EQ(200, call("GET", FINDS, NULL, &ans));
+    snprintf(want, sizeof want, "{\"id\":%u,\"site\":\"a.test\",\"set\":\"quic\",\"tunnel\":\"d2\",\"found\":[]}", id);
+    ASSERT(answer_is(ans, want));
+    PASS();
+}
+
+TEST a_check_takes_the_tunnel_it_names(void)
+{
+    set_pair();
+    ASSERT(sx_start(NULL) != NULL);
+    uint32_t id = 0;
+    ASSERT_EQ(202, start_check("{\"sites\":[\"a.test\"],\"text\":\"" OK_A "\",\"pick\":[1],\"tunnel\":\"d2\"}", &id));
+    ASSERT_EQ(g_asked, strstr(g_asked, "the-tunvless files 0x60000 "));
+    ASSERT(check_says("tunnel", "\"d2\""));
+    PASS();
+}
+
+TEST a_search_without_a_tunnel_takes_the_first(void)
+{
+    set_pair();
+    ASSERT(sx_start(NULL) != NULL);
+    uint32_t id = 0;
+    ASSERT_EQ(202, start_check("{\"sites\":[\"a.test\"],\"find\":\"quick\"}", &id));
+    ASSERT_EQ(g_asked, strstr(g_asked, "the-tunvless files 0x50000 "));
+    ASSERT(check_says("tunnel", "\"d1\""));
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call("GET", FINDS, NULL, &ans));
+    ASSERT_STR_EQ("d1", str_at(ans, "tunnel"));
+    ASSERT_STR_EQ("quick", str_at(ans, "set"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST a_tunnel_that_cannot_search_is_refused(void)
+{
+    static const char *const tunnel[] = {"\"nosuch\"", "\"off\"", "\"n1\"", "\"\"", "7", "null"};
+    set_pair();
+    ASSERT(sx_start(NULL) != NULL);
+    for (size_t i = 0; i < sizeof tunnel / sizeof *tunnel; i++) {
+        for (int find = 0; find < 2; find++) {
+            char body[256];
+            snprintf(body, sizeof body,
+                     find ? "{\"sites\":[\"a.test\"],\"find\":\"quick\",\"tunnel\":%s}"
+                          : "{\"sites\":[\"a.test\"],\"text\":\"" OK_A "\",\"pick\":[1],\"tunnel\":%s}",
+                     tunnel[i]);
+            cJSON *ans = NULL;
+            ASSERT_EQm(body, 400, call("POST", CHECK, body, &ans));
+            ASSERT_STR_EQm(body, "value", str_at(ans, "code"));
+            ASSERT_STR_EQm(body, "tunnel", str_at(ans, "arg"));
+            cJSON_Delete(ans);
+        }
+    }
+    ASSERT_STR_EQ("", g_asked);
+    ASSERT(check_says("state", "\"idle\""));
+    PASS();
+}
+
+TEST a_check_ends_when_its_own_tunnel_goes(void)
+{
+    set_pair();
+    ASSERT(sx_start(NULL) != NULL);
+    uint32_t id = 0;
+    ASSERT_EQ(202, start_check("{\"sites\":[\"a.test\"],\"find\":\"quick\",\"tunnel\":\"d2\"}", &id));
+    g_pair[2].enable = false;
+    ASSERT_FALSE(check_ends(1200, "\"uplink_changed\""));
+    ASSERT(check_says("state", "\"running\""));
+    g_pair[3].enable = false;
+    ASSERT(check_ends(1500, "\"uplink_changed\""));
+    PASS();
+}
+
 TEST a_close_stops_the_check_and_takes_no_other(void)
 {
     ASSERT(sx_start(NULL) != NULL);
@@ -1791,6 +1899,11 @@ SUITE(strategies_api)
     RUN_TEST(a_check_ends_when_its_tunnel_gets_another_interface);
     RUN_TEST(a_check_ends_when_a_tunnel_without_an_uplink_goes);
     RUN_TEST(a_check_without_the_uplink_of_its_tunnel_is_refused);
+    RUN_TEST(a_search_names_its_tunnel_and_set);
+    RUN_TEST(a_check_takes_the_tunnel_it_names);
+    RUN_TEST(a_search_without_a_tunnel_takes_the_first);
+    RUN_TEST(a_tunnel_that_cannot_search_is_refused);
+    RUN_TEST(a_check_ends_when_its_own_tunnel_goes);
     RUN_TEST(a_close_stops_the_check_and_takes_no_other);
     RUN_TEST(a_check_leaves_by_the_way_of_the_first_desync_tunnel);
     RUN_TEST(delete_of_a_strategy_that_never_played_restarts_nothing);

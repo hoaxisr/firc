@@ -145,7 +145,7 @@ typedef struct {
     char key[FIRC_DSY_KEY_MAX + 1];
     char strategy[FIRC_DSY_STRATEGY_MAX + 1];
     uint32_t wins, losses;
-    int64_t at;
+    int64_t at, seen;
     bool quic;
     bool closed;
     uint8_t via;
@@ -156,6 +156,7 @@ typedef struct {
 size_t firc_tunsup_desync_snapshot(const firc_tunsup_t *s, const char *id, firc_dsy_entry_t *out, size_t cap,
                                    int64_t now_s);
 size_t firc_tunsup_desync_count(const firc_tunsup_t *s, const char *id);
+bool firc_tunsup_desync_full(const firc_tunsup_t *s, const char *id);
 
 typedef struct {
     char id[48];

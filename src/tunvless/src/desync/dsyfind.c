@@ -23,6 +23,7 @@ enum {
     MADE_N = MADE_CUTS + MADE_FAKES + MADE_HOSTS + MADE_FAKES_CUTS + MADE_FAKED + MADE_ODD + MADE_REPEATS,
     RAW_N = URGENT + DSYF_CATALOGUE_N + MADE_N,
 };
+enum { QUIC_DECOYS = 84, QUIC_LINES = 12, QUIC_FRAGMENTS = 9, QUIC_N = QUIC_DECOYS + QUIC_LINES + QUIC_FRAGMENTS };
 
 static const char *const cutters[] = {"multisplit", "multidisorder"};
 static const char *const fakers[] = {"fakedsplit", "fakeddisorder"};
@@ -51,6 +52,39 @@ static const char *const odd[] = {
     "multidisorder:pos=midsld:seqovl=midsld-1",
     "multidisorder:pos=2,midsld:seqovl=1",
 };
+static const char *const quic_packets[] = {
+    "quic_initial",
+    "quic_initial2",
+    "quic_initial4",
+    "quic_initial7",
+    "quic_initial8",
+    "quic_initial_facebook_com",
+    "quic_initial_facebook_com_quiche",
+    "quic_initial_rr1---sn-xguxaxjvh-n8me_googlevideo_com_kyber_1",
+    "quic_initial_rr1---sn-xguxaxjvh-n8me_googlevideo_com_kyber_2",
+    "quic_initial_rr2---sn-gvnuxaxjvh-o8ge_googlevideo_com",
+    "quic_initial_rutracker_org",
+    "quic_initial_rutracker_org_kyber_1",
+    "quic_initial_rutracker_org_kyber_2",
+    "quic_initial_vk_com",
+};
+static const char *const quic_decoys[] = {"repeats=6",          "repeats=2",          "repeats=11",
+                                          "repeats=6:ip_ttl=4", "repeats=6:ip_ttl=7", "repeats=6 udplen:increment=8"};
+static const char *const quic_lines[] = {
+    "fake:blob=fake_default_quic:repeats=6",
+    "fake:blob=fake_default_quic:repeats=11",
+    "fake:blob=fake_default_quic:repeats=2",
+    "fake:blob=fake_default_quic:repeats=4",
+    "fake:blob=fake_default_quic:repeats=5",
+    "fake:blob=fake_default_quic:repeats=10",
+    "fake:blob=fake_default_quic:repeats=16",
+    "fake:blob=fake_default_quic:repeats=20",
+    "fake:blob=0x00000000000000000000000000000000:repeats=6",
+    "fake:blob=fake_default_quic:repeats=6 udplen:increment=2",
+    "udplen:increment=2",
+    "udplen:increment=8",
+};
+static const int quic_fragments[] = {8, 16, 32, 64, 88};
 
 _Static_assert(MADE_CUTS == COUNT(cutters) * COUNT(cuts), "cuts");
 _Static_assert(MADE_FAKES == FOOLS * COUNT(fakes), "fakes");
@@ -58,6 +92,9 @@ _Static_assert(MADE_HOSTS == FOOLS * 2 * HOSTS, "hosts");
 _Static_assert(MADE_FAKES_CUTS == MADE_CUTS * MADE_FAKES, "fakes before cuts");
 _Static_assert(MADE_FAKED == COUNT(fakers) * (COUNT(cuts) - 1) * FOOLS, "faked cuts");
 _Static_assert(MADE_ODD == COUNT(odd), "odd ones");
+_Static_assert(QUIC_DECOYS == COUNT(quic_packets) * COUNT(quic_decoys), "quic decoys");
+_Static_assert(QUIC_LINES == COUNT(quic_lines), "quic lines");
+_Static_assert(QUIC_FRAGMENTS == 2 * COUNT(quic_fragments) - 1, "quic fragments");
 
 struct item {
     uint16_t raw, turn, family;
@@ -70,9 +107,10 @@ struct family {
 };
 
 struct dsyf {
-    size_t raw_n, raw_at, n, at, total, families;
+    enum dsyf_set set;
+    size_t parts, raw_n, raw_at, n, at, total, families;
     struct family *family;
-    struct item item[RAW_N];
+    struct item item[];
 };
 
 static size_t digit(size_t *i, size_t base) {
@@ -89,7 +127,6 @@ static void fool_name(size_t i, char out[32]) {
 
 static int make_stages(size_t i, char *out, size_t cap, char fool[32]) {
     size_t f, v, p;
-    fool[0] = 0;
     if (i < URGENT) {
         snprintf(out, cap, "%s", urgent[i]);
         return 1;
@@ -148,10 +185,29 @@ static int make_stages(size_t i, char *out, size_t cap, char fool[32]) {
     return 0;
 }
 
-static int make(size_t i, char *out, size_t cap) {
-    char stages[DSYF_TEXT_MAX], fool[32];
-    int quick = make_stages(i, stages, sizeof stages, fool);
-    size_t n = i < URGENT ? (size_t)snprintf(out, cap, "--in-range=-s1 ") : 0;
+static int make_quic(size_t i, char *out, size_t cap) {
+    if (i < QUIC_DECOYS) {
+        size_t p = digit(&i, COUNT(quic_packets));
+        snprintf(out, cap, "fake:blob=%s:%s", quic_packets[p], quic_decoys[i]);
+        return 1;
+    }
+    i -= QUIC_DECOYS;
+    if (i < QUIC_LINES) {
+        snprintf(out, cap, "%s", quic_lines[i]);
+        return 1;
+    }
+    i -= QUIC_LINES;
+    snprintf(out, cap, "%ssend:ipfrag:ipfrag_pos_udp=%d drop", i < COUNT(quic_fragments) ? "" : "fake:blob=fake_default_quic:repeats=20 ",
+             quic_fragments[i % COUNT(quic_fragments)]);
+    return 0;
+}
+
+static int is_urgent(const struct dsyf *f, size_t raw) { return f->set != DSYF_QUIC && raw < URGENT; }
+
+static int make(const struct dsyf *f, size_t i, char *out, size_t cap) {
+    char stages[DSYF_TEXT_MAX], fool[32] = "";
+    int first = f->set == DSYF_QUIC ? make_quic(i, stages, sizeof stages) : make_stages(i, stages, sizeof stages, fool);
+    size_t n = (size_t)snprintf(out, cap, "%s", f->set == DSYF_QUIC ? "--filter-udp=443 " : is_urgent(f, i) ? "--in-range=-s1 " : "");
     for (const char *p = stages; *p; p++) {
         char one[2] = {*p, 0};
         const char *add = *p == '$' ? fool : one;
@@ -159,14 +215,14 @@ static int make(size_t i, char *out, size_t cap) {
         if (n < cap && *p != ' ') n += (size_t)snprintf(out + n, cap - n, "%s", add);
         if (n >= cap) break;
     }
-    return quick;
+    return first;
 }
 
 static int raw_step(struct dsyf *f, char *text, size_t cap, size_t *raw) {
-    while (f->raw_at < f->raw_n * RAW_N) {
+    while (f->raw_at < f->parts * f->raw_n) {
         size_t i = f->raw_at++;
-        *raw = i % RAW_N;
-        if (make(*raw, text, cap) == (i < RAW_N)) return 1;
+        *raw = i % f->raw_n;
+        if (make(f, *raw, text, cap) == (i < f->raw_n)) return 1;
     }
     return 0;
 }
@@ -183,6 +239,8 @@ static uint64_t family_hash(const struct dsy_profile *p) {
         s->pos[0] = s->urp[0] = 0;
         if (strcmp(s->seqovl, "0")) snprintf(s->seqovl, sizeof s->seqovl, "%s", s->seqovl[0] ? "1" : "");
         s->repeats = 1;
+        s->frag = s->frag != 0;
+        s->grow = (int16_t)((s->grow > 0) - (s->grow < 0));
         s->tcp_seq = s->tcp_seq != 0;
         s->tcp_ts = s->tcp_ts != 0;
         s->odd.ack = s->odd.ack != 0;
@@ -211,7 +269,7 @@ static void sort_out(struct dsyf *f, uint64_t *idents, struct dsy_user *u) {
     size_t raw, part = 0;
     while (raw_step(f, text, sizeof text, &raw)) {
         size_t k = 0;
-        if (f->raw_at > RAW_N && !part) {
+        if (f->raw_at > f->raw_n && !part) {
             part = f->n;
             for (size_t i = 0; i < f->families; i++) f->family[i].turns = 0;
         }
@@ -220,7 +278,7 @@ static void sort_out(struct dsyf *f, uint64_t *idents, struct dsy_user *u) {
         if (k < f->n) continue;
         idents[f->n] = u->ident;
         k = family_of(f, family_hash(&u->prof));
-        f->item[f->n++] = (struct item){(uint16_t)raw, raw < URGENT ? 0 : f->family[k].turns++, (uint16_t)k};
+        f->item[f->n++] = (struct item){(uint16_t)raw, is_urgent(f, raw) ? 0 : f->family[k].turns++, (uint16_t)k};
         f->family[k].left++;
     }
     if (!part) part = f->n;
@@ -231,13 +289,16 @@ static void sort_out(struct dsyf *f, uint64_t *idents, struct dsy_user *u) {
 }
 
 struct dsyf *dsyf_open(enum dsyf_set set) {
-    struct dsyf *f = calloc(1, sizeof *f);
+    size_t raw_n = set == DSYF_QUIC ? QUIC_N : RAW_N;
+    struct dsyf *f = calloc(1, sizeof *f + raw_n * sizeof *f->item);
     struct dsy_user *u = malloc(sizeof *u);
-    uint64_t *idents = malloc(RAW_N * sizeof *idents);
+    uint64_t *idents = malloc(raw_n * sizeof *idents);
     struct family *fit = NULL;
-    if (f) f->family = malloc(RAW_N * sizeof *f->family);
+    if (f) f->family = malloc(raw_n * sizeof *f->family);
     if (f && f->family && u && idents) {
-        f->raw_n = set == DSYF_FULL ? 2 : 1;
+        f->set = set;
+        f->parts = set == DSYF_QUICK ? 1 : 2;
+        f->raw_n = raw_n;
         sort_out(f, idents, u);
         fit = realloc(f->family, (f->families + 1) * sizeof *f->family);
         if (fit) f->family = fit;
@@ -255,7 +316,7 @@ int dsyf_next(struct dsyf *f, char *text, size_t cap, struct dsy_user *u, uint32
         const struct item *it = &f->item[f->at++];
         if (f->family[it->family].over) continue;
         f->family[it->family].left--;
-        make(it->raw, text, cap);
+        make(f, it->raw, text, cap);
         *family = it->family;
         if (dsy_user_parse(text, u) == 0) return 1;
         f->total--;

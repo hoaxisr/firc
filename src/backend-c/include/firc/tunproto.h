@@ -103,7 +103,7 @@ typedef struct {
     bool dsy_learning;
     int64_t retry_at;
     uint32_t wins, losses;
-    int64_t at;
+    int64_t at, seen;
     char key[FIRC_DSY_KEY_MAX + 1];
     uint32_t own_tried, own_won;
     size_t n_own_names;

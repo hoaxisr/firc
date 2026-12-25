@@ -1,8 +1,17 @@
 import assert from "node:assert";
 import { afterEach, describe, it } from "jsr:@std/testing@1.0.19/bdd";
 
+import { desyncView, pinnedBy } from "../../dev/desync-view.ts";
 import ru from "../../src/locales/ru.json" with { type: "json" };
-import { groupedRows, rowVerdict, strategyLabel } from "../../src/modules/tunnels/desync.ts";
+import {
+  groupedRows,
+  offerFor,
+  rowVerdict,
+  strategyLabel,
+  unopened,
+  unopenedText,
+} from "../../src/modules/tunnels/desync.ts";
+import { pinFault } from "../../src/modules/tunnels/strategies.ts";
 import { fallbackOptions, uplinkOptions } from "../../src/modules/tunnels/tunnel-editor.ts";
 import { installSvelteRunesMocks } from "../mocks/setup-svelte-runes.ts";
 
@@ -135,6 +144,322 @@ describe("desync tunnel data", () => {
     );
   });
 
+  const learned = (key: string, extra: Record<string, unknown> = {}) => ({
+    key,
+    proto: "tcp" as const,
+    strategy: "golden:7",
+    wins: 3,
+    losses: 1,
+    at: 1,
+    closed: false,
+    ...extra,
+  });
+  const lost = (key: string, extra: Record<string, unknown> = {}) =>
+    learned(key, { strategy: "none", wins: 0, ...extra });
+  const fallback = { via: "fallback", learning: false };
+  const quic = { proto: "quic" };
+  const seen = (rows: { key: string; at: number }[]) => rows.map(({ key, at }) => [key, at]);
+
+  it("a name lost over both protocols is counted once, by its latest row", () => {
+    const rows = [
+      lost("a.example", { at: 40 }),
+      lost("b.example", { at: 50 }),
+      lost("a.example", { at: 60, ...quic }),
+      lost("c.example", { at: 70, ...quic }),
+      lost("c.example", { at: 20 }),
+    ];
+    assert.deepStrictEqual(seen(unopened(rows)), [
+      ["c.example", 70],
+      ["a.example", 60],
+      ["b.example", 50],
+    ]);
+    assert.deepStrictEqual(
+      rows.map(({ at }) => at),
+      [40, 50, 60, 70, 20],
+    );
+  });
+
+  it("a learning, a closed and a won row are not counted", () => {
+    const rows = [
+      lost("learning.example", { via: "fallback", learning: true }),
+      lost("closed.example", { closed: true, ...quic }),
+      lost("silent.example", { closed: true, ...quic, ...fallback }),
+      learned("won.example"),
+      learned("back.example", { via: "desync" }),
+      lost("probed.example", { via: "desync" }),
+    ];
+    assert.deepStrictEqual(unopened(rows), []);
+  });
+
+  it("a name the router is learning over either protocol is not counted and not offered", () => {
+    const learning = { via: "fallback", learning: true };
+    const rows = [
+      lost("a.example", { at: 60, ...quic, ...fallback }),
+      lost("a.example", { at: 50, ...learning }),
+      lost("b.example", { at: 40, ...fallback }),
+      lost("c.example", { at: 30, ...fallback }),
+      lost("c.example", { at: 20, ...quic, ...learning }),
+    ];
+    assert.deepStrictEqual(seen(unopened(rows)), [["b.example", 40]]);
+    assert.strictEqual(offerFor(rows, "dsy").site, "b.example");
+  });
+
+  it("a name on the fallback is counted whatever it won before", () => {
+    const rows = [learned("a.example", fallback), learned("a.example", { via: "desync", ...quic })];
+    assert.deepStrictEqual(seen(unopened(rows)), [["a.example", 1]]);
+  });
+
+  it("the offer takes the latest lost name over TCP, a QUIC row too", () => {
+    const rows = [
+      lost("old.example", { at: 10 }),
+      lost("new.example", { at: 20, ...quic, ...fallback }),
+      learned("won.example", { at: 30 }),
+    ];
+    assert.deepStrictEqual(offerFor(rows, "dsy"), {
+      site: "new.example",
+      set: "quick",
+      tunnel: "dsy",
+    });
+    const both = [...rows, lost("new.example", { at: 5, ...fallback })];
+    assert.strictEqual(offerFor(both, "dsy").set, "quick");
+    const again = [...rows, learned("new.example", { at: 5, ...fallback })];
+    assert.strictEqual(offerFor(again, "dsy").set, "quick");
+  });
+
+  it("the offer is for QUIC when the same name has a TCP strategy", () => {
+    const offered = { site: "a.example", set: "quic", tunnel: "dsy" };
+    const last = lost("a.example", { at: 20, ...quic });
+    assert.deepStrictEqual(offerFor([last, learned("a.example")], "dsy"), offered);
+    const probed = lost("a.example", { via: "desync" });
+    assert.deepStrictEqual(offerFor([{ ...last, ...fallback }, probed], "dsy"), offered);
+  });
+
+  it("the line counts domains in both languages and says when they use the fallback", () => {
+    const tr = (key: string) => (ru as Record<string, string>)[key] ?? key;
+    const names = (n: number, extra = {}) =>
+      Array.from({ length: n }, (_, i) => lost(`n${i}.example`, extra));
+    const said = (n: number, extra = {}, cut = false) =>
+      unopenedText(names(n, extra), cut, tr, "ru");
+    assert.strictEqual(said(1), "Без стратегии: 1 домен");
+    assert.strictEqual(said(3), "Без стратегии: 3 домена");
+    assert.strictEqual(said(12), "Без стратегии: 12 доменов");
+    assert.strictEqual(said(1, fallback), "Без стратегии: 1 домен, идёт через запасной путь");
+    assert.strictEqual(said(22, fallback), "Без стратегии: 22 домена, идут через запасной путь");
+    assert.strictEqual(said(12, fallback), "Без стратегии: 12 доменов, идут через запасной путь");
+    assert.strictEqual(
+      said(12, fallback, true),
+      "Без стратегии: 12+ доменов, идут через запасной путь",
+    );
+    assert.strictEqual(said(2, {}, true), "Без стратегии: 2+ доменов");
+    assert.strictEqual(unopenedText(names(1), false, t, "en"), "No strategy: 1 domain");
+    assert.strictEqual(
+      unopenedText(names(1, fallback), false, t, "en"),
+      "No strategy: 1 domain, it goes through the fallback",
+    );
+    assert.strictEqual(
+      unopenedText(names(12, fallback), false, t, "en"),
+      "No strategy: 12 domains, they go through the fallback",
+    );
+  });
+
+  it("the line names the fallback when one of the counted names goes through it", () => {
+    const rows = [lost("a.example"), lost("b.example", fallback), lost("c.example")];
+    assert.strictEqual(
+      unopenedText(rows, false, t, "en"),
+      "No strategy: 3 domains, they go through the fallback",
+    );
+    const other = lost("d.example", { via: "fallback", learning: true });
+    assert.strictEqual(
+      unopenedText(unopened([lost("a.example"), lost("c.example"), other]), false, t, "en"),
+      "No strategy: 2 domains",
+    );
+  });
+
+  it("a pinned name reads as pinned before anything else", () => {
+    const tr = (key: string) => (ru as Record<string, string>)[key] ?? key;
+    const rows = [
+      learned("a.example", { pinned: "golden:5" }),
+      lost("a.example", { pinned: "golden:5", ...fallback }),
+      lost("a.example", { pinned: "golden:5", closed: true, ...quic }),
+    ];
+    for (const row of rows) {
+      assert.strictEqual(rowVerdict(row, t), "pinned: Golden #5");
+      assert.strictEqual(rowVerdict(row, tr), "закреплена Golden №5");
+      const torn = { ...row, pinned: "" };
+      assert.strictEqual(rowVerdict(torn, t), "the groups pin it differently");
+      assert.strictEqual(rowVerdict(torn, tr), "в группах закреплено по-разному");
+    }
+    assert.strictEqual(
+      rowVerdict(lost("a.example", { pinned: "user:my-cut" }), tr),
+      "закреплена my-cut",
+    );
+  });
+
+  it("a pinned plain hello reads as no strategy", () => {
+    const tr = (key: string) => (ru as Record<string, string>)[key] ?? key;
+    for (const row of [learned("a.example"), lost("a.example", { ...quic, ...fallback })]) {
+      assert.strictEqual(rowVerdict({ ...row, pinned: "none" }, t), "pinned: no strategy");
+      assert.strictEqual(rowVerdict({ ...row, pinned: "none" }, tr), "закреплено: без стратегии");
+    }
+  });
+
+  it("a pin that cannot play says why", () => {
+    const tr = (key: string) => (ru as Record<string, string>)[key] ?? key;
+    const row = lost("a.example", { pinned: "user:my-cut", ...fallback });
+    assert.strictEqual(rowVerdict(row, t, "gone"), "pinned: my-cut, there is no such strategy");
+    assert.strictEqual(rowVerdict(row, tr, "gone"), "закреплена my-cut, такой стратегии нет");
+    assert.strictEqual(rowVerdict(row, t, "refused"), "pinned: my-cut, the router cannot use it");
+    assert.strictEqual(
+      rowVerdict(row, tr, "refused"),
+      "закреплена my-cut, роутер не может её применить",
+    );
+  });
+
+  it("a pin fails when its strategy is not there, is refused or is for the other protocol", () => {
+    const own = (name: string, extra = {}) => ({
+      id: `user:${name}`,
+      kind: "user" as const,
+      name,
+      text: "",
+      parts: [],
+      ...extra,
+    });
+    const list = [
+      { ...own(""), id: "none", kind: "none" as const },
+      { ...own(""), id: "golden:5", kind: "golden" as const },
+      own("fine"),
+      own("over-quic", { proto: "quic" }),
+      own("no-file", { code: "file", arg: "a.bin", error: "needs the file" }),
+    ];
+    const of = (pinned: string | undefined, extra = {}) =>
+      pinFault(lost("a.example", { pinned, ...extra }), list);
+    for (const id of [undefined, "", "none", "golden:5", "user:fine"]) {
+      assert.strictEqual(of(id), "", id);
+    }
+    assert.strictEqual(of("user:over-quic", quic), "");
+    assert.strictEqual(of("user:gone"), "gone");
+    assert.strictEqual(of("golden:46"), "gone");
+    assert.strictEqual(of("user:no-file"), "refused");
+    assert.strictEqual(of("user:over-quic"), "refused");
+    assert.strictEqual(of("user:fine", quic), "refused");
+  });
+
+  it("a pinned row is not counted, the other protocol of its name is", () => {
+    const rows = [
+      lost("a.example", { pinned: "golden:5", at: 50 }),
+      lost("a.example", { at: 10, ...quic }),
+      lost("b.example", { pinned: "", ...fallback }),
+      lost("c.example", { pinned: "user:gone", ...fallback }),
+    ];
+    assert.deepStrictEqual(seen(unopened(rows)), [["a.example", 10]]);
+  });
+
+  it("the offer takes a pinned TCP row for an open one", () => {
+    const last = lost("a.example", { at: 20, ...quic, ...fallback });
+    const offered = { site: "a.example", set: "quic", tunnel: "dsy" };
+    for (const pinned of ["golden:5", ""]) {
+      const row = lost("a.example", { pinned, ...fallback });
+      assert.deepStrictEqual(offerFor([last, row], "dsy"), offered);
+    }
+  });
+
+  it("the mock tells the pin of a name when its groups agree", () => {
+    const group = (...rules: Record<string, unknown>[]) => ({ rules });
+    const pin = (tcp: string) => ({ rule: "a.example", strategy: { tcp } });
+    const plain = { rule: "a.example" };
+    const one = group(pin("golden:5"));
+    assert.strictEqual(
+      pinnedBy([one, group({ rule: "b.example" })], "a.example", "tcp"),
+      "golden:5",
+    );
+    assert.strictEqual(pinnedBy([one, one], "a.example", "tcp"), "golden:5");
+    assert.strictEqual(pinnedBy([one], "a.example", "quic"), undefined);
+    assert.strictEqual(pinnedBy([one], "b.example", "tcp"), undefined);
+    assert.strictEqual(pinnedBy([one, group(pin("golden:6"))], "a.example", "tcp"), "");
+    assert.strictEqual(pinnedBy([one, group(plain)], "a.example", "tcp"), "");
+    assert.strictEqual(pinnedBy([group(plain, pin("golden:5"))], "a.example", "tcp"), undefined);
+    const off = { ...plain, enable: false };
+    assert.strictEqual(pinnedBy([group(off, pin("golden:5"))], "a.example", "tcp"), "golden:5");
+  });
+
+  it("the mock keeps a name closed over the fallback only when it opens over TCP", () => {
+    const rows = [
+      lost("tcp.example", { closed: true, ...quic }),
+      learned("tcp.example"),
+      lost("none.example", { closed: true, ...quic }),
+      lost("none.example"),
+      lost("alone.example", { closed: true, ...quic }),
+    ];
+    const told = (up: boolean) =>
+      desyncView(rows, up, 1000).map(({ closed, via, learning, retryAt }) => [
+        closed,
+        via,
+        learning,
+        retryAt,
+      ]);
+    assert.deepStrictEqual(told(true), [
+      [true, undefined, undefined, undefined],
+      [false, "desync", false, 0],
+      [false, "fallback", false, 2200],
+      [false, "fallback", true, 0],
+      [false, "fallback", false, 2200],
+    ]);
+    assert.deepStrictEqual(told(false), [
+      [true, undefined, undefined, undefined],
+      [false, "desync", false, 0],
+      [true, undefined, undefined, undefined],
+      [false, undefined, undefined, undefined],
+      [true, undefined, undefined, undefined],
+    ]);
+  });
+
+  it("the mock closes a QUIC name that waits while the name opens over TCP", () => {
+    const rows = [
+      lost("first.example"),
+      lost("waits.example", quic),
+      learned("waits.example"),
+      lost("learns.example", quic),
+      learned("learns.example"),
+      lost("next.example"),
+    ];
+    const told = (over: typeof rows, up = true, plays?: (key: string, proto: string) => any) =>
+      desyncView(over, up, 1000, plays).map(({ closed, via }) => [closed, via]);
+    const first = rows.slice(1);
+    assert.deepStrictEqual(told(first), [
+      [true, undefined],
+      [false, "desync"],
+      [false, "fallback"],
+      [false, "desync"],
+      [false, "fallback"],
+    ]);
+    assert.deepStrictEqual(told(first, false)[0], [false, undefined]);
+    assert.deepStrictEqual(told(rows)[1], [false, "fallback"]);
+  });
+
+  it("the mock reads the pins when it closes a name", () => {
+    const quicPin = (key: string, proto: string) => (proto === "quic" ? true : undefined);
+    const tcpPin = (plays: boolean) => (key: string, proto: string) =>
+      proto === "tcp" ? plays : undefined;
+    const won = [lost("a.example", { closed: true, ...quic }), learned("a.example")];
+    const open = [lost("a.example", { closed: true, ...quic })];
+    const told = (rows: typeof won, plays: (key: string, proto: string) => any) => {
+      const [{ closed, via }] = desyncView(rows, true, 1000, plays);
+      return [closed, via];
+    };
+    assert.deepStrictEqual(told(won, quicPin), [false, "fallback"]);
+    assert.deepStrictEqual(told(won, tcpPin(false)), [false, "fallback"]);
+    assert.deepStrictEqual(told(open, tcpPin(true)), [true, undefined]);
+  });
+
+  it("a closed name is refused whatever the fallback does", () => {
+    const row = lost("a.example", { closed: true, ...quic });
+    assert.strictEqual(rowVerdict({ ...row, ...fallback }, t), "closed, via TCP");
+    assert.strictEqual(
+      rowVerdict({ ...row, via: "fallback", learning: true }, t),
+      "closed, via TCP",
+    );
+  });
+
   it("normalizeTunnel keeps desync and defaults it to false", () => {
     assert.strictEqual(
       normalizeTunnel({ id: "a", device: "tunvless0", desync: true }).desync,
@@ -234,6 +559,24 @@ describe("the desync memory in the store", () => {
     assert.deepStrictEqual(store.desyncRows["tunnel1"], rows);
     assert.deepStrictEqual(store.desyncRows["tunnel2"], undefined);
     assert.ok(asked[0].endsWith("/tunnels/tunnel1/desync"), asked[0]);
+  });
+
+  it("the table is full only while the router says so", async () => {
+    const store = new TunnelsStore();
+    const load = async (status: number, body: unknown) => {
+      (globalThis as any).fetch = answer(status, body);
+      await store.loadDesync("tunnel1");
+      return store.desyncFull["tunnel1"];
+    };
+    assert.strictEqual(await load(200, { keys: [], full: true }), true);
+    assert.strictEqual(await load(500, { error: "x" }), true);
+    assert.strictEqual(await load(200, { keys: [] }), false);
+    await load(200, { keys: [], full: true });
+    assert.strictEqual(await load(404, { error: "x" }), false);
+    await load(200, { keys: [], full: true });
+    (globalThis as any).fetch = answer(204, null);
+    await store.clearDesync("tunnel1");
+    assert.strictEqual(store.desyncFull["tunnel1"], false);
   });
 
   it("clearDesync empties the rows when the daemon answers 204", async () => {

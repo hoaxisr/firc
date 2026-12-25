@@ -1993,6 +1993,12 @@ uint16_t firc_tunnel_tcp_port(const firc_tunnel_t *t)
     return (uint16_t)(FIRC_TUNNEL_TCP_PORT_BASE + n);
 }
 
+int firc_tunnel_ktcp_dev(const firc_tunnel_t *t)
+{
+    uint16_t port = firc_tunnel_tcp_port(t);
+    return port == 0 ? -1 : port - FIRC_TUNNEL_TCP_PORT_BASE;
+}
+
 uint64_t firc_tun_sub_sig(const firc_tun_sub_t *sub)
 {
     if (sub->n_headers == 0 && sub->fetch_via[0] == '\0') {

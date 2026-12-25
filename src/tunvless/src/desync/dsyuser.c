@@ -349,7 +349,7 @@ static int tokenize(struct paste *c, const struct dsy_say *to) {
     while (!r) {
         size_t k = 0, closed = 0, start, var;
         char q = 0;
-        int spaced = 0, ended = 0, whole;
+        int spaced = 0, ended = 0, literal = 0, whole;
         for (; i < n && is_blank(in[i]); i++) nl |= in[i] == '\n';
         if (i >= n) break;
         if (i >= line) line = line_end(in, i, &bare);
@@ -377,6 +377,7 @@ static int tokenize(struct paste *c, const struct dsy_say *to) {
             } else if (var && ch == ';') {
                 ended = 1;
             } else {
+                literal |= ch == '"' || ch == '\'';
                 tok[k++] = ch;
             }
         }
@@ -393,7 +394,7 @@ static int tokenize(struct paste *c, const struct dsy_say *to) {
         } else if (spaced && whole && !c->want) {
             r = split(c, tok, nl, to);
         } else if (k || c->want) {
-            r = token(c, &(struct token){.s = tok, .from = c->at[start], .to = c->at[i - 1] + 1, .nl = (uint8_t)nl}, to);
+            r = token(c, &(struct token){.s = tok, .from = c->at[start], .to = c->at[i - 1] + 1, .inner = (uint8_t)literal, .nl = (uint8_t)nl}, to);
         } else {
             continue;
         }

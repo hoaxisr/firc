@@ -969,6 +969,22 @@ static size_t dsy_oldest_none(const slot_t *sl)
     return sl->n_dsy;
 }
 
+static bool dsy_forgotten(const firc_dsy_entry_t *e, int64_t now_s)
+{
+    return e->seen > 0 && now_s - e->seen > 86400;
+}
+
+static void drop_forgotten(slot_t *sl, int64_t now_s)
+{
+    size_t kept = 0;
+    for (size_t i = 0; i < sl->n_dsy; i++) {
+        if (!dsy_forgotten(&sl->dsy[i], now_s)) {
+            sl->dsy[kept++] = sl->dsy[i];
+        }
+    }
+    sl->n_dsy = kept;
+}
+
 static void keep_dsy(slot_t *sl, const firc_tev_t *ev)
 {
     sl->n_keys = ev->dsy_keys;
@@ -977,6 +993,7 @@ static void keep_dsy(slot_t *sl, const firc_tev_t *ev)
         own_clear(sl);
         return;
     }
+    drop_forgotten(sl, ev->seen);
     size_t at = dsy_find(sl, ev->key, ev->dsy_quic);
     if (at == sl->n_dsy && sl->n_dsy == FIRC_TUN_DSY_KEEP) {
         at = dsy_oldest_none(sl);
@@ -997,6 +1014,7 @@ static void keep_dsy(slot_t *sl, const firc_tev_t *ev)
     e->wins = ev->wins;
     e->losses = ev->losses;
     e->at = ev->at;
+    e->seen = ev->seen;
     e->quic = ev->dsy_quic;
     e->closed = ev->dsy_closed;
     e->via = ev->dsy_via;
@@ -2621,12 +2639,9 @@ size_t firc_tunsup_desync_snapshot(const firc_tunsup_t *s, const char *id, firc_
     size_t n = 0;
     for (int none = 0; none < 2; none++) {
         for (size_t i = sl->n_dsy; i-- > 0 && n < cap;) {
-            if (dsy_none(sl->dsy[i].via, sl->dsy[i].strategy, sl->dsy[i].wins) == (none == 1)) {
-                out[n] = sl->dsy[i];
-                if (out[n].at > 0 && now_s - out[n].at > 86400) {
-                    out[n].closed = false;
-                }
-                n++;
+            const firc_dsy_entry_t *e = &sl->dsy[i];
+            if (!dsy_forgotten(e, now_s) && dsy_none(e->via, e->strategy, e->wins) == (none == 1)) {
+                out[n++] = *e;
             }
         }
     }
@@ -2637,6 +2652,12 @@ size_t firc_tunsup_desync_count(const firc_tunsup_t *s, const char *id)
 {
     const slot_t *sl = find_slot(s, id);
     return sl != NULL ? sl->n_keys : 0;
+}
+
+bool firc_tunsup_desync_full(const firc_tunsup_t *s, const char *id)
+{
+    const slot_t *sl = find_slot(s, id);
+    return sl != NULL && sl->n_dsy == FIRC_TUN_DSY_KEEP;
 }
 
 const firc_dsy_own_t *firc_tunsup_own(const firc_tunsup_t *s, const char *id, size_t *n)

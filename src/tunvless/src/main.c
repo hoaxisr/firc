@@ -126,7 +126,7 @@ static void usage(FILE *f) {
 "                         with --desync, SO_MARK on sockets to the fallback (not 0)\n"
 "      --desync-check     no device: play the strategies on stdin against the sites on stdin,\n"
 "                         a line on stdout per finished attempt, then exit; or with\n"
-"                         \"find quick|full\" there search for strategies that open one site\n"
+"                         \"find quick|full|quic\" there search for strategies that open one site\n"
 "      --tcp-pool CIDR    the fake address pool: a destination in it is mapped to its\n"
 "                         real address by the map commands on stdin\n"
 "\n"
@@ -1201,11 +1201,16 @@ static int noop_select(const int *sel, size_t n) {
 
 static void noop_ack(const struct ctln_ack *a) { (void)a; }
 
+static void pins_ack(int count) {
+    ctl_emit_pins(count);
+    desync_tunnel_pins_changed();
+}
+
 static void ctl_start_map(void) {
     static const struct ctln_hooks h = {
         .select = noop_select, .ack = noop_ack, .resolve_ms = CTL_RESOLVE_MS, .map_ack = ctl_emit_map,
         .epoch = desync_tunnel_epoch, .clear = desync_tunnel_clear, .fallback = desync_tunnel_fallback,
-        .names_cmd = dsypin_read_cmd, .names_ack = ctl_emit_pins,
+        .names_cmd = dsypin_read_cmd, .names_ack = pins_ack,
     };
     int err = ctln_start(&h);
     pthread_attr_t a;

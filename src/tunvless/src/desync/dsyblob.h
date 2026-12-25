@@ -5,7 +5,7 @@
 
 #include "dsyhello.h"
 
-#define DSY_BLOBS_N 47
+#define DSY_BLOBS_N 52
 #define DSY_BLOB_MAX 16384
 #define DSY_FILES_MAX 32
 #define DSY_FILE_MAX 8192

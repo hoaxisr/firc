@@ -827,6 +827,22 @@ describe("a refused request", () => {
     );
   });
 
+  it("names the tunnel it was about, and does without a name when there is none", () => {
+    const refusal = '{"error":"e","code":"value","arg":"tunnel"}';
+    assert.strictEqual(
+      refusalReason(refusal, tr, "Второй"),
+      "Туннель Второй выключен или удалён, подбор не начат",
+    );
+    assert.strictEqual(
+      refusalReason(refusal, tr),
+      "Десинк-туннель выключен или удалён, подбор не начат",
+    );
+    assert.strictEqual(
+      refusalReason('{"error":"e","code":"room","arg":"1"}', tr, "Второй"),
+      "Можно хранить не больше 32 своих стратегий, лишних: 1",
+    );
+  });
+
   it("without a code or JSON shows what came", () => {
     assert.strictEqual(
       refusalReason('{"error":"tunnels are not running"}', tr),

@@ -591,12 +591,6 @@ static void track_nodes(firc_tunrun_t *t, const firc_tun_state_t *st, const firc
     }
 }
 
-static int ktcp_dev(const firc_tunnel_t *tun)
-{
-    uint16_t port = firc_tunnel_tcp_port(tun);
-    return port == 0 ? -1 : port - FIRC_TUNNEL_TCP_PORT_BASE;
-}
-
 static void publish(const firc_tunrun_t *t)
 {
     if (t->has_k && t->k.tunnels != NULL) {
@@ -776,7 +770,7 @@ static void ktcp_event(firc_tunrun_t *t, const firc_tun_state_t *st, const firc_
         }
         return;
     }
-    int dev = i < 0 ? -1 : ktcp_dev(&t->cur.t[i]);
+    int dev = i < 0 ? -1 : firc_tunnel_ktcp_dev(&t->cur.t[i]);
     if (dev < 0 || !firc_tunsup_ready(t->sup, st->id)) {
         return;
     }
@@ -3170,7 +3164,7 @@ size_t firc_tunrun_states(const firc_tunrun_t *t, firc_tun_state_t *out, size_t 
         st->status = t->ext[i].syn;
         st->since_ms = t->ext[i].syn_since;
         st->uplink_ok = !needs_uplink(tun) || (t->ok[i] && t->up[i].routed);
-        int dev = ktcp_dev(tun);
+        int dev = firc_tunnel_ktcp_dev(tun);
         uint16_t port = dev < 0 || t->ktcp_unusable ? 0 : t->ports[dev];
         st->tcp_port = port;
         if (t->ext[i].syn != FIRC_TUN_ST_UPLINK_DOWN && t->ext[i].syn != FIRC_TUN_ST_WAITING) {
@@ -3288,6 +3282,11 @@ size_t firc_tunrun_desync_snapshot(const firc_tunrun_t *t, const char *id, firc_
 size_t firc_tunrun_desync_count(const firc_tunrun_t *t, const char *id)
 {
     return firc_tunsup_desync_count(t->sup, id);
+}
+
+bool firc_tunrun_desync_full(const firc_tunrun_t *t, const char *id)
+{
+    return firc_tunsup_desync_full(t->sup, id);
 }
 
 firc_err_t firc_tunrun_desync_clear(firc_tunrun_t *t, const char *id)
@@ -3661,7 +3660,7 @@ static void delta_line(uint8_t dev, const uint8_t fake[4], const firc_ip_t *real
 static const firc_tunnel_t *live_with_port(const firc_tunrun_t *t, int dev)
 {
     for (size_t i = 0; i < t->cur.n && t->ports[dev] != 0; i++) {
-        if (ktcp_dev(&t->cur.t[i]) == dev && firc_tunsup_ready(t->sup, t->cur.t[i].id)) {
+        if (firc_tunnel_ktcp_dev(&t->cur.t[i]) == dev && firc_tunsup_ready(t->sup, t->cur.t[i].id)) {
             return &t->cur.t[i];
         }
     }

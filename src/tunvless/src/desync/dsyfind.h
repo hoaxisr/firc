@@ -6,12 +6,12 @@
 #include "dsycheck.h"
 #include "dsyuser.h"
 
-#define DSYF_CATALOGUE_N 105
+#define DSYF_CATALOGUE_N 103
 #define DSYF_TEXT_MAX 900
 
 extern const char *const dsyf_catalogue[DSYF_CATALOGUE_N];
 
-enum dsyf_set { DSYF_QUICK, DSYF_FULL };
+enum dsyf_set { DSYF_QUICK, DSYF_FULL, DSYF_QUIC };
 
 struct dsyf;
 

@@ -6,6 +6,7 @@
   import { locale, t } from "../../../data/locale.svelte";
   import { ask } from "../../../utils/confirm.svelte";
   import { strategies } from "../strategies.svelte";
+  import { search } from "../strategy-search.svelte";
   import { STATE_POLL_MS, type TunnelsStore } from "../tunnels.svelte";
   import AdvancedSection from "./AdvancedSection.svelte";
   import RouterPoliciesRow from "./RouterPoliciesRow.svelte";
@@ -13,15 +14,17 @@
 
   import { ChevronRight, Clear } from "../../../components/ui/icons";
   import type { DesyncKey, Tunnel } from "../../../types";
-  import { groupedRows, rowVerdict } from "../desync";
-  import { describeId } from "../strategies";
+  import { groupedRows, offerFor, rowVerdict, unopened, unopenedText } from "../desync";
+  import { describeId, pinFault } from "../strategies";
   import { agoText, fallbackOptions } from "../tunnel-editor";
   import { plain, type ClientTunnel } from "../tunnels-data";
 
   let { store, tunnel = $bindable() }: { store: TunnelsStore; tunnel: ClientTunnel } = $props();
 
   const saved = $derived(store.isSaved(tunnel.id));
+  const enabled = $derived(store.savedOf(tunnel.id)?.enable ?? false);
   const rows = $derived(store.desyncRows[tunnel.id] ?? []);
+  const cut = $derived(store.desyncFull[tunnel.id] ?? false);
   const groups = $derived(store.desyncGroups[tunnel.id] ?? []);
   const sections = $derived(groupedRows(groups, rows));
   let expanded = $state<Record<string, boolean>>({});
@@ -73,13 +76,17 @@
     };
   }
 
+  const faultOf = (row: DesyncKey) =>
+    strategies.loaded && !strategies.failed ? pinFault(row, strategies.rows) : "";
+  const verdictOf = (row: DesyncKey) => rowVerdict(row, t, faultOf(row));
+
   function sortRows(entries: DesyncKey[], sort: Sort | undefined) {
     if (!sort) return entries;
     const { key, direction } = sort;
     return [...entries].sort((a, b) => {
       const cmp =
         key === "strategy"
-          ? rowVerdict(a, t).localeCompare(rowVerdict(b, t), undefined, { numeric: true })
+          ? verdictOf(a).localeCompare(verdictOf(b), undefined, { numeric: true })
           : key === "key"
             ? a.key.localeCompare(b.key)
             : a[key] - b[key];
@@ -87,10 +94,11 @@
     });
   }
 
-  const about = (row: DesyncKey) =>
-    row.via === "fallback" || row.closed || row.wins === 0
-      ? ""
-      : describeId(row.strategy, strategies.rows, t, locale.current);
+  function about(row: DesyncKey) {
+    const played = row.via !== "fallback" && !row.closed && row.wins > 0 ? row.strategy : "";
+    const id = row.pinned ?? played;
+    return id && !faultOf(row) ? describeId(id, strategies.rows, t, locale.current) : "";
+  }
 
   async function clear() {
     const ok = await ask({
@@ -103,10 +111,24 @@
   }
 </script>
 
-{#snippet memoryTable(entries: DesyncKey[], id: string)}
+{#snippet memoryTable(entries: DesyncKey[], id: string, lost: DesyncKey[])}
   {#if entries.length === 0}
     <div class="empty">{t("Nothing learned yet")}</div>
   {:else}
+    {#if lost.length > 0}
+      <div class="lost" data-desync-lost>
+        <span>{unopenedText(lost, cut, t, locale.current)}</span>
+        <Button
+          small
+          class="find-btn"
+          aria-haspopup="dialog"
+          inactive={!enabled}
+          aria-disabled={!enabled}
+          onclick={() => search.open(offerFor(entries, tunnel.id))}
+          data-desync-find>{t(search.running ? "Search is running" : "Find")}</Button
+        >
+      </div>
+    {/if}
     <div class="table-wrap">
       <table>
         <thead>
@@ -136,19 +158,22 @@
         <tbody>
           {#each sortRows(entries, sorts[id]) as row (row.proto + row.key)}
             {@const how = about(row)}
+            {@const free = row.pinned === undefined}
+            {@const away = free && row.via === "fallback" && !row.closed}
+            {@const off = free
+              ? !away && (row.closed || row.wins === 0)
+              : !row.pinned || faultOf(row) !== ""}
             <tr data-desync-row={row.key} data-desync-proto={row.proto}>
               <td class="key"
                 >{row.key}{#if row.proto === "quic"}<span class="badge" data-desync-quic>QUIC</span
                   >{/if}</td
               >
-              <td
-                class:off={row.via !== "fallback" && (row.closed || row.wins === 0)}
-                data-desync-verdict
-                >{#if row.via === "fallback"}<span
+              <td class:off data-desync-verdict
+                >{#if away}<span
                     class="badge via"
                     class:quiet={!row.learning}
-                    data-desync-via={row.learning ? "learning" : "none"}>{rowVerdict(row, t)}</span
-                  >{:else}{rowVerdict(row, t)}{/if}{#if how}<span class="how">{how}</span>{/if}</td
+                    data-desync-via={row.learning ? "learning" : "none"}>{verdictOf(row)}</span
+                  >{:else}{verdictOf(row)}{/if}{#if how}<span class="how">{how}</span>{/if}</td
               >
               <td class="num" data-label={t("Worked")}>{row.wins}</td>
               <td class="num" data-label={t("Failed")}>{row.losses}</td>
@@ -180,6 +205,7 @@
   </div>
   {#if groups.length > 1}
     {#each sections as group (group.id)}
+      {@const lost = unopened(group.rows)}
       <div class="memory-group" data-desync-group={group.id}>
         <button
           type="button"
@@ -190,16 +216,21 @@
           <span class="chev" class:open={expanded[group.id]}><ChevronRight size={16} /></span>
           <span>{group.id ? group.name.trim() || t("untitled") : t("Other domains")}</span>
           <span class="count">{group.rows.length}</span>
+          {#if lost.length > 0}
+            <span class="lost-count" data-desync-lost-count
+              >{t("no strategy {n}").replace("{n}", `${lost.length}${cut ? "+" : ""}`)}</span
+            >
+          {/if}
         </button>
         {#if expanded[group.id]}
-          {@render memoryTable(group.rows, group.id)}
+          {@render memoryTable(group.rows, group.id, lost)}
         {/if}
       </div>
     {/each}
   {:else if rows.length === 0}
     <div class="empty" data-desync-empty>{t("Nothing learned yet")}</div>
   {:else}
-    {@render memoryTable(rows, "")}
+    {@render memoryTable(rows, "", unopened(rows))}
   {/if}
 </section>
 
@@ -301,6 +332,35 @@
   }
   .group-toggle .count {
     flex: none;
+  }
+  .lost-count {
+    flex: none;
+    color: var(--text-2);
+    font-size: 0.85rem;
+    font-weight: 400;
+  }
+  .lost {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 14px;
+    border-top: 1px solid var(--bg-light);
+    font-size: 0.9rem;
+    line-height: 1.35;
+    text-wrap: balance;
+  }
+  .sec :global(.find-btn),
+  .sec :global(.find-btn:hover) {
+    flex: none;
+    padding: 0.3rem 0.7rem;
+    border-color: var(--bg-light-extra);
+    background: var(--bg-light-extra);
+    color: var(--text);
+    font-size: 0.85rem;
+  }
+  .sec :global(.find-btn:not(.inactive):hover) {
+    background: color-mix(in oklab, var(--text) 10%, var(--bg-light-extra));
   }
   .chev {
     display: inline-flex;

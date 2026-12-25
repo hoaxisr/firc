@@ -2211,30 +2211,35 @@ static void *hup_serve_tcp(void *arg) {
     return NULL;
 }
 
+static bool hup_bind(hup_t *s) {
+    for (int i = 0; i < 50; i++) {
+        s->fd = socket(AF_INET, SOCK_DGRAM, 0);
+        s->tfd = socket(AF_INET, SOCK_STREAM, 0);
+        if (s->fd >= 0 && s->tfd >= 0 && bind_loopback(s->fd, 0, &s->port) && bind_loopback(s->tfd, s->port, NULL) &&
+            listen(s->tfd, 4) == 0) {
+            return true;
+        }
+        if (s->fd >= 0) { close(s->fd); }
+        if (s->tfd >= 0) { close(s->tfd); }
+    }
+    return false;
+}
+
 static bool hup_start(hup_t *s) {
     memset(s, 0, sizeof(*s));
     pthread_mutex_init(&s->mu, NULL);
     atomic_store(&s->ttl_a, 600);
     atomic_store(&s->ttl_b, 600);
-    s->fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (s->fd < 0) { return false; }
+    if (!hup_bind(s)) { return false; }
     struct timeval tv = {.tv_sec = 0, .tv_usec = 100000};
     setsockopt(s->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    if (!bind_loopback(s->fd, 0, &s->port) || pthread_create(&s->th, NULL, hup_serve, s) != 0) {
+    setsockopt(s->tfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (pthread_create(&s->th, NULL, hup_serve, s) != 0) {
         close(s->fd);
+        close(s->tfd);
         return false;
     }
-    s->tfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (s->tfd >= 0) {
-        struct sockaddr_in ta;
-        memset(&ta, 0, sizeof(ta));
-        ta.sin_family = AF_INET;
-        ta.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        ta.sin_port = htons(s->port);
-        setsockopt(s->tfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        s->tcp_on = bind(s->tfd, (struct sockaddr *)&ta, sizeof(ta)) == 0 && listen(s->tfd, 4) == 0 &&
-                    pthread_create(&s->tth, NULL, hup_serve_tcp, s) == 0;
-    }
+    s->tcp_on = pthread_create(&s->tth, NULL, hup_serve_tcp, s) == 0;
     g_live_upstream_port = s->port;
     return true;
 }
@@ -2243,7 +2248,7 @@ static void hup_stop(hup_t *s) {
     atomic_store(&s->stop, 1);
     pthread_join(s->th, NULL);
     if (s->tcp_on) { pthread_join(s->tth, NULL); }
-    if (s->tfd >= 0) { close(s->tfd); }
+    close(s->tfd);
     close(s->fd);
     pthread_mutex_destroy(&s->mu);
 }

@@ -4,6 +4,7 @@ import type {
   StrategyCheckRes,
   StrategyCheckSite,
   StrategyProto,
+  StrategySet,
 } from "../../types";
 import { counted } from "../../utils/plural";
 
@@ -238,7 +239,39 @@ export const searchEnded = (check: StrategyCheckRes, found: number, t: T) =>
     t,
   );
 
-function searchEnd({ state, end, sites }: StrategyCheckRes, t: T): string {
+const searched = ({ sites }: StrategyCheckRes) => (sites[0].quic ?? sites[0].tcp)?.state;
+
+const emptyAt = (check: StrategyCheckRes, ...ends: StrategyCheckRes["end"][]) =>
+  check.state === "done" &&
+  ends.includes(check.end) &&
+  !check.found &&
+  searched(check) === "closed";
+
+const emptySearch = (check: StrategyCheckRes) => emptyAt(check, "none");
+
+const lacksHttp3 = (check: StrategyCheckRes) =>
+  check.sites[0].quic !== undefined &&
+  (emptyAt(check, "none", "silent") || (check.state === "done" && searched(check) === "silent"));
+
+const opensOverTcp = ({ state, sites }: StrategyCheckRes) =>
+  state === "done" && sites[0].tcp?.state === "open";
+
+export const namesItself = (check: StrategyCheckRes) => lacksHttp3(check) || opensOverTcp(check);
+
+export function nextSet(check: StrategyCheckRes, set: StrategySet): StrategySet | "" {
+  if (lacksHttp3(check)) return "quick";
+  if (opensOverTcp(check)) return "quic";
+  return set === "quick" && emptySearch(check) ? "full" : "";
+}
+
+export function lastSearch(site: string, quic: boolean, t: T, tunnel = ""): string {
+  const last = quic ? t("The last search for {site} over QUIC") : t("The last search for {site}");
+  const way = tunnel && ` ${t("through the tunnel {tunnel}").replace("{tunnel}", () => tunnel)}`;
+  return last.replace("{site}", () => site) + way;
+}
+
+function searchEnd(check: StrategyCheckRes, t: T): string {
+  const { state, end } = check;
   if (state === "stopped") return t("The search was stopped");
   if (state === "timeout") return t("The search ran out of time");
   if (state === "uplink_changed") {
@@ -246,7 +279,7 @@ function searchEnd({ state, end, sites }: StrategyCheckRes, t: T): string {
   }
   if (state !== "done") return t("The search broke off");
   if (end === "unsent") {
-    return sites[0].tcp?.state === "unsent"
+    return searched(check) === "unsent"
       ? t("The router could not send anything to this site")
       : t("The router could not send ten strategies in a row");
   }
@@ -255,10 +288,20 @@ function searchEnd({ state, end, sites }: StrategyCheckRes, t: T): string {
     : t("The site does not answer, connections to it do not open");
 }
 
-export function searchResult(check: StrategyCheckRes, found: number, t: T): string {
-  const { state, end, done, total } = check;
-  const { host, tcp } = check.sites[0];
-  const site = tcp?.state;
+export function searchResult(check: StrategyCheckRes, t: T): string {
+  const { state, end, done, total, found = 0 } = check;
+  const { host } = check.sites[0];
+  const site = searched(check);
+  if (lacksHttp3(check)) {
+    return t(
+      "{site} does not answer over QUIC. The site may just have no HTTP/3, search over HTTPS",
+    ).replace("{site}", () => host);
+  }
+  if (opensOverTcp(check)) {
+    return t(
+      "{site} opens over HTTPS without a strategy too. Search over QUIC or choose another site, one that does not open",
+    ).replace("{site}", () => host);
+  }
   if (state === "done" && site === "open") {
     return t(
       "{site} opens without a strategy too. Choose another site, one that does not open",

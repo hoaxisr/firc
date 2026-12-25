@@ -1,4 +1,5 @@
 import type {
+  DesyncKey,
   RuleStrategy,
   StrategyFound,
   StrategyNote,
@@ -7,7 +8,7 @@ import type {
   StrategyRow,
 } from "../../types";
 import { counted } from "../../utils/plural";
-import { strategyLabel } from "./desync";
+import { strategyLabel, type PinFault } from "./desync";
 
 type T = (key: string) => string;
 
@@ -447,6 +448,13 @@ export function reasonText(
 
 export const isRefused = (row: StrategyRow) => Boolean(row.error || row.code || !row.id);
 
+export function pinFault({ pinned, proto }: DesyncKey, rows: readonly StrategyRow[]): PinFault {
+  if (!pinned) return "";
+  const row = rows.find(({ id }) => id === pinned);
+  if (!row) return "gone";
+  return isRefused(row) || !offered(row, proto) ? "refused" : "";
+}
+
 function oneReason(
   code: string | undefined,
   arg: string | undefined,
@@ -527,7 +535,12 @@ function refusalOf(message: string): Refusal {
   return { error: message };
 }
 
-export function refusalReason(message: string, t: T): string {
+export function refusesTunnel(message: string): boolean {
+  const { code, arg } = refusalOf(message);
+  return code === "value" && arg === "tunnel";
+}
+
+export function refusalReason(message: string, t: T, tunnel = ""): string {
   const { error, code, arg, name } = refusalOf(message);
   if (code === "used") {
     return arg
@@ -536,6 +549,14 @@ export function refusalReason(message: string, t: T): string {
           () => arg,
         )
       : t("The strategy is pinned, first remove it from the rules of the groups");
+  }
+  if (refusesTunnel(message)) {
+    return tunnel
+      ? t("The tunnel {tunnel} is turned off or deleted, no search was started").replace(
+          "{tunnel}",
+          () => tunnel,
+        )
+      : t("The desync tunnel is turned off or deleted, no search was started");
   }
   if (code === "taken") return reasonText(code, arg || name, error, t);
   return name ? oneReason(code, arg, error, t) : reasonText(code, arg, error, t);

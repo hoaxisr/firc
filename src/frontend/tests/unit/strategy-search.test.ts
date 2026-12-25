@@ -18,7 +18,7 @@ Object.defineProperty(globalThis, "localStorage", {
   writable: true,
 });
 
-const { StrategySearch } = await import("../../src/modules/tunnels/strategy-search.svelte");
+const { StrategySearch, slows } = await import("../../src/modules/tunnels/strategy-search.svelte");
 const { strategies } = await import("../../src/modules/tunnels/strategies.svelte");
 
 type Json = Record<string, any>;
@@ -82,7 +82,7 @@ const view = (extra: Json = {}): Json => ({
   mode: "find",
   state: "running",
   done: 120,
-  total: 270,
+  total: 331,
   leftS: 300,
   sites: [{ host: "a.ru", tcp: { state: "closed", opened: 0, tried: 3 } }],
   pick: [],
@@ -245,6 +245,333 @@ describe("the search for strategies", () => {
     });
     assert.deepStrictEqual([search.running, search.site], [true, "rutracker.org"]);
     assert.strictEqual(new StrategySearch().site, "rutracker.org");
+  });
+
+  const offer = { site: "video.example", set: "quic", tunnel: "dsy2" } as const;
+  const filled = (search: any) => [search.site, search.set, search.tunnel];
+
+  it("an offer opens the dialog on its site, set and tunnel, and they are what is sent", async () => {
+    const search = new StrategySearch();
+    search.open(offer);
+    assert.strictEqual(search.finding, true);
+    assert.deepStrictEqual(filled(search), ["video.example", "quic", "dsy2"]);
+    search.watch("dialog");
+    await clock.pass(0);
+    await search.start();
+    assert.deepStrictEqual(asked("POST", "/strategy-check")[0].body, {
+      sites: ["video.example"],
+      find: "quic",
+      tunnel: "dsy2",
+    });
+    search.close();
+    assert.strictEqual(search.finding, false);
+  });
+
+  it("an offer changes nothing while a search runs, it only opens the dialog", async () => {
+    const search = await opened(view(), FINDS);
+    search.tunnel = "dsy1";
+    search.open(offer);
+    assert.strictEqual(search.finding, true);
+    assert.deepStrictEqual(filled(search), ["a.ru", "quick", "dsy1"]);
+  });
+
+  it("an opening without an offer keeps what was typed and forgets the last refusal", async () => {
+    const search = await opened();
+    search.site = "typed.example";
+    search.set = "full";
+    search.tunnel = "dsy1";
+    search.problem = new Error("refused");
+    search.open();
+    assert.strictEqual(search.problem, null);
+    assert.deepStrictEqual(filled(search), ["typed.example", "full", "dsy1"]);
+    search.problem = new Error("refused");
+    search.close();
+    assert.strictEqual(search.problem, null);
+  });
+
+  it("an offer closed unused gives the site and the set back", async () => {
+    const search = await opened();
+    search.site = "typed.example";
+    search.set = "full";
+    search.open(offer);
+    search.close();
+    search.open({ ...offer, site: "next.example" });
+    search.close();
+    search.open();
+    assert.deepStrictEqual([search.site, search.set], ["typed.example", "full"]);
+    search.site = "later.example";
+    search.close();
+    search.open();
+    assert.strictEqual(search.site, "later.example");
+  });
+
+  it("after an unused offer the finds read under it are opened as they would be without it", async () => {
+    answers["GET /strategy-check"] = done();
+    answers["GET /strategy-finds"] = hunted(FINDS, { set: "full" });
+    const search = new StrategySearch();
+    search.open(offer);
+    search.watch("dialog");
+    await clock.pass(0);
+    assert.deepStrictEqual([search.site, search.set], ["video.example", "quic"]);
+    search.close();
+    search.open();
+    assert.deepStrictEqual([search.site, search.set], ["a.ru", "full"]);
+  });
+
+  it("an offer that was started keeps its site and set, a refused one does not", async () => {
+    const search = await opened();
+    search.site = "typed.example";
+    search.set = "full";
+    search.open(offer);
+    answers["POST /strategy-check"] = refuse(400, { error: "e", code: "value", arg: "tunnel" });
+    await search.start();
+    search.close();
+    search.open();
+    assert.deepStrictEqual([search.site, search.set], ["typed.example", "full"]);
+    search.open(offer);
+    answers["POST /strategy-check"] = { id: 7 };
+    await search.start();
+    search.close();
+    search.open();
+    assert.deepStrictEqual([search.site, search.set], ["video.example", "quic"]);
+  });
+
+  it("an offer started at once keeps its site and set after the search has ended", async () => {
+    const search = await opened();
+    search.site = "typed.example";
+    search.set = "full";
+    search.open(offer);
+    answers["POST /strategy-check"] = { id: 7 };
+    await search.start();
+    const site = { host: "video.example", state: "blocked", opened: 0, tried: 3 };
+    answers["GET /strategy-check"] = done({ id: 7, sites: [site] });
+    answers["GET /strategy-finds"] = hunted([], { id: 7, site: "video.example", set: "quic" });
+    await clock.pass(1000);
+    assert.strictEqual(search.ended, true);
+    search.close();
+    search.open();
+    assert.deepStrictEqual([search.site, search.set], ["video.example", "quic"]);
+  });
+
+  it("a refused add is forgotten when the dialog closes or opens", async () => {
+    const search = await opened(done(), FINDS);
+    const failure = { n: 0, error: new Error("e"), file: false };
+    search.failure = failure;
+    search.close();
+    assert.strictEqual(search.failure, null);
+    search.failure = failure;
+    search.open(offer);
+    assert.strictEqual(search.failure, null);
+  });
+
+  const ways = (...on: boolean[]) =>
+    on.map((enable, i) => ({ id: `dsy${i + 1}`, name: `Tunnel ${i + 1}`, enable }));
+
+  it("a tunnel that is off or gone gives way to the first one that is on", async () => {
+    const search = await opened();
+    const kept = (tunnel: string, ...on: boolean[]) => {
+      search.tunnel = tunnel;
+      search.keepTo(ways(...on));
+      return search.tunnel;
+    };
+    assert.strictEqual(kept("dsy2", true, true), "dsy2");
+    assert.strictEqual(kept("dsy2", true, false), "dsy1");
+    assert.strictEqual(kept("dsy1", false, false, true), "dsy3");
+    assert.strictEqual(kept("dsy9", true, true), "dsy1");
+    assert.strictEqual(kept("dsy1", false), "");
+    assert.strictEqual(kept("", true), "");
+    search.watch("off");
+    const running = await opened(view({ tunnel: "dsy2" }));
+    running.keepTo(ways(true, false));
+    assert.strictEqual(running.tunnel, "dsy2");
+  });
+
+  it("a refused tunnel is told by the name of the one that was asked", async () => {
+    const search = await opened();
+    search.tunnel = "dsy2";
+    answers["POST /strategy-check"] = refuse(400, { error: "e", code: "value", arg: "tunnel" });
+    assert.strictEqual(search.refusal(ways(true, true)), "");
+    await search.start();
+    search.tunnel = "dsy1";
+    assert.strictEqual(
+      search.refusal(ways(true, true)),
+      "The tunnel Tunnel 2 is turned off or deleted, no search was started",
+    );
+    assert.strictEqual(
+      search.refusal(ways(true)),
+      "The desync tunnel is turned off or deleted, no search was started",
+    );
+  });
+
+  it("the finds of the last search do not take the place of an offer, a running search does", async () => {
+    const over = async (check: Json) => {
+      answers["GET /strategy-check"] = check;
+      answers["GET /strategy-finds"] = hunted([]);
+      const search = new StrategySearch();
+      search.open({ site: search.site, set: search.set, tunnel: "dsy2" });
+      search.watch("dialog");
+      await clock.pass(0);
+      search.watch("off");
+      return filled(search);
+    };
+    assert.deepStrictEqual(await over(done({ tunnel: "dsy1" })), ["youtube.com", "quick", "dsy2"]);
+    assert.deepStrictEqual(await over(view({ tunnel: "dsy1" })), ["a.ru", "quick", "dsy1"]);
+  });
+
+  it("an offer fills the fields while a check runs, and over finds that were already read", async () => {
+    const busy = await opened(view({ id: 9, mode: "check" }));
+    busy.open(offer);
+    assert.strictEqual(busy.other?.id, 9);
+    assert.deepStrictEqual(filled(busy), ["video.example", "quic", "dsy2"]);
+    await clock.pass(3000);
+    assert.deepStrictEqual(filled(busy), ["video.example", "quic", "dsy2"]);
+    busy.watch("off");
+    const read = await opened(done(), FINDS);
+    assert.strictEqual(read.apart, false);
+    read.open(offer);
+    await clock.pass(20_000);
+    assert.deepStrictEqual(filled(read), ["video.example", "quic", "dsy2"]);
+    assert.deepStrictEqual([read.finds.site, read.found.length, read.apart], ["a.ru", 6, true]);
+  });
+
+  it("finds stand apart when the site, the set or the tunnel asked for is another one", async () => {
+    answers["GET /strategy-check"] = view({ tunnel: "dsy1", found: 6 });
+    answers["GET /strategy-finds"] = hunted(FINDS, { tunnel: "dsy1" });
+    const search = new StrategySearch();
+    assert.strictEqual(search.apart, false);
+    search.watch("dialog");
+    await clock.pass(0);
+    search.site = "b.ru";
+    assert.strictEqual(search.apart, false);
+    answers["GET /strategy-check"] = done({ tunnel: "dsy1", found: 6 });
+    await clock.pass(1000);
+    assert.strictEqual(search.apart, true);
+    search.site = "https://A.ru/";
+    assert.strictEqual(search.apart, false);
+    search.set = "full";
+    assert.strictEqual(search.apart, true);
+    search.set = "quick";
+    search.tunnel = "dsy2";
+    assert.strictEqual(search.apart, true);
+    search.tunnel = "dsy1";
+    assert.strictEqual(search.apart, false);
+  });
+
+  it("a search over before its first poll still takes the tunnel the router chose", async () => {
+    const search = await opened();
+    search.site = "a.ru";
+    answers["GET /strategy-check"] = done({ tunnel: "dsy1", found: 6 });
+    answers["GET /strategy-finds"] = hunted(FINDS, { tunnel: "dsy1" });
+    await search.start();
+    assert.deepStrictEqual([search.running, search.tunnel], [true, ""]);
+    await clock.pass(1000);
+    assert.deepStrictEqual([search.ended, search.tunnel, search.apart], [true, "dsy1", false]);
+  });
+
+  it("the finds of an ended search are unread until they come or are known to be gone", async () => {
+    const seen = async () => {
+      answers["GET /strategy-check"] = done({ found: 6 });
+      const search = new StrategySearch();
+      search.watch("block");
+      await clock.pass(0);
+      search.openLast();
+      assert.strictEqual(search.unread, true);
+      return search;
+    };
+    const read = await seen();
+    answers["GET /strategy-finds"] = hunted(FINDS, { set: "full" });
+    read.watch("dialog");
+    await clock.pass(0);
+    assert.deepStrictEqual([read.unread, read.set], [false, "full"]);
+    read.watch("off");
+    const lost = await seen();
+    answers["GET /strategy-check"] = IDLE;
+    answers["GET /strategy-finds"] = NONE;
+    lost.watch("dialog");
+    await clock.pass(0);
+    assert.deepStrictEqual([lost.ended, lost.unread, lost.canStart], [true, false, true]);
+  });
+
+  it("the last search is opened with its site, set and tunnel, after an unused offer too", async () => {
+    const quic = { host: "a.ru", quic: { state: "closed", opened: 0, tried: 3 } };
+    for (const [set, sites] of [
+      ["quic", [quic]],
+      ["full", view().sites],
+    ]) {
+      memory.clear();
+      answers["GET /strategy-check"] = done({ tunnel: "dsy1", sites });
+      answers["GET /strategy-finds"] = hunted([], { set, tunnel: "dsy1" });
+      const search = new StrategySearch();
+      search.watch("block");
+      await clock.pass(0);
+      search.open(offer);
+      search.close();
+      search.openLast();
+      assert.deepStrictEqual([search.finding, search.site, search.tunnel], [true, "a.ru", "dsy1"]);
+      search.watch("dialog");
+      await clock.pass(0);
+      assert.deepStrictEqual(filled(search), ["a.ru", set, "dsy1"]);
+      search.open(offer);
+      search.openLast();
+      assert.deepStrictEqual(filled(search), ["a.ru", set, "dsy1"]);
+      search.watch("off");
+    }
+  });
+
+  it("no tunnel is sent when none is known, and a repeat goes through that of the search seen", async () => {
+    const search = await opened();
+    search.site = "a.ru";
+    await search.start();
+    assert.strictEqual("tunnel" in asked("POST", "/strategy-check")[0].body, false);
+    search.watch("off");
+    const next = await opened(view({ tunnel: "dsy2" }), FINDS);
+    answers["GET /strategy-check"] = done({ tunnel: "dsy2", found: 6 });
+    await clock.pass(1000);
+    assert.deepStrictEqual([next.ended, next.tunnel], [true, "dsy2"]);
+    await next.start();
+    assert.strictEqual(asked("POST", "/strategy-check")[1].body.tunnel, "dsy2");
+  });
+
+  it("finds of a QUIC set are for QUIC, those of the others for TCP", async () => {
+    for (const [set, proto] of [
+      ["quic", "quic"],
+      ["quick", "tcp"],
+      ["full", "tcp"],
+    ]) {
+      answers["GET /strategy-check"] = done();
+      answers["GET /strategy-finds"] = hunted(FINDS, { set });
+      const search = new StrategySearch();
+      search.watch("dialog");
+      await clock.pass(0);
+      assert.deepStrictEqual([...new Set(search.found.map((c) => c.proto))], [proto], set);
+      search.watch("off");
+    }
+  });
+
+  const slow = { parts: [{ kind: "window", arg: "" }] };
+
+  it("a find that slows the site goes last and is ticked only by hand", async () => {
+    const found = [find("w", 1, 3, 10, slow), find("a", 2, 2, 900), find("b", 3, 2, 800)];
+    const search = await opened(done(), found);
+    assert.deepStrictEqual(rows(search), ["b", "a", "w"]);
+    assert.strictEqual(texts(search.chosen), "ba");
+    search.toggle(search.found.find((c) => c.text === "w")!.n);
+    assert.strictEqual(texts(search.chosen), "baw");
+  });
+
+  it("the only find is not ticked when it slows, and a kind shows its quick member first", async () => {
+    const search = await opened(done(), [find("w", 1, 3, 10, slow)]);
+    assert.deepStrictEqual([rows(search), texts(search.chosen)], [["w"], ""]);
+    search.watch("off");
+    const other = await opened(done(), [find("w", 1, 3, 10, slow), find("a", 1, 2, 900)]);
+    assert.deepStrictEqual([rows(other), texts(other.chosen)], [["a+1"], "a"]);
+  });
+
+  it("only a small window slows", () => {
+    const parts = (...kinds: string[]) => ({ parts: kinds.map((kind) => ({ kind, arg: "" })) });
+    assert.strictEqual(slows(parts("split", "window")), true);
+    assert.strictEqual(slows(parts("split", "overlap")), false);
+    assert.strictEqual(slows(parts()), false);
   });
 
   it("a new search drops the finds, ticks and names of the old one", async () => {
@@ -713,6 +1040,26 @@ describe("the search for strategies", () => {
       ...(i === 0 ? { code: "file" } : {}),
     })) as any;
     assert.deepStrictEqual([search.free, search.over, search.canAdd], [2, 1, false]);
+  });
+
+  it("QUIC has eight places of its own, and never more than are free", async () => {
+    const search = await opened(done(), FINDS);
+    const own = (quic: number, broken: number, tcp: number) => {
+      strategies.rows = Array.from({ length: quic + broken + tcp }, (_, i) => ({
+        id: `user:s${i}`,
+        kind: "user",
+        proto: i < quic + broken ? "quic" : "tcp",
+        name: `s${i}`,
+        text: `s${i}`,
+        ...(i < broken ? { code: "file" } : {}),
+      })) as any;
+      return search.freeQuic;
+    };
+    assert.strictEqual(own(0, 0, 0), 8);
+    assert.strictEqual(own(7, 1, 0), 1);
+    assert.strictEqual(own(9, 0, 0), 0);
+    assert.strictEqual(own(0, 0, 30), 2);
+    assert.strictEqual(own(0, 0, 33), 0);
   });
 
   it("no question to the router waits for ever, and finds that do not come are a miss", async () => {

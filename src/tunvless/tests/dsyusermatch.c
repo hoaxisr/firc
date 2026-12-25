@@ -3306,6 +3306,15 @@ static void an_apostrophe_in_a_comment_opens_nothing(void) {
     check("a hash inside a word is no comment", -1, split("--lua-desync=multisplit:pos=1:seqovl=#a 'b"));
 }
 
+static void a_quote_read_as_a_letter_is_quoted_in_the_candidate(void) {
+    struct dsy_user u;
+    if (!holds("a lone quote in a comment line", "--filter-tcp=443 # --lua-desync=multisplit:pos=1:x=\"a\n--new --lua-desync=multisplit:pos=2", 2)) return;
+    state("a lone quote in a comment line", 0, DSY_CAND_OK, "", "");
+    check_str("a lone quote in a comment line: text", "--filter-tcp=443 '--lua-desync=multisplit:pos=1:x=\"a'", cand[0].text);
+    check("a lone quote in a comment line: the text is read again", 0, dsy_user_parse(cand[0].text, &u));
+    check("a lone quote in a comment line: as the same strategy", 1, u.ident == cand[0].u.ident);
+}
+
 static void every_state_keeps_to_16_kb(void) {
     static const char *const stages[] = {"--lua-desync=multisplit:pos=1", "--lua-desync=fake:blob=my:tcp_md5", "--filter-udp=443 --lua-desync=fake:blob=stun"};
     static const enum dsy_cand_state want[] = {DSY_CAND_OK, DSY_CAND_FILE, DSY_CAND_OK};
@@ -3645,6 +3654,7 @@ int main(void) {
     other_ways_to_set_a_variable();
     quic_behind_both_port_filters();
     an_apostrophe_in_a_comment_opens_nothing();
+    a_quote_read_as_a_letter_is_quoted_in_the_candidate();
     every_state_keeps_to_16_kb();
     a_refused_text_is_cut_at_1_kb();
     a_line_of_two_stages_is_a_strategy();

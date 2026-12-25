@@ -456,7 +456,7 @@
     <StrategyFootNotes
       id="{uid}-notes"
       picks={imp}
-      problem={imp.problem}
+      problem={imp.problem ? strategyFailure(imp.problem) : ""}
       running={imp.running}
       silent={imp.silent}
       {notes}

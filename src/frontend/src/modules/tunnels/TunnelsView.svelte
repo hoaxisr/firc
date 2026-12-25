@@ -21,6 +21,19 @@
   let pageEl = $state<HTMLElement>();
 
   const restarting = $derived(store.restarting);
+  const desyncTunnels = $derived(
+    store.data.flatMap(({ id }) => {
+      const saved = store.savedOf(id);
+      if (!saved?.desync) return [];
+      return [
+        {
+          id,
+          enable: saved.enable && !store.isGone(id),
+          name: saved.description || saved.device,
+        },
+      ];
+    }),
+  );
 
   $effect(() => {
     void store.setActive(active);
@@ -120,7 +133,7 @@
     {/each}
 
     {#if store.data.some((tunnel) => tunnel.desync)}
-      <StrategiesSection {active} />
+      <StrategiesSection {active} tunnels={desyncTunnels} />
     {/if}
   {/if}
 </div>

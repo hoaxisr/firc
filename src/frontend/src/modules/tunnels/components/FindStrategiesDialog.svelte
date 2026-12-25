@@ -8,7 +8,7 @@
   import { addPicked, keepFocus, pressGuard } from "../dialog-guards.svelte";
   import { ownRows, strategies } from "../strategies.svelte";
   import { hostOf } from "../strategy-check.svelte";
-  import { search, type Find } from "../strategy-search.svelte";
+  import { search, slows, type Find, type SearchTunnel } from "../strategy-search.svelte";
   import OtherCheck from "./OtherCheck.svelte";
   import StrategyCandidate from "./StrategyCandidate.svelte";
   import StrategyFootNotes from "./StrategyFootNotes.svelte";
@@ -17,22 +17,34 @@
 
   import { ChevronRight } from "../../../components/ui/icons";
   import type { StrategySet } from "../../../types";
-  import { reasonText } from "../strategies";
-  import { alikeText, cellView, leftText, searchLine, searchResult } from "../strategy-check-text";
+  import { HttpError } from "../../../utils/fetcher";
+  import { reasonText, refusesTunnel } from "../strategies";
+  import {
+    alikeText,
+    cellView,
+    lastSearch,
+    leftText,
+    namesItself,
+    nextSet,
+    searchLine,
+    searchResult,
+  } from "../strategy-check-text";
 
   type Props = {
+    tunnels: SearchTunnel[];
     onclose: () => void;
     onadded: (names: string[], open: boolean) => void;
     onrefused: (error: unknown) => void;
   };
 
-  let { onclose, onadded, onrefused }: Props = $props();
+  let { tunnels, onclose, onadded, onrefused }: Props = $props();
 
   const uid = $props.id();
   let siteField = $state<HTMLInputElement>();
   let list = $state<HTMLElement>();
   let buttons = $state<HTMLElement>();
   let badSite = $state(false);
+  let tcpSet = $state<StrategySet>("quick");
   let shown = true;
 
   const sets = $derived<{ value: StrategySet; label: string; about: string }[]>([
@@ -48,27 +60,47 @@
     },
   ]);
 
+  const nameOf = (tunnel: string) => tunnels.find(({ id }) => id === tunnel)?.name ?? "";
+  const through = $derived(tunnels.length > 1 ? nameOf(search.tunnel) : "");
+  $effect(() => search.keepTo(tunnels));
+
   const families = $derived(search.families);
   const count = $derived(search.found.length);
   const ticked = $derived(new Set(search.chosen.map((c) => c.n)));
   const problems = $derived(search.nameProblems());
+  const overQuic = $derived(search.set === "quic");
   const locked = $derived(search.running || search.busy);
-  const emptyQuick = $derived(
-    search.ended &&
-      count === 0 &&
-      search.finds.set === "quick" &&
-      search.check?.end === "none" &&
-      search.check.sites[0].tcp?.state === "closed",
-  );
+  const mainOff = $derived(search.running ? search.busy : !search.canStart || search.unread);
+  const next = $derived.by(() => {
+    const { check, finds, apart } = search;
+    if (!check || !search.ended || finds.id !== check.id || !finds.set) return null;
+    const set = nextSet(check, finds.set);
+    if (!set) return null;
+    const about = set === "full" ? t("A full search tries more, about 11 min to 2 hours") : "";
+    const labels = {
+      quick: apart ? t("Search over HTTPS for {site}") : t("Search over HTTPS"),
+      quic: apart ? t("Search over QUIC for {site}") : t("Search over QUIC"),
+      full: apart ? t("Run a full search for {site}") : t("Run a full search"),
+    };
+    return { set, about, label: labels[set].replace("{site}", () => finds.site) };
+  });
 
   const summary = $derived.by(() => {
-    const { check } = search;
+    const { check, finds, apart } = search;
     if (check && search.running) return searchLine(check, count, t);
-    if (check && search.ended) return searchResult(check, count, t);
-    if (count === 0) return "";
-    return t("The last search for {site}: {n} found")
-      .replace("{site}", () => search.finds.site)
-      .replace("{n}", String(count));
+    if (!check && count === 0) return "";
+    const { tunnel = "" } = check ?? finds;
+    const way = tunnel === search.tunnel ? "" : nameOf(tunnel);
+    if (!check) {
+      const last = lastSearch(finds.site, apart && finds.set === "quic", t, way);
+      return `${last}: ${t("{n} found").replace("{n}", String(count))}`;
+    }
+    const text = searchResult(check, t);
+    const whole = namesItself(check);
+    if (!apart || (whole && !way)) return text;
+    const { host, quic } = check.sites[0];
+    const overQuic = !whole && (!!quic || finds.set === "quic");
+    return `${lastSearch(host, overQuic, t, way)}. ${text}`;
   });
 
   const said = $derived.by(() => {
@@ -92,7 +124,10 @@
     }
     if (count === 0) return [t("The running tunnel is not touched")];
     return strategies.running && ticked.size > 0 && search.fits
-      ? [t("After the add the tunnel restarts, connections open through it will drop")]
+      ? [
+          t("After the add the tunnel restarts, connections open through it will drop"),
+          t("Domains with no strategy try it at their next visit"),
+        ]
       : [];
   });
 
@@ -123,12 +158,25 @@
     if (document.activeElement === document.body) mainButton()?.focus({ preventScroll: true });
   });
 
+  function pick(set: StrategySet) {
+    if (set === "quic") tcpSet = search.set;
+    search.set = set;
+  }
+
+  async function start() {
+    const asked = search.tunnel;
+    await search.start();
+    const { problem } = search;
+    if (!(problem instanceof HttpError && refusesTunnel(problem.message))) return;
+    search.keepTo(tunnels.filter(({ id }) => id !== asked));
+  }
+
   function begin() {
-    if (!search.canStart) return;
+    if (!search.canStart || search.unread) return;
     badSite = hostOf(search.site) === "";
     if (badSite) return siteField?.focus();
     mainButton()?.focus({ preventScroll: true });
-    void search.start();
+    void start();
   }
 
   function press(event: MouseEvent) {
@@ -137,10 +185,10 @@
     else begin();
   }
 
-  function inFull(event: MouseEvent) {
+  function again(event: MouseEvent, set: StrategySet) {
     if (!meant(event)) return;
     search.site = search.finds.site;
-    search.set = "full";
+    search.set = set;
     begin();
   }
 
@@ -158,6 +206,13 @@
       t,
     );
 </script>
+
+{#snippet choice(group: string, set: StrategySet, label: string, about: string, checked: boolean)}
+  <label class="set">
+    <input type="radio" name="{uid}-{group}" value={set} {checked} onchange={() => pick(set)} />
+    <span>{label}<span class="muted set-about">{about}</span></span>
+  </label>
+{/snippet}
 
 <svelte:window onkeyupcapture={forgetKey} />
 
@@ -202,23 +257,32 @@
           </div>
         {/if}
       </div>
-      <div role="radiogroup" aria-labelledby="{uid}-set">
-        <span class="cap" id="{uid}-set">{t("How to search")}</span>
-        {#each sets as { value, label, about } (value)}
-          <label class="set">
-            <input
-              type="radio"
-              name="{uid}-set"
-              {value}
-              checked={search.set === value}
-              onchange={() => (search.set = value)}
-            />
-            <span>{label}<span class="muted set-about">{about}</span></span>
-          </label>
-        {/each}
+      <div role="radiogroup" aria-labelledby="{uid}-proto">
+        <span class="cap" id="{uid}-proto">{t("Protocol")}</span>
+        {@render choice("proto", tcpSet, "HTTPS (TCP)", "", !overQuic)}
+        {@render choice(
+          "proto",
+          "quic",
+          "QUIC (HTTP/3)",
+          t("about 100 strategies, about 1 to 6 min"),
+          overQuic,
+        )}
       </div>
+      {#if !overQuic}
+        <div role="radiogroup" aria-labelledby="{uid}-set">
+          <span class="cap" id="{uid}-set">{t("How to search")}</span>
+          {#each sets as { value, label, about } (value)}
+            {@render choice("set", value, label, about, search.set === value)}
+          {/each}
+        </div>
+      {/if}
     </fieldset>
 
+    {#if through}
+      <div class="muted" data-through>
+        {t("Through the tunnel {tunnel}").replace("{tunnel}", () => through)}
+      </div>
+    {/if}
     <OtherCheck check={search.other} busy={search.busy} onstop={() => void search.stop()} />
     <div class="unseen" role="status" data-said>{said}</div>
 
@@ -233,17 +297,18 @@
         {#if search.running}
           <progress aria-hidden="true" max="1" value={search.progress.part}></progress>
         {/if}
-        {#if emptyQuick}
-          <div class="offer" data-in-full>
-            <span class="muted">{t("A full search tries more, about 11 min to 2 hours")}</span>
+        {#if next}
+          {@const { set, about, label } = next}
+          <div class="offer" data-next-search={set}>
+            {#if about}<span class="muted">{about}</span>{/if}
             <Button
               small
               type="button"
               class="small-btn"
               inactive={!search.idle || !!search.other}
               aria-disabled={!search.idle || !!search.other}
-              onclick={inFull}
-              {...hold}>{t("Run a full search")}</Button
+              onclick={(event) => again(event, set)}
+              {...hold}>{label}</Button
             >
           </div>
         {/if}
@@ -287,6 +352,9 @@
                         mark={fresh ? search.markOf(c, problems) : ""}
                         invalid={problems.has(c.n) || search.failure?.n === c.n}
                       />
+                      {#if slows(c)}
+                        <div class="line warn" data-slows>{t("slows down loading")}</div>
+                      {/if}
                       {#if !fresh}
                         <div class="line">{reasonText("same", c.same, "", t)}</div>
                       {/if}
@@ -320,7 +388,7 @@
     <StrategyFootNotes
       id="{uid}-notes"
       picks={search}
-      problem={search.problem}
+      problem={search.refusal(tunnels)}
       running={search.running}
       silent={search.silent}
       {notes}
@@ -329,7 +397,7 @@
       {#if count > 0 || search.running}
         <Button
           type="button"
-          class={ticked.size > 0 && !search.running ? "primary" : ""}
+          class={ticked.size > 0 && !search.running && !search.apart ? "primary" : ""}
           inactive={!search.canAdd}
           aria-disabled={!search.canAdd}
           aria-describedby="{uid}-notes"
@@ -343,14 +411,18 @@
       {/if}
       <Button
         type="button"
-        class={count === 0 && !search.running ? "primary" : ""}
-        inactive={search.running ? search.busy : !search.canStart}
-        aria-disabled={search.running ? search.busy : !search.canStart}
+        class={!search.running && (count === 0 || search.apart) ? "primary" : ""}
+        inactive={mainOff}
+        aria-disabled={mainOff}
         aria-describedby="{uid}-notes"
         onclick={press}
         {...hold}
         data-find-button
-        >{search.running ? t("Stop") : summary ? t("Find again") : t("Find")}</Button
+        >{search.running
+          ? t("Stop")
+          : summary && !search.apart
+            ? t("Find again")
+            : t("Find")}</Button
       >
     </div>
   </div>
@@ -415,6 +487,12 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 6px 12px;
+  }
+  .offer :global(.small-btn) {
+    flex: 0 1 auto;
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .score {
     width: 76px;

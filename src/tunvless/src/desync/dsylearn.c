@@ -77,7 +77,7 @@ int dsyl_backoff_blocked(const struct dsyl_backoff *b, uint8_t proto, const char
     return 1;
 }
 
-void dsyl_backoff_fail(struct dsyl_backoff *b, uint8_t proto, const char *name, uint64_t now_ms) {
+void dsyl_backoff_fail(struct dsyl_backoff *b, uint8_t proto, const char *name, uint64_t now_ms, bool tried) {
     int i = bo_find(b, proto, name);
     if (i < 0) {
         if (b->n < DSYL_BACKOFF_NAMES) {
@@ -97,6 +97,8 @@ void dsyl_backoff_fail(struct dsyl_backoff *b, uint8_t proto, const char *name, 
     if (dur > DSYL_BACKOFF_MAX_MS) dur = DSYL_BACKOFF_MAX_MS;
     if (e->fails < UINT8_MAX) e->fails++;
     e->until_ms = now_ms + dur;
+    e->lapsed = false;
+    e->tried = tried;
 }
 
 void dsyl_backoff_reset(struct dsyl_backoff *b) { b->n = 0; }
@@ -110,12 +112,23 @@ static int same_job(const struct dsyl_job *a, const struct dsyl_job *b) {
     return a->proto == b->proto && strcmp(a->name, b->name) == 0;
 }
 
-int dsyl_queue_push(struct dsyl_queue *q, const struct dsyl_job *j) {
+static void queue_take(struct dsyl_queue *q, int i, struct dsyl_job *out) {
+    *out = q->v[i];
+    q->n--;
+    memmove(q->v + i, q->v + i + 1, sizeof q->v[0] * (size_t)(q->n - i));
+}
+
+int dsyl_queue_push(struct dsyl_queue *q, const struct dsyl_job *j, struct dsyl_job *out) {
     for (int i = 0; i < q->n; i++)
         if (same_job(&q->v[i], j)) return 0;
     for (int i = 0; i < q->nrun; i++)
         if (q->run[i].gen == j->gen && same_job(&q->run[i], j)) return 0;
-    if (q->n >= DSYL_JOBS) return -1;
+    if (q->n >= DSYL_JOBS) {
+        int i = q->n - 1;
+        while (i >= 0 && !q->v[i].tried) i--;
+        if (j->tried || i < 0) return -1;
+        queue_take(q, i, out);
+    }
     q->v[q->n++] = *j;
     return 1;
 }
@@ -129,9 +142,8 @@ int dsyl_queue_fresh(const struct dsyl_queue *q) {
 struct dsyl_job dsyl_queue_pop(struct dsyl_queue *q) {
     int i = dsyl_queue_fresh(q);
     if (i < 0) i = 0;
-    struct dsyl_job j = q->v[i];
-    q->n--;
-    memmove(q->v + i, q->v + i + 1, sizeof q->v[0] * (size_t)(q->n - i));
+    struct dsyl_job j;
+    queue_take(q, i, &j);
     q->run[q->nrun++] = j;
     return j;
 }
@@ -166,6 +178,15 @@ void dsyl_changes_add(struct dsyl_changes *c, uint8_t proto, const char *name) {
     c->v[c->n].proto = proto;
     snprintf(c->v[c->n].name, sizeof c->v[c->n].name, "%s", name);
     c->n++;
+}
+
+void dsyl_backoff_lapse(struct dsyl_backoff *b, uint64_t now_ms, struct dsyl_changes *c) {
+    for (int i = 0; i < b->n; i++) {
+        struct dsyl_bo *e = &b->v[i];
+        if (e->lapsed || now_ms < e->until_ms) continue;
+        e->lapsed = true;
+        dsyl_changes_add(c, e->proto, e->name);
+    }
 }
 
 size_t dsyl_changes_take(struct dsyl_changes *c, struct dsyl_changed *out, size_t cap, bool *over) {
@@ -312,7 +333,10 @@ static int sweep(struct dsyl_state *l, struct dsyl_job *j, int *stale) {
                     break;
                 }
                 record_if_current(l, j, 0, 0, (uint32_t)(dsyt_now_ms() - t0), why, 1);
-                if (++cfail == 2) break;
+                if (++cfail == 2) {
+                    j->cut = true;
+                    break;
+                }
                 if (ask) i--;
                 continue;
             }
@@ -436,14 +460,14 @@ static void *worker(void *arg) {
                 break;
             }
         if (j.gen != l->gen) stale = 1;
-        if (won == DSYL_YIELD && !stale && !l->stop) dsyl_queue_push(&l->q, &j);
+        if (won == DSYL_YIELD && !stale && !l->stop) dsyl_queue_push(&l->q, &j, NULL);
         if (!stale) changed_locked(l, j.proto, j.name);
         char line[DSYMEM_HOST_MAX + 96];
         line[0] = 0;
         if (won == 1 && !stale) dsyl_backoff_forget(&l->bo, j.proto, j.name);
         if (won == 0 && !stale && !l->stop) {
             uint64_t now = dsyt_now_ms();
-            dsyl_backoff_fail(&l->bo, j.proto, j.name, now);
+            dsyl_backoff_fail(&l->bo, j.proto, j.name, now, j.tried > 0 && !j.cut);
             uint64_t until = now;
             dsyl_backoff_blocked(&l->bo, j.proto, j.name, now, &until);
             char h[DSYMEM_HOST_MAX + 1];
@@ -543,7 +567,9 @@ int dsylearn_submit(enum dsy_proto p, const char *name, const uint8_t addr[4], u
     int rc = 0;
     if (!l->stop && !dsyl_backoff_blocked(&l->bo, j.proto, j.name, now_ms, NULL)) {
         j.gen = l->gen;
-        rc = dsyl_queue_push(&l->q, &j);
+        struct dsyl_job out = {0};
+        rc = dsyl_queue_push(&l->q, &j, &out);
+        if (out.name[0]) changed_locked(l, out.proto, out.name);
         if (rc == 1) {
             changed_locked(l, j.proto, j.name);
             pthread_cond_signal(&l->cv);
@@ -596,6 +622,16 @@ void dsylearn_fallback_down(void) {
     pthread_mutex_unlock(&l->mu);
 }
 
+int dsylearn_spent(enum dsy_proto p, const char *name, uint64_t now_ms) {
+    struct dsyl_state *l = learner();
+    if (!l) return 0;
+    pthread_mutex_lock(&l->mu);
+    int i = bo_find(&l->bo, (uint8_t)p, name);
+    int spent = i >= 0 && l->bo.v[i].tried && now_ms < l->bo.v[i].until_ms;
+    pthread_mutex_unlock(&l->mu);
+    return spent;
+}
+
 int dsylearn_via(enum dsy_proto p, const char *name, uint64_t now_ms, bool *learning, uint64_t *retry_at_wall) {
     *learning = false;
     *retry_at_wall = 0;
@@ -645,7 +681,8 @@ size_t dsyl_card_rows(struct dsy_mem *m, const struct dsyl_changed *ch, size_t n
     return n;
 }
 
-size_t dsylearn_card(struct dsy_mem *m, struct dsy_top *out, size_t cap, size_t mem_cap, uint64_t now_s) {
+size_t dsylearn_card(struct dsy_mem *m, struct dsy_top *out, size_t cap, size_t mem_cap, uint64_t now_s,
+                     uint64_t now_ms) {
     struct dsyl_state *l = learner();
     static struct dsyl_changed *ch;
     if (l && !ch) ch = malloc(sizeof *ch * DSYL_BACKOFF_NAMES);
@@ -653,6 +690,7 @@ size_t dsylearn_card(struct dsy_mem *m, struct dsy_top *out, size_t cap, size_t 
     bool over = false;
     if (l && ch) {
         pthread_mutex_lock(&l->mu);
+        dsyl_backoff_lapse(&l->bo, now_ms, &l->ch);
         nch = dsyl_changes_take(&l->ch, ch, DSYL_BACKOFF_NAMES, &over);
         pthread_mutex_unlock(&l->mu);
     }

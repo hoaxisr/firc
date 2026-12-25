@@ -6,6 +6,7 @@ import { loadStrategies } from "./strategies.svelte";
 import type {
   DesyncGroup,
   DesyncKey,
+  DesyncMemoryRes,
   Tunnel,
   TunnelHeader,
   TunnelHeadersRes,
@@ -51,6 +52,7 @@ export class TunnelsStore {
   nodeRows = $state<Record<string, TunnelPreviewRow[]>>({});
   desyncRows = $state<Record<string, DesyncKey[]>>({});
   desyncGroups = $state<Record<string, DesyncGroup[]>>({});
+  desyncFull = $state<Record<string, boolean>>({});
   desyncStale = $state<Record<string, boolean>>({});
 
   #desyncBusy = new Map<string, symbol>();
@@ -179,6 +181,10 @@ export class TunnelsStore {
     return this.states.find((s) => s.id === id);
   }
 
+  isGone(id: string): boolean {
+    return this.statesAt > 0 && !this.stateOf(id);
+  }
+
   async load(): Promise<void> {
     try {
       const answer = await fetcher.get<TunnelsRes>("/tunnels", { quiet: true });
@@ -214,19 +220,21 @@ export class TunnelsStore {
     const token = Symbol(id);
     this.#desyncBusy.set(id, token);
     try {
-      const answer = await fetcher.get<{ keys?: DesyncKey[]; groups?: DesyncGroup[] }>(
+      const answer = await fetcher.get<DesyncMemoryRes>(
         `/tunnels/${encodeURIComponent(id)}/desync`,
         { quiet: true, signal: AbortSignal.timeout(STATE_TIMEOUT_MS) },
       );
       if (this.#desyncBusy.get(id) !== token) return;
       this.desyncRows[id] = answer?.keys ?? [];
       this.desyncGroups[id] = answer?.groups ?? [];
+      this.desyncFull[id] = answer?.full ?? false;
       this.desyncStale[id] = false;
     } catch (error) {
       if (this.#desyncBusy.get(id) !== token) return;
       if (error instanceof HttpError && (error.status === 404 || error.status === 409)) {
         this.desyncRows[id] = [];
         this.desyncGroups[id] = [];
+        this.desyncFull[id] = false;
       }
       this.desyncStale[id] = true;
       console.error(
@@ -264,6 +272,7 @@ export class TunnelsStore {
       return false;
     }
     this.desyncRows[id] = [];
+    this.desyncFull[id] = false;
     this.desyncGroups[id] = (this.desyncGroups[id] ?? []).map((group) => ({ ...group, keys: [] }));
     return true;
   }

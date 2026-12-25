@@ -7,6 +7,7 @@ import { streamSSE } from "hono/streaming";
 import { settingsTimeoutRefusal } from "../src/modules/settings/dns-proxy.ts";
 import type { Interfaces } from "../src/types.ts";
 import { isSinkAnswer } from "../src/utils/device-validators.ts";
+import { desyncView, pinnedBy } from "./desync-view.ts";
 import { fallbackRefusal, groupHasResolver, keptFallback } from "./group-resolve.ts";
 import { activeOf, listOf, moveUp, type MockIfaceState } from "./move-up.ts";
 import { MockStrategies } from "./strategies.ts";
@@ -420,6 +421,7 @@ function liveOf(group: any, active: string): { live: boolean; liveReason?: strin
 }
 
 const STRATEGIES = new MockStrategies({
+  tunnels: () => TUNNELS,
   now: NOW,
   own: [
     {
@@ -1991,19 +1993,8 @@ const fallbackUp = (tn: any) => {
   return other ? tunnelStatus(other) === "up" : true;
 };
 
-const desyncView = (tn: any): any[] => {
-  const rows = desyncRows(tn);
-  if (!tn.desyncFallback) return rows;
-  const up = fallbackUp(tn);
-  const now = Math.floor(Date.now() / 1000);
-  let n = 0;
-  return rows.map((row: any) => {
-    if (row.closed || row.wins > 0) return { ...row, via: "desync", learning: false, retryAt: 0 };
-    if (!up) return row;
-    const learning = n++ % 2 === 0;
-    return { ...row, via: "fallback", learning, retryAt: learning ? 0 : now + 1200 };
-  });
-};
+const groupsOn = (tn: any): any[] =>
+  DATA.groups.filter((group: any) => group.enable && listOf(group).includes(tn.device));
 
 const routeDown = (src: any) => {
   const via = String(src.fetchVia ?? "");
@@ -2337,7 +2328,22 @@ app.get(`${API_BASE}/tunnels/:id/desync`, (c) => {
   const tn = TUNNELS.find((x: any) => x.id === c.req.param("id"));
   if (!tn) return c.json({ error: "no tunnel with this id" }, 404);
   if (!tn.desync) return c.json({ error: "not a desync tunnel" }, 409);
-  return c.json({ keys: desyncView(tn) });
+  const rows = desyncRows(tn);
+  const on = groupsOn(tn);
+  const known = STRATEGIES.rows([], true).strategies;
+  const plays = (key: string, proto: "tcp" | "quic") => {
+    const id = pinnedBy(on, key, proto);
+    return id === undefined ? undefined : known.some((s) => s.id === id && !s.code);
+  };
+  const told = tn.desyncFallback ? desyncView(rows, fallbackUp(tn), NOW(), plays) : rows;
+  const keys = told.map((row) => ({ ...row, pinned: pinnedBy(on, row.key, row.proto) }));
+  const names = [...new Set<string>(rows.map((row) => row.key))];
+  const groups = on.map(({ id, name, rules }) => ({
+    id,
+    name,
+    keys: names.filter((key) => rules.some(({ rule }: any) => rule === key)),
+  }));
+  return c.json({ keys, groups, ...(rows.length >= 32 ? { full: true } : {}) });
 });
 
 app.post(`${API_BASE}/tunnels/:id/desync/clear`, (c) => {

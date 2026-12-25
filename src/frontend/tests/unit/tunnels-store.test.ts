@@ -160,6 +160,19 @@ describe("TunnelsStore and a switch made in the router", () => {
     assert.strictEqual(store.canSave, true);
   });
 
+  it("a tunnel the router does not list any more is gone, before the first list none is", async () => {
+    stub({
+      "/tunnels": { tunnels: [tunnel("main"), tunnel("spare")] },
+      "/tunnels/state": { tunnels: [stateOf("main")] },
+    });
+    const store = new TunnelsStore();
+    await store.load();
+    assert.strictEqual(store.isGone("spare"), false);
+    await store.pollState();
+    assert.strictEqual(store.isGone("spare"), true);
+    assert.strictEqual(store.isGone("main"), false);
+  });
+
   it("an unsaved switch on the page is kept", async () => {
     stub({
       "/tunnels": { tunnels: [tunnel("main")] },

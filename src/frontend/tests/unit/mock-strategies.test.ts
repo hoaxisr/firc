@@ -449,7 +449,7 @@ describe("the mock's strategy routes", () => {
     return last;
   };
 
-  it("a search takes one site and one of two sets, and excludes a check", () => {
+  it("a search takes one site and one of three sets, and excludes a check", () => {
     const s = store();
     assert.strictEqual(s.startCheck({ sites: ["a.ru", "b.ru"], find: "quick" }).status, 400);
     assert.strictEqual(s.startCheck({ sites: ["a.ru"], find: "most" }).status, 400);
@@ -522,6 +522,72 @@ describe("the mock's strategy routes", () => {
     assert.deepStrictEqual(end("nodns.example", "quick"), ["done", "none", "no_dns", false]);
     const [state, , , finds] = end("uplink.example", "quick");
     assert.deepStrictEqual([state, finds], ["uplink_changed", true]);
+  });
+
+  const tunnels = () => [
+    { id: "vless", enable: true },
+    { id: "off", enable: false, desync: true },
+    { id: "dsy1", enable: true, desync: true },
+    { id: "dsy2", enable: true, desync: true },
+  ];
+  const routed = () => new MockStrategies({ own: [], files: [], now: () => 1790000000, tunnels });
+
+  it("a QUIC search plays its own set, and its finds can be saved for QUIC", () => {
+    const s = store();
+    const last = searched(s, "a.ru", "quic");
+    assert.deepStrictEqual([last.state, last.end, last.total], ["done", "none", 105]);
+    assert.deepStrictEqual(Object.keys(last.sites[0]), ["host", "quic"]);
+    const { set, found } = s.finds();
+    assert.strictEqual(set, "quic");
+    assert.ok(found.length >= 9);
+    const [first] = found;
+    assert.strictEqual(s.add([{ name: "mine", text: first.text }]).status, 201);
+    assert.strictEqual(s.rows([], true).strategies.at(-1)!.proto, "quic");
+  });
+
+  it("a site without HTTP/3 stays silent over QUIC and opens over HTTPS", () => {
+    const s = store();
+    const over = searched(s, "tcponly.example", "quic");
+    assert.deepStrictEqual([over.end, over.sites[0].quic!.state], ["silent", "silent"]);
+    const next = searched(s, "tcponly.example", "quick");
+    assert.deepStrictEqual([next.end, next.sites[0].tcp!.state], ["none", "closed"]);
+    assert.ok(s.finds().found.length > 0);
+    const none = searched(s, "none.example", "quic");
+    assert.deepStrictEqual([none.end, none.sites[0].quic!.state], ["none", "closed"]);
+    assert.strictEqual(s.finds().found.length, 0);
+  });
+
+  it("one find of a quick search makes the site answer in small pieces", () => {
+    const s = store();
+    searched(s, "a.ru", "quick");
+    const slow = s.finds().found.filter((f) => f.parts.some(({ kind }) => kind === "window"));
+    assert.deepStrictEqual(
+      slow.map((f) => [f.opened, f.same]),
+      [[3, undefined]],
+    );
+  });
+
+  it("the tunnel is the one asked for or the first enabled desync one, and is told", () => {
+    const s = routed();
+    assert.strictEqual("tunnel" in s.pollCheck(), false);
+    assert.strictEqual("tunnel" in s.finds(), false);
+    searched(s, "a.ru", "quick");
+    assert.deepStrictEqual([s.pollCheck().tunnel, s.finds().tunnel], ["dsy1", "dsy1"]);
+    s.startCheck({ sites: ["a.ru"], find: "quic", tunnel: "dsy2" });
+    assert.deepStrictEqual([s.pollCheck().tunnel, s.finds().tunnel], ["dsy2", "dsy2"]);
+    s.stopCheck(s.pollCheck().id);
+    s.startCheck({ sites: ["a.ru"], text: PASTE, pick: [1], tunnel: "dsy1" });
+    assert.deepStrictEqual([s.pollCheck().tunnel, s.finds().tunnel], ["dsy1", "dsy2"]);
+  });
+
+  it("a tunnel that cannot search is refused and nothing runs", () => {
+    const s = routed();
+    for (const tunnel of ["gone", "off", "vless", "", null, 3]) {
+      const { status, body } = s.startCheck({ sites: ["a.ru"], find: "quick", tunnel });
+      const { code, arg } = body as any;
+      assert.deepStrictEqual([status, code, arg], [400, "value", "tunnel"], String(tunnel));
+    }
+    assert.strictEqual(s.pollCheck().state, "idle");
   });
 
   it("the built-in QUIC strategies are the 25 of the engine, each told in words", () => {

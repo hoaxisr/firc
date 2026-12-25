@@ -1033,7 +1033,7 @@ test.describe("The dialog that adds strategies", () => {
           mode: "find",
           state,
           done: 120,
-          total: 270,
+          total: 331,
           leftS: 200,
           sites: [site],
           pick: [],
@@ -1043,7 +1043,7 @@ test.describe("The dialog that adds strategies", () => {
     };
     await ui.add.click();
     const other = ui.dialog.locator("[data-other-check]");
-    await expect(other).toContainText("Идёт подбор для rutracker.org: 120 из 270");
+    await expect(other).toContainText("Идёт подбор для rutracker.org: 120 из 331");
     await expect(ui.dialog.locator("[data-other-said]")).toHaveText(
       "Идёт подбор для rutracker.org",
     );

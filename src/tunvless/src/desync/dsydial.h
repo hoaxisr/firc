@@ -14,6 +14,7 @@ void desync_tunnel_snapshot(void);
 void desync_tunnel_epoch(const char *token);
 void desync_tunnel_clear(void);
 void desync_tunnel_fallback(int up);
+void desync_tunnel_pins_changed(void);
 void desync_tunnel_stop(void);
 
 #endif

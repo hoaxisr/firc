@@ -20,6 +20,7 @@
 #include "dsyflow.h"
 #include "dsylearn.h"
 #include "dsylprobe.h"
+#include "dsyqgold.h"
 #include "dsystrat.h"
 #include "dsytry.h"
 #include "dsyuser.h"
@@ -133,16 +134,18 @@ enum dsy_try_end dsy_try_tls(int stop_fd, uint32_t mark, const char *host, const
 }
 
 enum dsy_try_end dsy_try_quic(int stop_fd, uint32_t mark, const char *host, const uint8_t addr[4], uint16_t port,
-                              const struct dsy_profile *prof) {
+                              const struct dsy_profile *prof, uint32_t *ms) {
     enum dsy_try_end end = DSY_TRY_UNSENT;
     struct dsyt_qprobe *b = malloc(sizeof *b);
     struct dsy_dialed at = {0};
     int fd = -1;
+    *ms = 0;
     if (b && dsyl_quic_initials(host, &b->qi, b->init, b->init_n) == 0) {
         int err = dsyt_dial(stop_fd, 1, addr, port, 0, NULL, &at, &fd);
         if (err) end = err == EINTR ? DSY_TRY_STOPPED : DSY_TRY_NOCONN;
     }
     if (fd >= 0) {
+        uint64_t t0 = dsyt_now_ms();
         const char *reason = "";
         int sent = dsyt_qplay(fd, mark, b, 0, prof);
         int closed = sent < 0 && errno == ECONNREFUSED;
@@ -151,7 +154,9 @@ enum dsy_try_end dsy_try_quic(int stop_fd, uint32_t mark, const char *host, cons
             end = rc == 1 ? DSY_TRY_WON : rc == -2 ? DSY_TRY_STOPPED : DSY_TRY_LOST;
             closed = end == DSY_TRY_LOST && strcmp(reason, "icmp") == 0;
         }
+        if (sent > 0) end = DSY_TRY_UNFIT;
         if (closed) end = prof ? DSY_TRY_LOST : DSY_TRY_NOCONN;
+        *ms = (uint32_t)(dsyt_now_ms() - t0);
         close(fd);
     }
     free(b);
@@ -180,6 +185,7 @@ struct check {
     uint64_t *known, progress_ms;
     size_t progress;
     int find;
+    enum dsyf_set kind;
     struct site site[SITES_MAX];
     size_t sites, strategies;
     struct strategy strategy[DSY_SPLIT_MAX];
@@ -217,7 +223,8 @@ static int tell_cell(const struct check *c, size_t row, size_t site) {
     if (row)
         snprintf(line, sizeof line, "cell %d %s %s %u %u\n", c->strategy[row - 1].number, host, cell[s], opened, tried);
     else
-        snprintf(line, sizeof line, "%s %s %s %u %u\n", site < c->sites ? "site" : "qsite", host, s == DSYC_END && opened ? "open" : base[s], opened, tried);
+        snprintf(line, sizeof line, "%s %s %s %u %u\n", site < c->sites && c->kind != DSYF_QUIC ? "site" : "qsite", host,
+                 s == DSYC_END && opened ? "open" : base[s], opened, tried);
     return tell(c->stop_fd, line);
 }
 
@@ -238,7 +245,7 @@ static void *player(void *arg) {
             const struct site *s = &c->site[site % c->sites];
             const struct dsy_profile *prof = row ? &c->strategy[row - 1].prof : NULL;
             end = site < c->sites ? dsy_try_tls(c->stop_fd, c->mark, s->host, s->addr, 443, prof, &ms)
-                                  : dsy_try_quic(c->stop_fd, c->mark, s->host, s->addr, 443, prof);
+                                  : dsy_try_quic(c->stop_fd, c->mark, s->host, s->addr, 443, prof, &ms);
         }
         pthread_mutex_lock(&c->mu);
         dsyc_plan_done(c->plan, row, site, end);
@@ -290,7 +297,8 @@ static void *hunter(void *arg) {
         if (r == 0)
             dsyt_wait(c->stop_fd, -1, 0, (int)wait);
         else if (dsyl_bucket_wait(c->stop_fd, &c->mu, &c->bucket) == 0)
-            end = dsy_try_tls(c->stop_fd, c->mark, c->site[0].host, c->site[0].addr, 443, prof, &ms);
+            end = (c->kind == DSYF_QUIC ? dsy_try_quic : dsy_try_tls)(c->stop_fd, c->mark, c->site[0].host, c->site[0].addr, 443,
+                                                                      prof, &ms);
         pthread_mutex_lock(&c->mu);
         if (r == 0) continue;
         int found = dsyf_hunt_done(c->hunt, dsyt_now_ms(), row, end, ms, &find);
@@ -411,9 +419,14 @@ static int read_strategy(struct check *c, const char *num, const char *len) {
 }
 
 static int read_find(struct check *c, const char *set) {
+    static const char *const sets[] = {[DSYF_QUICK] = "quick", [DSYF_FULL] = "full", [DSYF_QUIC] = "quic"};
     if (c->find) return bad("find comes twice");
-    c->find = strcmp(set, "quick") == 0 ? 1 : strcmp(set, "full") == 0 ? 2 : 0;
-    return c->find ? 0 : bad("find takes quick or full");
+    for (size_t i = 0; i < sizeof sets / sizeof *sets; i++)
+        if (strcmp(set, sets[i]) == 0) {
+            c->find = 1;
+            c->kind = (enum dsyf_set)i;
+        }
+    return c->find ? 0 : bad("find takes quick, full or quic");
 }
 
 static int input_ended(const struct check *c) {
@@ -455,12 +468,13 @@ static int open_hunt(struct check *c, const char *strategies) {
     }
     if (strategies) dsystrat_load_dir(strategies);
     n = (size_t)dsystrat_count();
-    c->known = malloc(n * sizeof *c->known);
-    c->set = dsyf_open(c->find == 2 ? DSYF_FULL : DSYF_QUICK);
+    c->known = malloc((n + 1) * sizeof *c->known);
+    c->set = dsyf_open(c->kind);
     c->plan = dsyc_plan_new(DSYC_SITE_LIVE, 1);
     if (!c->known || !c->set || !c->plan) return -1;
     for (size_t i = 0; i < n; i++) c->known[i] = dsystrat_ident((int)i);
-    c->hunt = dsyf_hunt_new(c->set, c->plan, c->known, n);
+    c->known[n] = dsy_profile_ident(dsy_qbuiltin(DSY_QCAT_MAX));
+    c->hunt = dsyf_hunt_new(c->set, c->plan, c->known, n + 1);
     if (!c->hunt) return -1;
     c->progress_ms = dsyt_now_ms();
     if (tell_progress(c, c->stop_fd) != 0) c->stopped = 1;

@@ -331,7 +331,7 @@ case_fallback_verb_reaches_the_dialer() {
 
 DUMP() { python3 -I "$HERE/dsymemdump.py" "$@" 2>/dev/null; }
 dsy_of() { grep -F '"type":"dsy","key":"'"$1"'"' "$EV" 2>/dev/null; }
-dsy_last() { dsy_of "$1" | tail -n 1 | sed 's/,"at":[0-9]*//; s/,"keys":[0-9]*}$//; s/^{"type":"dsy","key":"[^"]*",//'; }
+dsy_last() { dsy_of "$1" | tail -n 1 | sed 's/,"at":[0-9]*,"seen":[0-9]*//; s/,"keys":[0-9]*}$//; s/^{"type":"dsy","key":"[^"]*",//'; }
 above_host() {
     python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import dsymemdump as d; v, e, t = d.parse(sys.argv[2]); print(sum(n for k, sl in e if not k.startswith("host:") for s, n, w in sl.values()))' \
         "$HERE" "$1"
@@ -1772,6 +1772,8 @@ case_quic_unlearned_goes_by_the_fallback_and_stays() {
     wait_qlines 'qu\.test' 1 5
     check "quic_unlearned_goes_by_the_fallback_and_stays: the learner won with its own Initials on one plain dial" \
         "none win (ok)" "$(qlearner_of 'qu\.test' | oneline)"
+    check "quic_unlearned_goes_by_the_fallback_and_stays: one sweep was queued, none for TCP" 1 \
+        "$(grep -c 'desync qu\.test: learner queued' "$LOG")"
     check "quic_unlearned_goes_by_the_fallback_and_stays: the learned name's next flow goes by the WAN" \
         "REPLY srv:qu.test from $WAN_SRC" "$(qline "$(qc send="$tmp/qu2.hex" recv=3)" 1)"
     check "quic_unlearned_goes_by_the_fallback_and_stays: with its learned id" "none win (ok)" \
@@ -2042,6 +2044,539 @@ case_quic_closed_with_fallback_up_goes_through_it() {
     qpath_off
 }
 
+qrow_last() { dsy_of "$1" | grep '"proto":"quic"' | tail -n 1; }
+qrow_is() {
+    case "$(qrow_last "$1")" in
+    *'"closed":true,"keys"'*) echo closed ;;
+    *'"closed":true'*) echo "closed with a via" ;;
+    *'"via":"fallback"'*) echo fallback ;;
+    *) echo "no ($(qrow_last "$1"))" ;;
+    esac
+}
+qrow_wait() {
+    i=0
+    while [ $i -lt $((${3:-5} * 5)) ] && [ "$(qrow_is "$1")" != "$2" ]; do sleep 0.2; i=$((i + 1)); done
+    qrow_is "$1"
+}
+rows() { grep -c '"type":"dsy"' "$EV" 2>/dev/null; }
+qrows_of() { dsy_of "$1" | grep -c '"proto":"quic"'; }
+silent_qpeer() {
+    DSY_PROBE=silent
+    start_qpeer
+    DSY_PROBE=""
+}
+preload_closed() {
+    # shellcheck disable=SC2086
+    "$PRE" "$1" "$2" quic $QCLOSED || skip "preload $2"
+    [ -z "${3:-}" ] || "$PRE" "$1" "$2" "$3" || skip "preload $2"
+}
+
+case_quic_closed_with_tcp_learned_is_refused() {
+    quic_ready || return 0
+    rm -f "$tmp/qy.bin"
+    preload_closed "$tmp/qy.bin" qy.test 1:w
+    qgen qy.test "$tmp/qy.hex"
+    start_tun "$tmp/qy.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    qpath_on
+    silent_qpeer
+    qcap_start "$tmp/qy.cap" 3
+    out="$(qc send="$tmp/qy.hex" recv=2)"
+    check "quic_closed_with_tcp_learned_is_refused: the client sees a refusal" REFUSED "$(qline "$out" 1)"
+    check "quic_closed_with_tcp_learned_is_refused: at once" yes "$(qtime "$out" 1 0 0.3)"
+    wait "$CAP" 2>/dev/null
+    check "quic_closed_with_tcp_learned_is_refused: one ICMP 3/3 quoting the flow" "3 3 proto=17 dst=$SRV dport=443 len=56" \
+        "$(grep -v READY "$tmp/qy.cap" | tr '\n' '|' | sed 's/|$//')"
+    check "quic_closed_with_tcp_learned_is_refused: nothing went by the fallback" 0 "$(seen_all $DFB_SRC)"
+    check "quic_closed_with_tcp_learned_is_refused: the row says closed, no via" closed "$(qrow_is qy.test)"
+    stop_tun
+    qpath_off
+}
+
+case_quic_with_an_empty_sweep_and_tcp_learned_is_refused() {
+    quic_ready || return 0
+    rm -f "$tmp/qe.bin"
+    "$PRE" "$tmp/qe.bin" qe.test 1:w || skip "preload qe"
+    "$PRE" "$tmp/qe.bin" qe.test quic 4 || skip "preload qe"
+    qgen qe.test "$tmp/qe.hex"
+    qgen qe.test "$tmp/qe2.hex" 2222222222222222
+    start_tun "$tmp/qe.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    qpath_on
+    DSY_PROBE=icmp
+    start_qpeer
+    DSY_PROBE=""
+    check "quic_with_an_empty_sweep_and_tcp_learned_is_refused: before the sweep the name goes by the fallback" \
+        "REPLY srv:qe.test from $DFB_SRC" "$(qline "$(qc send="$tmp/qe.hex" recv=3)" 1)"
+    wait_for "$LOG" 'desync qe\.test: learner found nothing' 30
+    check "quic_with_an_empty_sweep_and_tcp_learned_is_refused: all 26 strategies were tried and lost" "26 26" \
+        "$(qlearner_of 'qe\.test' | wc -l) $(qlearner_of 'qe\.test' | grep -c ' loss (icmp)$')"
+    check "quic_with_an_empty_sweep_and_tcp_learned_is_refused: a new flow is refused" REFUSED \
+        "$(qline "$(qc send="$tmp/qe2.hex" recv=2)" 1)"
+    check "quic_with_an_empty_sweep_and_tcp_learned_is_refused: the row says closed, no via" closed "$(qrow_wait qe.test closed)"
+    stop_tun
+    qpath_off
+}
+
+case_quic_with_a_sweep_that_tried_nothing_stays_on_the_fallback() {
+    quic_ready || return 0
+    rm -f "$tmp/qd.bin"
+    "$PRE" "$tmp/qd.bin" qd.test 1:w || skip "preload qd"
+    qgen qd.test "$tmp/qd.hex"
+    qgen qd.test "$tmp/qd2.hex" 2222222222222222
+    start_tun "$tmp/qd.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    qpath_on
+    silent_qpeer
+    ip netns exec dsd-r ip route add unreachable $SRV/32
+    check "quic_with_a_sweep_that_tried_nothing_stays_on_the_fallback: the first flow goes by the fallback" \
+        "REPLY srv:qd.test from $DFB_SRC" "$(qline "$(qc send="$tmp/qd.hex" recv=3)" 1)"
+    wait_for "$LOG" 'desync qd\.test: learner found nothing' 10
+    ip netns exec dsd-r ip route del unreachable $SRV/32
+    check "quic_with_a_sweep_that_tried_nothing_stays_on_the_fallback: no strategy was tried" 0 "$(qlearner_of 'qd\.test' | wc -l)"
+    sleep 1.5
+    check "quic_with_a_sweep_that_tried_nothing_stays_on_the_fallback: the row shows the fallback and the next sweep" 1 \
+        "$(qrow_last qd.test | grep -c '"proto":"quic","via":"fallback","retryAt":')"
+    check "quic_with_a_sweep_that_tried_nothing_stays_on_the_fallback: so does a new flow" \
+        "REPLY srv:qd.test from $DFB_SRC" "$(qline "$(qc send="$tmp/qd2.hex" recv=3)" 1)"
+    check "quic_with_a_sweep_that_tried_nothing_stays_on_the_fallback: it queued nothing" 1 \
+        "$(grep -c 'desync qd\.test: learner queued' "$LOG")"
+    stop_tun
+    qpath_off
+}
+
+case_quic_closed_asks_for_tcp_then_is_refused() {
+    quic_ready || return 0
+    rm -f "$tmp/qt.bin"
+    preload_closed "$tmp/qt.bin" qt.test
+    preload_closed "$tmp/qt.bin" qt2.test
+    qgen qt.test "$tmp/qt.hex"
+    qgen qt.test "$tmp/qtb.hex" 2222222222222222
+    start_tun "$tmp/qt.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    qpath_on
+    silent_qpeer
+    start_peer srv
+    rm -f "$tmp/qt.out"
+    qc send="$tmp/qt.hex" recv=3 sleep=6 send="$tmp/qt.hex" recv=3 >"$tmp/qt.out" &
+    qpid=$!
+    wait_lines 'qt\.test' 1 5
+    sleep 0.3
+    check "quic_closed_asks_for_tcp_then_is_refused: the flow queued a TCP sweep, which won" "none win (ok)" \
+        "$(learner_of 'qt\.test' | oneline)"
+    check "quic_closed_asks_for_tcp_then_is_refused: a new flow is refused" REFUSED \
+        "$(qline "$(qc send="$tmp/qtb.hex" recv=2)" 1)"
+    check "quic_closed_asks_for_tcp_then_is_refused: the first flow is still open then" 1 "$(wc -l <"$tmp/qt.out")"
+    wait $qpid
+    check "quic_closed_asks_for_tcp_then_is_refused: the first flow was answered by the fallback" \
+        "REPLY srv:qt.test from $DFB_SRC" "$(qline "$(cat "$tmp/qt.out")" 1)"
+    check "quic_closed_asks_for_tcp_then_is_refused: and stays on it" \
+        "REPLY srv:qt.test from $DFB_SRC" "$(qline "$(cat "$tmp/qt.out")" 2)"
+    check "quic_closed_asks_for_tcp_then_is_refused: the row says closed, no via" closed "$(qrow_wait qt.test closed)"
+
+    check "quic_closed_asks_for_tcp_then_is_refused: a name not visited yet shows the fallback" fallback "$(qrow_is qt2.test)"
+    check "quic_closed_asks_for_tcp_then_is_refused: its TCP flow goes by the fallback" "srv:qt2.test from $DFB_SRC" \
+        "$(client qt2.test)"
+    wait_lines 'qt2\.test' 1 5
+    check "quic_closed_asks_for_tcp_then_is_refused: after its TCP win alone the QUIC row says closed" closed \
+        "$(qrow_wait qt2.test closed)"
+    check "quic_closed_asks_for_tcp_then_is_refused: its QUIC was never tried" 0 "$(qlearner_of 'qt2\.test' | wc -l)"
+    sleep 1.5
+    n="$(dsy_of qt2.test | wc -l)"
+    q="$(qrows_of qt2.test)"
+    check "quic_closed_asks_for_tcp_then_is_refused: its next TCP flow leaves by the WAN" \
+        "srv:qt2.test from $WAN_SRC" "$(client qt2.test)"
+    dsy_more qt2.test "$n"
+    sleep 1.5
+    check "quic_closed_asks_for_tcp_then_is_refused: a second TCP win sends a TCP row alone" "$((n + 1)) $q" \
+        "$(dsy_of qt2.test | wc -l) $(qrows_of qt2.test)"
+    fallback_down
+    sleep 2
+    n="$(dsy_of qt2.test | wc -l)"
+    q="$(qrows_of qt2.test)"
+    check "quic_closed_asks_for_tcp_then_is_refused: with the fallback down its TCP leaves by the WAN" \
+        "srv:qt2.test from $WAN_SRC" "$(client qt2.test)"
+    dsy_more qt2.test "$n"
+    sleep 1.5
+    check "quic_closed_asks_for_tcp_then_is_refused: with the fallback down a TCP row comes alone" "$((n + 1)) $q" \
+        "$(dsy_of qt2.test | wc -l) $(qrows_of qt2.test)"
+    stop_tun
+    qpath_off
+}
+
+case_quic_and_tcp_spent_stay_on_the_fallback() {
+    quic_ready || return 0
+    rm -f "$tmp/qb.bin"
+    preload_closed "$tmp/qb.bin" qb.test
+    qgen qb.test "$tmp/qb.hex"
+    qgen qb.test "$tmp/qb2.hex" 2222222222222222
+    qgen qb.test "$tmp/qb3.hex" 3333333333333333
+    start_tun "$tmp/qb.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    qpath_on
+    silent_qpeer
+    start_peer srv "qb.test=rst-all"
+    check "quic_and_tcp_spent_stay_on_the_fallback: the first flow goes by the fallback" "REPLY srv:qb.test from $DFB_SRC" \
+        "$(qline "$(qc send="$tmp/qb.hex" recv=3)" 1)"
+    wait_lines 'qb\.test' 63 60
+    sleep 1
+    check "quic_and_tcp_spent_stay_on_the_fallback: the TCP sweep lost all 63 ids" "63 0" \
+        "$(learner_of 'qb\.test' | grep -c ' loss (rst)$') $(learner_of 'qb\.test' | grep -c win)"
+    check "quic_and_tcp_spent_stay_on_the_fallback: a new flow goes by the fallback" "REPLY srv:qb.test from $DFB_SRC" \
+        "$(qline "$(qc send="$tmp/qb2.hex" recv=3)" 1)"
+    check "quic_and_tcp_spent_stay_on_the_fallback: so does the next" "REPLY srv:qb.test from $DFB_SRC" \
+        "$(qline "$(qc send="$tmp/qb3.hex" recv=3)" 1)"
+    check "quic_and_tcp_spent_stay_on_the_fallback: none was refused" 0 "$(grep -c 'desync qb\.test: quic closed' "$LOG")"
+    check "quic_and_tcp_spent_stay_on_the_fallback: one sweep per protocol was queued" 2 \
+        "$(grep -c 'desync qb\.test: learner queued' "$LOG")"
+    stop_tun
+    qpath_off
+}
+
+case_quic_returns_to_the_fallback_when_tcp_is_lost() {
+    quic_ready || return 0
+    rm -f "$tmp/qr.bin"
+    old=$(($(date +%s) - 72000))
+    export DSY_AT=$old
+    preload_closed "$tmp/qr.bin" qr.test 1:w
+    unset DSY_AT
+    qgen qr.test "$tmp/qr.hex"
+    qgen qr.test "$tmp/qr2.hex" 2222222222222222
+    start_tun "$tmp/qr.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    qpath_on
+    silent_qpeer
+    start_peer srv "qr.test=rst-all"
+    check "quic_returns_to_the_fallback_when_tcp_is_lost: with TCP learned the flow is refused" REFUSED \
+        "$(qline "$(qc send="$tmp/qr.hex" recv=2)" 1)"
+    check "quic_returns_to_the_fallback_when_tcp_is_lost: the TCP flow ends on the fallback" "srv:qr.test from $DFB_SRC" \
+        "$(client qr.test)"
+    check "quic_returns_to_the_fallback_when_tcp_is_lost: its learned strategy lost" "golden:1 loss (rst)" \
+        "$(strategies_of 'qr\.test' | oneline)"
+    check "quic_returns_to_the_fallback_when_tcp_is_lost: a new QUIC flow goes by the fallback" \
+        "REPLY srv:qr.test from $DFB_SRC" "$(qline "$(qc send="$tmp/qr2.hex" recv=3)" 1)"
+    check "quic_returns_to_the_fallback_when_tcp_is_lost: the row shows the fallback" fallback "$(qrow_wait qr.test fallback)"
+    last="$(dsy_of qr.test | grep -v '"proto"' | tail -n 1)"
+    check "quic_returns_to_the_fallback_when_tcp_is_lost: the TCP row keeps the time of its win" "$old" \
+        "$(printf '%s\n' "$last" | sed -n 's/.*"wins":1,.*"at":\([0-9]*\),.*/\1/p')"
+    seen="$(printf '%s\n' "$last" | sed -n 's/.*"seen":\([0-9]*\),.*/\1/p')"
+    check "quic_returns_to_the_fallback_when_tcp_is_lost: and says it was touched now" yes \
+        "$([ "${seen:-0}" -ge $((old + 72000)) ] && echo yes || echo "no ($last)")"
+    stop_tun
+    qpath_off
+}
+
+case_a_quic_win_ends_the_refusal() {
+    quic_ready || return 0
+    rm -f "$tmp/qv.bin"
+    preload_closed "$tmp/qv.bin" qv.test 1:w
+    qgen qv.test "$tmp/qv.hex"
+    qgen qv.test "$tmp/qv2.hex" 2222222222222222
+    start_tun "$tmp/qv.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    qpath_on
+    DSY_PROBE=answer
+    start_qpeer
+    DSY_PROBE=""
+    check "a_quic_win_ends_the_refusal: the flow is refused" REFUSED "$(qline "$(qc send="$tmp/qv.hex" recv=2)" 1)"
+    wait_qlines 'qv\.test' 1 5
+    sleep 0.3
+    check "a_quic_win_ends_the_refusal: it queued the QUIC learner, which won" 1 "$(qlearner_of 'qv\.test' | grep -c ' win (ok)$')"
+    check "a_quic_win_ends_the_refusal: a new flow is answered from the WAN" "REPLY srv:qv.test from $WAN_SRC" \
+        "$(qline "$(qc send="$tmp/qv2.hex" recv=3)" 1)"
+    check "a_quic_win_ends_the_refusal: TCP was not queued" 0 "$(learner_of 'qv\.test' | wc -l)"
+    stop_tun
+    qpath_off
+}
+
+case_a_tcp_pin_counts_as_open() {
+    quic_ready || return 0
+    rm -f "$tmp/qp.bin"
+    preload_closed "$tmp/qp.bin" qp.test
+    preload_closed "$tmp/qp.bin" qp2.test 1:w
+    qgen qp.test "$tmp/qp.hex"
+    qgen qp.test "$tmp/qpb.hex" 2222222222222222
+    qgen qp2.test "$tmp/qp2.hex"
+    start_tun "$tmp/qp.bin" 4660 --desync-fallback-mark $DFB
+    qpath_on
+    silent_qpeer
+    start_peer srv
+    fallback_down
+    sleep 1.5
+    n="$(rows)"
+    push_pins 'qp.test tcp=golden:1'
+    sleep 1.5
+    check "a_tcp_pin_counts_as_open: with the fallback down a pin sends no row" "$n" "$(rows)"
+    push_pins 'qp.test -' pins
+    fallback_up
+    sleep 1.5
+    check "a_tcp_pin_counts_as_open: the fallback edge sends each of the three rows once" "$((n + 3))" "$(rows)"
+    check "a_tcp_pin_counts_as_open: without a pin the row shows the fallback" fallback "$(qrow_is qp.test)"
+    push_pins 'qp.test tcp=golden:1'
+    check "a_tcp_pin_counts_as_open: the pin alone turns the row to closed" closed "$(qrow_wait qp.test closed)"
+    sleep 1.5
+    check "a_tcp_pin_counts_as_open: and sends that row only" "$((n + 4))" "$(rows)"
+    push_pins 'other.test tcp=golden:1' pins
+    sleep 1.5
+    check "a_tcp_pin_counts_as_open: a pin that changes no row sends none" "$((n + 4))" "$(rows)"
+    check "a_tcp_pin_counts_as_open: and the flow is refused" REFUSED "$(qline "$(qc send="$tmp/qp.hex" recv=2)" 1)"
+
+    check "a_tcp_pin_counts_as_open: a learned name without a pin shows closed" closed "$(qrow_is qp2.test)"
+    push_pins 'qp2.test tcp=!' pins
+    check "a_tcp_pin_counts_as_open: a pin two groups differ on is not open, learned or not" fallback \
+        "$(qrow_wait qp2.test fallback)"
+    push_pins 'qp2.test tcp=golden:1' pins
+    check "a_tcp_pin_counts_as_open: a pin that resolves is" closed "$(qrow_wait qp2.test closed)"
+    push_pins 'qp.test tcp=user:gone
+qp2.test tcp=user:gone'
+    check "a_tcp_pin_counts_as_open: a pin to no strategy is not" fallback "$(qrow_wait qp2.test fallback)"
+    check "a_tcp_pin_counts_as_open: with a pin to no strategy the flow goes by the fallback" \
+        "REPLY srv:qp.test from $DFB_SRC" "$(qline "$(qc send="$tmp/qpb.hex" recv=3)" 1)"
+    check "a_tcp_pin_counts_as_open: also when TCP is learned" \
+        "REPLY srv:qp2.test from $DFB_SRC" "$(qline "$(qc send="$tmp/qp2.hex" recv=3)" 1)"
+    wait_qlines 'qp2\.test' 1 10
+    check "a_tcp_pin_counts_as_open: only QUIC was queued for the pinned names" "1 1 0 0" \
+        "$(grep -c 'desync qp\.test: learner queued' "$LOG") $(grep -c 'desync qp2\.test: learner queued' "$LOG") $(learner_of 'qp\.test' | wc -l) $(learner_of 'qp2\.test' | wc -l)"
+    stop_tun
+    qpath_off
+}
+
+case_a_quic_pin_is_not_refused() {
+    quic_ready || return 0
+    rm -f "$tmp/qo.bin"
+    preload_closed "$tmp/qo.bin" qo.test 1:w
+    qgen qo.test "$tmp/qo.hex"
+    start_tun "$tmp/qo.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    qpath_on
+    silent_qpeer
+    check "a_quic_pin_is_not_refused: without a pin the row says closed" closed "$(qrow_is qo.test)"
+    push_pins 'qo.test quic=none'
+    check "a_quic_pin_is_not_refused: the pin takes closed off the row" fallback "$(qrow_wait qo.test fallback)"
+    check "a_quic_pin_is_not_refused: the answer comes from the WAN" "REPLY srv:qo.test from $WAN_SRC" \
+        "$(qline "$(qc send="$tmp/qo.hex" recv=3)" 1)"
+    check "a_quic_pin_is_not_refused: by the pinned strategy" 1 \
+        "$(grep -cE '^tunvless\[debug\]: desync qo\.test: pinned quic strategy none win \(ok\) in [0-9]+ ms$' "$LOG")"
+    stop_tun
+    qpath_off
+}
+
+case_quic_stays_on_the_fallback_when_tcp_froze() {
+    quic_ready || return 0
+    rm -f "$tmp/qx.bin"
+    preload_closed "$tmp/qx.bin" qx.test 0:w
+    "$PRE" "$tmp/qx.bin" chat.test 0:w || skip "preload chat"
+    qgen qx.test "$tmp/qx.hex"
+    qgen qx.test "$tmp/qx2.hex" 2222222222222222
+    start_tun "$tmp/qx.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    qpath_on
+    silent_qpeer
+    start_peer echo
+    ip netns exec dsd-s iptables -I INPUT -i vs -p tcp --dport 443 -m length --length 1190:1220 -j DROP
+    check "quic_stays_on_the_fallback_when_tcp_froze: before the freeze the row says closed" closed "$(qrow_is qx.test)"
+    echo_client chat.test 1 200 >/dev/null &
+    chat=$!
+    sleep 0.5
+    check "quic_stays_on_the_fallback_when_tcp_froze: the TCP flow freezes" CLOSED "$(echo_client qx.test 1130 1)"
+    kill "$chat" 2>/dev/null
+    wait "$chat" 2>/dev/null
+    wait_lines 'qx\.test' 1 5
+    sleep 0.3
+    check "quic_stays_on_the_fallback_when_tcp_froze: the learner wins with another strategy" "silver:17 win (ok)" \
+        "$(learner_of 'qx\.test' | oneline)"
+    check "quic_stays_on_the_fallback_when_tcp_froze: a new QUIC flow goes by the fallback" \
+        "REPLY srv:qx.test from $DFB_SRC" "$(qline "$(qc send="$tmp/qx.hex" recv=3)" 1)"
+    check "quic_stays_on_the_fallback_when_tcp_froze: the row shows the fallback" fallback "$(qrow_wait qx.test fallback)"
+    wait_qlines 'qx\.test' 1 5
+    check "quic_stays_on_the_fallback_when_tcp_froze: so does the next flow" \
+        "REPLY srv:qx.test from $DFB_SRC" "$(qline "$(qc send="$tmp/qx2.hex" recv=3)" 1)"
+    sleep 1
+    check "quic_stays_on_the_fallback_when_tcp_froze: the learned TCP is not swept again" "silver:17 win (ok)" \
+        "$(learner_of 'qx\.test' | oneline)"
+    stop_tun
+    qpath_off
+}
+
+case_quic_of_a_name_with_a_silent_fallback_keeps_its_row() {
+    quic_ready || return 0
+    rm -f "$tmp/qg.bin"
+    preload_closed "$tmp/qg.bin" qg.test
+    qgen qg.test "$tmp/qg.hex"
+    qgen qg.test "$tmp/qg2.hex" 2222222222222222
+    start_tun "$tmp/qg.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    qpath_on
+    ip netns exec dsd-s iptables -A INPUT -s $DFB_SRC -p udp -j DROP
+    silent_qpeer
+    start_peer srv
+    check "quic_of_a_name_with_a_silent_fallback_keeps_its_row: the fallback does not answer" TIMEOUT \
+        "$(qline "$(qc send="$tmp/qg.hex" recv=2 sleep=4)" 1)"
+    check "quic_of_a_name_with_a_silent_fallback_keeps_its_row: TCP is learned" "none win (ok)" \
+        "$(learner_of 'qg\.test' | oneline)"
+    check "quic_of_a_name_with_a_silent_fallback_keeps_its_row: the row says closed and names the fallback" \
+        "closed with a via" "$(qrow_wait qg.test 'closed with a via')"
+    check "quic_of_a_name_with_a_silent_fallback_keeps_its_row: a new flow is refused" REFUSED \
+        "$(qline "$(qc send="$tmp/qg2.hex" recv=2)" 1)"
+    stop_tun
+    qpath_off
+}
+
+case_a_fallback_down_sends_the_recent_rows_only() {
+    rm -f "$tmp/qw.bin"
+    export DSY_AT=$(($(date +%s) - 1000))
+    preload_closed "$tmp/qw.bin" qw.test 1:w
+    unset DSY_AT
+    i=0
+    while [ $i -lt 32 ]; do
+        "$PRE" "$tmp/qw.bin" n$i.test 1:w || skip "preload n$i"
+        i=$((i + 1))
+    done
+    start_tun "$tmp/qw.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv
+    sleep 1.5
+    check "a_fallback_down_sends_the_recent_rows_only: an old name has no row" 0 "$(dsy_of qw.test | wc -l)"
+    check "a_fallback_down_sends_the_recent_rows_only: its TCP leaves by the WAN" "srv:qw.test from $WAN_SRC" "$(client qw.test)"
+    check "a_fallback_down_sends_the_recent_rows_only: the TCP win brings its QUIC row" closed "$(qrow_wait qw.test closed)"
+    sleep 1.5
+    n="$(rows)"
+    q="$(qrows_of qw.test)"
+    fallback_down
+    sleep 1.5
+    check "a_fallback_down_sends_the_recent_rows_only: 32 rows, the old QUIC one not among them" "$((n + 32)) $q" \
+        "$(rows) $(qrows_of qw.test)"
+    stop_tun
+}
+
+case_a_pin_change_reaches_an_old_row() {
+    quic_ready || return 0
+    rm -f "$tmp/qm.bin"
+    export DSY_AT=$(($(date +%s) + 1000))
+    i=0
+    while [ $i -lt 32 ]; do
+        "$PRE" "$tmp/qm.bin" n$i.test 1:w || skip "preload n$i"
+        i=$((i + 1))
+    done
+    unset DSY_AT
+    preload_closed "$tmp/qm.bin" qm.test 1:w
+    preload_closed "$tmp/qm.bin" qm2.test 1:w
+    qgen qm.test "$tmp/qm.hex"
+    qgen qm.test "$tmp/qmb.hex" 2222222222222222
+    qgen qm2.test "$tmp/qm2.hex"
+    start_tun "$tmp/qm.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    qpath_on
+    DSY_PROBE=icmp
+    start_qpeer
+    DSY_PROBE=""
+    start_peer srv
+    sleep 1.5
+    check "a_pin_change_reaches_an_old_row: 32 newer names hide the row" 0 "$(dsy_of qm.test | wc -l)"
+    check "a_pin_change_reaches_an_old_row: the flow is refused" REFUSED "$(qline "$(qc send="$tmp/qm.hex" recv=2)" 1)"
+    wait_for "$LOG" 'desync qm\.test: learner found nothing' 30
+    sleep 1.5
+    check "a_pin_change_reaches_an_old_row: after the sweep the row says closed" closed "$(qrow_is qm.test)"
+    n="$(rows)"
+    push_pins 'qm.test tcp=user:gone'
+    check "a_pin_change_reaches_an_old_row: a pin brings the row" fallback "$(qrow_wait qm.test fallback)"
+    sleep 1.5
+    check "a_pin_change_reaches_an_old_row: that one row" "$((n + 1))" "$(rows)"
+    check "a_pin_change_reaches_an_old_row: the next flow goes by the fallback" "REPLY srv:qm.test from $DFB_SRC" \
+        "$(qline "$(qc send="$tmp/qmb.hex" recv=3)" 1)"
+    sleep 1.5
+    check "a_pin_change_reaches_an_old_row: and brings none" "$((n + 1))" "$(rows)"
+
+    check "a_pin_change_reaches_an_old_row: a TCP win of another old name" "srv:qm2.test from $WAN_SRC" \
+        "$(client qm2.test)"
+    check "a_pin_change_reaches_an_old_row: shows its QUIC closed" closed "$(qrow_wait qm2.test closed)"
+    fallback_down
+    sleep 1.5
+    n="$(rows)"
+    check "a_pin_change_reaches_an_old_row: with the fallback down its QUIC is refused" REFUSED \
+        "$(qline "$(qc send="$tmp/qm2.hex" recv=2)" 1)"
+    push_pins 'other.test tcp=golden:1' pins
+    sleep 1.5
+    check "a_pin_change_reaches_an_old_row: and a pin sends no row" "$n" "$(rows)"
+    stop_tun
+    qpath_off
+}
+
+case_quic_returns_to_the_fallback_when_a_tcp_pin_freezes() {
+    quic_ready || return 0
+    rm -f "$tmp/qj.bin"
+    preload_closed "$tmp/qj.bin" qj.test
+    "$PRE" "$tmp/qj.bin" chat.test 0:w || skip "preload chat"
+    qgen qj.test "$tmp/qj.hex"
+    qgen qj.test "$tmp/qj2.hex" 2222222222222222
+    start_tun "$tmp/qj.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    qpath_on
+    silent_qpeer
+    start_peer echo
+    ip netns exec dsd-s iptables -I INPUT -i vs -p tcp --dport 443 -m length --length 1190:1220 -j DROP
+    push_pins 'qj.test tcp=none'
+    check "quic_returns_to_the_fallback_when_a_tcp_pin_freezes: with the pin the row says closed" closed "$(qrow_wait qj.test closed)"
+    echo_client chat.test 1 200 >/dev/null &
+    chat=$!
+    sleep 0.5
+    check "quic_returns_to_the_fallback_when_a_tcp_pin_freezes: the pinned flow is left alone" SILENT "$(echo_client qj.test 1130 1)"
+    kill "$chat" 2>/dev/null
+    wait "$chat" 2>/dev/null
+    check "quic_returns_to_the_fallback_when_a_tcp_pin_freezes: its freeze is seen" 1 \
+        "$(grep -c 'desync qj\.test: pinned strategy none loss (freeze)' "$LOG")"
+    check "quic_returns_to_the_fallback_when_a_tcp_pin_freezes: the row shows the fallback within a minute" fallback \
+        "$(qrow_wait qj.test fallback 65)"
+    check "quic_returns_to_the_fallback_when_a_tcp_pin_freezes: a new QUIC flow goes by the fallback" \
+        "REPLY srv:qj.test from $DFB_SRC" "$(qline "$(qc send="$tmp/qj.hex" recv=3)" 1)"
+    check "quic_returns_to_the_fallback_when_a_tcp_pin_freezes: TCP was not queued" 0 "$(learner_of 'qj\.test' | wc -l)"
+    push_pins 'qj.test tcp=golden:1'
+    check "quic_returns_to_the_fallback_when_a_tcp_pin_freezes: another pin counts afresh" closed "$(qrow_wait qj.test closed)"
+    check "quic_returns_to_the_fallback_when_a_tcp_pin_freezes: with it the flow is refused" REFUSED \
+        "$(qline "$(qc send="$tmp/qj2.hex" recv=2)" 1)"
+    push_pins 'qj.test tcp=none'
+    check "quic_returns_to_the_fallback_when_a_tcp_pin_freezes: the frozen one is still remembered" fallback \
+        "$(qrow_wait qj.test fallback)"
+    stop_tun
+    check "quic_returns_to_the_fallback_when_a_tcp_pin_freezes: nothing is saved for its TCP" 0 "$(DUMP "$tmp/qj.bin" qj.test total)"
+    qpath_off
+}
+
+case_a_learned_alert_goes_to_the_fallback() {
+    rm -f "$tmp/al.bin"
+    for n in al al2 al3 al4; do "$PRE" "$tmp/al.bin" $n.test 6:w || skip "preload al"; done
+    syn_counters
+    start_tun "$tmp/al.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    DSY_PROBE=answer
+    start_peer srv "al.test=alert-first:9,al2.test=alert-first:1,al3.test=alert-first:9,al4.test=alert-first:9"
+    DSY_PROBE=""
+    check "a_learned_alert_goes_to_the_fallback: the reply comes by the fallback within 1.5 s" yes \
+        "$(reply_is "$(reply 198.18.0.5 443 al.test)" "srv:al.test from $DFB_SRC" 0 1.5)"
+    check "a_learned_alert_goes_to_the_fallback: the learned strategy lost once" "golden:6 loss (alert)" \
+        "$(strategies_of 'al\.test' | oneline)"
+    fb_refuse
+    check "a_learned_alert_goes_to_the_fallback: with the fallback refusing the flow races on" "srv:al2.test from $WAN_SRC" \
+        "$(client al2.test)"
+    check "a_learned_alert_goes_to_the_fallback: and the next strategy wins" "golden:6 loss (alert) win (ok)" \
+        "$(strategies_of 'al2\.test' | sed '2s/^[^ ]* //' | oneline)"
+    fallback_down
+    syn_counters
+    check "a_learned_alert_goes_to_the_fallback: with the fallback down the client gets the alert" "OTHER SSLError" \
+        "$(reply 198.18.0.5 443 al3.test | cut -d' ' -f2-)"
+    sleep 0.5
+    check "a_learned_alert_goes_to_the_fallback: after one try" "golden:6 loss (alert)" "$(strategies_of 'al3\.test' | oneline)"
+    check "a_learned_alert_goes_to_the_fallback: and no fallback SYN" 0 "$(scount dfbsyn)"
+    stop_tun
+    start_tun "$tmp/al.bin" 4660
+    check "a_learned_alert_goes_to_the_fallback: without a fallback the client gets the alert" "OTHER SSLError" \
+        "$(reply 198.18.0.5 443 al4.test | cut -d' ' -f2-)"
+    check "a_learned_alert_goes_to_the_fallback: after one try there too" "golden:6 loss (alert)" \
+        "$(strategies_of 'al4\.test' | oneline)"
+    stop_tun
+    ip netns exec dsd-s iptables -F INPUT
+}
+
 case_quic_closed_with_fallback_down_gets_icmp() {
     quic_ready || return 0
     rm -f "$tmp/qcd.bin"
@@ -2282,11 +2817,11 @@ case_card_rows_learning_then_desync() {
     wait_for "$EV" '"key":"card.test".*"learning":true' 3
     check "card_rows_learning_then_desync: the queued name is shown learning before any verdict" \
         '"id":"none","wins":0,"losses":0,"via":"fallback","learning":true' \
-        "$(dsy_of card.test | head -n 1 | sed 's/^{"type":"dsy","key":"card.test",//; s/,"at":[0-9]*//; s/,"keys":[0-9]*}$//')"
+        "$(dsy_of card.test | head -n 1 | sed 's/^{"type":"dsy","key":"card.test",//; s/,"at":[0-9]*,"seen":[0-9]*//; s/,"keys":[0-9]*}$//')"
     ip netns exec dsd-s iptables -F INPUT
     wait_for "$EV" '"key":"card.test".*"via":"desync"' 15
     check "card_rows_learning_then_desync: the learned name is shown as desync with its win" 1 \
-        "$(dsy_of card.test | tail -n 1 | grep -c '"wins":1,"losses":0,"at":[0-9]*,"via":"desync","keys":[0-9]*}$')"
+        "$(dsy_of card.test | tail -n 1 | grep -c '"wins":1,"losses":0,"at":[0-9]*,"seen":[0-9]*,"via":"desync","keys":[0-9]*}$')"
     check "card_rows_learning_then_desync: no row carries both" 0 "$(dsy_of card.test | grep -c 'desync.*learning')"
     n="$(dsy_of card.test | wc -l)"
     printf 'fallback down\n' >&7
@@ -2501,7 +3036,7 @@ case_card_row_retry_at_after_empty_sweep() {
     last="$(dsy_of retry.test | tail -n 1)"
     at="$(printf '%s\n' "$last" | sed -n 's/.*"retryAt":\([0-9]*\),"keys":[0-9]*}$/\1/p')"
     check "card_row_retry_at_after_empty_sweep: the row waits by the fallback with 63 losses" 1 \
-        "$(printf '%s\n' "$last" | grep -c '"wins":0,"losses":63,"at":[0-9]*,"via":"fallback","retryAt":')"
+        "$(printf '%s\n' "$last" | grep -c '"wins":0,"losses":63,"at":[0-9]*,"seen":[0-9]*,"via":"fallback","retryAt":')"
     check "card_row_retry_at_after_empty_sweep: retryAt is 1800 s ahead" yes \
         "$([ -n "$at" ] && [ "$at" -ge $((now + 1795)) ] && [ "$at" -le $((now + 1805)) ] && echo yes || echo "no: $at vs $now")"
     n="$(dsy_of retry.test | wc -l)"
@@ -3059,6 +3594,13 @@ CASES="$CASES quic_unlearned_goes_by_the_fallback_and_stays quic_silent_fallback
 CASES="$CASES quic_client_token_is_learned quic_learned_loss_goes_to_the_fallback"
 CASES="$CASES quic_learned_loss_with_fallback_down_continues_the_race quic_closed_with_fallback_up_goes_through_it"
 CASES="$CASES quic_closed_with_fallback_down_gets_icmp quic_junk_reply_is_not_a_win"
+CASES="$CASES quic_closed_with_tcp_learned_is_refused quic_with_an_empty_sweep_and_tcp_learned_is_refused"
+CASES="$CASES quic_closed_asks_for_tcp_then_is_refused quic_and_tcp_spent_stay_on_the_fallback"
+CASES="$CASES quic_returns_to_the_fallback_when_tcp_is_lost a_quic_win_ends_the_refusal"
+CASES="$CASES a_tcp_pin_counts_as_open a_quic_pin_is_not_refused quic_stays_on_the_fallback_when_tcp_froze"
+CASES="$CASES quic_of_a_name_with_a_silent_fallback_keeps_its_row a_learned_alert_goes_to_the_fallback"
+CASES="$CASES a_fallback_down_sends_the_recent_rows_only a_pin_change_reaches_an_old_row quic_returns_to_the_fallback_when_a_tcp_pin_freezes"
+CASES="$CASES quic_with_a_sweep_that_tried_nothing_stays_on_the_fallback"
 CASES="$CASES quic_failed_fallback_returns_to_the_race quic_fallback_down_unlearned_is_plain_desync"
 CASES="$CASES quic_open_name_with_udp_less_fallback_stays_open quic_fallback_edge_mid_trial_keeps_the_name_open"
 CASES="$CASES quic_datagrams_after_the_hello_reach_the_fallback_in_order quic_learned_extra_attempt_with_fallback_down"

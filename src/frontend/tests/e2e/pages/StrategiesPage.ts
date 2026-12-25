@@ -1,7 +1,7 @@
 import { expect, type Page, type Route } from "@playwright/test";
 
 import { MockStrategies, type MockOwn } from "../../../dev/strategies";
-import { stubDaemon, tunnel, TunnelsPage } from "./TunnelsPage";
+import { state, stubDaemon, tunnel, TunnelsPage } from "./TunnelsPage";
 
 export type Json = Record<string, any>;
 
@@ -22,9 +22,11 @@ type Options = {
   steps?: number;
   running?: boolean;
   daemon?: Daemon;
+  tunnels?: Json[];
 };
 
 export async function setup(page: Page, options: Options = {}) {
+  const tunnels = options.tunnels ?? [tunnel("dsy", "tunvless1", { desync: true })];
   const mock =
     options.daemon?.mock ??
     new MockStrategies({
@@ -32,6 +34,7 @@ export async function setup(page: Page, options: Options = {}) {
       files: options.files ?? [],
       unreadable: options.unreadable,
       now: () => 1790000000,
+      tunnels: () => tunnels as any,
     });
   const daemon: Daemon = options.daemon ?? {
     mock,
@@ -88,8 +91,10 @@ export async function setup(page: Page, options: Options = {}) {
       localStorage.setItem("locale", JSON.stringify({ value }));
     }, options.locale);
   }
+  const states = tunnels.map(({ id, device }) => state(id, device));
   await stubDaemon(page, {
-    tunnels: [tunnel("dsy", "tunvless1", { desync: true })],
+    tunnels: tunnels as any,
+    states,
     groups: [
       {
         id: "0a000001",
@@ -104,11 +109,11 @@ export async function setup(page: Page, options: Options = {}) {
       },
     ],
   });
-  const tunnels = new TunnelsPage(page);
+  const tab = new TunnelsPage(page);
   const enter = async () => {
     await page.goto("/");
     if (options.phone) await page.getByRole("button", { name: "Open menu" }).click();
-    await tunnels.tab(options.locale === "ru" ? "Туннели" : "Tunnels").click();
+    await tab.tab(options.locale === "ru" ? "Туннели" : "Tunnels").click();
   };
   await enter();
   const section = page.locator("[data-strategies]");
@@ -120,6 +125,7 @@ export async function setup(page: Page, options: Options = {}) {
     daemon.requests.filter((r) => r.method === method && r.path.split("?")[0] === path);
   return {
     daemon,
+    states,
     begin,
     advance,
     enter,

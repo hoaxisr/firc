@@ -14,7 +14,7 @@
     strategyFiles,
     uploadStrategyFile,
   } from "../strategies.svelte";
-  import { search } from "../strategy-search.svelte";
+  import { search, type SearchTunnel } from "../strategy-search.svelte";
   import AddStrategiesDialog from "./AddStrategiesDialog.svelte";
   import FindStrategiesDialog from "./FindStrategiesDialog.svelte";
   import OwnStrategy from "./StrategyRow.svelte";
@@ -28,11 +28,10 @@
 
   const SAID_MS = 5000;
 
-  let { active }: { active: boolean } = $props();
+  let { active, tunnels }: { active: boolean; tunnels: SearchTunnel[] } = $props();
 
   let section = $state<HTMLElement>();
   let dialog = $state.raw<{ saved: StrategyRow | null } | null>(null);
-  let finding = $state(false);
   let busy = $state(false);
   const none = { key: "", text: "", cause: "" };
   let failure = $state(none);
@@ -44,7 +43,6 @@
   $effect(() => {
     if (!active) {
       dialog = null;
-      finding = false;
       return;
     }
     untrack(() => {
@@ -52,10 +50,15 @@
       said = "";
       void loadStrategies(true, true);
     });
+    return () => search.close();
   });
 
   $effect(() => {
-    const front = !active || dialog ? "off" : finding ? "dialog" : "block";
+    if (search.finding) refused = "";
+  });
+
+  $effect(() => {
+    const front = !active || dialog ? "off" : search.finding ? "dialog" : "block";
     untrack(() => search.watch(front));
     return () => search.watch("off");
   });
@@ -67,15 +70,13 @@
 
   const findButton = () => section?.querySelector<HTMLElement>("[data-strategies-find]");
 
-  function openFind() {
-    refused = "";
-    search.problem = null;
-    finding = true;
+  function openFind(tunnel = "") {
+    search.open();
+    if (!search.running) search.tunnel = tunnel;
   }
 
   async function closeFind() {
-    finding = false;
-    search.problem = null;
+    search.close();
     await tick();
     setTimeout(() => {
       if (document.activeElement === document.body) findButton()?.focus({ preventScroll: true });
@@ -195,7 +196,7 @@
     said = t("Added: {names}").replace("{names}", () => names.join(", "));
     if (!open) return;
     dialog = null;
-    finding = false;
+    search.close();
     await tick();
     const first = `[data-strategy-row="${CSS.escape(`user:${names[0]}`)}"] .toggle`;
     (section?.querySelector<HTMLElement>(first) ?? addButton())?.focus();
@@ -340,7 +341,7 @@
         small
         class="add-btn find-btn"
         aria-haspopup="dialog"
-        onclick={openFind}
+        onclick={() => openFind(tunnels.find(({ enable }) => enable)?.id)}
         data-strategies-find>{t("Find")}</Button
       >
       <Button
@@ -363,8 +364,12 @@
     <div class="hunt" data-search-line>
       <span>{hunt}</span>
       <div class="hunt-acts">
-        <Button small class="hunt-btn" aria-haspopup="dialog" onclick={openFind} data-search-open
-          >{t("Open")}</Button
+        <Button
+          small
+          class="hunt-btn"
+          aria-haspopup="dialog"
+          onclick={() => search.openLast()}
+          data-search-open>{t("Open")}</Button
         >
         {#if search.running}
           <Button
@@ -379,8 +384,8 @@
       </div>
     </div>
   {/if}
-  {#if search.problem && !finding}
-    <div class="refusal" role="alert">{strategyFailure(search.problem)}</div>
+  {#if search.problem && !search.finding}
+    <div class="refusal" role="alert">{search.refusal(tunnels)}</div>
   {/if}
 
   {#if refused}
@@ -471,8 +476,9 @@
   />
 {/if}
 
-{#if finding}
+{#if search.finding}
   <FindStrategiesDialog
+    {tunnels}
     onclose={() => void closeFind()}
     onadded={(names, open) => void added(names, open)}
     onrefused={notAdded}
@@ -556,11 +562,14 @@
     display: flex;
     gap: 8px;
   }
-  .sec :global(.find-btn),
-  .sec :global(.hunt-btn) {
+  .sec :global(:is(.find-btn, .hunt-btn)),
+  .sec :global(:is(.find-btn, .hunt-btn):hover) {
     border-color: var(--bg-light-extra);
     background: var(--bg-light-extra);
     color: var(--text);
+  }
+  .sec :global(:is(.find-btn, .hunt-btn):not(.inactive):hover) {
+    background: color-mix(in oklab, var(--text) 10%, var(--bg-light-extra));
   }
   .sec :global(.hunt-btn) {
     padding: 0.3rem 0.7rem;

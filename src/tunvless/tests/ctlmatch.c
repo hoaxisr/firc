@@ -22,16 +22,16 @@ static void map3(void) { ctl_emit_map(3); }
 static void close2(void) { ctl_emit_close(2); }
 static void miss1(void) { ctl_emit_miss("198.18.0.1"); }
 static void bytes_max(void) { ctl_emit_bytes(4294967295u, 0); }
-static void dsy_tcp(void) { ctl_emit_dsy("a.example", "golden:7", 3, 1, 1700000000, false, true, NULL, false, 0, 12); }
-static void dsy_user(void) { ctl_emit_dsy("a.example", "user:my-cut", 1, 0, 5, false, false, NULL, false, 0, 1); }
-static void dsy_quic(void) { ctl_emit_dsy("a.example", "none", 2, 0, 5, true, false, NULL, false, 0, 1); }
-static void dsy_closed(void) { ctl_emit_dsy("a.example", "none", 0, 25, 5, true, true, NULL, false, 0, 1); }
-static void dsy_novia_learning(void) { ctl_emit_dsy("a.example", "golden:7", 3, 1, 1700000000, false, false, NULL, true, 1700001800, 12); }
-static void dsy_via_desync(void) { ctl_emit_dsy("a.example", "golden:7", 3, 1, 9, false, false, "desync", true, 1700001800, 2); }
-static void dsy_via_learning(void) { ctl_emit_dsy("a.example", "none", 0, 0, 9, false, false, "fallback", true, 1700001800, 2); }
-static void dsy_via_retry(void) { ctl_emit_dsy("a.example", "golden:3", 0, 46, 9, false, false, "fallback", false, 1700001800, 2); }
-static void dsy_via_plain(void) { ctl_emit_dsy("a.example", "none", 0, 0, 9, false, false, "fallback", false, 0, 2); }
-static void dsy_via_closed(void) { ctl_emit_dsy("a.example", "none", 0, 25, 9, true, true, "fallback", false, 4294967295u, 2); }
+static void dsy_tcp(void) { ctl_emit_dsy("a.example", "golden:7", 3, 1, 1700000000, 1700000600, false, true, NULL, false, 0, 12); }
+static void dsy_user(void) { ctl_emit_dsy("a.example", "user:my-cut", 1, 0, 5, 6, false, false, NULL, false, 0, 1); }
+static void dsy_quic(void) { ctl_emit_dsy("a.example", "none", 2, 0, 5, 6, true, false, NULL, false, 0, 1); }
+static void dsy_closed(void) { ctl_emit_dsy("a.example", "none", 0, 25, 5, 6, true, true, NULL, false, 0, 1); }
+static void dsy_novia_learning(void) { ctl_emit_dsy("a.example", "golden:7", 3, 1, 1700000000, 1700000600, false, false, NULL, true, 1700001800, 12); }
+static void dsy_via_desync(void) { ctl_emit_dsy("a.example", "golden:7", 3, 1, 9, 10, false, false, "desync", true, 1700001800, 2); }
+static void dsy_via_learning(void) { ctl_emit_dsy("a.example", "none", 0, 0, 9, 10, false, false, "fallback", true, 1700001800, 2); }
+static void dsy_via_retry(void) { ctl_emit_dsy("a.example", "golden:3", 0, 46, 9, 10, false, false, "fallback", false, 1700001800, 2); }
+static void dsy_via_plain(void) { ctl_emit_dsy("a.example", "none", 0, 0, 9, 10, false, false, "fallback", false, 0, 2); }
+static void dsy_via_closed(void) { ctl_emit_dsy("a.example", "none", 0, 25, 9, 10, true, true, "fallback", false, 4294967295u, 2); }
 static struct dsy_own g_own;
 static char g_own_last[CTL_DSYOWN_LINE];
 static void own_names(int n, size_t len) {
@@ -168,34 +168,34 @@ int main(void) {
     check_str("miss", "{\"type\":\"miss\",\"fake\":\"198.18.0.1\"}\n", (capture(ev, sizeof ev, miss1), ev));
     check_str("bytes event", "{\"type\":\"bytes\",\"rx\":4294967295,\"tx\":0}\n", (capture(ev, sizeof ev, bytes_max), ev));
     check_str("dsy tcp row has no proto or closed",
-              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"golden:7\",\"wins\":3,\"losses\":1,\"at\":1700000000,\"keys\":12}\n",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"golden:7\",\"wins\":3,\"losses\":1,\"at\":1700000000,\"seen\":1700000600,\"keys\":12}\n",
               (capture(ev, sizeof ev, dsy_tcp), ev));
     check_str("dsy user row carries the string id",
-              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"user:my-cut\",\"wins\":1,\"losses\":0,\"at\":5,\"keys\":1}\n",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"user:my-cut\",\"wins\":1,\"losses\":0,\"at\":5,\"seen\":6,\"keys\":1}\n",
               (capture(ev, sizeof ev, dsy_user), ev));
     check_str("dsy quic row says quic",
-              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":2,\"losses\":0,\"at\":5,\"proto\":\"quic\",\"keys\":1}\n",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":2,\"losses\":0,\"at\":5,\"seen\":6,\"proto\":\"quic\",\"keys\":1}\n",
               (capture(ev, sizeof ev, dsy_quic), ev));
     check_str("dsy closed quic row says closed",
-              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":5,\"proto\":\"quic\",\"closed\":true,\"keys\":1}\n",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":5,\"seen\":6,\"proto\":\"quic\",\"closed\":true,\"keys\":1}\n",
               (capture(ev, sizeof ev, dsy_closed), ev));
     check_str("dsy_line_without_via_is_unchanged",
-              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"golden:7\",\"wins\":3,\"losses\":1,\"at\":1700000000,\"keys\":12}\n",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"golden:7\",\"wins\":3,\"losses\":1,\"at\":1700000000,\"seen\":1700000600,\"keys\":12}\n",
               (capture(ev, sizeof ev, dsy_novia_learning), ev));
     check_str("dsy_line_carries_via_learning_and_retry_at: desync carries neither",
-              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"golden:7\",\"wins\":3,\"losses\":1,\"at\":9,\"via\":\"desync\",\"keys\":2}\n",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"golden:7\",\"wins\":3,\"losses\":1,\"at\":9,\"seen\":10,\"via\":\"desync\",\"keys\":2}\n",
               (capture(ev, sizeof ev, dsy_via_desync), ev));
     check_str("dsy_line_carries_via_learning_and_retry_at: learning wins over retryAt",
-              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":0,\"losses\":0,\"at\":9,\"via\":\"fallback\",\"learning\":true,\"keys\":2}\n",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":0,\"losses\":0,\"at\":9,\"seen\":10,\"via\":\"fallback\",\"learning\":true,\"keys\":2}\n",
               (capture(ev, sizeof ev, dsy_via_learning), ev));
     check_str("dsy_line_carries_via_learning_and_retry_at: retryAt",
-              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"golden:3\",\"wins\":0,\"losses\":46,\"at\":9,\"via\":\"fallback\",\"retryAt\":1700001800,\"keys\":2}\n",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"golden:3\",\"wins\":0,\"losses\":46,\"at\":9,\"seen\":10,\"via\":\"fallback\",\"retryAt\":1700001800,\"keys\":2}\n",
               (capture(ev, sizeof ev, dsy_via_retry), ev));
     check_str("dsy_line_carries_via_learning_and_retry_at: fallback alone",
-              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":0,\"losses\":0,\"at\":9,\"via\":\"fallback\",\"keys\":2}\n",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":0,\"losses\":0,\"at\":9,\"seen\":10,\"via\":\"fallback\",\"keys\":2}\n",
               (capture(ev, sizeof ev, dsy_via_plain), ev));
     check_str("dsy_line_carries_via_learning_and_retry_at: after closed, before keys",
-              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":9,\"proto\":\"quic\",\"closed\":true,\"via\":\"fallback\",\"retryAt\":4294967295,\"keys\":2}\n",
+              "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":9,\"seen\":10,\"proto\":\"quic\",\"closed\":true,\"via\":\"fallback\",\"retryAt\":4294967295,\"keys\":2}\n",
               (capture(ev, sizeof ev, dsy_via_closed), ev));
     g_own.tried = 4;
     g_own.won = 2;

@@ -507,6 +507,30 @@ static void shipped_blobs(void) {
     check("an unknown name", 1, dsy_blob_find("no_such_blob") == NULL);
 }
 
+static void packets_of_nfqws2_keenetic(void) {
+    static const struct {
+        const char *name, *head, *tail, *host;
+        long n;
+    } want[] = {
+        {"quic_initial6", "\xc3\x00\x00\x00\x01\x08\x78\xe7\x98\x46\xbb\xf3", "\x00\x00\x00\x00\x00\x00\x00\x00", "", 1250},
+        {"quic_initial7", "\xdb\x1a\x2a\x3a\x4a\x08\xe5\xbe\x9c\xe3\xdd\x6f", "\x00\x00\x00\x00\x00\x00\x00\x00", "", 1200},
+        {"quic_initial8", "\xc9\x00\x00\x00\x01\x0f\xc1\x16\x43\x9c\x24\x93", "\x00\x00\x00\x00\x00\x00\x00\x00", "", 1357},
+        {"tls_clienthello7", "\x16\x03\x01\x02\xc8\x01\x00\x02\xc4\x03\x03\x3a", "\x00\x00\x00\x00\x00\x00\x00\x00", "www.google.com", 717},
+        {"tls_clienthello8", "\x16\x03\x01\x02\x53\x01\x00\x02\x4f\x03\x03\x3a", "\x00\x00\x00\x00\x00\x00\x00\x00", "www.google.com", 600},
+    };
+    for (size_t i = 0; i < sizeof want / sizeof *want; i++) {
+        const struct dsy_named_blob *b = dsy_blob_find(want[i].name);
+        struct dsy_hello h;
+        check(want[i].name, want[i].n, b ? (long)b->n : -1);
+        if (!b || (long)b->n != want[i].n) continue;
+        check_mem(want[i].name, want[i].head, b->b, 12);
+        check_mem(want[i].name, want[i].tail, b->b + b->n - 8, 8);
+        dsy_blob_markers(b->b, b->n, &h);
+        check(want[i].name, *want[i].host != 0, h.has_host);
+        if (h.has_host) check_mem(want[i].name, want[i].host, b->b + h.host, strlen(want[i].host));
+    }
+}
+
 static void names_of_files(void) {
     static const char *const ok[] = {"a", "Tls_Max-1.bin", "0", "-x", "_", "a..b",
                                      "a234567890123456789012345678901234567890123456789012345678901234"};
@@ -872,6 +896,7 @@ int main(void) {
     rndsni_keeps_the_length_and_ends_in_a_zone();
     markers_of_a_cut_hello();
     shipped_blobs();
+    packets_of_nfqws2_keenetic();
     names_of_files();
     names_of_shipped_files();
     file_of_the_directory_is_a_blob();

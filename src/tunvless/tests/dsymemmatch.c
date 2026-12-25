@@ -2732,6 +2732,179 @@ static void a_freeze_is_saved(void) {
     unlink(tpath);
 }
 
+static void a_name_that_froze_is_known_for_a_day(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "a.x.com", 0, 1, 30, 1000);
+    check("any_frozen: a win is no freeze", 0, dsymem_any_frozen(m, DSY_TCP, "a.x.com", 1000));
+    dsymem_froze(m, DSY_TCP, "a.x.com", 0, 1000);
+    check("any_frozen: a freeze is", 1, dsymem_any_frozen(m, DSY_TCP, "A.x.com", 1001));
+    dsymem_record_learn(m, DSY_TCP, "a.x.com", 4, 1, 30, "ok", 50000, 0);
+    check("any_frozen: another strategy is learned", 4, learned_id(m, "a.x.com", 50001));
+    check("any_frozen: that does not lift it", 1, dsymem_any_frozen(m, DSY_TCP, "a.x.com", 50001));
+    feed(m, "b.x.com", 4, 1, 30, 1000);
+    check("any_frozen: a neighbour is not", 0, dsymem_any_frozen(m, DSY_TCP, "b.x.com", 1001));
+    check("any_frozen: nor QUIC of the name", 0, dsymem_any_frozen(m, DSY_QUIC, "a.x.com", 1001));
+    check("any_frozen: at 24 h still", 1, dsymem_any_frozen(m, DSY_TCP, "a.x.com", 1000 + 86400));
+    check("any_frozen: a second later no more", 0, dsymem_any_frozen(m, DSY_TCP, "a.x.com", 1000 + 86401));
+    dsymem_free(m);
+}
+
+static void the_told_answer_is_kept_in_memory_only(void) {
+    tmp_path();
+    struct dsy_mem *m = dsymem_new(0), *r = dsymem_new(0);
+    dsymem_tell_yields(m, "a.x.com", true);
+    check("told: a name without a QUIC entry keeps nothing", 0, dsymem_told_yields(m, "a.x.com"));
+    dsymem_record(m, DSY_QUIC, "a.x.com", 0, 0, 0, "silent", 1000);
+    check("told: nothing at first", 0, dsymem_told_yields(m, "a.x.com"));
+    dsymem_tell_yields(m, "A.x.com", true);
+    check("told: yes", 1, dsymem_told_yields(m, "a.x.com"));
+    check("saved", 0, dsymem_save_due(m, tpath, 0, 1001, 1));
+    check("loaded", 0, dsymem_load(r, tpath, 1002));
+    check("told: not in the file", 0, dsymem_told_yields(r, "a.x.com"));
+    dsymem_tell_yields(m, "a.x.com", false);
+    check("told: no", 0, dsymem_told_yields(m, "a.x.com"));
+    dsymem_free(m);
+    dsymem_free(r);
+    unlink(tpath);
+}
+
+static void a_token_change_forgets_what_was_told(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    dsymem_epoch_token(m, "A");
+    dsymem_record(m, DSY_QUIC, "a.x.com", 0, 0, 0, "silent", 1000);
+    dsymem_tell_yields(m, "a.x.com", true);
+    dsymem_epoch_token(m, "A");
+    check("told: the same token keeps it", 1, dsymem_told_yields(m, "a.x.com"));
+    dsymem_epoch_token(m, "B");
+    dsymem_epoch_token(m, "A");
+    check("told: a token that went and came back does not", 0, dsymem_told_yields(m, "a.x.com"));
+    dsymem_free(m);
+}
+
+static void told_names_are_walked_in_portions(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    struct dsy_top t[8];
+    char name[16];
+    size_t at = 0;
+    dsymem_epoch_token(m, "A");
+    feed(m, "q0.test", 0, 0, 0, 1000);
+    for (int i = 0; i < 5; i++) {
+        snprintf(name, sizeof name, "q%d.test", i);
+        dsymem_record(m, DSY_QUIC, name, 0, 0, 0, "silent", 1000);
+    }
+    check("walk: no name was told yet", 0, (long)dsymem_told_rows(m, &at, t, 8, 1001));
+    dsymem_tell_yields(m, "q0.test", true);
+    dsymem_tell_yields(m, "q1.test", false);
+    dsymem_tell_yields(m, "q3.test", true);
+    dsymem_tell_yields(m, "q4.test", false);
+    at = 0;
+    check("walk: two at a time", 2, (long)dsymem_told_rows(m, &at, t, 2, 1001));
+    check_str("walk: the first", "q0.test", t[0].host);
+    check("walk: its QUIC row", DSY_QUIC, t[0].proto);
+    check_str("walk: a name told no counts too", "q1.test", t[1].host);
+    check("walk: the place is kept in the middle", 1, at != 0);
+    check("walk: the next two", 2, (long)dsymem_told_rows(m, &at, t, 2, 1001));
+    check_str("walk: past the one never told", "q3.test", t[0].host);
+    check_str("walk: to the last", "q4.test", t[1].host);
+    check("walk: and starts again after the last", 0, (long)at);
+    check("walk: from the first", 2, (long)dsymem_told_rows(m, &at, t, 2, 1001));
+    check_str("walk: which is", "q0.test", t[0].host);
+    at = 100;
+    check("walk: a place past the end has no row", 0, (long)dsymem_told_rows(m, &at, t, 2, 1001));
+    check("walk: and starts again", 0, (long)at);
+    at = 0;
+    check("walk: a forgotten name has no row", 0, (long)dsymem_told_rows(m, &at, t, 8, 1000 + 86401));
+    dsymem_epoch_token(m, "B");
+    dsymem_epoch_token(m, "A");
+    at = 0;
+    check("walk: a token change forgets who was told", 0, (long)dsymem_told_rows(m, &at, t, 8, 1001));
+    dsymem_free(m);
+}
+
+static void a_row_tells_when_the_name_was_last_touched(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    struct dsy_top t;
+    for (int i = 0; i < 3; i++) feed(m, "a.x.com", 3, 1, 30, 1000 + (uint64_t)i * 72000);
+    check("seen: the row is there", 1, dsymem_top(m, DSY_TCP, "a.x.com", &t, 145000));
+    check("seen: a reuse moves it", 145000, (long)t.seen);
+    feed(m, "a.x.com", 3, 0, 0, 148601);
+    check("seen: the row stays", 1, dsymem_top(m, DSY_TCP, "a.x.com", &t, 148601));
+    check("seen: with its three wins", 3, (long)t.wins);
+    check("seen: a loss moves it", 148601, (long)t.seen);
+    check("seen: at is still the first win", 1000, (long)t.at);
+    check("seen: a name with no entry", 0, dsymem_top(m, DSY_TCP, "new.x.com", &t, 5000));
+    check("seen: is seen now", 5000, (long)t.seen);
+    dsymem_free(m);
+}
+
+static void a_frozen_pin_is_remembered_for_a_day(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    check("pin_froze: not at first", 0, dsymem_pin_frozen(m, "a.x.com", 4, 1000));
+    dsymem_pin_froze(m, "A.x.com", 4, 1000);
+    check("pin_froze: the slot that froze", 1, dsymem_pin_frozen(m, "a.x.com", 4, 1000));
+    check("pin_froze: another slot counts afresh", 0, dsymem_pin_frozen(m, "a.x.com", 5, 1000));
+    check("pin_froze: a neighbour is not touched", 0, dsymem_pin_frozen(m, "b.x.com", 4, 1000));
+    check("pin_froze: at 24 h still", 1, dsymem_pin_frozen(m, "a.x.com", 4, 1000 + 86400));
+    check("pin_froze: a second later no more", 0, dsymem_pin_frozen(m, "a.x.com", 4, 1000 + 86401));
+    dsymem_pin_froze(m, "a.x.com", 0, 2000);
+    check("pin_froze: the plain hello can freeze", 1, dsymem_pin_frozen(m, "a.x.com", 0, 2001));
+    dsymem_clear(m);
+    check("pin_froze: a clear forgets it", 0, dsymem_pin_frozen(m, "a.x.com", 0, 2001));
+    dsymem_epoch_token(m, "A");
+    dsymem_pin_froze(m, "a.x.com", 4, 3000);
+    dsymem_epoch_token(m, "A");
+    check("pin_froze: the same token keeps it", 1, dsymem_pin_frozen(m, "a.x.com", 4, 3001));
+    dsymem_epoch_token(m, "B");
+    dsymem_epoch_token(m, "A");
+    check("pin_froze: a token that went and came back does not", 0, dsymem_pin_frozen(m, "a.x.com", 4, 3001));
+    dsymem_free(m);
+}
+
+static void a_frozen_pin_leaves_the_memory_alone(void) {
+    tmp_path();
+    struct dsy_mem *m = dsymem_new(0), *r = dsymem_new(0);
+    struct dsy_top t;
+    dsymem_pin_froze(m, "new.x.com", 4, 1000);
+    check("pin_memory: a name with no results is no key", 0, (long)dsymem_keys(m, 1001));
+    check("pin_memory: nor a row", 0, (long)dsymem_recent(m, &t, 1, 1001));
+    check("pin_memory: nor a change", 0, (long)dsymem_take_changed(m, &t, 1, 1001));
+    feed(m, "a.x.com", 4, 1, 30, 1000);
+    dsymem_take_changed(m, &t, 1, 1001);
+    dsymem_pin_froze(m, "a.x.com", 4, 1500);
+    check("pin_memory: a learned strategy stays learned", 4, learned_id(m, "a.x.com", 1501));
+    check("pin_memory: no freeze of its own", 0, dsymem_any_frozen(m, DSY_TCP, "a.x.com", 1501));
+    dsymem_top(m, DSY_TCP, "a.x.com", &t, 1501);
+    check("pin_memory: one win, no loss, not touched", 1, t.wins == 1 && t.losses == 0 && t.seen == 1000);
+    check("pin_memory: no change to tell", 0, (long)dsymem_take_changed(m, &t, 1, 1501));
+    check("pin_memory: saved", 0, dsymem_save_due(m, tpath, 0, 1501, 1));
+    check("pin_memory: loaded", 0, dsymem_load(r, tpath, 1502));
+    check("pin_memory: the file holds a host, its parent and the global", 3, (long)dsymem_count(r));
+    check("pin_memory: and no frozen pin", 0, dsymem_pin_frozen(r, "a.x.com", 4, 1502));
+    dsymem_free(m);
+    dsymem_free(r);
+    unlink(tpath);
+}
+
+static void a_frozen_pin_outlives_the_results_of_the_name(void) {
+    tmp_path();
+    struct dsy_mem *m = dsymem_new(3);
+    feed(m, "a.x.com", 4, 1, 30, 1000);
+    dsymem_pin_froze(m, "a.x.com", 5, 80000);
+    check("pin_kept: saved a day after the win", 0, dsymem_save_due(m, tpath, 0, 1000 + 86401, 1));
+    check("pin_kept: the win is gone", -1, learned_id(m, "a.x.com", 1000 + 86401));
+    check("pin_kept: the freeze is not", 1, dsymem_pin_frozen(m, "a.x.com", 5, 1000 + 86401));
+    check("pin_kept: saved a day after the freeze", 0, dsymem_save_due(m, tpath, 0, 80000 + 86401, 1));
+    check("pin_kept: the entry is gone", 0, (long)dsymem_count(m));
+    feed(m, "a.x.com", 4, 1, 30, 200000);
+    dsymem_pin_froze(m, "a.x.com", 5, 201000);
+    check("pin_kept: the memory is full", 3, (long)dsymem_count(m));
+    dsymem_pin_froze(m, "b.y.com", 6, 202000);
+    check("pin_kept: another name gets a place", 1, dsymem_pin_frozen(m, "b.y.com", 6, 202001));
+    check("pin_kept: not that of the fresh freeze", 1, dsymem_pin_frozen(m, "a.x.com", 5, 202001));
+    dsymem_free(m);
+    unlink(tpath);
+}
+
 int main(void) {
     first_qualifying_level_wins();
     host_gate_level_via_peek();
@@ -2846,5 +3019,13 @@ int main(void) {
     a_name_where_everything_freezes_is_left_alone();
     a_freeze_shows_as_one_loss();
     a_freeze_is_saved();
+    a_name_that_froze_is_known_for_a_day();
+    the_told_answer_is_kept_in_memory_only();
+    a_token_change_forgets_what_was_told();
+    told_names_are_walked_in_portions();
+    a_row_tells_when_the_name_was_last_touched();
+    a_frozen_pin_is_remembered_for_a_day();
+    a_frozen_pin_leaves_the_memory_alone();
+    a_frozen_pin_outlives_the_results_of_the_name();
     return unit_done("dsymemmatch");
 }

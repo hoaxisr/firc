@@ -37,10 +37,15 @@ struct entry {
     uint8_t last_loser;
     uint8_t loser_run;
     uint8_t fb_silent;
+    uint8_t told_yields;
+    uint8_t pin_slot;
+    uint64_t pin_froze;
     int nhosts;
     char hosts[HOSTS_MAX][HOSTKEY_MAX];
     struct slot slot[DSY_MEM_MAX];
 };
+
+enum { TOLD_NOTHING, TOLD_NO, TOLD_YES };
 
 #define DSYMEM_ACT_MAX 64
 
@@ -120,6 +125,10 @@ bool dsymem_epoch_token(struct dsy_mem *m, const char *token) {
     if (strcmp(m->token, token) != 0) {
         memcpy(m->token, token, n + 1);
         fb_silent_reset_locked(m);
+        for (size_t i = 0; i < m->count; i++) {
+            m->ent[i]->told_yields = TOLD_NOTHING;
+            m->ent[i]->pin_froze = 0;
+        }
         own_rescan(m);
         m->dirty = 1;
         m->dirty_gen++;
@@ -229,6 +238,8 @@ static int shared_global(const struct dsy_mem *m, const struct entry *e) {
     return strncmp(k, "global|", 7) == 0 && current_route(m, e) == strlen(k + 6);
 }
 
+static uint64_t last_use(const struct entry *e) { return e->pin_froze > e->updated ? e->pin_froze : e->updated; }
+
 static struct entry *get_or_add(struct dsy_mem *m, const char *key, uint64_t now_s, struct entry *const *keep,
                                 int nkeep) {
     uint32_t h = fnv(key);
@@ -240,7 +251,7 @@ static struct entry *get_or_add(struct dsy_mem *m, const char *key, uint64_t now
     } else {
         for (size_t i = 0; i < m->max; i++)
             if (!held(keep, nkeep, m->ent[i]) && !shared_global(m, m->ent[i]) &&
-                (idx < 0 || m->ent[i]->updated < m->ent[idx]->updated))
+                (idx < 0 || last_use(m->ent[i]) < last_use(m->ent[idx])))
                 idx = (int)i;
         if (idx < 0) return NULL;
     }
@@ -588,6 +599,45 @@ int dsymem_learned(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint64_
     return 1;
 }
 
+bool dsymem_any_frozen(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint64_t now_s) {
+    char host[SNI_MAX + 1];
+    if (!m || normalize(sni, host) < 0) return false;
+    struct keys ks;
+    bool any = false;
+    pthread_mutex_lock(&m->mu);
+    build_keys(m, p, host, &ks);
+    const struct entry *e = host_entry(m, &ks, now_s);
+    for (int id = 0; e && id < DSY_MEM_MAX && !any; id++) any = frozen(&e->slot[id], now_s);
+    pthread_mutex_unlock(&m->mu);
+    return any;
+}
+
+void dsymem_pin_froze(struct dsy_mem *m, const char *sni, uint8_t id, uint64_t now_s) {
+    char host[SNI_MAX + 1];
+    if (!m || normalize(sni, host) < 0) return;
+    struct keys ks;
+    pthread_mutex_lock(&m->mu);
+    build_keys(m, DSY_TCP, host, &ks);
+    struct entry *e = get_or_add(m, ks.k[0], now_s, NULL, 0);
+    if (e) {
+        e->pin_slot = id;
+        e->pin_froze = now_s;
+    }
+    pthread_mutex_unlock(&m->mu);
+}
+
+bool dsymem_pin_frozen(struct dsy_mem *m, const char *sni, uint8_t id, uint64_t now_s) {
+    char host[SNI_MAX + 1];
+    if (!m || normalize(sni, host) < 0) return false;
+    struct keys ks;
+    pthread_mutex_lock(&m->mu);
+    build_keys(m, DSY_TCP, host, &ks);
+    const struct entry *e = find(m, ks.k[0], fnv(ks.k[0]));
+    bool is = e && e->pin_froze && e->pin_slot == id && !day_passed(e->pin_froze, now_s);
+    pthread_mutex_unlock(&m->mu);
+    return is;
+}
+
 int dsymem_sweep(struct dsy_mem *m, enum dsy_proto p, const char *sni, int ncat, uint8_t *order, int cap,
                  uint64_t now_s) {
     char host[SNI_MAX + 1];
@@ -773,7 +823,7 @@ static void encode(struct dsy_mem *m, struct wbuf *w) {
 static void drop_expired(struct dsy_mem *m, uint64_t now_s) {
     size_t kept = 0;
     for (size_t i = 0; i < m->count; i++) {
-        if (expired(m->ent[i], now_s)) {
+        if (day_passed(last_use(m->ent[i]), now_s)) {
             free(m->ent[i]);
         } else {
             m->ent[kept++] = m->ent[i];
@@ -1101,6 +1151,29 @@ bool dsymem_fb_silent_on(struct dsy_mem *m, const char *sni) {
     return on;
 }
 
+void dsymem_tell_yields(struct dsy_mem *m, const char *sni, bool yields) {
+    char host[SNI_MAX + 1];
+    if (!m || normalize(sni, host) < 0) return;
+    struct keys ks;
+    pthread_mutex_lock(&m->mu);
+    build_keys(m, DSY_QUIC, host, &ks);
+    struct entry *e = find(m, ks.k[0], fnv(ks.k[0]));
+    if (e) e->told_yields = yields ? TOLD_YES : TOLD_NO;
+    pthread_mutex_unlock(&m->mu);
+}
+
+bool dsymem_told_yields(struct dsy_mem *m, const char *sni) {
+    char host[SNI_MAX + 1];
+    if (!m || normalize(sni, host) < 0) return false;
+    struct keys ks;
+    pthread_mutex_lock(&m->mu);
+    build_keys(m, DSY_QUIC, host, &ks);
+    struct entry *e = find(m, ks.k[0], fnv(ks.k[0]));
+    bool told = e && e->told_yields == TOLD_YES;
+    pthread_mutex_unlock(&m->mu);
+    return told;
+}
+
 static void fb_silent_reset_locked(struct dsy_mem *m) {
     for (size_t i = 0; i < m->count; i++) {
         if (m->ent[i]->fb_silent) m->ent[i]->pending = 1;
@@ -1170,6 +1243,7 @@ static int listed(const struct dsy_mem *m, const struct entry *e, struct dsy_top
         out->wins = e->slot[id].s;
         out->losses = e->slot[id].s ? e->slot[id].n - e->slot[id].s : all_losses(e, top);
         out->at = e->slot[id].s ? e->switched : e->updated;
+        out->seen = e->updated;
         out->proto = (uint8_t)p;
         out->closed = p == DSY_QUIC && (e->fb_silent || closed_entry(m, e, now_s));
     }
@@ -1223,6 +1297,18 @@ size_t dsymem_take_changed(struct dsy_mem *m, struct dsy_top *out, size_t cap, u
     return n;
 }
 
+size_t dsymem_told_rows(struct dsy_mem *m, size_t *at, struct dsy_top *out, size_t cap, uint64_t now_s) {
+    size_t n = 0;
+    pthread_mutex_lock(&m->mu);
+    for (; *at < m->count && n < cap; ++*at) {
+        const struct entry *e = m->ent[*at];
+        n += (size_t)(e->told_yields != TOLD_NOTHING && listed(m, e, &out[n], now_s));
+    }
+    if (*at >= m->count) *at = 0;
+    pthread_mutex_unlock(&m->mu);
+    return n;
+}
+
 int dsymem_top(struct dsy_mem *m, enum dsy_proto p, const char *sni, struct dsy_top *out, uint64_t now_s) {
     char host[SNI_MAX + 1];
     if (!m || !out || normalize(sni, host) < 0 || !host_ok(host)) return -1;
@@ -1235,6 +1321,7 @@ int dsymem_top(struct dsy_mem *m, enum dsy_proto p, const char *sni, struct dsy_
         memset(out, 0, sizeof *out);
         memcpy(out->host, host, strlen(host) + 1);
         out->at = now_s;
+        out->seen = now_s;
         out->proto = (uint8_t)p;
         out->closed = p == DSY_QUIC && e && e->fb_silent;
     }

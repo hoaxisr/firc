@@ -369,7 +369,7 @@ refused "no strategy" "no site or no strategy"
 { echo "$GOOD extra"; line 1 "$SPLIT"; echo end; } >"$tmp/in"
 refused "a word too many" 'a line is neither a site, a strategy, find nor "end"'
 { echo "find all"; echo "$GOOD"; echo end; } >"$tmp/in"
-refused "a set nobody knows" "find takes quick or full"
+refused "a set nobody knows" "find takes quick, full or quic"
 { echo "find quick"; echo "find full"; echo "$GOOD"; echo end; } >"$tmp/in"
 refused "two searches" "find comes twice"
 { echo "find quick"; echo "$GOOD"; echo "site reset.test $RESET"; echo end; } >"$tmp/in"
@@ -386,11 +386,16 @@ done
 check "bad_input_plays_nothing: no connection" "$before" "$(accepted)"
 
 if python3 -I -c 'import cryptography' 2>/dev/null; then
+    start_quic() {
+        [ -n "$QP" ] && { kill "$QP"; wait "$QP" 2>/dev/null; QP=""; }
+        : >"$tmp/quic.out"
+        ip netns exec dck-s env DSY_QHELLO=1 "$@" python3 -I "$HERE/desync-dpi-peer.py" --udp 10.76.0.2 443 --quic-dpi q.test >"$tmp/quic.out" 2>&1 &
+        QP=$!
+        i=0
+        while [ $i -lt 50 ] && ! grep -q READY "$tmp/quic.out"; do sleep 0.2; i=$((i + 1)); done
+    }
     start_peer "q.test=sni-dpi,free.test=answer"
-    ip netns exec dck-s env DSY_QHELLO=1 python3 -I "$HERE/desync-dpi-peer.py" --udp 10.76.0.2 443 --quic-dpi q.test >"$tmp/quic.out" 2>&1 &
-    QP=$!
-    i=0
-    while [ $i -lt 50 ] && ! grep -q READY "$tmp/quic.out"; do sleep 0.2; i=$((i + 1)); done
+    start_quic
     DECOY="--filter-udp=443 --lua-desync=fake:blob=stun:repeats=6"
     { echo "site q.test 10.76.0.2"; echo "site free.test 10.76.0.2"; echo "site shut.test $RESET"; line 1 "$DECOY"
         line 2 "--payload=quic_initial --lua-desync=udplen:increment=8"; line 3 "$SPLIT"; echo end; } >"$tmp/in"
@@ -413,6 +418,31 @@ qsite q.test closed 0 3" "$(last_of 'site q.test'; last_of 'qsite q.test')"
     start_check
     check "quic_alone_leaves_tcp_alone" "0 cell 1 q.test end 3 3 done" "$RC $(tail -n 2 "$tmp/out" | tr '\n' ' ' | sed 's/ $//')"
     check "quic_alone_leaves_tcp_alone: no connection and no line" "$before 0" "$(accepted) $(grep -c '^site' "$tmp/out")"
+
+    start_quic DSY_FIRST=1 DSY_HOLD_MS=30
+    printf 'find quic\nsite q.test 10.76.0.2\nend\n' >"$tmp/in"
+    ip netns exec dck-c iptables -Z OUTPUT
+    t0="$(now_ms)"
+    LIMIT=400 start_check -m 0x70000
+    grep '^found ' "$tmp/out" >"$tmp/found"
+    n="$(wc -l <"$tmp/found")"
+    echo "     $n finds in $((($(now_ms) - t0) / 1000)) s, $(grep '^done' "$tmp/out"), $(grep '^progress' "$tmp/out" | tail -n 1)"
+    check "a_quic_search_finds_what_opens" "0 1" "$RC $(tail -n 1 "$tmp/out" | grep -cE '^done (none|enough|turned)$')"
+    check "a_quic_search_finds_what_opens: at least one" yes "$(within 1 "$n" 105)"
+    check "a_quic_search_finds_what_opens: every one is for quic" "$n" \
+        "$(grep -cE '^found [0-9]+ [0-9]+ (new|known) [23] [23] [0-9]+ --filter-udp=443 --lua-desync=' "$tmp/found")"
+    check "a_quic_search_finds_what_opens: it was closed without one" "qsite q.test closed 0 3" "$(last_of 'qsite q.test')"
+    check "a_quic_search_finds_what_opens: no line about tcp and no connection" "0 $before" "$(grep -c '^site' "$tmp/out") $(accepted)"
+    check "a_quic_search_finds_what_opens: the whole set" "progress 0 105" "$(sed -n 2p "$tmp/out")"
+    check "a_quic_search_finds_what_opens: every datagram carries the mark" 0 "$(count dck-c OUTPUT plainudp)"
+    check "the_time_of_a_quic_try_is_measured" "$n" "$(awk '$7 >= 30 && $7 < 1000' "$tmp/found" | wc -l)"
+    check "the_built_in_quic_strategy_is_known" "--filter-udp=443 --lua-desync=fake:blob=quic_initial:repeats=6" \
+        "$(grep ' known ' "$tmp/found" | cut -d' ' -f8-)"
+
+    printf 'find quic\nsite shut.test %s\nend\n' "$RESET" >"$tmp/in"
+    start_check
+    check "a_port_without_quic_ends_silent" "0 qsite shut.test silent 0 0 done silent" \
+        "$RC $(grep -v '^progress' "$tmp/out" | tail -n 2 | paste -sd ' ')"
     kill "$QP" 2>/dev/null
     wait "$QP" 2>/dev/null
     QP=""

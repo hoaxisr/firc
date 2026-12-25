@@ -14,6 +14,7 @@ enum { MAX_TEXTS = 4096, MAX_PLAYS = 20000, WAITS = 8 };
 
 static uint32_t g_family[MAX_TEXTS];
 static uint64_t g_ident[MAX_TEXTS];
+static uint8_t g_proto[MAX_TEXTS];
 static char *g_text[MAX_TEXTS];
 static size_t g_n;
 
@@ -29,6 +30,7 @@ static size_t walk(enum dsyf_set set) {
     forget();
     while (f && g_n < MAX_TEXTS && dsyf_next(f, text, sizeof text, &u, &g_family[g_n])) {
         g_ident[g_n] = u.ident;
+        g_proto[g_n] = u.prof.proto;
         g_text[g_n++] = strdup(text);
     }
     dsyf_close(f);
@@ -74,8 +76,8 @@ static void raw_sets_equal_the_generators(void) {
         enum dsyf_set set;
         long n;
         uint64_t sum;
-    } want[] = {{"raw_sets_equal_the_generators: quick", DSYF_QUICK, 380, 0x01ff16fa4ea184e6},
-                {"raw_sets_equal_the_generators: full", DSYF_FULL, 3216, 0x35a2498bcf537696}};
+    } want[] = {{"raw_sets_equal_the_generators: quick", DSYF_QUICK, 378, 0x769a9ff0cdd34aa7},
+                {"raw_sets_equal_the_generators: full", DSYF_FULL, 3214, 0x42c7c0814c21b8d7}};
     for (int i = 0; i < 2; i++) {
         struct dsyf *f = dsyf_open(want[i].set);
         char text[DSYF_TEXT_MAX + 1];
@@ -99,23 +101,28 @@ static void raw_full_begins_with_quick(void) {
     char a[DSYF_TEXT_MAX + 1], b[DSYF_TEXT_MAX + 1];
     int same = 0;
     while (q && f && dsyf_raw_next(q, a, sizeof a) && dsyf_raw_next(f, b, sizeof b)) same += !strcmp(a, b);
-    check("raw_full_begins_with_quick", 382, same);
+    check("raw_full_begins_with_quick", 380, same);
     dsyf_close(q);
     dsyf_close(f);
 }
 
 static void no_ident_comes_twice(void) {
-    int twice = 0;
-    walk(DSYF_FULL);
-    for (size_t i = 0; i < g_n; i++)
-        for (size_t k = 0; k < i; k++) twice += g_ident[i] == g_ident[k];
-    check("no_ident_comes_twice: there are texts", 1, g_n > 1000);
-    check("no_ident_comes_twice", 0, twice);
+    static const enum dsyf_set set[] = {DSYF_FULL, DSYF_QUIC};
+    static const size_t least[] = {1000, 90};
+    for (int s = 0; s < 2; s++) {
+        int twice = 0;
+        walk(set[s]);
+        for (size_t i = 0; i < g_n; i++)
+            for (size_t k = 0; k < i; k++) twice += g_ident[i] == g_ident[k];
+        check("no_ident_comes_twice: there are texts", 1, g_n > least[s]);
+        check("no_ident_comes_twice", 0, twice);
+    }
 }
 
 static void total_is_what_next_gives(void) {
     check("total_is_what_next_gives: quick", (long)walk(DSYF_QUICK), total(DSYF_QUICK));
     check("total_is_what_next_gives: full", (long)walk(DSYF_FULL), total(DSYF_FULL));
+    check("total_is_what_next_gives: quic", (long)walk(DSYF_QUIC), total(DSYF_QUIC));
 }
 
 static void count_is_the_floor(void) {
@@ -125,6 +132,115 @@ static void count_is_the_floor(void) {
     walk(DSYF_FULL);
     printf("     full: %zu texts, %zu families\n", g_n, families());
     check("count_is_the_floor: full", 1, g_n >= 3042);
+}
+
+#define Q "--filter-udp=443 "
+
+static void the_quic_set_is_quic_alone(void) {
+#define NAME "the_quic_set_is_quic_alone"
+    static const long n[] = {331, 3045, 105}, quic[] = {0, 0, 105};
+    for (int set = DSYF_QUICK; set <= DSYF_QUIC; set++) {
+        long protos = 0, filters = 0;
+        walk((enum dsyf_set)set);
+        for (size_t i = 0; i < g_n; i++) {
+            protos += g_proto[i] == DSY_QUIC;
+            filters += !strncmp(g_text[i], Q D, strlen(Q D));
+        }
+        check(NAME ": texts", n[set], (long)g_n);
+        check(NAME ": of them for quic", quic[set], protos);
+        check(NAME ": and say so", quic[set], filters);
+    }
+#undef NAME
+}
+
+static void the_quic_set_has_105_texts(void) {
+    struct dsyf *f = dsyf_open(DSYF_QUIC);
+    struct dsy_user u;
+    char text[DSYF_TEXT_MAX + 1];
+    int raw = 0, refused = 0;
+    while (f && dsyf_raw_next(f, text, sizeof text)) {
+        raw++;
+        refused += dsy_user_parse(text, &u) != 0;
+    }
+    dsyf_close(f);
+    check("the_quic_set_has_105_texts: written", 14 * 6 + 12 + 9, raw);
+    check("the_quic_set_has_105_texts: refused", 0, refused);
+    check("the_quic_set_has_105_texts", 14 * 6 + 12 + 9, (long)walk(DSYF_QUIC));
+}
+
+static void the_quic_set_begins_with_real_first_packets(void) {
+#define NAME "the_quic_set_begins_with_real_first_packets"
+    static const char *const packets[] = {
+        "quic_initial",
+        "quic_initial2",
+        "quic_initial4",
+        "quic_initial7",
+        "quic_initial8",
+        "quic_initial_facebook_com",
+        "quic_initial_facebook_com_quiche",
+        "quic_initial_rr1---sn-xguxaxjvh-n8me_googlevideo_com_kyber_1",
+        "quic_initial_rr1---sn-xguxaxjvh-n8me_googlevideo_com_kyber_2",
+        "quic_initial_rr2---sn-gvnuxaxjvh-o8ge_googlevideo_com",
+        "quic_initial_rutracker_org",
+        "quic_initial_rutracker_org_kyber_1",
+        "quic_initial_rutracker_org_kyber_2",
+        "quic_initial_vk_com",
+    };
+    walk(DSYF_QUIC);
+    check_str(NAME ": the first", Q D "fake:blob=quic_initial:repeats=6", g_n ? g_text[0] : "");
+    for (size_t i = 0; i < 14; i++) {
+        char want[160];
+        snprintf(want, sizeof want, Q D "fake:blob=%s:repeats=6", packets[i]);
+        check_str(NAME, want, i < g_n ? g_text[i] : "");
+    }
+#undef NAME
+}
+
+static void fragments_come_last(void) {
+    long all = 0, last = 0;
+    walk(DSYF_QUIC);
+    for (size_t i = 0; i < g_n; i++) {
+        int frag = strstr(g_text[i], "ipfrag") != NULL;
+        all += frag;
+        last += frag && i + 9 >= g_n;
+    }
+    check("fragments_come_last: nine", 9, all);
+    check("fragments_come_last", 9, last);
+}
+
+static size_t quic_text(const char *stages) {
+    char text[200];
+    snprintf(text, sizeof text, Q D "%s", stages);
+    return find_text(text);
+}
+
+static void quic_repeats_and_ttl_numbers_are_one_family(void) {
+#define NAME "quic_repeats_and_ttl_numbers_are_one_family"
+    static const struct {
+        const char *a, *b;
+        int same;
+    } pair[] = {
+        {"fake:blob=quic_initial_vk_com:repeats=6", "fake:blob=quic_initial_vk_com:repeats=2", 1},
+        {"fake:blob=quic_initial_vk_com:repeats=6", "fake:blob=quic_initial_vk_com:repeats=11", 1},
+        {"fake:blob=quic_initial_vk_com:repeats=6:ip_ttl=4", "fake:blob=quic_initial_vk_com:repeats=6:ip_ttl=7", 1},
+        {"fake:blob=quic_initial_vk_com:repeats=6", "fake:blob=quic_initial_vk_com:repeats=6:ip_ttl=4", 0},
+        {"fake:blob=quic_initial_vk_com:repeats=6", "fake:blob=quic_initial_vk_com:repeats=6 " D "udplen:increment=8", 0},
+        {"fake:blob=quic_initial_vk_com:repeats=6", "fake:blob=quic_initial_rutracker_org:repeats=6", 0},
+        {"fake:blob=fake_default_quic:repeats=6", "fake:blob=0x00000000000000000000000000000000:repeats=6", 0},
+        {"send:ipfrag:ipfrag_pos_udp=8 " D "drop", "send:ipfrag:ipfrag_pos_udp=88 " D "drop", 1},
+        {"fake:blob=fake_default_quic:repeats=20 " D "send:ipfrag:ipfrag_pos_udp=8 " D "drop",
+         "fake:blob=fake_default_quic:repeats=20 " D "send:ipfrag:ipfrag_pos_udp=64 " D "drop", 1},
+        {"send:ipfrag:ipfrag_pos_udp=8 " D "drop", "fake:blob=fake_default_quic:repeats=20 " D "send:ipfrag:ipfrag_pos_udp=8 " D "drop", 0},
+        {"udplen:increment=2", "udplen:increment=8", 1},
+        {"udplen:increment=8", "send:ipfrag:ipfrag_pos_udp=8 " D "drop", 0},
+    };
+    walk(DSYF_QUIC);
+    for (size_t i = 0; i < sizeof pair / sizeof *pair; i++) {
+        size_t a = quic_text(pair[i].a), b = quic_text(pair[i].b);
+        check(NAME ": both are there", 1, a < g_n && b < g_n && a != b);
+        check(pair[i].b, pair[i].same, a < g_n && b < g_n ? g_family[a] == g_family[b] : -1);
+    }
+#undef NAME
 }
 
 static void no_text_is_over_900_bytes(void) {
@@ -205,6 +321,8 @@ static int turns_fall(size_t from, size_t to) {
 static void families_are_walked_in_turn(void) {
     size_t quick = walk(DSYF_QUICK);
     check("families_are_walked_in_turn: quick", 0, turns_fall(2, g_n));
+    walk(DSYF_QUIC);
+    check("families_are_walked_in_turn: quic, the first one of each and on", 0, g_n > 9 ? turns_fall(0, g_n - 9) : -1);
     walk(DSYF_FULL);
     check("families_are_walked_in_turn: full begins with quick", 0, turns_fall(2, quick));
     check("families_are_walked_in_turn: then the rest", 0, turns_fall(quick, g_n));
@@ -237,15 +355,19 @@ static void family_with_a_find_is_left(void) {
 }
 
 static void next_leaves_no_allocation_behind(void) {
-    struct dsyf *f = dsyf_open(DSYF_FULL);
-    struct dsy_user u;
-    char text[DSYF_TEXT_MAX + 1];
-    uint32_t family;
-    size_t before = mallinfo2().uordblks, n = 0;
-    while (f && dsyf_next(f, text, sizeof text, &u, &family)) n++;
-    check("next_leaves_no_allocation_behind: texts", 1, n > 1000);
-    check("next_leaves_no_allocation_behind", (long)before, (long)mallinfo2().uordblks);
-    dsyf_close(f);
+    static const enum dsyf_set set[] = {DSYF_FULL, DSYF_QUIC};
+    static const size_t least[] = {1000, 90};
+    for (int s = 0; s < 2; s++) {
+        struct dsyf *f = dsyf_open(set[s]);
+        struct dsy_user u;
+        char text[DSYF_TEXT_MAX + 1];
+        uint32_t family;
+        size_t before = mallinfo2().uordblks, n = 0;
+        while (f && dsyf_next(f, text, sizeof text, &u, &family)) n++;
+        check("next_leaves_no_allocation_behind: texts", 1, n > least[s]);
+        check("next_leaves_no_allocation_behind", (long)before, (long)mallinfo2().uordblks);
+        dsyf_close(f);
+    }
 }
 
 struct play {
@@ -821,6 +943,11 @@ int main(void) {
     no_ident_comes_twice();
     total_is_what_next_gives();
     count_is_the_floor();
+    the_quic_set_is_quic_alone();
+    the_quic_set_has_105_texts();
+    the_quic_set_begins_with_real_first_packets();
+    fragments_come_last();
+    quic_repeats_and_ttl_numbers_are_one_family();
     no_text_is_over_900_bytes();
     ttl_numbers_are_one_family();
     other_numbers_are_one_family_too();

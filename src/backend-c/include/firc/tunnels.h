@@ -149,6 +149,7 @@ const firc_tunnel_t *firc_tunnels_by_id(const firc_tunnels_t *ts, const char *id
 
 /* FIRC_TUNNEL_TCP_PORT_BASE plus the device number of t when t is enabled, with kernelTcp or desync, else 0. */
 uint16_t firc_tunnel_tcp_port(const firc_tunnel_t *t);
+int firc_tunnel_ktcp_dev(const firc_tunnel_t *t);
 
 const char *firc_tunnels_cache_dir(void);
 bool firc_tunnel_desync_path(const char *id, char *out, size_t cap);

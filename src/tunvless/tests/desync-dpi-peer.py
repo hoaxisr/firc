@@ -32,7 +32,14 @@ def udp_main(args):
     probe_rule = os.environ.get("DSY_PROBE", "")
     qhello = os.environ.get("DSY_QHELLO", "")
     first = os.environ.get("DSY_FIRST", "")
+    hold = int(os.environ.get("DSY_HOLD_MS", "0")) / 1000
     seen = {}
+
+    def answer(data, addr):
+        if hold:
+            threading.Timer(hold, s.sendto, (data, addr)).start()
+        else:
+            s.sendto(data, addr)
 
     def qverdict(name, src, probe):
         if src == exempt:
@@ -136,9 +143,9 @@ def udp_main(args):
             reply = b"\xf0" + struct.pack(">I", qi.V1) + bytes([len(o["scid"])]) + o["scid"] + b"\x08" + bytes(8) + b"retry-token" + bytes(16)
         else:
             reply = ("srv:%s from %s" % (sni, addr[0])).encode()
-        s.sendto(reply, addr)
+        answer(reply, addr)
         if qhello and mode != "retry":
-            s.sendto(qi.server_initial(o["version"], o["dcid"], o["scid"], bytes(8), qi.server_hello_plain()), addr)
+            answer(qi.server_initial(o["version"], o["dcid"], o["scid"], bytes(8), qi.server_hello_plain()), addr)
         print("ANSWER %d sni=%s" % (addr[1], sni), flush=True)
 
 
@@ -283,6 +290,8 @@ def verdict(name, src, hs=b"", cport=0, need=0, data=b""):
         return "answer" if int(first) <= n <= int(last) else "rst"
     if rule.startswith("cut-first:"):
         return "half" if n <= int(rule.split(":", 1)[1]) else "answer"
+    if rule.startswith("alert-first:"):
+        return "alert" if n <= int(rule.split(":", 1)[1]) else "answer"
     if rule in ("half", "halves"):
         return rule
     if rule.startswith("as:"):
@@ -644,6 +653,9 @@ def srv(c):
         c = primed(c, read)
     if v == "decoy":
         answer_a_decoy(c)
+        return
+    if v == "alert":
+        send_alert(c)
         return
     if v in ("half", "halves"):
         answer_in_halves(c, v == "halves")

@@ -24,6 +24,8 @@ int dsyl_bucket_wait(int stop_fd, pthread_mutex_t *mu, struct dsyl_bucket *b);
 struct dsyl_bo {
     uint8_t proto;
     uint8_t fails;
+    bool lapsed;
+    bool tried;
     char name[DSYMEM_HOST_MAX + 1];
     uint64_t until_ms;
 };
@@ -35,7 +37,7 @@ struct dsyl_backoff {
 
 int dsyl_backoff_blocked(const struct dsyl_backoff *b, uint8_t proto, const char *name, uint64_t now_ms,
                          uint64_t *until_ms);
-void dsyl_backoff_fail(struct dsyl_backoff *b, uint8_t proto, const char *name, uint64_t now_ms);
+void dsyl_backoff_fail(struct dsyl_backoff *b, uint8_t proto, const char *name, uint64_t now_ms, bool tried);
 void dsyl_backoff_reset(struct dsyl_backoff *b);
 void dsyl_backoff_forget(struct dsyl_backoff *b, uint8_t proto, const char *name);
 
@@ -45,6 +47,7 @@ struct dsyl_job {
     uint8_t addr[4];
     uint16_t port;
     uint8_t tried;
+    bool cut;
     uint32_t gen;
 };
 
@@ -55,7 +58,7 @@ struct dsyl_queue {
     int nrun;
 };
 
-int dsyl_queue_push(struct dsyl_queue *q, const struct dsyl_job *j);
+int dsyl_queue_push(struct dsyl_queue *q, const struct dsyl_job *j, struct dsyl_job *out);
 struct dsyl_job dsyl_queue_pop(struct dsyl_queue *q);
 int dsyl_queue_fresh(const struct dsyl_queue *q);
 
@@ -82,13 +85,16 @@ struct dsyl_changes {
     bool over;
 };
 
+void dsyl_backoff_lapse(struct dsyl_backoff *b, uint64_t now_ms, struct dsyl_changes *c);
 void dsyl_changes_add(struct dsyl_changes *c, uint8_t proto, const char *name);
 size_t dsyl_changes_take(struct dsyl_changes *c, struct dsyl_changed *out, size_t cap, bool *over);
 size_t dsyl_card_rows(struct dsy_mem *m, const struct dsyl_changed *ch, size_t nch, bool over, struct dsy_top *out,
                       size_t cap, size_t mem_cap, uint64_t now_s);
-size_t dsylearn_card(struct dsy_mem *m, struct dsy_top *out, size_t cap, size_t mem_cap, uint64_t now_s);
+size_t dsylearn_card(struct dsy_mem *m, struct dsy_top *out, size_t cap, size_t mem_cap, uint64_t now_s,
+                     uint64_t now_ms);
 extern void (*dsyl_card_hook)(void);
 
+int dsylearn_spent(enum dsy_proto p, const char *name, uint64_t now_ms);
 int dsylearn_via(enum dsy_proto p, const char *name, uint64_t now_ms, bool *learning, uint64_t *retry_at_wall);
 size_t dsylearn_take_changed(struct dsyl_changed *out, size_t cap);
 

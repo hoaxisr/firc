@@ -294,12 +294,15 @@ static bool parse_dsy(const cJSON *root, firc_tev_t *out)
         out->dsy_reset = cJSON_IsTrue(reset);
         return out->dsy_reset;
     }
-    uint32_t at = 0;
+    uint32_t at = 0, seen = 0;
     const cJSON *id = cJSON_GetObjectItemCaseSensitive(root, "id");
     if (!host_of(cJSON_GetObjectItemCaseSensitive(root, "key"), out->key) || !cJSON_IsString(id) || id->valuestring == NULL ||
         !u32_of(cJSON_GetObjectItemCaseSensitive(root, "wins"), &out->wins) ||
         !u32_of(cJSON_GetObjectItemCaseSensitive(root, "losses"), &out->losses) ||
         !u32_of(cJSON_GetObjectItemCaseSensitive(root, "at"), &at))
+        return false;
+    const cJSON *touched = cJSON_GetObjectItemCaseSensitive(root, "seen");
+    if (touched != NULL && !u32_of(touched, &seen))
         return false;
     const cJSON *proto = cJSON_GetObjectItemCaseSensitive(root, "proto");
     if (proto != NULL) {
@@ -320,6 +323,7 @@ static bool parse_dsy(const cJSON *root, firc_tev_t *out)
         return false;
     snprintf(out->dsy_strategy, sizeof out->dsy_strategy, "%s", id->valuestring);
     out->at = at;
+    out->seen = seen;
     return true;
 }
 

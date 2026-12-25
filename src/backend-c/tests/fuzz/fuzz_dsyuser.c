@@ -21,7 +21,7 @@ static void described(const struct dsy_profile *p) {
 static void told(const struct dsy_note *note) {
     static const char *const codes[] = {"every_name", "any_port", "auto", "split_numbers", "other_packets", "never_runs", "first_only",
                                         "skip_payload", "skip_range", "skip_blob", "zero_blob", "init_ignored", "one_marker", "no_effect",
-                                        "ignored", "rest_ignored", "section_skipped", "syn", "badsum", "ttl", "more"};
+                                        "ignored", "rest_ignored", "section_skipped", "syn", "badsum", "ttl", "full_ttl", "more"};
     size_t n = 0, known = sizeof codes / sizeof *codes;
     for (; n < DSY_NOTES_MAX && note[n].code; n++) {
         size_t k = 0;

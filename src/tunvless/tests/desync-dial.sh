@@ -614,16 +614,16 @@ dsy_of() { grep -F '"type":"dsy","key":"'"$1"'"' "$EV" 2>/dev/null; }
 dsy_n() { dsy_of "$1" | grep -c .; }
 dsy_won() { dsy_of "$1" | grep -c '"wins":[1-9]'; }
 dsy_last_won() { dsy_of "$1" | grep '"wins":[1-9]' | tail -n 1; }
-dsy_last() { dsy_of "$1" | tail -n 1 | sed 's/,"at":[0-9]*,"keys":[0-9]*}$//; s/^{"type":"dsy","key":"[^"]*",//'; }
+dsy_last() { dsy_of "$1" | tail -n 1 | sed 's/,"at":[0-9]*,"seen":[0-9]*,"keys":[0-9]*}$//; s/^{"type":"dsy","key":"[^"]*",//'; }
 dsy_keys() { dsy_of "$1" | tail -n 1 | sed 's/.*,"keys":\([0-9]*\)}$/\1/'; }
-dsy_at() { dsy_of "$1" | tail -n 1 | sed 's/.*"at":\([0-9]*\),"keys":[0-9]*}$/\1/'; }
+dsy_at() { dsy_of "$1" | tail -n 1 | sed 's/.*"at":\([0-9]*\),"seen":[0-9]*,"keys":[0-9]*}$/\1/'; }
 resets() { grep -cE '^\{"type":"dsy","reset":true,"keys":[0-9]+\}$' "$EV" 2>/dev/null; }
 last_reset() { grep -F '"reset":true' "$EV" 2>/dev/null | tail -n 1; }
 wait_count() {
     i=0
     while [ $i -lt 40 ] && [ "$(eval "$1")" -lt "$2" ]; do sleep 0.2; i=$((i + 1)); done
 }
-DSY_RE='^{"type":"dsy","key":"[a-z0-9.-]*","id":"[a-z0-9:_-]*","wins":[0-9]*,"losses":[0-9]*,"at":[0-9]*,"keys":[0-9]*}$'
+DSY_RE='^{"type":"dsy","key":"[a-z0-9.-]*","id":"[a-z0-9:_-]*","wins":[0-9]*,"losses":[0-9]*,"at":[0-9]*,"seen":[0-9]*,"keys":[0-9]*}$'
 
 rm -f "$tmp/mems.bin"
 start_tun "$tmp/mems.bin"
@@ -637,7 +637,7 @@ t1="$(date +%s)"
 check "dsy_on_best_change: one dsy line with a win for the learned host" 1 "$(dsy_won dsd.test)"
 check "dsy_on_best_change: the line has the event shape" yes \
     "$([ "$(dsy_n dsd.test)" -ge 1 ] && ! dsy_of dsd.test | grep -vqx "$DSY_RE" && echo yes || echo no)"
-AT="$(dsy_last_won dsd.test | sed 's/.*"at":\([0-9]*\),"keys":[0-9]*}$/\1/')"
+AT="$(dsy_last_won dsd.test | sed 's/.*"at":\([0-9]*\),"seen":[0-9]*,"keys":[0-9]*}$/\1/')"
 check "dsy_on_best_change: at is the time of the switch" yes \
     "$([ "${AT:-0}" -ge "$t0" ] && [ "${AT:-0}" -le "$t1" ] && echo yes || echo no)"
 check "dsy_on_best_change: the line counts one name" 1 "$(dsy_keys dsd.test)"
@@ -2400,6 +2400,7 @@ t.settimeout(wait)
 try:
     t.sendall(bytes(1130))
     if more:
+        time.sleep(0.1)
         t.sendall(bytes(more))
     n = 0
     while n < 1130 + more:

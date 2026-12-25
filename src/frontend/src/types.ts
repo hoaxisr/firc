@@ -129,6 +129,7 @@ export type StrategyCheckRes = {
   id: number;
   state: "idle" | "running" | "done" | "stopped" | "timeout" | "failed" | "uplink_changed";
   mode: "check" | "find";
+  tunnel?: string;
   end?: "none" | "enough" | "turned" | "silent" | "unsent";
   found?: number;
   done: number;
@@ -139,7 +140,7 @@ export type StrategyCheckRes = {
   rows: { n: number; proto: StrategyProto; cells: StrategyCheckCell[] }[];
 };
 
-export type StrategySet = "quick" | "full";
+export type StrategySet = "quick" | "full" | "quic";
 
 export type StrategyFind = {
   text: string;
@@ -156,6 +157,7 @@ export type StrategyFindsRes = {
   id: number;
   site: string;
   set: StrategySet | "";
+  tunnel?: string;
   found: StrategyFind[];
 };
 
@@ -388,7 +390,10 @@ export type DesyncKey = {
   via?: "desync" | "fallback";
   learning?: boolean;
   retryAt?: number;
+  pinned?: string;
 };
+
+export type DesyncMemoryRes = { keys?: DesyncKey[]; groups?: DesyncGroup[]; full?: true };
 
 export type TunnelsRes = { tunnels: Tunnel[]; restarted?: string[]; updated?: string[] };
 

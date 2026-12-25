@@ -309,6 +309,17 @@ static void names_go_into_a_hello_only_when_they_are_names(void) {
 #undef NAME
 }
 
+static void a_quic_strategy_that_does_not_fit_is_unfit(void) {
+#define NAME "a_quic_strategy_that_does_not_fit_is_unfit"
+    static const uint8_t here[4] = {127, 0, 0, 1};
+    struct dsy_profile p = {.proto = DSY_QUIC, .nstages = 1, .stage = {{.kind = DSY_FAKE, .blob = "0x00", .repeats = 300}}};
+    uint32_t ms = 7;
+    check(NAME ": 301 packets", DSY_TRY_UNFIT, dsy_try_quic(-1, 0, "q.test", here, 9, &p, &ms));
+    p.stage[0].repeats = 1;
+    check(NAME ": two are sent, nobody listens", DSY_TRY_LOST, dsy_try_quic(-1, 0, "q.test", here, 9, &p, &ms));
+#undef NAME
+}
+
 int main(void) {
     baseline_goes_first();
     open_site_is_not_checked_further();
@@ -326,6 +337,7 @@ int main(void) {
     total_counts_shrink_when_cells_end();
     a_column_that_is_off_is_never_played();
     names_go_into_a_hello_only_when_they_are_names();
+    a_quic_strategy_that_does_not_fit_is_unfit();
     free(g_p);
     return unit_done("dsycheckmatch");
 }

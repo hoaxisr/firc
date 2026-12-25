@@ -1445,6 +1445,16 @@ static bool put_via(cJSON *e, const firc_dsy_entry_t *row)
            cJSON_AddNumberToObject(e, "retryAt", (double)row->retry_at) != NULL;
 }
 
+static bool put_pinned(cJSON *e, const firc_pin_table_t *pins, const firc_dsy_entry_t *row)
+{
+    const firc_pin_row_t *p = pins != NULL ? firc_pin_table_find(pins, row->key) : NULL;
+    const char *id = p == NULL ? "" : row->quic ? p->quic : p->tcp;
+    if (id[0] == '\0') {
+        return true;
+    }
+    return cJSON_AddStringToObject(e, "pinned", strcmp(id, "!") == 0 ? "" : id) != NULL;
+}
+
 static cJSON *desync_groups(firc_tunnels_ctx_t *ctx, const char *device, const firc_dsy_entry_t *rows, size_t n)
 {
     cJSON *a = cJSON_CreateArray();
@@ -1501,6 +1511,8 @@ static void handle_desync_snapshot(firc_http_req_t *req, firc_http_res_t *res, v
     }
     firc_dsy_entry_t rows[FIRC_TUN_DSY_KEEP];
     size_t n = firc_tunrun_desync_snapshot(ctx->run, t->id, rows, FIRC_TUN_DSY_KEEP);
+    int dev = firc_tunnel_ktcp_dev(t);
+    const firc_pin_table_t *pins = dev >= 0 && ctx->app != NULL ? firc_app_pin_table(ctx->app, (uint8_t)dev) : NULL;
     cJSON *o = cJSON_CreateObject();
     cJSON *a = cJSON_CreateArray();
     bool ok = o != NULL && a != NULL;
@@ -1513,6 +1525,7 @@ static void handle_desync_snapshot(firc_http_req_t *req, firc_http_res_t *res, v
              cJSON_AddNumberToObject(e, "at", (double)rows[i].at) != NULL &&
              cJSON_AddStringToObject(e, "proto", rows[i].quic ? "quic" : "tcp") != NULL &&
              cJSON_AddBoolToObject(e, "closed", rows[i].closed) != NULL && put_via(e, &rows[i]) &&
+             put_pinned(e, pins, &rows[i]) &&
              cJSON_AddItemToArray(a, e);
         if (!ok) {
             cJSON_Delete(e);
@@ -1523,6 +1536,9 @@ static void handle_desync_snapshot(firc_http_req_t *req, firc_http_res_t *res, v
         a = NULL;
     }
     cJSON_Delete(a);
+    if (ok && firc_tunrun_desync_full(ctx->run, t->id)) {
+        ok = cJSON_AddTrueToObject(o, "full") != NULL;
+    }
     if (ok) {
         cJSON *groups = desync_groups(ctx, t->device, rows, n);
         if (groups == NULL) {

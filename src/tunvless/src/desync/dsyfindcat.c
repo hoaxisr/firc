@@ -23,8 +23,6 @@ const char *const dsyf_catalogue[DSYF_CATALOGUE_N] = {
     "fakedsplit:pos=method+2:ip_ttl=4:ip6_ttl=4 fakedsplit:pos=1,midsld:ip_ttl=4:ip6_ttl=4",
     "multidisorder:pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1",
     "fake:blob=fake_default_tls:tcp_seq=-3000 multisplit:pos=midsld",
-    "fake:blob=quic_initial:repeats=6",
-    "fake:blob=fake_default_quic:repeats=4",
     "fake:blob=fake_default_tls:tcp_flags_unset=ACK multisplit:pos=2",
     "fakeddisorder:pos=midsld:tcp_md5",
     "fake:blob=tls_clienthello:badsum multisplit:pos=1,midsld",

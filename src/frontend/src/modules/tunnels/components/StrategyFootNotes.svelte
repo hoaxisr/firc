@@ -15,7 +15,7 @@
   }: {
     id: string;
     picks: StrategyPicks;
-    problem: unknown;
+    problem: string;
     running: boolean;
     silent: boolean;
     notes: string[];
@@ -24,7 +24,7 @@
 
 <div class="notes" {id}>
   {#if problem}
-    <div class="bad" role="alert">{strategyFailure(problem)}</div>
+    <div class="bad" role="alert">{problem}</div>
   {/if}
   {#if picks.failure && picks.failure.n === 0}
     <div class="bad" role="alert">

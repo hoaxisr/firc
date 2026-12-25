@@ -977,8 +977,9 @@ TEST the_deadline_grows_with_the_attempts_up_to_half_an_hour(void)
     PASS();
 }
 
-static uint32_t uplink_now(void *ud)
+static uint32_t uplink_now(void *ud, const char *tunnel)
 {
+    (void)tunnel;
     return *(const uint32_t *)ud;
 }
 
@@ -1245,9 +1246,9 @@ TEST a_site_is_a_name_of_two_labels_or_more(void)
     PASS();
 }
 
-static firc_err_t find(uint32_t *id, const char *site, bool full)
+static firc_err_t find(uint32_t *id, const char *site, firc_sc_set_t set)
 {
-    return firc_stratcheck_find(g_fx.c, &g_fx.o, site, full, id);
+    return firc_stratcheck_find(g_fx.c, &g_fx.o, site, set, id);
 }
 
 static const firc_sc_finds_t *finds(void)
@@ -1288,12 +1289,12 @@ static bool one_find(void)
 
 TEST a_search_sends_the_site_and_the_set(void)
 {
-    static const char *const sets[] = {"quick", "full"};
-    for (int i = 0; i < 2; i++) {
+    static const char *const sets[] = {"quick", "full", "quic"};
+    for (int i = 0; i < 3; i++) {
         say("echo 'done none'\n");
         g_fx.o.strategies = "/own/here";
         uint32_t id = 0;
-        ASSERT_EQ(FIRC_OK, find(&id, "A.test", i == 1));
+        ASSERT_EQ(FIRC_OK, find(&id, "A.test", (firc_sc_set_t)i));
         ASSERT(run_until(5000, ended));
         char got[1024], want[128];
         slurp("stdin", got, sizeof got);
@@ -1302,8 +1303,43 @@ TEST a_search_sends_the_site_and_the_set(void)
         slurp("argv", got, sizeof got);
         ASSERT_STR_EQ("--desync-check\n--desync-blobs\n/files/here\n--desync-strategies\n/own/here\n", got);
         ASSERT_STR_EQ("a.test", finds()->site);
-        ASSERT_EQ(i == 1, finds()->full);
+        ASSERT_EQ((firc_sc_set_t)i, finds()->set);
     }
+    PASS();
+}
+
+TEST a_quic_search_reads_qsite_lines(void)
+{
+    say("echo 'site a.test open 1 1'\necho 'qsite a.test closed 0 3'\necho 'done none'\n");
+    uint32_t id = 0;
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUIC));
+    ASSERT(run_until(5000, ended));
+    const firc_stratcheck_view_t *v = view();
+    ASSERT(!v->plays[0] && v->plays[1]);
+    ASSERT(cell_is(&v->site[0].base[1], FIRC_SC_SITE_CLOSED, 0, 3));
+    ASSERT(cell_is(&v->site[0].base[0], FIRC_SC_SITE_WAIT, 0, 0));
+    ASSERT_EQ(FIRC_SC_QUIC, finds()->set);
+    PASS();
+}
+
+static char g_asked_tunnel[16];
+
+static uint32_t note_tunnel(void *ud, const char *tunnel)
+{
+    (void)ud;
+    snprintf(g_asked_tunnel, sizeof g_asked_tunnel, "%s", tunnel);
+    return 7;
+}
+
+TEST the_uplink_is_asked_for_the_tunnel_of_the_run(void)
+{
+    g_asked_tunnel[0] = 0;
+    g_fx.o.uplink = note_tunnel;
+    snprintf(g_fx.o.tunnel, sizeof g_fx.o.tunnel, "dsy2");
+    say(HOLD);
+    uint32_t id = 0;
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUICK));
+    ASSERT_STR_EQ("dsy2", g_asked_tunnel);
     PASS();
 }
 
@@ -1311,7 +1347,7 @@ TEST a_find_is_kept_with_its_parts(void)
 {
     say(FIND_ONE HOLD);
     uint32_t id = 0;
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", false));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUICK));
     ASSERT(run_until(5000, one_find));
     const firc_sc_find_t *f = &finds()->v[0];
     ASSERT_STR_EQ(FIND_MD5, f->text);
@@ -1336,7 +1372,7 @@ TEST find_lines_that_do_not_fit_change_nothing(void)
         "echo 'found 1 7 new 3 3 " FIND_MD5 "'\necho 'progress 5'\necho 'progress 9 8'\necho 'progress 5 190 x'\n"
         "echo 'cell 1 a.test end 3 3'\necho done\necho 'done nosuch'\n");
     uint32_t id = 0;
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", false));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUICK));
     ASSERT(run_until(5000, ended));
     ASSERT_EQ(0, finds()->n);
     ASSERT_EQ(0u, view()->done);
@@ -1374,7 +1410,7 @@ TEST a_search_ends_with_its_word(void)
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
         say(t[i].said);
         uint32_t id = 0;
-        ASSERT_EQ(FIRC_OK, find(&id, "a.test", false));
+        ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUICK));
         ASSERT(run_until(5000, ended));
         ASSERT(view()->find);
         ASSERT_EQ(FIRC_SC_DONE, view()->state);
@@ -1390,7 +1426,7 @@ TEST a_search_for_a_site_without_an_address_ends_none(void)
 {
     say(HOLD);
     uint32_t id = 0;
-    ASSERT_EQ(FIRC_OK, find(&id, "none.test", true));
+    ASSERT_EQ(FIRC_OK, find(&id, "none.test", FIRC_SC_FULL));
     ASSERT(run_until(5000, ended));
     ASSERT_EQ(FIRC_SC_DONE, view()->state);
     ASSERT_EQ(FIRC_SC_END_NONE, view()->end);
@@ -1403,15 +1439,15 @@ TEST find_and_check_exclude_each_other(void)
 {
     say(COUNTED HOLD);
     uint32_t id = 0, other = 99;
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", false));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUICK));
     ASSERT_EQ(FIRC_ERR_STATE, start(&other, "b.test", NULL));
-    ASSERT_EQ(FIRC_ERR_STATE, find(&other, "b.test", true));
+    ASSERT_EQ(FIRC_ERR_STATE, find(&other, "b.test", FIRC_SC_FULL));
     ASSERT_EQ(id, view()->id);
     ASSERT_STR_EQ("a.test", finds()->site);
     firc_stratcheck_stop(g_fx.c, id);
     ASSERT_EQ(FIRC_OK, start(&id, "b.test", NULL));
     ASSERT_FALSE(view()->find);
-    ASSERT_EQ(FIRC_ERR_STATE, find(&other, "b.test", true));
+    ASSERT_EQ(FIRC_ERR_STATE, find(&other, "b.test", FIRC_SC_FULL));
     ASSERT_EQ(99u, other);
     ASSERT_STR_EQ("a.test", finds()->site);
     PASS();
@@ -1421,7 +1457,7 @@ TEST finds_stay_after_stop(void)
 {
     say(FIND_ONE HOLD);
     uint32_t id = 0;
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", false));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUICK));
     ASSERT_EQ(id, finds()->id);
     ASSERT_EQ(0u, view()->found);
     ASSERT(run_until(5000, twenty_ended));
@@ -1437,7 +1473,7 @@ TEST a_death_of_the_child_keeps_the_finds(void)
 {
     say(FIND_ONE "exit 1\n");
     uint32_t id = 0;
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", false));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUICK));
     ASSERT(run_until(5000, ended));
     ASSERT(keeps_all(FIRC_SC_FAILED));
     PASS();
@@ -1447,7 +1483,7 @@ TEST finds_are_counted_as_played_before_the_next_count(void)
 {
     say(COUNTED "echo 'found 1 7 new 3 3 120 " FIND_MD5 "'\necho 'found 2 8 new 3 3 120 --lua-desync=multisplit:pos=2'\nexit 1\n");
     uint32_t id = 0;
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", false));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUICK));
     ASSERT(run_until(5000, ended));
     ASSERT_EQ(FIRC_SC_FAILED, view()->state);
     ASSERT_EQ_FMT(2u, view()->found, "%u");
@@ -1466,7 +1502,7 @@ TEST finds_never_play_more_than_the_set_or_take_back_the_count(void)
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
         say(t[i].said);
         uint32_t id = 0;
-        ASSERT_EQ(FIRC_OK, find(&id, "a.test", false));
+        ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUICK));
         ASSERT(run_until(5000, ended));
         ASSERT_EQ(1, finds()->n);
         ASSERT_EQ_FMT(t[i].done, view()->done, "%u");
@@ -1479,7 +1515,7 @@ TEST a_child_that_never_pauses_holds_no_one_up(void)
 {
     say(COUNTED "exec yes 'progress 1 200'\n");
     uint32_t id = 0;
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", false));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUICK));
     ASSERT(run_until(5000, has_total));
     int64_t t0 = now_ms();
     ASSERT_FALSE(run_until(300, ended));
@@ -1494,7 +1530,7 @@ TEST long_last_words_of_a_dead_child_are_read_to_the_end(void)
     say("trap '' HUP\necho 'progress 0 9000'\ni=0\nwhile [ $i -lt 2800 ]; do i=$((i + 1)); echo \"progress $i 9000\"; done\n"
         "echo 'done none'\n");
     uint32_t id = 0;
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", false));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUICK));
     ASSERT(run_until(5000, first_child));
     nap_ms(700);
     ASSERT(run_until(5000, ended));
@@ -1507,7 +1543,7 @@ TEST a_find_that_comes_twice_is_kept_once(void)
 {
     say(COUNTED "echo 'found 1 7 new 2 3 120 " FIND_MD5 "'\necho 'found 2 7 new 3 3 90 " FIND_MD5 "'\necho 'done none'\n");
     uint32_t id = 0;
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", false));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUICK));
     ASSERT(run_until(5000, ended));
     ASSERT_EQ(1, finds()->n);
     ASSERT_EQ(120u, finds()->v[0].ms);
@@ -1519,7 +1555,7 @@ TEST no_find_comes_after_the_end(void)
     say("trap '' TERM\n" COUNTED "i=0\nwhile [ $i -lt 100 ]; do i=$((i + 1)); sleep 0.05; "
         "echo \"found $i 7 new 2 3 120 --lua-desync=multisplit:pos=$i\"; done\n");
     uint32_t id = 0;
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", false));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUICK));
     ASSERT(run_until(5000, one_find));
     firc_stratcheck_stop(g_fx.c, id);
     run_until(400, NULL);
@@ -1532,7 +1568,7 @@ TEST deadline_keeps_the_finds(void)
     say(FIND_ONE HOLD);
     firc_stratcheck_set_deadlines_for_test(g_fx.c, 700, 700);
     uint32_t id = 0;
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", false));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUICK));
     ASSERT(run_until(5000, ended));
     ASSERT(keeps_all(FIRC_SC_TIMEOUT));
     ASSERT(run_until(1000, first_gone));
@@ -1543,7 +1579,7 @@ TEST check_after_a_search_keeps_the_finds(void)
 {
     say(FIND_ONE "echo 'done none'\n");
     uint32_t id = 0;
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", true));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_FULL));
     ASSERT(run_until(5000, ended));
     say(CLOSED_AND_ONE "echo done\n");
     ASSERT_EQ(FIRC_OK, start(&id, "b.test", NULL));
@@ -1552,7 +1588,7 @@ TEST check_after_a_search_keeps_the_finds(void)
     ASSERT_EQ(1, finds()->n);
     ASSERT_EQ(id - 1, finds()->id);
     ASSERT_STR_EQ("a.test", finds()->site);
-    ASSERT(finds()->full);
+    ASSERT_EQ(FIRC_SC_FULL, finds()->set);
     PASS();
 }
 
@@ -1560,11 +1596,11 @@ TEST a_new_search_drops_the_old_finds(void)
 {
     say(FIND_ONE "echo 'done none'\n");
     uint32_t id = 0;
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", true));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_FULL));
     ASSERT(run_until(5000, ended));
     ASSERT_EQ(1, finds()->n);
     say(HOLD);
-    ASSERT_EQ(FIRC_OK, find(&id, "b.test", false));
+    ASSERT_EQ(FIRC_OK, find(&id, "b.test", FIRC_SC_QUICK));
     ASSERT_EQ(0, finds()->n);
     ASSERT_STR_EQ("b.test", finds()->site);
     ASSERT_EQ(0u, view()->total);
@@ -1587,7 +1623,7 @@ TEST finds_over_the_limit_are_dropped_with_one_warning(void)
         say(script);
         uint32_t id = 0;
         int fd = log_to_file();
-        ASSERT_EQ(FIRC_OK, find(&id, "a.test", true));
+        ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_FULL));
         ASSERT(run_until(5000, ended));
         ASSERT_EQ(t[i].warnings, logged(fd, "256", log, sizeof log));
         ASSERT_EQ(FIRC_STRATCHECK_FINDS, finds()->n);
@@ -1612,7 +1648,7 @@ TEST another_uplink_ends_a_search_with_its_finds_kept(void)
     g_fx.o.uplink = uplink_now;
     g_fx.o.ud = &uplink;
     say(FIND_ONE HOLD);
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", false));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUICK));
     ASSERT(run_until(5000, twenty_ended));
     ASSERT_FALSE(run_until(1200, ended));
     uplink = 0x60000;
@@ -1629,7 +1665,7 @@ TEST a_search_no_resolver_answers_for_ends_no_dns(void)
     say(HOLD);
     g_fx.d[0].status = g_fx.d[1].status = 500;
     uint32_t id = 0;
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", false));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUICK));
     ASSERT(run_until(5000, ended));
     ASSERT_EQ(FIRC_SC_DONE, view()->state);
     ASSERT_EQ(FIRC_SC_END_NONE, view()->end);
@@ -1643,7 +1679,7 @@ TEST a_search_gets_the_deadline_of_its_set_once_it_is_counted(void)
     say("echo 'progress 0 0'\nsleep 0.5\necho 'progress 0 200'\n" HOLD);
     g_longest_once = 0;
     uint32_t id = 0;
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", false));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUICK));
     ASSERT(run_until(5000, first_child));
     ASSERT_EQ_FMT(600000L, (long)g_longest_once, "%ld");
     ASSERT(run_until(5000, has_total));
@@ -1656,7 +1692,7 @@ TEST the_first_deadline_of_a_search_goes_once_the_set_is_counted(void)
     say(COUNTED HOLD);
     firc_stratcheck_set_deadlines_for_test(g_fx.c, 1500, 3500);
     uint32_t id = 0;
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", true));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_FULL));
     ASSERT(run_until(1400, counted));
     int64_t t0 = now_ms();
     ASSERT_FALSE(run_until(2500, ended));
@@ -1671,7 +1707,7 @@ TEST no_time_is_left_past_the_deadline_of_a_search(void)
     say(COUNTED HOLD);
     firc_stratcheck_set_deadlines_for_test(g_fx.c, 700, 700);
     uint32_t id = 0;
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", true));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_FULL));
     ASSERT(run_until(5000, counted));
     nap_ms(2800);
     ASSERT_EQ(FIRC_SC_RUNNING, view()->state);
@@ -1689,7 +1725,7 @@ TEST time_left_of_a_search_ends_at_its_deadline(void)
         snprintf(script, sizeof script, "echo 'progress 0 %u'\n" HOLD, t[i].total);
         say(script);
         uint32_t id = 0;
-        ASSERT_EQ(FIRC_OK, find(&id, "a.test", true));
+        ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_FULL));
         ASSERT(run_until(5000, has_total));
         ASSERT_IN_RANGE(t[i].left, view()->left_s, 1);
         firc_stratcheck_stop(g_fx.c, id);
@@ -1706,7 +1742,7 @@ TEST a_slow_first_strategy_does_not_stretch_the_time_left(void)
 {
     say("echo 'progress 0 100'\nsleep 0.5\necho 'progress 1 5'\n" HOLD);
     uint32_t id = 0;
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", false));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUICK));
     ASSERT(run_until(5000, one_played));
     ASSERT_FALSE(run_until(4000, ended));
     ASSERT_EQ_FMT(10u, view()->left_s, "%u");
@@ -1717,7 +1753,7 @@ TEST time_left_of_a_search_follows_the_pace(void)
 {
     say("echo 'progress 0 0'\nsleep 0.3\necho 'progress 0 200'\nsleep 2\necho 'progress 20 180'\n" HOLD);
     uint32_t id = 0;
-    ASSERT_EQ(FIRC_OK, find(&id, "a.test", false));
+    ASSERT_EQ(FIRC_OK, find(&id, "a.test", FIRC_SC_QUICK));
     ASSERT_EQ(0u, view()->left_s);
     ASSERT(run_until(5000, counted));
     ASSERT_EQ_FMT(500u, view()->left_s, "%u");
@@ -1921,6 +1957,8 @@ int main(int argc, char **argv)
     RUN_TEST(shutdown_lets_the_child_end_by_itself);
     RUN_TEST(a_site_is_a_name_of_two_labels_or_more);
     RUN_TEST(a_search_sends_the_site_and_the_set);
+    RUN_TEST(a_quic_search_reads_qsite_lines);
+    RUN_TEST(the_uplink_is_asked_for_the_tunnel_of_the_run);
     RUN_TEST(a_find_is_kept_with_its_parts);
     RUN_TEST(find_lines_that_do_not_fit_change_nothing);
     RUN_TEST(a_check_takes_no_line_of_a_search);

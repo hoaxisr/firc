@@ -23,6 +23,8 @@ export type MockOwn = {
 };
 
 type MockAnswer = { status: 200 | 201 | 202 | 204 | 400 | 404 | 409 | 503; body?: object };
+type MockTunnel = { id: string; enable: boolean; desync?: boolean };
+type MockFind = { family: number; stages: string[]; opened: number; ms: number };
 type PinningGroup = { name?: string; rules?: { strategy?: { tcp?: string; quic?: string } }[] };
 type Refusal = { code: string; arg: string; error: string };
 type Read = Partial<Refusal> & {
@@ -66,6 +68,14 @@ const SHIPPED: Record<string, string> = {
   tls_clienthello_vk_com: "vk.com",
   tls_clienthello_gosuslugi_ru: "gosuslugi.ru",
   fake_default_quic: "",
+  quic_initial: "",
+  quic_initial2: "",
+  quic_initial4: "",
+  quic_initial_facebook_com: "",
+  quic_initial_facebook_com_quiche: "",
+  quic_initial_rutracker_org: "",
+  quic_initial_rutracker_org_kyber_1: "",
+  quic_initial_vk_com: "",
   zero_256: "",
 };
 
@@ -169,13 +179,14 @@ const QUIC: StrategyPart[][] = [
 
 const FAKE_VK = "fake:blob=tls_clienthello_vk_com";
 const CUT = "multisplit:pos=1,midsld";
-const FINDS: { family: number; stages: string[]; opened: number; ms: number }[] = [
+const FINDS: MockFind[] = [
   { family: 1, stages: [`${FAKE_VK}:ip_ttl=3`, CUT], opened: 2, ms: 610 },
   { family: 2, stages: ["multidisorder:pos=1,midsld:seqovl=5"], opened: 3, ms: 340 },
   { family: 3, stages: goldenStages(5), opened: 3, ms: 120 },
   { family: 1, stages: [`${FAKE_VK}:ip_ttl=5`, CUT], opened: 3, ms: 480 },
   { family: 1, stages: [`${FAKE_VK}:ip_ttl=7`, CUT], opened: 2, ms: 450 },
   { family: 4, stages: ["hostfakesplit:host=ya.ru:tcp_md5"], opened: 3, ms: 1290 },
+  { family: 12, stages: ["wssize:wsize=1:scale=6", CUT], opened: 3, ms: 90 },
   { family: 5, stages: ["fakedsplit:pos=host:tcp_md5"], opened: 3, ms: 720 },
   { family: 6, stages: ["fakeddisorder:pos=midsld:tcp_md5"], opened: 3, ms: 210 },
   { family: 7, stages: ["multisplit:pos=2:seqovl=680"], opened: 3, ms: 530 },
@@ -184,9 +195,32 @@ const FINDS: { family: number; stages: string[]; opened: number; ms: number }[] 
   { family: 10, stages: [`${FAKE_VK}:tcp_md5`, "fakedsplit:pos=midsld"], opened: 3, ms: 660 },
   { family: 11, stages: ["multisplit:pos=host:badsum"], opened: 3, ms: 95 },
 ];
-const QUICK_FINDS = 6;
-const SET_TOTAL: Record<StrategySet, number> = { quick: 270, full: 2500 };
-const SET_SECONDS: Record<StrategySet, number> = { quick: 420, full: 5400 };
+const quicFind = (family: number, decoy: string, opened: number, ms: number): MockFind => ({
+  family,
+  stages: [`fake:blob=${decoy}`],
+  opened,
+  ms,
+});
+const QUIC_FINDS: MockFind[] = [
+  quicFind(1, "quic_initial:repeats=6", 3, 420),
+  quicFind(1, "quic_initial:repeats=2", 2, 380),
+  quicFind(2, "quic_initial2:repeats=6", 3, 510),
+  quicFind(3, "quic_initial4:repeats=11", 2, 470),
+  quicFind(4, "quic_initial_facebook_com:repeats=6", 3, 260),
+  quicFind(5, "quic_initial_facebook_com_quiche:repeats=6", 3, 610),
+  quicFind(6, "quic_initial_rutracker_org:repeats=2", 2, 350),
+  quicFind(7, "quic_initial_rutracker_org_kyber_1:repeats=6", 3, 330),
+  quicFind(8, "quic_initial_vk_com:repeats=6", 3, 290),
+  quicFind(9, "fake_default_quic:repeats=16", 2, 740),
+];
+const QUICK_FINDS = 7;
+const SET_TOTAL: Record<StrategySet, number> = { quick: 331, full: 3045, quic: 105 };
+const SET_SECONDS: Record<StrategySet, number> = { quick: 420, full: 5400, quic: 180 };
+const SET_FINDS: Record<StrategySet, MockFind[]> = {
+  quick: FINDS.slice(0, QUICK_FINDS),
+  full: FINDS,
+  quic: QUIC_FINDS,
+};
 const FIND_POLLS = 18;
 const UPLINK = "uplink.example";
 const HOST = /^([a-z0-9-]+\.)+[a-z0-9-]+$/i;
@@ -211,23 +245,27 @@ export class MockStrategies {
   #files: { name: string; size: number; at: number }[];
   #unreadable: string[];
   #now: () => number;
+  #tunnels: () => MockTunnel[];
   #check: StrategyCheckRes | null = null;
   #plan: (() => void)[] = [];
   #hunt = 0;
   #site = "";
   #set: StrategySet | "" = "";
-  #found: typeof FINDS = [];
+  #found: MockFind[] = [];
+  #through: { tunnel?: string } = {};
 
   constructor(init: {
     own: MockOwn[];
     files: { name: string; size: number; at: number }[];
     unreadable?: string[];
     now: () => number;
+    tunnels?: () => MockTunnel[];
   }) {
     this.own = init.own;
     this.#files = init.files;
     this.#unreadable = init.unreadable ?? [];
     this.#now = init.now;
+    this.#tunnels = init.tunnels ?? (() => []);
   }
 
   #read(section: string): Read {
@@ -606,8 +644,10 @@ export class MockStrategies {
       id: this.#hunt,
       site: this.#site,
       set: this.#set,
+      ...this.#through,
       found: this.#found.map(({ family, stages, opened, ms }, i) => {
-        const text = stages.map((stage) => TAG + stage).join(" ");
+        const port = this.#set === "quic" ? "--filter-udp=443 " : "";
+        const text = port + stages.map((stage) => TAG + stage).join(" ");
         const { ident, parts } = this.#read(text);
         const same = this.#sameAs(ident);
         const name = same ? "" : names[i];
@@ -617,7 +657,13 @@ export class MockStrategies {
   }
 
   startCheck(
-    body: { sites?: unknown; text?: unknown; pick?: unknown; find?: unknown } | null,
+    body: {
+      sites?: unknown;
+      text?: unknown;
+      pick?: unknown;
+      find?: unknown;
+      tunnel?: unknown;
+    } | null,
   ): MockAnswer {
     if (this.#check?.state === "running") {
       return {
@@ -625,7 +671,7 @@ export class MockStrategies {
         body: { error: "a check is running", code: "running", id: this.#check.id },
       };
     }
-    const { sites, text, pick, find } = body ?? {};
+    const { sites, text, pick, find, tunnel } = body ?? {};
     if (!Array.isArray(sites) || sites.length < 1 || sites.length > 5) {
       return no(400, "value", "sites", "1 to 5 sites");
     }
@@ -635,13 +681,19 @@ export class MockStrategies {
         return no(400, "value", host, "the site is named twice");
       }
     }
+    const ready = this.#tunnels().filter((tn) => tn.enable && tn.desync);
+    const way = tunnel === undefined ? ready[0] : ready.find(({ id }) => id === tunnel);
+    if (tunnel !== undefined && !way) {
+      return no(400, "value", "tunnel", "tunnel is an enabled desync tunnel");
+    }
+    const through = way ? { tunnel: way.id } : {};
     if (sites.includes("noroute.example")) {
       return no(503, "no_uplink", "tunvless1", "the route of the desync tunnel is not ready");
     }
     if (sites.includes("nodoh.example")) {
       return no(503, "no_doh", "", "DNS over HTTPS is not running");
     }
-    if (find !== undefined) return this.#startFind(sites, find);
+    if (find !== undefined) return this.#startFind(sites, find, through);
     const read = this.parse(text);
     if (read.status !== 200) return read;
     const { found } = read.body as { found: StrategyFound[] };
@@ -659,6 +711,7 @@ export class MockStrategies {
       id: (this.#check?.id ?? 0) + 1,
       state: "running",
       mode: "check",
+      ...through,
       done: 0,
       total: sites.length * (3 * kinds.length + pick.length),
       leftS: 0,
@@ -680,34 +733,38 @@ export class MockStrategies {
     return { status: 202, body: { id: check.id } };
   }
 
-  #startFind(sites: string[], find: unknown): MockAnswer {
-    if (find !== "quick" && find !== "full") return no(400, "value", "find", "quick or full");
+  #startFind(sites: string[], find: unknown, through: { tunnel?: string }): MockAnswer {
+    if (find !== "quick" && find !== "full" && find !== "quic") {
+      return no(400, "value", "find", "quick, full or quic");
+    }
     if (sites.length !== 1) return no(400, "value", "sites", "a search takes one site");
+    const proto: StrategyProto = find === "quic" ? "quic" : "tcp";
     const check: StrategyCheckRes = {
       id: (this.#check?.id ?? 0) + 1,
       state: "running",
       mode: "find",
+      ...through,
       done: 0,
       total: 0,
       leftS: 0,
-      sites: [{ host: sites[0], tcp: waiting() }],
+      sites: [{ host: sites[0], [proto]: waiting() }],
       pick: [],
       rows: [],
     };
     this.#check = check;
     [this.#hunt, this.#site, this.#set, this.#found] = [check.id, sites[0], find, []];
+    this.#through = through;
     const finish = (end: StrategyCheckRes["end"]) => {
       check.end = end;
       this.#plan = [];
     };
     const search = () => {
       check.total = SET_TOTAL[find];
-      this.#baseline(check, 0, "tcp");
+      this.#baseline(check, 0, proto);
       const { host } = check.sites[0];
-      const { state } = check.sites[0].tcp!;
+      const { state } = check.sites[0][proto]!;
       if (state !== "closed") return finish(state === "silent" ? "silent" : "none");
-      const coming = host === "none.example" && find === "quick" ? [] : FINDS;
-      const due = find === "quick" ? coming.slice(0, QUICK_FINDS) : coming;
+      const due = host === "none.example" && find !== "full" ? [] : SET_FINDS[find];
       this.#plan = range(FIND_POLLS).map((poll) => () => {
         check.done = Math.round((check.total * poll) / FIND_POLLS);
         this.#found = due.slice(0, find === "quick" ? Math.floor(poll / 2) : poll);
@@ -743,6 +800,7 @@ export class MockStrategies {
             ? { state: "open" as const, opened: 1, tried: 1 }
             : { state: "silent" as const },
         "silent.example": { state: "silent" as const },
+        "tcponly.example": proto === "quic" ? { state: "silent" as const } : undefined,
       }[site.host];
       Object.assign(base, answer ?? { state: "closed", tried: 3 });
     }
