@@ -4543,11 +4543,24 @@ static void a_slow_controller_is_counted_as_the_window(void) {
 }
 
 static uint16_t g_sh_group;
+static int g_long_nonce, g_long_nonce_seen;
 
 int __real_wolfSSL_provide_quic_data(void *ssl, int level, const uint8_t *d, size_t n);
 int __wrap_wolfSSL_provide_quic_data(void *ssl, int level, const uint8_t *d, size_t n) {
     static const uint8_t share[] = { 0x00, 0x33 };
     uint8_t b[2048];
+    if (g_long_nonce && level == 3 && n > 13 && n + 32 <= sizeof b && d[0] == 4 && 13u + d[12] <= n &&
+        n == 4 + ((size_t)d[2] << 8 | d[3])) {
+        size_t rest = 13 + d[12], m = n - d[12] + 32;
+        memcpy(b, d, 12);
+        b[2] = (uint8_t)((m - 4) >> 8);
+        b[3] = (uint8_t)(m - 4);
+        b[12] = 32;
+        memset(b + 13, 0x5A, 32);
+        memcpy(b + 45, d + rest, n - rest);
+        g_long_nonce_seen++;
+        return __real_wolfSSL_provide_quic_data(ssl, level, b, m);
+    }
     if (!g_sh_group || level != 0 || n < 48 || n > sizeof b || d[0] != 2)
         return __real_wolfSSL_provide_quic_data(ssl, level, d, n);
     memcpy(b, d, n);
@@ -4575,6 +4588,24 @@ static void a_refused_server_hello_says_what_was_wrong(void) {
               "ServerHello: a key group this client did not offer (alert 47 illegal_parameter, code -421)", p.c.why);
     check("refused ServerHello: a TLS code", CK_TLS, qc_tls_code(p.c.q));
     check("refused ServerHello: not by the peer", 0, qc_by_peer(p.c.q));
+    pair_free(&p);
+}
+
+static void a_ticket_with_a_long_nonce_keeps_the_connection(void) {
+    struct pair p;
+    struct qc_cfg cc;
+    struct qc_srv_cfg sc;
+    cli_cfg(&cc, "h3");
+    srv_cfg(&sc, "h3");
+    g_long_nonce = 1;
+    g_long_nonce_seen = 0;
+    check("long ticket nonce: pair opens", 0, pair_open(&p, &cc, &sc));
+    check("long ticket nonce: both handshakes", 1, pump_until(&p, c_both_hs, NULL, 10000));
+    pump_for(&p, 300);
+    g_long_nonce = 0;
+    check("long ticket nonce: the client got such a ticket", 1, g_long_nonce_seen > 0);
+    check("long ticket nonce: the client stays connected", 0, p.c.closed);
+    check_str("long ticket nonce: no reason to close", "", p.c.why);
     pair_free(&p);
 }
 
@@ -4640,6 +4671,7 @@ int main(void) {
     an_idle_connection_closes_at_the_idle_limit();
     a_peer_close_names_its_reason();
     a_refused_server_hello_says_what_was_wrong();
+    a_ticket_with_a_long_nonce_keeps_the_connection();
     a_peer_reason_is_its_phrase_or_its_code();
     keepalive_can_be_switched_at_run_time();
     bbr_profiles_install_the_requested_controller();

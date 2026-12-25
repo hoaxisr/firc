@@ -79,6 +79,7 @@ extern int os_rand_seed(unsigned char *out, unsigned int n);
 #define HAVE_EX_DATA
 #define WOLFSSL_QUIC
 #define HAVE_SESSION_TICKET
+#define WOLFSSL_TICKET_NONCE_MALLOC
 #define OPENSSL_EXTRA
 
 /* ---- primitives ------------------------------------------------------------------------ */
