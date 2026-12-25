@@ -53,7 +53,7 @@ export const SECTIONS: Section[] = [
       ),
       row(
         () => t("Drop AAAA"),
-        () => t("For group domains, when IPv6 is not routed"),
+        () => t("For names no group routes: devices get no IPv6 addresses"),
         [
           {
             key: "app.dnsProxy.disableDropAAAA",

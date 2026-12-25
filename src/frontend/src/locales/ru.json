@@ -301,7 +301,7 @@
   "Where the daemon forwards client queries": "Куда демон пересылает запросы клиентов",
   "Upstream DNS port": "Порт вышестоящего DNS",
   "Drop AAAA": "Отбрасывать AAAA",
-  "For group domains, when IPv6 is not routed": "Для доменов групп, если IPv6 не маршрутизируется",
+  "For names no group routes: devices get no IPv6 addresses": "Для имён, которые не ведёт ни одна группа: устройства не получат адреса IPv6",
   "TTL of answers outside the rules": "TTL ответов вне правил",
   "How soon a newly enabled rule takes effect for devices that already asked for the name; 0 keeps the upstream's TTL": "Через сколько новое правило начнёт работать для устройств, которые уже спрашивали это имя; 0 — оставлять TTL апстрима",
   "Query timeout": "Таймаут запроса",
