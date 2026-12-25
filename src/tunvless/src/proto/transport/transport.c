@@ -19,6 +19,7 @@
 #include "fmlink.h"
 #include "vless.h"
 #include "certverify.h"
+#include "tlsalert.h"
 
 /* ---- link I/O ------------------------------------------------------------------------ */
 
@@ -353,6 +354,11 @@ const char *transport_strerror(int rc) {
                                    "HKDF-SHA256, AES-128-GCM or ChaCha20-Poly1305)";
         case ECH_ECRYPTO: return "ECH: crypto failure";
         case ECH_ETOOBIG: return "ECH: ClientHello does not fit";
+        case TLS13_EALERT: {
+            static __thread char why[96];
+            snprintf(why, sizeof why, "the server refused TLS with alert %u %s", tls13_alert(), tls_alert_name(tls13_alert()));
+            return why;
+        }
         case TLS13_ECLOSED: return "TLS closed by the server";
         case TLS13_EIO: return "TLS read error";
         /* "Did not answer", not "error": TCP is up but ClientHello gets no answer. That is how
@@ -407,7 +413,7 @@ void transport_ck(int rc, const struct vless_node *node, struct ck *out) {
         case TR_EPINFULL: case REALITY_ECRYPTO: case REALITY_ETOOBIG: case ECH_ECRYPTO:
         case ECH_ETOOBIG: c = CK_LOCAL; break;
         case TLS13_EAUTH: case TLS13_EFINISHED: case TLS13_ENOKEYSHARE: case TLS13_EBADSUITE: case TLS13_EBADREC:
-        case TLS13_EGROUP: case TLS13_EHRR: case TLS13_ETOOBIG: case TLS13_ECRYPTO: case TLS13_ESTATE: c = CK_TLS; break;
+        case TLS13_EGROUP: case TLS13_EHRR: case TLS13_EALERT: case TLS13_ETOOBIG: case TLS13_ECRYPTO: case TLS13_ESTATE: c = CK_TLS; break;
         case TLS13_ECLOSED: case TLS13_EIO: c = CK_TLS_CLOSED; break;
         case TLS13_ETIMEOUT: c = CK_TLS_TIMEOUT; break;
         case TLS13_ECERT: c = cert_ck(node, &arg); break;

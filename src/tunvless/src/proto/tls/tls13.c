@@ -356,6 +356,16 @@ static __thread unsigned g_server_group;
 
 unsigned tls13_server_group(void) { return g_server_group; }
 
+static __thread unsigned g_alert;
+
+unsigned tls13_alert(void) { return g_alert; }
+
+static int hs_alert(const unsigned char *b, size_t n) {
+    if (n != 2 || b[1] == 0) return TLS13_ECLOSED;
+    g_alert = b[1];
+    return TLS13_EALERT;
+}
+
 static const unsigned char HRR_RANDOM[32] = {
     0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
     0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
@@ -431,6 +441,7 @@ static int handshake_run(struct tls13 *t, int fd,
     /* ServerHello. */
     int rc = read_record_fd(t, &type, rec, sizeof(rec), &n);
     if (rc) return rc;
+    if (type == 0x15) return hs_alert(rec, n);
     if (type != 0x16 || n < 44 || rec[0] != 0x02) return TLS13_EBADREC;
     if (!memcmp(rec + 6, HRR_RANDOM, 32)) return TLS13_EHRR;
     tr_add(t, rec, n);
@@ -624,6 +635,7 @@ static int handshake_run(struct tls13 *t, int fd,
         rc = read_record_fd(t, &type, rec, sizeof(rec), &n);
         if (rc) return rc;
         if (type == 0x14) continue;             /* ChangeCipherSpec: ignored in 1.3 */
+        if (type == 0x15) return hs_alert(rec, n);
         if (type != 0x17) return TLS13_EBADREC;
 
         unsigned char aad[5] = { 0x17, 0x03, 0x03,
@@ -636,7 +648,8 @@ static int handshake_run(struct tls13 *t, int fd,
         while (pt > 0 && rec[pt - 1] == 0) pt--;
         if (pt == 0) return TLS13_EBADREC;
         unsigned char inner = rec[--pt];
-        if (inner != 0x16) continue;            /* not handshake: skip */
+        if (inner == 0x15) return hs_alert(rec, pt);
+        if (inner != 0x16) continue;
 
         /* Append to what is left from earlier records. */
         if (hs_have + pt > sizeof b->hs) return TLS13_ETOOBIG;

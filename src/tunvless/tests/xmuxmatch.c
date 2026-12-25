@@ -426,6 +426,7 @@ int tls13_handshake_auth(struct tls13 *t, int fd, const unsigned char *ch, size_
 const char *tls13_verify_reason(void) { return ""; }
 int tls13_verify_code(void) { return 0; }
 unsigned tls13_server_group(void) { return 0; }
+unsigned tls13_alert(void) { return 0; }
 int xc_b64url_decode(const char *in, unsigned char *out, size_t out_n) { (void)in; (void)out; (void)out_n; return -1; }
 int tls13_has_record(const struct tls13 *t) { (void)t; return 0; }
 size_t tls13_buffered(const struct tls13 *t) { (void)t; return 0; }

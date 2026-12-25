@@ -592,7 +592,8 @@ static void handshake_completes_only_on_the_same_alpn(void) {
     check("alpn hq/h3: no TLS code of ours", 0, qc_tls_code(p.c.q));
     char ra[64];
     qc_peer_reason(p.c.q, ra, sizeof ra);
-    check("alpn hq/h3: the peer's code as the reason", 1, !strncmp(ra, "0x", 2) && strlen(ra) > 2);
+    check_str("alpn hq/h3: the peer's alert as the reason", "TLS alert 120 no_application_protocol", ra);
+    check_str("alpn hq/h3: the peer's alert in the text", "the server refused TLS with alert 120 no_application_protocol", p.c.why);
     pair_free(&p);
 }
 
@@ -4541,17 +4542,55 @@ static void a_slow_controller_is_counted_as_the_window(void) {
     pair_free(&p);
 }
 
+static uint16_t g_sh_group;
+
+int __real_wolfSSL_provide_quic_data(void *ssl, int level, const uint8_t *d, size_t n);
+int __wrap_wolfSSL_provide_quic_data(void *ssl, int level, const uint8_t *d, size_t n) {
+    static const uint8_t share[] = { 0x00, 0x33 };
+    uint8_t b[2048];
+    if (!g_sh_group || level != 0 || n < 48 || n > sizeof b || d[0] != 2)
+        return __real_wolfSSL_provide_quic_data(ssl, level, d, n);
+    memcpy(b, d, n);
+    for (size_t i = 44; i + 6 <= n; i += 4 + ((size_t)b[i + 2] << 8 | b[i + 3])) {
+        if (memcmp(b + i, share, 2)) continue;
+        b[i + 4] = (uint8_t)(g_sh_group >> 8);
+        b[i + 5] = (uint8_t)g_sh_group;
+        break;
+    }
+    return __real_wolfSSL_provide_quic_data(ssl, level, b, n);
+}
+
+static void a_refused_server_hello_says_what_was_wrong(void) {
+    struct pair p;
+    struct qc_cfg cc;
+    struct qc_srv_cfg sc;
+    cli_cfg(&cc, "h3");
+    srv_cfg(&sc, "h3");
+    g_sh_group = 0x0100;
+    check("refused ServerHello: pair opens", 0, pair_open(&p, &cc, &sc));
+    check("refused ServerHello: client closed", 1, pump_until(&p, c_cli_closed_or_hs, NULL, 10000) && p.c.closed);
+    g_sh_group = 0;
+    check("refused ServerHello: reason handshake", QC_CLOSE_HANDSHAKE, p.c.reason);
+    check_str("refused ServerHello: text",
+              "ServerHello: a key group this client did not offer (alert 47 illegal_parameter, code -421)", p.c.why);
+    check("refused ServerHello: a TLS code", CK_TLS, qc_tls_code(p.c.q));
+    check("refused ServerHello: not by the peer", 0, qc_by_peer(p.c.q));
+    pair_free(&p);
+}
+
 static void a_peer_reason_is_its_phrase_or_its_code(void) {
     char b[64];
-    qc_reason_arg(b, sizeof b, 0x101, (const uint8_t *)"bye", 3);
+    qc_reason_arg(b, sizeof b, 1, 0x101, (const uint8_t *)"bye", 3);
     check_str("peer reason: the phrase", "bye", b);
-    qc_reason_arg(b, sizeof b, 0x101, NULL, 0);
+    qc_reason_arg(b, sizeof b, 1, 0x101, NULL, 0);
     check_str("peer reason: no phrase, the code", "0x101", b);
-    qc_reason_arg(b, sizeof b, 0x8, (const uint8_t *)"a\nb\x7f", 4);
+    qc_reason_arg(b, sizeof b, 1, 0x8, (const uint8_t *)"a\nb\x7f", 4);
     check_str("peer reason: control bytes blanked", "a?b?", b);
+    qc_reason_arg(b, sizeof b, 0, 0x128, NULL, 0);
+    check_str("peer reason: a TLS alert by name", "TLS alert 40 handshake_failure", b);
     char big[200];
     memset(big, 'y', sizeof big);
-    qc_reason_arg(b, sizeof b, 0x8, (const uint8_t *)big, sizeof big);
+    qc_reason_arg(b, sizeof b, 1, 0x8, (const uint8_t *)big, sizeof big);
     check("peer reason: cut to the buffer", (long)sizeof b - 1, (long)strlen(b));
 }
 
@@ -4561,6 +4600,8 @@ static void a_peer_close_names_its_reason(void) {
     check_str("a_peer_close_names_its_reason", "peer closed with transport code 0x8: invalid value", b);
     qc_peer_why(b, sizeof b, 1, 0x100, NULL, 0);
     check_str("a_peer_close_names_its_reason: none given", "peer closed with application code 0x100", b);
+    qc_peer_why(b, sizeof b, 0, 0x128, (const uint8_t *)"tls: no", 7);
+    check_str("a_peer_close_names_its_reason: a TLS alert", "the server refused TLS with alert 40 handshake_failure: tls: no", b);
     qc_peer_why(b, sizeof b, 0, 8, (const uint8_t *)"a\nb\x7f" "c\x01", 6);
     check_str("a_peer_close_names_its_reason: control bytes", "peer closed with transport code 0x8: a?b?c?", b);
     memset(big, 'x', sizeof big);
@@ -4598,6 +4639,7 @@ int main(void) {
     chain_and_name_are_checked_without_a_pin();
     an_idle_connection_closes_at_the_idle_limit();
     a_peer_close_names_its_reason();
+    a_refused_server_hello_says_what_was_wrong();
     a_peer_reason_is_its_phrase_or_its_code();
     keepalive_can_be_switched_at_run_time();
     bbr_profiles_install_the_requested_controller();

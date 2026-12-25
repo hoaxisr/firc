@@ -15,6 +15,7 @@
 #include "qcssl.h"
 #include "ckcode.h"
 #include "certverify.h"
+#include "tlsalert.h"
 
 #define QCSSL_ROOTS_MAX (1024 * 1024)
 #define QCSSL_IDX 1
@@ -184,6 +185,34 @@ const char *qcssl_why(void *ssl) {
 int qcssl_code(void *ssl) {
     struct qcssl_state *v = ssl ? wolfSSL_get_ex_data(ssl, QCSSL_IDX) : NULL;
     return v ? v->code : 0;
+}
+
+static const char *refusal(int err) {
+    switch (err) {
+        case WOLFSSL_ERROR_SYSCALL: return "a cipher suite this client did not offer";
+        case VERSION_ERROR: return "a TLS version this client does not speak";
+        case BAD_KEY_SHARE_DATA: return "a key group this client did not offer";
+        case PEER_KEY_ERROR:
+        case ECC_PEERKEY_ERROR: return "a broken public key";
+        case INVALID_PARAMETER: return "a value this client does not accept";
+        case UNSUPPORTED_EXTENSION: return "an extension this client did not ask for";
+        case EXT_NOT_ALLOWED: return "an extension in the wrong message";
+        case DUPLICATE_TLS_EXT_E: return "the same extension twice";
+        case EXT_MISSING: return "no key share";
+        case BUFFER_ERROR: return "a message of a wrong length";
+        case VERIFY_SIGN_ERROR: return "a signature that does not verify";
+        default: return "not accepted";
+    }
+}
+
+void qcssl_explain(void *ssl, unsigned alert, char *buf, size_t n) {
+    struct qcssl_state *v = ssl ? wolfSSL_get_ex_data(ssl, QCSSL_IDX) : NULL;
+    int err = ssl ? wolfSSL_get_error(ssl, 0) : 0;
+    int level = ssl ? (int)wolfSSL_quic_read_level(ssl) : wolfssl_encryption_initial;
+    const char *at = level == wolfssl_encryption_initial ? "ServerHello"
+                   : level == wolfssl_encryption_application ? "after the handshake" : "after ServerHello";
+    if (v) v->code = CK_TLS;
+    snprintf(buf, n, "%s: %s (alert %u %s, code %d)", at, refusal(err), alert, tls_alert_name(alert), err);
 }
 
 int qcssl_alpn_check(void *ssl, const char *alpn) {

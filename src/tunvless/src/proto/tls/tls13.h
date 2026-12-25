@@ -49,6 +49,7 @@
 #define TLS13_EGROUP       (-24)
 #define TLS13_EHRR         (-25)
 #define TLS13_ENOTIFY      (-34)
+#define TLS13_EALERT       (-35)
 
 enum tls13_aead { TLS13_AEAD_AES128, TLS13_AEAD_AES256, TLS13_AEAD_CHACHA };
 
@@ -186,6 +187,7 @@ const char *tls13_verify_reason(void);
 int tls13_verify_code(void);
 
 unsigned tls13_server_group(void);
+unsigned tls13_alert(void);
 
 /* Whether a WHOLE record, ready for decryption, is in the buffer.
  *

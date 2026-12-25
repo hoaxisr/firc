@@ -110,6 +110,7 @@ static void transport_codes_follow_the_table(void) {
     row("TLS13_EBADREC", TLS13_EBADREC, NULL, "tls", "");
     row("TLS13_EGROUP", TLS13_EGROUP, NULL, "tls", "");
     row("TLS13_EHRR", TLS13_EHRR, NULL, "tls", "");
+    row("TLS13_EALERT", TLS13_EALERT, NULL, "tls", "");
     row("TLS13_ETOOBIG", TLS13_ETOOBIG, NULL, "tls", "");
     row("TLS13_ECRYPTO", TLS13_ECRYPTO, NULL, "tls", "");
     row("TLS13_ESTATE", TLS13_ESTATE, NULL, "tls", "");

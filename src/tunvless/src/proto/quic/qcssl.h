@@ -23,6 +23,7 @@ void *qcssl_new(void *ctx, void *conn_ref, const char *sni, const char *alpn, in
 void  qcssl_free(void *ssl);
 const char *qcssl_why(void *ssl);
 int   qcssl_code(void *ssl);
+void  qcssl_explain(void *ssl, unsigned alert, char *buf, size_t n);
 int   qcssl_alpn_check(void *ssl, const char *alpn);
 unsigned qcssl_cipher(void *ssl);
 

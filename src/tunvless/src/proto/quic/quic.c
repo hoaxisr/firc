@@ -21,6 +21,7 @@
 #include "ngcc.h"
 #include "osrand.h"
 #include "tscratch.h"
+#include "tlsalert.h"
 
 #ifndef UDP_SEGMENT
 #define UDP_SEGMENT 103
@@ -1097,8 +1098,7 @@ static void fail_close(struct qc *q, int err) {
     else
         ngtcp2_ccerr_set_liberr(&ce, err, NULL, 0);
     if (!tls_why && err == NGTCP2_ERR_CRYPTO && q->conn) {
-        snprintf(q->why_buf, sizeof q->why_buf, "%s, TLS alert %u", ngtcp2_strerror(err),
-                 (unsigned)ngtcp2_conn_get_tls_alert(q->conn));
+        qcssl_explain(q->ssl, ngtcp2_conn_get_tls_alert(q->conn), q->why_buf, sizeof q->why_buf);
         why = q->why_buf;
     }
     if (tls_why) reason = QC_CLOSE_HANDSHAKE;
@@ -1119,9 +1119,15 @@ static void fail_close(struct qc *q, int err) {
     closed(q, reason, 0, ce.error_code, why);
 }
 
+static unsigned tls_alert_of(int app, uint64_t code) {
+    return !app && code > NGTCP2_CRYPTO_ERROR && code <= NGTCP2_CRYPTO_ERROR + 0xff ? (unsigned)(code & 0xff) : 0;
+}
+
 void qc_peer_why(char *buf, size_t n, int app, uint64_t code, const uint8_t *reason, size_t reason_n) {
-    int w = snprintf(buf, n, "peer closed with %s code 0x%llx", app ? "application" : "transport",
-                     (unsigned long long)code);
+    unsigned a = tls_alert_of(app, code);
+    int w = a ? snprintf(buf, n, "the server refused TLS with alert %u %s", a, tls_alert_name(a))
+              : snprintf(buf, n, "peer closed with %s code 0x%llx", app ? "application" : "transport",
+                         (unsigned long long)code);
     size_t o = w < 0 ? 0 : (size_t)w;
     if (!reason_n || o + 3 >= n) return;
     buf[o++] = ':';
@@ -1130,10 +1136,12 @@ void qc_peer_why(char *buf, size_t n, int app, uint64_t code, const uint8_t *rea
     buf[o] = '\0';
 }
 
-void qc_reason_arg(char *buf, size_t n, uint64_t code, const uint8_t *reason, size_t reason_n) {
+void qc_reason_arg(char *buf, size_t n, int app, uint64_t code, const uint8_t *reason, size_t reason_n) {
+    unsigned a = tls_alert_of(app, code);
     if (!n) return;
     if (!reason_n) {
-        snprintf(buf, n, "0x%llx", (unsigned long long)code);
+        if (a) snprintf(buf, n, "TLS alert %u %s", a, tls_alert_name(a));
+        else snprintf(buf, n, "0x%llx", (unsigned long long)code);
         return;
     }
     size_t o = 0;
@@ -1147,11 +1155,11 @@ int qc_tls_code(const struct qc *q) { return q->ssl ? qcssl_code(q->ssl) : 0; }
 
 void qc_peer_reason(const struct qc *q, char *buf, size_t n) {
     if (!q->conn) {
-        qc_reason_arg(buf, n, q->close_code, NULL, 0);
+        qc_reason_arg(buf, n, 1, q->close_code, NULL, 0);
         return;
     }
     const ngtcp2_ccerr *ce = ngtcp2_conn_get_ccerr2(q->conn);
-    qc_reason_arg(buf, n, ce->error_code, ce->reason, ce->reasonlen);
+    qc_reason_arg(buf, n, ce->type == NGTCP2_CCERR_TYPE_APPLICATION, ce->error_code, ce->reason, ce->reasonlen);
 }
 
 static void peer_closed(struct qc *q) {

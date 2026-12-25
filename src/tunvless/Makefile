@@ -112,7 +112,7 @@ QUIC_FLAGS = -Isrc/proto/quic $(shell cat $(NGTCP2_LIB).cflags 2>/dev/null)
 
 HY2_OBJS := $(O)/quic.o $(O)/qcssl.o $(O)/qcbrutal.o $(O)/hy2wire.o $(O)/hy2conn.o $(O)/hy2node.o $(O)/hy2run.o $(O)/hy2check.o $(O)/hy2dial.o $(O)/hy2loss.o
 
-$(O)/quic.o: src/proto/quic/quic.c src/proto/quic/quic.h src/proto/hopip.h src/proto/quic/qcssl.h src/proto/quic/ngcc.h src/proto/quic/qcbrutal.h src/lib/osrand.h src/lib/tscratch.h src/lib/portpick.h $(NGTCP2_LIB)
+$(O)/quic.o: src/proto/quic/quic.c src/proto/quic/quic.h src/proto/hopip.h src/proto/quic/qcssl.h src/proto/quic/ngcc.h src/proto/quic/qcbrutal.h src/lib/osrand.h src/lib/tscratch.h src/lib/portpick.h src/lib/tlsalert.h $(NGTCP2_LIB)
 	@mkdir -p $(O)
 	$(CC) $(ALL_CFLAGS) $(QUIC_FLAGS) -c $< -o $@
 
@@ -120,7 +120,7 @@ $(O)/qcbrutal.o: src/proto/quic/qcbrutal.c src/proto/quic/qcbrutal.h
 	@mkdir -p $(O)
 	$(CC) $(ALL_CFLAGS) -c $< -o $@
 
-$(O)/qcssl.o: src/proto/quic/qcssl.c src/proto/quic/qcssl.h src/proto/tls/certverify.h $(NGTCP2_LIB)
+$(O)/qcssl.o: src/proto/quic/qcssl.c src/proto/quic/qcssl.h src/proto/tls/certverify.h src/lib/tlsalert.h $(NGTCP2_LIB)
 	@mkdir -p $(O)
 	$(CC) $(ALL_CFLAGS) $(QUIC_FLAGS) -c $< -o $@
 
@@ -502,7 +502,7 @@ $(TN_LIB): $(NGTCP2_SRC)/.steer-ngtcp2 build/ngtcp2/build.sh build/archive.sh $(
 	@CC="$(CC)" AR="$(AR)" CFLAGS="-O2 -g" FIRC_CFLAGS="$(WARN) -DQC_WITH_SERVER$(if $(SANITIZE), -fsanitize=$(SANITIZE))" \
 		sh build/ngtcp2/build.sh $(NGTCP2_SRC) $@ $(TW_LIB)
 
-$(T)/quic.o: src/proto/quic/quic.c src/proto/quic/quic.h src/proto/hopip.h src/proto/quic/qcssl.h src/proto/quic/ngcc.h src/proto/quic/qcbrutal.h src/lib/osrand.h src/lib/tscratch.h src/lib/portpick.h $(TN_LIB)
+$(T)/quic.o: src/proto/quic/quic.c src/proto/quic/quic.h src/proto/hopip.h src/proto/quic/qcssl.h src/proto/quic/ngcc.h src/proto/quic/qcbrutal.h src/lib/osrand.h src/lib/tscratch.h src/lib/portpick.h src/lib/tlsalert.h $(TN_LIB)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) $(QC_TFLAGS) $(TN_FLAGS) -c $< -o $@
 
@@ -510,12 +510,12 @@ $(T)/qcbrutal.o: src/proto/quic/qcbrutal.c src/proto/quic/qcbrutal.h
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -c $< -o $@
 
-$(T)/qcssl.o: src/proto/quic/qcssl.c src/proto/quic/qcssl.h src/proto/tls/certverify.h $(TN_LIB)
+$(T)/qcssl.o: src/proto/quic/qcssl.c src/proto/quic/qcssl.h src/proto/tls/certverify.h src/lib/tlsalert.h $(TN_LIB)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) $(QC_TFLAGS) $(TN_FLAGS) -c $< -o $@
 
 $(T)/quicmatch: tests/quicmatch.c tests/hoppair.h tests/certgen.h tests/unit.h $(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o $(T)/scrypto.o $(HDR)
-	$(CC) $(T_CFLAGS) $(QC_TFLAGS) -Wl,--wrap=connect -Wl,--wrap=getsockopt -Wl,--wrap=sendmsg -Wl,--wrap=sendmmsg -Wl,--wrap=recvmmsg \
+	$(CC) $(T_CFLAGS) $(QC_TFLAGS) -Wl,--wrap=wolfSSL_provide_quic_data -Wl,--wrap=connect -Wl,--wrap=getsockopt -Wl,--wrap=sendmsg -Wl,--wrap=sendmmsg -Wl,--wrap=recvmmsg \
 		-Wl,--wrap=__getsockopt64 -Wl,--wrap=__sendmsg64 -Wl,--wrap=__sendmmsg64 -Wl,--wrap=__recvmmsg64 -o $@ tests/quicmatch.c $(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o src/lib/portpick.c $(SCRATCH_SRC) $(TN_LIB) $(T_CRYPTO)
 
 T_FMCRYPTO = -Wl,--wrap=sc_wipe $(T)/scrypto.o $(TW_LIB)

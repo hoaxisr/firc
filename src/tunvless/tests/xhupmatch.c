@@ -43,6 +43,7 @@ int tls13_handshake_auth(struct tls13 *t, int fd, const unsigned char *ch, size_
 const char *tls13_verify_reason(void) { return ""; }
 int tls13_verify_code(void) { return 0; }
 unsigned tls13_server_group(void) { return 0; }
+unsigned tls13_alert(void) { return 0; }
 /* trsec.c parses the pqv key with it (reality.c); not reached here. */
 int xc_b64url_decode(const char *in, unsigned char *out, size_t out_n) {
     static const char al[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";

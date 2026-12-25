@@ -176,6 +176,7 @@ struct plan {
     int tell_peer;
     int send_root;
     int peek_split;
+    int alert_at;
 };
 
 struct srv {
@@ -636,7 +637,7 @@ static int ch_pick(const unsigned char *b, size_t n, unsigned char pub[32],
 
 /* An encrypted handshake record with one message: the client collects messages across record
  * boundaries, so this is tested too. */
-static int send_enc(struct srv *s, const unsigned char *msg, size_t n) {
+static int send_inner(struct srv *s, const unsigned char *msg, size_t n, unsigned char inner) {
     unsigned char out[4096];
     if (n + 1 + 16 + 5 > sizeof(out)) return -1;
     size_t total = n + 1 + 16;
@@ -644,7 +645,7 @@ static int send_enc(struct srv *s, const unsigned char *msg, size_t n) {
     out[3] = (unsigned char)(total >> 8);
     out[4] = (unsigned char)total;
     memcpy(out + 5, msg, n);
-    out[5 + n] = 0x16;                              /* the real record type */
+    out[5 + n] = inner;                              /* the real record type */
 
     unsigned char nonce[12];
     memcpy(nonce, s->iv, 12);
@@ -661,6 +662,12 @@ static int send_enc(struct srv *s, const unsigned char *msg, size_t n) {
     if (rc) return -1;
     s->seq++;
     return wr_all(s->fd, out, 5 + total);
+}
+
+static const unsigned char ALERT_REC[7] = { 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 40 };
+
+static int send_enc(struct srv *s, const unsigned char *msg, size_t n) {
+    return send_inner(s, msg, n, 0x16);
 }
 
 /* ---- data path after the handshake: ws and httpupgrade (plan.upg) -------------------------
@@ -866,6 +873,7 @@ static void *server_half(void *arg) {
     if (ch_n >= 38) memcpy(g_crand, ch + 6, 32);
     if (pl->hold) s->overlap = hello_meet();
     if (pl->after_peer) s->overlap = peer_wait();
+    if (pl->alert_at == 1) { s->rc = wr_all(s->fd, ALERT_REC, sizeof ALERT_REC); return NULL; }
     if (pl->hangup) { s->rc = 0; close(s->fd); s->fd = -1; return NULL; }
     /* ALPN exactly "http/1.1": extension 0x0010 of length 11, list of length 9 (ws and
      * httpupgrade; the other transports send "h2, http/1.1"). All 15 bytes are compared, the
@@ -947,6 +955,8 @@ static void *server_half(void *arg) {
     if (xlabel(s->s_hs, "key", NULL, 0, s->key, sizeof(s->key)) != 0) return NULL;
     if (xlabel(s->s_hs, "iv", NULL, 0, s->iv, sizeof(s->iv)) != 0) return NULL;
     note_secrets(s->hs, s->c_hs, s->s_hs, s->key);
+    if (pl->alert_at == 2) { s->rc = wr_all(s->fd, ALERT_REC, sizeof ALERT_REC); return NULL; }
+    if (pl->alert_at == 3) { s->rc = send_inner(s, ALERT_REC + 5, 2, 0x15); return NULL; }
 
     /* ---- EncryptedExtensions ---- */
     unsigned char ee[64];
@@ -3048,16 +3058,23 @@ int main(void) {
         { .name = "server chose P-256", .keyshare_group = 0x0017 },
         /* Catches a HelloRetryRequest parsed as a ServerHello instead of told by its random. */
         { .name = "server asked for a HelloRetryRequest", .hrr = 1 },
+        { .name = "server refused the ClientHello", .alert_at = 1 },
+        { .name = "server refused after ServerHello", .alert_at = 2 },
+        { .name = "server refused under encryption", .alert_at = 3 },
     };
     static const int want[] = {
         TLS13_ECERT, TLS13_ECERT, TLS13_ECERT,
         TLS13_ENOKEYSHARE, TLS13_EFINISHED, TLS13_ECLOSED,
         TLS13_EGROUP, TLS13_EHRR,
+        TLS13_EALERT, TLS13_EALERT, TLS13_EALERT,
     };
     static const char *text_want[] = {
         "", "", "", "", "", "",
         "the server chose key share group 0x0017, which this client offers but cannot complete",
         "the server asked for a HelloRetryRequest, which is not supported",
+        "the server refused TLS with alert 40 handshake_failure",
+        "the server refused TLS with alert 40 handshake_failure",
+        "the server refused TLS with alert 40 handshake_failure",
     };
     /* The failure reason must reach the caller: without it "the node is down" and "the node is
      * not ours" look the same. Checked for the three ECERT paths, the only ones with a reason. */
@@ -3072,6 +3089,7 @@ int main(void) {
          * it. */
         "did not accept the key",
         "", "", "", "", "",
+        "", "", "",
     };
 
     for (size_t i = 0; i < sizeof(plans) / sizeof(*plans); i++) {
@@ -3091,7 +3109,7 @@ int main(void) {
         }
 
         {
-            static const char *code_want[] = { "tls", "tls", "decoy", "tls", "tls", "tls_closed", "tls", "tls" };
+            static const char *code_want[] = { "tls", "tls", "decoy", "tls", "tls", "tls_closed", "tls", "tls", "tls", "tls", "tls" };
             struct ck k;
             transport_ck(rc, &node, &k);
             snprintf(what, sizeof(what), "%s: check code", plans[i].name);
