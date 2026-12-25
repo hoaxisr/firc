@@ -816,6 +816,7 @@
   "A header needs a name": "У заголовка должно быть имя",
   "Header {name} is given twice": "Заголовок {name} указан дважды",
   "the server answered: {s}": "сервер ответил: {s}",
+  "The server may answer only the apps it knows. Edit the subscription and pick another client preset in the request headers: v2rayN or Happ.": "Возможно, сервер отвечает только известным ему приложениям. Откройте подписку и в заголовках запроса выберите другой пресет клиента: v2rayN или Happ.",
   "Request headers": "Заголовки запроса",
   "defaults": "по умолчанию",
   "changed: {n}": "изменено: {n}",

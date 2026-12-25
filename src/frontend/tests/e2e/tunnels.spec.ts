@@ -331,7 +331,7 @@ test.describe("Tunnels page", () => {
               lastOk: 1790000000,
               lastTry: 1790000100,
               fetching: false,
-              error: "fetch failed: 503",
+              error: "HTTP 403",
             },
           ],
         }),
@@ -352,8 +352,9 @@ test.describe("Tunnels page", () => {
     await expect(tunnels.card("t3")).not.toContainText("Off");
 
     await tunnels.expand("t3");
-    await expect(tunnels.card("t3")).toContainText("error: fetch failed: 503");
+    await expect(tunnels.card("t3")).toContainText("error: HTTP 403");
     await expect(tunnels.card("t3")).toContainText("(last good)");
+    await expect(tunnels.card("t3").locator("[data-hint]")).toContainText("another client preset");
   });
 
   test("a subscription shows its traffic and end date and warns before it ends", async ({

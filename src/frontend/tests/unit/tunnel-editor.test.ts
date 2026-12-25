@@ -31,6 +31,7 @@ import {
   selectOrder,
   skippedLabels,
   subscriptionError,
+  subscriptionHint,
   subscriptionIntervals,
   subscriptionProblem,
   toggleExclude,
@@ -727,6 +728,17 @@ describe("subscription errors", () => {
       "сервер ответил: Please turn on HWID",
     );
     assert.strictEqual(subscriptionError("HTTP 503", tr), "HTTP 503");
+  });
+
+  it("suggests a client preset only when the server refuses with 403", () => {
+    const tr = (k: string) => (ru as Record<string, string>)[k] ?? k;
+    assert.match(
+      subscriptionHint("HTTP 403", tr),
+      /выберите другой пресет клиента: v2rayN или Happ/,
+    );
+    for (const other of ["", "HTTP 503", "HTTP 4030", "the server answered: HTTP 403"]) {
+      assert.strictEqual(subscriptionHint(other, tr), "");
+    }
   });
 
   // Catches the server's words used as a replacement pattern, so $& or $' in them turns into other text.

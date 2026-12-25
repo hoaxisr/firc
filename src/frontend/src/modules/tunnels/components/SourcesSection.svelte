@@ -28,6 +28,7 @@
     linkName,
     middleEllipsis,
     subscriptionError,
+    subscriptionHint,
     subscriptionIntervals,
   } from "../tunnel-editor";
   import { plain, type ClientTunnel } from "../tunnels-data";
@@ -101,6 +102,7 @@
   {#each tunnel.sources as source, index (source.id || `new-${index}`)}
     {#if source.kind === "subscription"}
       {@const sub = subState(source.name)}
+      {@const hint = subscriptionHint(sub?.error ?? "", t)}
       <div class="src">
         <span class="ico"><RSS size={20} /></span>
         <div class="main">
@@ -133,6 +135,9 @@
               >
             {/if}
           </span>
+          {#if hint}
+            <span class="line" data-hint>{hint}</span>
+          {/if}
           <span class="line url"
             ><Link size={15} /><span class="cut">{shown[index] ? source.url : HIDDEN}</span></span
           >

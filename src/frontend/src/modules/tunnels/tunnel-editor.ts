@@ -761,6 +761,13 @@ const ROUTE_REASONS: [RegExp, (t: T) => string, boolean][] = [
 
 const bareName = (target: string) => target.replace(/^iface:/, "");
 
+export function subscriptionHint(error: string, t: (key: string) => string): string {
+  if (error !== "HTTP 403") return "";
+  return t(
+    "The server may answer only the apps it knows. Edit the subscription and pick another client preset in the request headers: v2rayN or Happ.",
+  );
+}
+
 export function subscriptionError(
   error: string,
   t: (key: string) => string,
