@@ -33,7 +33,7 @@ def udp_main(args):
     qhello = os.environ.get("DSY_QHELLO", "")
     first = os.environ.get("DSY_FIRST", "")
     hold = int(os.environ.get("DSY_HOLD_MS", "0")) / 1000
-    seen = {}
+    seen, last = {}, {}
 
     def answer(data, addr):
         if hold:
@@ -76,6 +76,10 @@ def udp_main(args):
                 ttl = struct.unpack("i", val[:4])[0]
         h = hashlib.sha256(data).hexdigest()[:16]
         print("SEEN %s %d h=%s" % (addr[0], addr[1], h), flush=True)
+        if t - last.get(addr, t) > 1:
+            lost.discard(addr)
+            passed.discard(addr)
+        last[addr] = t
         if addr in lost:
             print("LOST %d" % addr[1], flush=True)
             continue
@@ -92,7 +96,7 @@ def udp_main(args):
                 print("FAKED %d" % addr[1], flush=True)
             continue
         print("INIT %d len=%d ttl=%d frames=%d h=%s t=%.6f" % (addr[1], len(data), ttl, len(frames), h, t), flush=True)
-        buf = crypto.setdefault(addr, {})
+        buf = crypto.setdefault((addr, o["dcid"]), {})
         for off, b in frames:
             for i, c in enumerate(b):
                 buf[off + i] = c
@@ -105,7 +109,7 @@ def udp_main(args):
             continue
         if sni == "www.google.com":
             passed.add(addr)
-            crypto.pop(addr)
+            crypto.pop((addr, o["dcid"]))
             print("DECOY %d" % addr[1], flush=True)
             continue
         probe = len(hs) >= 38 and hs[6:38] != bytes(range(0x40, 0x60))
@@ -132,6 +136,7 @@ def udp_main(args):
             lost.add(addr)
             print("DROP %d sni=%s" % (addr[1], sni), flush=True)
             continue
+        bad.pop(addr, None)
         if mode in ("silent", "answers-fakes"):
             continue
         if mode == "icmp-once" and addr[0] not in refused:

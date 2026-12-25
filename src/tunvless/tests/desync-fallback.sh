@@ -2491,6 +2491,7 @@ case_a_pin_change_reaches_an_old_row() {
         "$(client qm2.test)"
     check "a_pin_change_reaches_an_old_row: shows its QUIC closed" closed "$(qrow_wait qm2.test closed)"
     fallback_down
+    check "a_pin_change_reaches_an_old_row: with the fallback down the first name is closed" closed "$(qrow_wait qm.test closed)"
     sleep 1.5
     n="$(rows)"
     check "a_pin_change_reaches_an_old_row: with the fallback down its QUIC is refused" REFUSED \
