@@ -378,6 +378,7 @@ s = socket.create_connection((sys.argv[1], 443), 5)
 s.settimeout(40)
 t0 = time.monotonic()
 try:
+    time.sleep(float((sys.argv + ["0"])[3]))
     ctx.wrap_socket(s, server_hostname=sys.argv[2])
     print("OPEN %.3f" % (time.monotonic() - t0))
 except ConnectionResetError:
@@ -387,7 +388,7 @@ except socket.timeout:
 except Exception as e:
     print("OTHER %s %.3f" % (type(e).__name__, time.monotonic() - t0))
 '
-timed() { ip netns exec dsd-c timeout 45 python3 -I -c "$TIMED" "$1" "$2" 2>&1 | tail -n 1; }
+timed() { ip netns exec dsd-c timeout 45 python3 -I -c "$TIMED" "$@" 2>&1 | tail -n 1; }
 in_window() {
     python3 -I -c 'import sys; a, lo, hi = sys.argv[1].split(), float(sys.argv[3]), float(sys.argv[4]); print("yes" if len(a) == 2 and a[0] == sys.argv[2] and lo <= float(a[1]) <= hi else "no (%s)" % sys.argv[1])' \
         "$1" "$2" "$3" "$4"
@@ -760,8 +761,8 @@ fallback_up() {
     printf 'fallback up\n' >&7
     push_map "198.18.0.7 $SRV"
 }
-strategies_of() { sed -n "s/^tunvless\[debug\]: desync $1: strategy \([a-z0-9:_-]* [a-z]* ([a-z]*)\) in [0-9]* ms\$/\1/p" "$LOG"; }
-learner_of() { sed -n "s/^tunvless\[debug\]: desync $1: learner strategy \([a-z0-9:_-]* [a-z]* ([a-z]*)\) in [0-9]* ms\$/\1/p" "$LOG"; }
+strategies_of() { sed -n "s/^tunvless\[debug\]: desync $1: strategy \([a-z0-9:_-]* [a-z]* ([a-z-]*)\) in [0-9]* ms\$/\1/p" "$LOG"; }
+learner_of() { sed -n "s/^tunvless\[debug\]: desync $1: learner strategy \([a-z0-9:_-]* [a-z]* ([a-z-]*)\) in [0-9]* ms\$/\1/p" "$LOG"; }
 oneline() { tr '\n' ' ' | sed 's/ $//'; }
 wait_for() {
     i=0
@@ -1078,7 +1079,7 @@ case_learned_strategy_without_a_ttl_goes_to_the_fallback() {
     rm -f "$tmp/ln.bin"
     mkdir -p "$tmp/guess"
     printf '%s\n' '--lua-desync=fake:blob=fake_default_tls:ip_autottl=-2,3-20 --lua-desync=multisplit:pos=7' >"$tmp/guess/guess"
-    DSY_STRATEGIES="$tmp/guess" "$PRE" "$tmp/ln.bin" near.test 63:w || skip "preload ln"
+    DSY_STRATEGIES="$tmp/guess" "$PRE" "$tmp/ln.bin" near.test 64:w || skip "preload ln"
     syn_counters
     start_tun "$tmp/ln.bin" 4660 --desync-strategies "$tmp/guess" --desync-fallback-mark $DFB
     fallback_up
@@ -1382,9 +1383,9 @@ case_empty_sweep_backs_off_30_min() {
     wait_for "$LOG" 'desync empty\.test: learner found nothing' 40
     check "empty_sweep_backs_off_30_min: no id is skipped" 0 \
         "$(grep -c 'desync empty\.test: learner strategy [a-z0-9:_-]* skipped' "$LOG")"
-    check "empty_sweep_backs_off_30_min: all 63 ids are dialed" 63 "$(scount wansyn)"
-    check "empty_sweep_backs_off_30_min: every dial is a loss" 63 \
-        "$(learner_of 'empty\.test' | grep -c ' loss (rst)$')"
+    check "empty_sweep_backs_off_30_min: all 64 ids are dialed, the warm-up from two ports with two SYNs each" 67 "$(scount wansyn)"
+    check "empty_sweep_backs_off_30_min: every dial is a loss" "63 1" \
+        "$(learner_of 'empty\.test' | grep -c ' loss (rst)$') $(learner_of 'empty\.test' | grep -cxF 'silver:18 loss (warm-up)')"
     check "empty_sweep_backs_off_30_min: no win" 0 "$(learner_of 'empty\.test' | grep -c win)"
     check "empty_sweep_backs_off_30_min: the next sweep waits 1800 s" 1 \
         "$(grep -c 'desync empty\.test: learner found nothing, next sweep in 1800 s$' "$LOG")"
@@ -2218,10 +2219,10 @@ case_quic_and_tcp_spent_stay_on_the_fallback() {
     start_peer srv "qb.test=rst-all"
     check "quic_and_tcp_spent_stay_on_the_fallback: the first flow goes by the fallback" "REPLY srv:qb.test from $DFB_SRC" \
         "$(qline "$(qc send="$tmp/qb.hex" recv=3)" 1)"
-    wait_lines 'qb\.test' 63 60
+    wait_lines 'qb\.test' 64 60
     sleep 1
-    check "quic_and_tcp_spent_stay_on_the_fallback: the TCP sweep lost all 63 ids" "63 0" \
-        "$(learner_of 'qb\.test' | grep -c ' loss (rst)$') $(learner_of 'qb\.test' | grep -c win)"
+    check "quic_and_tcp_spent_stay_on_the_fallback: the TCP sweep lost all 64 ids" "63 1 0" \
+        "$(learner_of 'qb\.test' | grep -c ' loss (rst)$') $(learner_of 'qb\.test' | grep -cxF 'silver:18 loss (warm-up)') $(learner_of 'qb\.test' | grep -c win)"
     check "quic_and_tcp_spent_stay_on_the_fallback: a new flow goes by the fallback" "REPLY srv:qb.test from $DFB_SRC" \
         "$(qline "$(qc send="$tmp/qb2.hex" recv=3)" 1)"
     check "quic_and_tcp_spent_stay_on_the_fallback: so does the next" "REPLY srv:qb.test from $DFB_SRC" \
@@ -3024,6 +3025,220 @@ case_the_learner_counts_a_failed_handshake() {
     own_syn_off
 }
 
+ECHO='
+import hashlib, os, socket, ssl, sys
+size = int(sys.argv[2])
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+s = socket.create_connection(("198.18.0.5", 443), 10)
+s.settimeout(20)
+t = ctx.wrap_socket(s, server_hostname=sys.argv[1])
+hello, body, got = t.recv(256), os.urandom(size), b""
+for at in range(0, size, 65536):
+    t.sendall(body[at:at + 65536])
+    while len(got) < min(size, at + 65536):
+        d = t.recv(65536)
+        if not d:
+            sys.exit("closed after %d" % len(got))
+        got += d
+same = hashlib.sha256(got).digest() == hashlib.sha256(body).digest()
+print(hello.decode().strip(), len(got), "same" if same else "BROKEN")
+'
+echoed() { ip netns exec dsd-c timeout 40 python3 -I -c "$ECHO" "$1" 3145728 2>&1 | tail -n 1; }
+GV=rr1---sn-x.googlevideo.com
+GV_RE='rr1---sn-x\.googlevideo\.com'
+files_of() { find "/proc/$TP/fd" -mindepth 1 2>/dev/null | wc -l; }
+answers_to() { grep -c "^NAME $1 from $WAN_SRC answer$" "$tmp/peer.out"; }
+
+case_a_warm_up_opens_a_closed_node() {
+    rm -f "$tmp/wu.bin"
+    start_tun "$tmp/wu.bin" 4660
+    start_peer srv "$GV=window-dpi"
+    was="$(files_of)"
+    check "a_warm_up_opens_a_closed_node: 3 MB come back" "srv:$GV from $WAN_SRC 3145728 same" "$(echoed $GV)"
+    check "a_warm_up_opens_a_closed_node: right after the plain hello" "none loss (deadline) silver:18 win (ok)" \
+        "$(strategies_of "$GV_RE" | oneline)"
+    check "a_warm_up_opens_a_closed_node: two connections were answered" 2 "$(answers_to $GV)"
+    echoed $GV >"$tmp/wu1" &
+    J1=$!
+    echoed $GV >"$tmp/wu2" &
+    J2=$!
+    wait $J1 $J2
+    check "two_flows_warm_up_at_once: 3 MB come back to each" "srv:$GV from $WAN_SRC 3145728 same srv:$GV from $WAN_SRC 3145728 same" \
+        "$(cat "$tmp/wu1" "$tmp/wu2" | oneline)"
+    check "two_flows_warm_up_at_once: nothing else is played" "3 1 6" \
+        "$(strategies_of "$GV_RE" | grep -cxF 'silver:18 win (ok)') $(strategies_of "$GV_RE" | grep -c loss) $(answers_to $GV)"
+    sleep 1
+    check "a_warm_up_opens_a_closed_node: no descriptor is left" "$was" "$(files_of)"
+    stop_tun
+}
+
+case_a_failed_warm_up_is_a_loss_of_the_strategy() {
+    rm -f "$tmp/wf.bin"
+    "$PRE" "$tmp/wf.bin" $GV 63:w || skip "preload wf"
+    start_tun "$tmp/wf.bin" 4660
+    start_peer srv "$GV=silent-first:2"
+    was="$(files_of)"
+    check "a_failed_warm_up_is_a_loss_of_the_strategy: the flow opens without it after two waits of 1 s" yes \
+        "$(in_window "$(timed 198.18.0.5 $GV)" OPEN 2.0 3.5)"
+    check "a_failed_warm_up_is_a_loss_of_the_strategy" "silver:18 loss (warm-up) none win (ok)" "$(strategies_of "$GV_RE" | oneline)"
+    check "a_failed_warm_up_is_a_loss_of_the_strategy: it was not skipped" 0 "$(grep -c "skipped" "$LOG")"
+    sleep 1
+    check "a_failed_warm_up_is_a_loss_of_the_strategy: no descriptor is left" "$was" "$(files_of)"
+    stop_tun
+}
+
+case_the_learner_counts_a_failed_warm_up() {
+    rm -f "$tmp/wl.bin"
+    start_tun "$tmp/wl.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv "$GV=silent-first:3"
+    check "the_learner_counts_a_failed_warm_up: the flow goes by the fallback" "srv:$GV from $DFB_SRC" "$(client $GV)"
+    wait_for "$LOG" "$GV_RE: learner strategy silver:17 win" 20
+    check "the_learner_counts_a_failed_warm_up" "none loss (silent) silver:18 loss (warm-up) silver:17 win (ok)" \
+        "$(learner_of "$GV_RE" | oneline)"
+    stop_tun
+}
+
+case_the_learner_finds_a_warm_up() {
+    rm -f "$tmp/wg.bin"
+    start_tun "$tmp/wg.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv "$GV=window-dpi"
+    check "the_learner_finds_a_warm_up: the flow goes by the fallback" "srv:$GV from $DFB_SRC" "$(client $GV)"
+    wait_for "$LOG" "$GV_RE: learner strategy silver:18" 20
+    check "the_learner_finds_a_warm_up" "none loss (silent) silver:18 win (ok)" "$(learner_of "$GV_RE" | oneline)"
+    check "the_learner_finds_a_warm_up: the next flow plays it" "srv:$GV from $WAN_SRC" "$(client $GV)"
+    stop_tun
+}
+
+case_a_warm_up_without_a_connection_waits_for_the_address() {
+    rm -f "$tmp/ww.bin"
+    own_syn_on
+    mkdir -p "$tmp/wsyn"
+    printf '%s\n' '--lua-desync=wssize:wsize=1:scale=1:warm --lua-desync=syndata --payload=tls_client_hello --lua-desync=multisplit:pos=7' >"$tmp/wsyn/warm"
+    DSY_STRATEGIES="$tmp/wsyn" "$PRE" "$tmp/ww.bin" $GV 64:w || skip "preload ww"
+    start_tun "$tmp/ww.bin" 4660 --desync-strategies "$tmp/wsyn" --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv "$GV=window-dpi"
+    ip netns exec dsd-s iptables -I INPUT -s $WAN_SRC -p tcp --syn --dport 443 -j DROP
+    check "a_warm_up_without_a_connection_waits_for_the_address: the flow goes by the fallback" "srv:$GV from $DFB_SRC" "$(client $GV)"
+    ip netns exec dsd-s iptables -D INPUT -s $WAN_SRC -p tcp --syn --dport 443 -j DROP
+    check "a_warm_up_without_a_connection_waits_for_the_address: the next one opens with it" "srv:$GV from $WAN_SRC" "$(client $GV)"
+    check "a_warm_up_without_a_connection_waits_for_the_address: no loss of it" "user:warm win (ok)" "$(strategies_of "$GV_RE" | oneline)"
+    own_flow_dies
+    start_peer srv "$GV=rst-all"
+    check "a_warm_up_without_a_connection_waits_for_the_address: its SYN is dropped, the fallback after two waits of 1.5 s" yes \
+        "$(in_window "$(timed 198.18.0.7 $GV)" OPEN 3.0 4.0)"
+    wait_for "$LOG" "$GV_RE: learner strategy user:warm loss (warm-up)" 20
+    check "a_warm_up_without_a_connection_waits_for_the_address: the learner takes the loss once the address answers" "0 1" \
+        "$(strategies_of "$GV_RE" | grep -c 'warm-up') $(learner_of "$GV_RE" | grep -cxF 'user:warm loss (warm-up)')"
+    own_syn_off
+}
+
+second_connections_hang() {
+    ip netns exec dsd-s iptables -I INPUT -s $WAN_SRC -p tcp --syn --dport 443 -m hashlimit --hashlimit-name second --hashlimit-mode srcport \
+        --hashlimit-above 1/hour --hashlimit-burst 2 -j DROP || skip "iptables hashlimit"
+}
+
+case_a_failed_warm_up_stays_inside_the_time_of_the_flow() {
+    for down in "" "--desync-fallback-mark $DFB"; do
+        what="a_failed_warm_up_stays_inside_the_time_of_the_flow${down:+, fallback down}"
+        rm -f "$tmp/wd.bin"
+        start_tun "$tmp/wd.bin" 4660 $down
+        start_peer srv "$GV=window-dpi"
+        second_connections_hang
+        check "$what: 5 s for the plain hello, 5 s for the warm-up, no third one" yes "$(in_window "$(timed 198.18.0.5 $GV)" RESET 9.9 12.5)"
+        check "$what: both are losses" "none loss (deadline) silver:18 loss (warm-up)" "$(strategies_of "$GV_RE" | oneline)"
+        check "$what: the journal says how long it took" 1 \
+            "$(grep -cE "$GV_RE: strategy silver:18 loss \(warm-up\) in (49[0-9][0-9]|5[0-2][0-9][0-9]) ms" "$LOG")"
+        ip netns exec dsd-s iptables -F INPUT
+        stop_tun
+    done
+}
+
+case_a_warm_up_that_cannot_end_in_time_is_not_started() {
+    rm -f "$tmp/wn.bin"
+    start_tun "$tmp/wn.bin" 4660
+    start_peer srv "$GV=window-dpi"
+    check "a_warm_up_that_cannot_end_in_time_is_not_started: a hello after 3 s, two strategies of 5 s" yes \
+        "$(in_window "$(timed 198.18.0.5 $GV 3)" RESET 12.9 13.8)"
+    check "a_warm_up_that_cannot_end_in_time_is_not_started" "none loss (deadline) silver:17 loss (deadline)" "$(strategies_of "$GV_RE" | oneline)"
+    stop_tun
+}
+
+case_a_skipped_warm_up_leaves_the_turn_to_the_next() {
+    rm -f "$tmp/wk.bin"
+    own_syn_on
+    start_tun "$tmp/wk.bin" 4660 --desync-strategies "$tmp/syn"
+    start_peer srv "$GV=silent-first:1"
+    check "a_skipped_warm_up_leaves_the_turn_to_the_next: a hello after 3 s opens after one wait of 5 s" yes \
+        "$(in_window "$(timed 198.18.0.5 $GV 3)" OPEN 7.9 9.5)"
+    check "a_skipped_warm_up_leaves_the_turn_to_the_next" "none loss (deadline) user:syn win (ok)" "$(strategies_of "$GV_RE" | oneline)"
+    check "a_skipped_warm_up_leaves_the_turn_to_the_next: the journal says why" 1 \
+        "$(grep -cE "desync $GV_RE: strategy silver:18 skipped, no time is left for its warm-up$" "$LOG")"
+    own_syn_off
+}
+
+case_a_warm_up_without_a_ttl_says_so() {
+    rm -f "$tmp/wa.bin"
+    mkdir -p "$tmp/wttl"
+    printf '%s\n' '--lua-desync=wssize:wsize=1:scale=1:warm --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:ip_autottl=-2,3-20 --lua-desync=multisplit:pos=1' >"$tmp/wttl/far"
+    DSY_STRATEGIES="$tmp/wttl" "$PRE" "$tmp/wa.bin" $GV 64:w || skip "preload wa"
+    start_tun "$tmp/wa.bin" 4660 --desync-strategies "$tmp/wttl"
+    start_peer srv
+    check "a_warm_up_without_a_ttl_says_so: the flow opens without it" "srv:$GV from $WAN_SRC" "$(client $GV)"
+    check "a_warm_up_without_a_ttl_says_so" "strategy user:far skipped, the server answered with ttl 64" \
+        "$(sed -n "s/^tunvless\[debug\]: desync $GV_RE: \(.*skipped.*\)/\1/p" "$LOG")"
+    push_pins "$GV tcp=user:far"
+    client $GV >/dev/null
+    check "a_warm_up_without_a_ttl_says_so: a pin" 1 "$(grep -c "$GV_RE: pinned strategy user:far loss (play) in " "$LOG")"
+    stop_tun
+    rm -f "$tmp/wa.bin"
+    start_tun "$tmp/wa.bin" 4660 --desync-strategies "$tmp/wttl" --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv "far.test=sni-dpi"
+    client far.test >/dev/null
+    wait_for "$LOG" 'far\.test: learner strategy [a-z]*:[a-z0-9]* win' 20
+    check "a_warm_up_without_a_ttl_says_so: the learner" "1 0" \
+        "$(grep -cxF 'tunvless[debug]: desync far.test: learner strategy user:far skipped' "$LOG") $(grep -c 'learner dial failed' "$LOG")"
+    stop_tun
+}
+
+case_a_warm_up_costs_the_learner_two_dials() {
+    rm -f "$tmp/wt.bin"
+    mkdir -p "$tmp/warm8"
+    for n in 1 2 3 4 5 6 7 8; do
+        printf '%s\n' "--lua-desync=wssize:wsize=1:scale=1:warm --payload=tls_client_hello --lua-desync=multisplit:pos=$((n + 1))" >"$tmp/warm8/w$n"
+    done
+    start_tun "$tmp/wt.bin" 4660 --desync-strategies "$tmp/warm8" --desync-fallback-mark $DFB
+    fallback_up
+    start_peer srv "rate.test=rst-all"
+    t0="$(date +%s%3N)"
+    client rate.test >/dev/null
+    wait_lines 'rate\.test' 9 10
+    took=$(($(date +%s%3N) - t0))
+    check "a_warm_up_costs_the_learner_two_dials: the plain hello, then eight warm-ups" "none loss (rst) 8" \
+        "$(learner_of 'rate\.test' | head -n 1) $(learner_of 'rate\.test' | sed -n 2,9p | grep -c '^user:w[1-8] loss (warm-up)$')"
+    check "a_warm_up_costs_the_learner_two_dials: 17 dials, 8 at once and 4 a second" yes \
+        "$([ "$took" -ge 2200 ] && [ "$took" -le 4000 ] && echo yes || echo "no: $took ms")"
+    stop_tun
+}
+
+case_a_pinned_warm_up_that_fails_goes_to_the_fallback() {
+    rm -f "$tmp/wp.bin"
+    start_tun "$tmp/wp.bin" 4660 --desync-fallback-mark $DFB
+    fallback_up
+    push_pins 'pin.test tcp=silver:18'
+    start_peer srv "pin.test=silent-first:2"
+    check "a_pinned_warm_up_that_fails_goes_to_the_fallback" "srv:pin.test from $DFB_SRC" "$(client pin.test)"
+    check "a_pinned_warm_up_that_fails_goes_to_the_fallback: the journal says why" 1 \
+        "$(grep -c 'desync pin\.test: pinned strategy silver:18 loss (warm-up) in ' "$LOG")"
+    check "a_pinned_warm_up_that_fails_goes_to_the_fallback: the next one opens with it" "srv:pin.test from $WAN_SRC" "$(client pin.test)"
+    stop_tun
+}
+
 case_card_row_retry_at_after_empty_sweep() {
     rm -f "$tmp/ra.bin"
     start_tun "$tmp/ra.bin" 4660 --desync-fallback-mark $DFB
@@ -3036,15 +3251,15 @@ case_card_row_retry_at_after_empty_sweep() {
     wait_for "$EV" '"key":"retry.test".*"retryAt"' 3
     last="$(dsy_of retry.test | tail -n 1)"
     at="$(printf '%s\n' "$last" | sed -n 's/.*"retryAt":\([0-9]*\),"keys":[0-9]*}$/\1/p')"
-    check "card_row_retry_at_after_empty_sweep: the row waits by the fallback with 63 losses" 1 \
-        "$(printf '%s\n' "$last" | grep -c '"wins":0,"losses":63,"at":[0-9]*,"seen":[0-9]*,"via":"fallback","retryAt":')"
+    check "card_row_retry_at_after_empty_sweep: the row waits by the fallback with 64 losses" 1 \
+        "$(printf '%s\n' "$last" | grep -c '"wins":0,"losses":64,"at":[0-9]*,"seen":[0-9]*,"via":"fallback","retryAt":')"
     check "card_row_retry_at_after_empty_sweep: retryAt is 1800 s ahead" yes \
         "$([ -n "$at" ] && [ "$at" -ge $((now + 1795)) ] && [ "$at" -le $((now + 1805)) ] && echo yes || echo "no: $at vs $now")"
     n="$(dsy_of retry.test | wc -l)"
     printf 'fallback down\n' >&7
     dsy_more retry.test "$n"
     check "card_row_retry_at_after_empty_sweep: with the fallback down the row has no via" \
-        '"id":"none","wins":0,"losses":63' "$(dsy_last retry.test | sed 's/"id":"[a-z0-9:_-]*",/"id":"none",/')"
+        '"id":"none","wins":0,"losses":64' "$(dsy_last retry.test | sed 's/"id":"[a-z0-9:_-]*",/"id":"none",/')"
     stop_tun
     ip netns exec dsd-s iptables -F INPUT
 }
@@ -3613,6 +3828,8 @@ CASES="$CASES the_race_dials_again_for_its_own_syn the_learner_opens_with_its_ow
 CASES="$CASES a_failed_handshake_is_a_loss_of_its_own a_learned_handshake_that_stops_is_forgotten"
 CASES="$CASES a_flow_waits_for_one_handshake"
 CASES="$CASES a_learned_handshake_that_stops_goes_to_the_fallback a_direct_path_that_is_down_costs_no_strategy a_dead_server_costs_no_strategy the_learner_counts_a_failed_handshake"
+CASES="$CASES a_warm_up_opens_a_closed_node a_failed_warm_up_is_a_loss_of_the_strategy the_learner_counts_a_failed_warm_up"
+CASES="$CASES the_learner_finds_a_warm_up a_warm_up_without_a_connection_waits_for_the_address a_warm_up_costs_the_learner_two_dials a_failed_warm_up_stays_inside_the_time_of_the_flow a_warm_up_that_cannot_end_in_time_is_not_started a_warm_up_without_a_ttl_says_so a_skipped_warm_up_leaves_the_turn_to_the_next a_pinned_warm_up_that_fails_goes_to_the_fallback"
 CASES="$CASES a_pin_survives_a_late_hello_with_a_fallback a_late_pin_dials_again_on_the_tun_path"
 CASES="$CASES pinned_loss_goes_to_the_fallback pinned_fallback_loss_fails unloaded_pin_dials_nothing_with_a_fallback"
 CASES="$CASES a_pin_two_groups_differ_on_dials_nothing_with_a_fallback"

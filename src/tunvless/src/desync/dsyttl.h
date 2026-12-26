@@ -6,7 +6,7 @@
 
 struct dsy_dialed {
     uint32_t connected, tsecr;
-    uint8_t ttl, own_ttl, ack_ttl;
+    uint8_t ttl, own_ttl, ack_ttl, alive;
     uint16_t window;
 };
 

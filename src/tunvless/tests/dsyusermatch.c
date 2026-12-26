@@ -2842,6 +2842,8 @@ static void every_code_names_its_token(void) {
         {"--lua-desync=fake:tcp_md5" SPLIT, "value", "blob="},
         {"--lua-desync=wssize" SPLIT, "value", "wsize="},
         {"--lua-desync=wssize:wsize=0" SPLIT, "value", "wsize=0"},
+        {"--lua-desync=wssize:warm" SPLIT, "value", "wsize="},
+        {"--lua-desync=wssize:scale=1:warm" SPLIT, "value", "wsize="},
         {"--lua-desync=wssize:wsize=1:scale=15" SPLIT, "value", "scale=15"},
         {"--lua-desync=oob:char=ab", "value", "char=ab"},
         {"--lua-desync=oob:byte=256", "value", "byte=256"},
@@ -2892,6 +2894,18 @@ static void handshake_words_are_read(void) {
     check("wssize scale was given", 1, u.prof.stage[0].scaled);
     u = parsed("wssize without a scale", "--lua-desync=wssize:wsize=1" SPLIT);
     check("no scale was given", 0, u.prof.stage[0].scaled);
+    u = parsed("wssize warm", "--lua-desync=wssize:wsize=1:scale=1:warm" SPLIT);
+    check("warm is set", 1, u.prof.stage[0].warm);
+    check("warm keeps the window", 1, u.prof.stage[0].wsize);
+    check("warm keeps the scale", 1, u.prof.stage[0].scale);
+    check("warm needs no scale", 1, parsed("wssize warm alone", "--lua-desync=wssize:wsize=1:warm" SPLIT).prof.stage[0].warm);
+    check("warm is not set by default", 0, parsed("wssize cold", "--lua-desync=wssize:wsize=1:scale=1" SPLIT).prof.stage[0].warm);
+    check("warm is in the identity", 1,
+          parsed("cold", "--lua-desync=wssize:wsize=1:scale=1").ident != parsed("warm", "--lua-desync=wssize:wsize=1:scale=1:warm").ident);
+    check_str("warm on another stage has a note", "no_effect warm", noted("--lua-desync=multisplit:pos=1:warm" SPLIT));
+    check("warm on another stage is not set", 0, parsed("multisplit warm", "--lua-desync=multisplit:pos=1:warm" SPLIT).prof.stage[0].warm);
+    check("warm on another stage is not in the identity", 1,
+          parsed("plain", "--lua-desync=multisplit:pos=1" SPLIT).ident == parsed("warm", "--lua-desync=multisplit:pos=1:warm" SPLIT).ident);
     u = parsed("wssize without a window", "--lua-desync=wssize:scale=6" SPLIT);
     check("no window", 0, u.prof.stage[0].wsize);
     check("its scale", 6, u.prof.stage[0].scale);
@@ -3597,6 +3611,22 @@ static void a_hello_takes_300_packets(void) {
     refused("a_hello_takes_300_packets: 151 times", "--lua-desync=multisplit:pos=1:repeats=151", "more than 300 packets");
 }
 
+static void a_warm_up_leaves_its_syn_data_behind(void) {
+    static const char syn[] = "--lua-desync=syndata:blob=fake_default_tls", split[] = " --lua-desync=multisplit:pos=1",
+                      warm[] = "--lua-desync=wssize:wsize=1:scale=1:warm ", decoy[] = " --lua-desync=fake:blob=fake_default_tls:badsum";
+    char text[256];
+    struct dsy_user u;
+    snprintf(text, sizeof text, "%s%s", syn, split);
+    u = parsed("syndata", text);
+    check("a hello in the SYN may be answered", 1, dsy_decoy_may_arrive(&u.prof));
+    snprintf(text, sizeof text, "%s%s%s", warm, syn, split);
+    u = parsed("syndata of a warm-up", text);
+    check("the warm-up threw it away", 0, dsy_decoy_may_arrive(&u.prof));
+    snprintf(text, sizeof text, "%s%s%s", warm, syn, decoy);
+    u = parsed("a decoy after a warm-up", text);
+    check("a decoy of the second connection may be answered", 1, dsy_decoy_may_arrive(&u.prof));
+}
+
 int main(void) {
     new_gives_one_candidate_per_tls_section();
     circular_gives_one_per_number();
@@ -3756,6 +3786,7 @@ int main(void) {
     one_blob_two_spellings_one_identity();
     a_decoy_kept_under_a_failed_allocation();
     a_length_under_a_failed_allocation_is_no_refusal();
+    a_warm_up_leaves_its_syn_data_behind();
     names();
     scan_takes_the_first_32_valid();
     scan_skips_a_silver_duplicate();

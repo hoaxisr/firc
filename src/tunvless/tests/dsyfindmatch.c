@@ -76,8 +76,8 @@ static void raw_sets_equal_the_generators(void) {
         enum dsyf_set set;
         long n;
         uint64_t sum;
-    } want[] = {{"raw_sets_equal_the_generators: quick", DSYF_QUICK, 378, 0x769a9ff0cdd34aa7},
-                {"raw_sets_equal_the_generators: full", DSYF_FULL, 3214, 0x42c7c0814c21b8d7}};
+    } want[] = {{"raw_sets_equal_the_generators: quick", DSYF_QUICK, 378, 0xb85a3384dcacb300},
+                {"raw_sets_equal_the_generators: full", DSYF_FULL, 3214, 0x8c076cf55d5e4170}};
     for (int i = 0; i < 2; i++) {
         struct dsyf *f = dsyf_open(want[i].set);
         char text[DSYF_TEXT_MAX + 1];

@@ -21,7 +21,15 @@
 enum { UNPROVEN = 2 };
 
 int dsyt_dial(int stop_fd, int udp, const uint8_t addr[4], uint16_t port, int read_ttl,
-              const struct dsy_profile *prof, struct dsy_dialed *at, int *fd_out) {
+              const struct dsy_profile *prof, uint32_t mark, const uint8_t *hello, size_t n, struct dsy_dialed *at, int *fd_out) {
+    int one = 1;
+    if (prof && dsy_warms(prof)) {
+        int rc = dsyhs_warm(stop_fd, prof, mark, addr, port, hello, n, tr_sock_prepare, DSYHS_WARM_MS, at, fd_out);
+        if (rc) return rc;
+        setsockopt(*fd_out, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        at->connected = dsy_clock(*fd_out);
+        return 0;
+    }
     *fd_out = -1;
     int fd = socket(AF_INET, (udp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return errno ? errno : EMFILE;
@@ -29,7 +37,6 @@ int dsyt_dial(int stop_fd, int udp, const uint8_t addr[4], uint16_t port, int re
         close(fd);
         return EPERM;
     }
-    int one = 1;
     if (!udp) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);

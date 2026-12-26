@@ -49,6 +49,7 @@ size_t dsymem_take_changed(struct dsy_mem *m, struct dsy_top *out, size_t cap, u
 size_t dsymem_keys(struct dsy_mem *m, uint64_t now_s);
 void dsymem_owns(struct dsy_mem *m, int first, int n, struct dsy_own *out, uint64_t now_s);
 int dsymem_top(struct dsy_mem *m, enum dsy_proto p, const char *sni, struct dsy_top *out, uint64_t now_s);
+bool dsy_is_video(const char *host);
 int dsymem_rank(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t *order, int cap, uint64_t now_s);
 void dsymem_record(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t id, int success,
                    uint32_t latency_ms, const char *reason, uint64_t now_s);

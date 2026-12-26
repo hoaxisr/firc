@@ -7,6 +7,7 @@
 #include "../src/desync/dsycat.h"
 #include "../src/desync/dsyqgold.h"
 #include "../src/desync/dsystrat.h"
+#include "../src/desync/dsyplan.h"
 
 static void next_walks_ranked_order(void) {
     struct dsy_mem *m = dsymem_new(0);
@@ -160,7 +161,7 @@ static void verdict_advances_and_feeds_memory(void) {
     struct dsy_cat c;
     struct dsy_profile p;
     dsycat_begin(&c, m, DSY_TCP, "v.example.com", 0);
-    check("n", 63, c.n);
+    check("n", 64, c.n);
     check("next 0", 1, dsycat_next(&c, &p));
     check("p0", 0, p.number);
     dsycat_verdict(&c, 0, 0, "reset", 1000);
@@ -177,6 +178,29 @@ static void verdict_advances_and_feeds_memory(void) {
     check("lost id below half", 1, sc < 0.5);
     dsycat_begin(&c, m, DSY_TCP, "v.example.com", 0);
     check("won id ranks first", 62, c.order[0]);
+    dsycat_end(&c);
+    dsymem_free(m);
+}
+
+static void a_video_name_is_offered_the_warm_up_second(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    struct dsy_cat c;
+    struct dsy_profile p;
+    dsycat_begin(&c, m, DSY_TCP, "rr1---sn-x.googlevideo.com", 0);
+    check("video: every slot", 64, c.n);
+    check("video: the plain hello first", 0, c.order[0]);
+    check("video: the warm-up second", 63, c.order[1]);
+    check("video: the urgent byte third", 62, c.order[2]);
+    check("video: it plays", 1, dsycat_next(&c, &p));
+    check("video: the plain hello plays", 0, p.number);
+    dsycat_verdict(&c, 0, 0, "reset", 1000);
+    check("video: then the warm-up plays", 1, dsycat_next(&c, &p));
+    check("video: its number", 63, p.number);
+    check("video: it warms", 1, dsy_warms(&p));
+    dsycat_end(&c);
+    dsycat_begin(&c, m, DSY_TCP, "notgooglevideo.com", 0);
+    check("other: the urgent byte second", 62, c.order[1]);
+    check("other: the warm-up last", 63, c.order[c.n - 1]);
     dsycat_end(&c);
     dsymem_free(m);
 }
@@ -230,6 +254,16 @@ static void dial_reason_counts_only_network_errors(void) {
     check_str("no buffers", "none", reason_or_none(ENOBUFS));
     check_str("no error", "none", reason_or_none(0));
     check_str("negative", "none", reason_or_none(-ETIMEDOUT));
+}
+
+static void a_warm_up_gives_its_own_reason_for_a_network_error(void) {
+    struct dsy_profile warm, plain;
+    check("the warm-up", 0, dsystrat_tcp(dsystrat_find(DSY_TCP, "silver:18"), &warm));
+    check("another one", 0, dsystrat_tcp(dsystrat_find(DSY_TCP, "silver:17"), &plain));
+    check_str("its silence", "warm-up", dsycat_open_reason(&warm, ETIMEDOUT));
+    check_str("its reset", "warm-up", dsycat_open_reason(&warm, ECONNRESET));
+    check("its local error is no loss", 1, dsycat_open_reason(&warm, DSY_ENOTTL) == NULL);
+    check_str("the silence of another one", "timeout", dsycat_open_reason(&plain, ETIMEDOUT));
 }
 
 static void front_moves_learned_id_first_keeps_rest_order(void) {
@@ -312,34 +346,34 @@ static void user_slots_join_the_tcp_order_only(void) {
     struct dsy_cat c;
     struct dsy_profile p;
     dsycat_begin(&c, m, DSY_TCP, "u.example.com", 0);
-    check("users: the tcp order holds 0..64 once each", 1, once_each(c.order, c.n, 64));
+    check("users: the tcp order holds 0..65 once each", 1, once_each(c.order, c.n, 65));
     dsycat_end(&c);
     dsycat_begin(&c, m, DSY_QUIC, "u.example.com", 0);
     check("users: the quic order holds 0..25 once each", 1, once_each(c.order, c.n, 25));
     dsycat_end(&c);
-    dsymem_record(m, DSY_TCP, "u.example.com", 64, 1, 10, "ok", 100);
+    dsymem_record(m, DSY_TCP, "u.example.com", 65, 1, 10, "ok", 100);
     dsycat_begin(&c, m, DSY_TCP, "u.example.com", 100);
-    check("users: a win on slot 64 ranks it first", 64, c.order[0]);
-    check("users: slot 64 plays its profile", 1, dsycat_next(&c, &p));
-    check_str("users: slot 64 cuts at 1 and 9", "1,9", p.stage[0].pos);
+    check("users: a win on slot 65 ranks it first", 65, c.order[0]);
+    check("users: slot 65 plays its profile", 1, dsycat_next(&c, &p));
+    check_str("users: slot 65 cuts at 1 and 9", "1,9", p.stage[0].pos);
     dsycat_end(&c);
     snprintf(cmd, sizeof cmd, "%s/one", dir);
     unlink(cmd);
     check("users: a reload keeps one", 1, dsystrat_load_dir(dir));
     dsycat_begin(&c, m, DSY_TCP, "u.example.com", 100);
-    int has64 = 0;
-    for (int i = 0; i < c.n; i++) has64 += c.order[i] == 64;
-    check("users: after the reload the order has no slot 64", 0, has64);
-    check("users: after the reload the order holds 0..63 once each", 1, once_each(c.order, c.n, 63));
+    int has65 = 0;
+    for (int i = 0; i < c.n; i++) has65 += c.order[i] == 65;
+    check("users: after the reload the order has no slot 65", 0, has65);
+    check("users: after the reload the order holds 0..64 once each", 1, once_each(c.order, c.n, 64));
     dsycat_end(&c);
     uint8_t order[DSY_MEM_MAX];
     int n = dsymem_sweep(m, DSY_TCP, "u.example.com", DSY_MEM_MAX - 1, order, DSY_MEM_MAX, 100);
-    has64 = 0;
-    for (int i = 0; i < n; i++) has64 += order[i] == 64;
-    check("users: after the reload the sweep has no slot 64", 0, has64);
-    check("users: after the reload the sweep holds 0..63", 64, n);
+    has65 = 0;
+    for (int i = 0; i < n; i++) has65 += order[i] == 65;
+    check("users: after the reload the sweep has no slot 65", 0, has65);
+    check("users: after the reload the sweep holds 0..64", 65, n);
     uint8_t id = 0;
-    check("users: after the reload slot 64 is not learned", 0, dsymem_learned(m, DSY_TCP, "u.example.com", 100, &id));
+    check("users: after the reload slot 65 is not learned", 0, dsymem_learned(m, DSY_TCP, "u.example.com", 100, &id));
     dsymem_free(m);
     dsystrat_load_dir(NULL);
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
@@ -358,11 +392,11 @@ static void losses_on_a_removed_user_slot_do_not_count(void) {
     check("losses: two loaded", 2, dsystrat_load_dir(dir));
     struct dsy_mem *m = dsymem_new(0);
     dsymem_epoch_token(m, "wan1");
-    for (int i = 0; i < 3; i++) dsymem_record(m, DSY_TCP, "l.example.com", 64, 0, 0, "reset", 100);
+    for (int i = 0; i < 3; i++) dsymem_record(m, DSY_TCP, "l.example.com", 65, 0, 0, "reset", 100);
     dsymem_record(m, DSY_TCP, "l.example.com", 5, 0, 0, "reset", 100);
     struct dsy_top t[4];
     check("losses: one row before", 1, (long)dsymem_recent(m, t, 4, 100));
-    check("losses: before the reload the most tried is 64", 64, t[0].id);
+    check("losses: before the reload the most tried is 65", 65, t[0].id);
     check("losses: before the reload four losses", 4, (long)t[0].losses);
     snprintf(cmd, sizeof cmd, "%s/one", dir);
     unlink(cmd);
@@ -399,8 +433,10 @@ int main(void) {
     no_slot_one_attempt();
     global_cap_denies();
     verdict_advances_and_feeds_memory();
+    a_video_name_is_offered_the_warm_up_second();
     each_blocked_quic_host_closes_in_nine_flows();
     dial_reason_counts_only_network_errors();
+    a_warm_up_gives_its_own_reason_for_a_network_error();
     front_moves_learned_id_first_keeps_rest_order();
     verdict_records_a_live_loser();
     user_slots_join_the_tcp_order_only();

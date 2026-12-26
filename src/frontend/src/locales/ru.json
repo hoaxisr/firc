@@ -1427,6 +1427,7 @@
   "a decoy copy of the first packet of the connection": "поддельная копия первого пакета соединения",
   "the packet that confirms the connection is hidden": "пакет подтверждения соединения скрыт",
   "the site answers in small pieces": "сайт отвечает мелкими кусками",
+  "a short trial connection first, then the real one from the same port": "сначала короткое пробное соединение, затем основное с того же порта",
   "an extra urgent byte in the hello": "лишний срочный байт в запросе",
   "Uses a function firc does not support": "Использует функцию, которая в firc не поддерживается",
   "firc does not support the function {arg}": "Функция {arg} в firc не поддерживается",

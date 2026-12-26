@@ -227,6 +227,8 @@ function partText({ kind, arg }: StrategyPart, t: T, locale: string): string {
       return t("the packet that confirms the connection is hidden");
     case "window":
       return t("the site answers in small pieces");
+    case "warm":
+      return t("a short trial connection first, then the real one from the same port");
     case "urgent":
       return t("an extra urgent byte in the hello");
     case "raw":

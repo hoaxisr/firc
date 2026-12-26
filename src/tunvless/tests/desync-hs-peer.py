@@ -7,6 +7,7 @@ import sys
 
 def frames(iface, path):
     s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+    s.setsockopt(socket.SOL_SOCKET, 35, 1)
     s.bind((iface, 0))
     s.settimeout(0.2)
     seen, stop = [], []
@@ -14,7 +15,7 @@ def frames(iface, path):
     print("READY", flush=True)
     while not stop:
         try:
-            b, addr = s.recvfrom(65535)
+            b, told, _, _ = s.recvmsg(65535, 64)
         except socket.timeout:
             continue
         if len(b) < 54 or b[12:14] != b"\x08\x00" or b[23] != 6:
@@ -29,7 +30,8 @@ def frames(iface, path):
             if o[0] != 1:
                 opts[o[0]] = o[2:size].hex()
             o = o[size:]
-        seen.append({"up": dport == 443, "sport": sport, "seq": seq, "ack": ack, "flags": t[13], "win": struct.unpack(">H", t[14:16])[0],
+        sec, ns = struct.unpack("@ll", told[0][2])
+        seen.append({"at": sec * 1000 + ns / 1e6, "up": dport == 443, "sport": sport, "seq": seq, "ack": ack, "flags": t[13], "win": struct.unpack(">H", t[14:16])[0],
                      "urp": struct.unpack(">H", t[18:20])[0], "ttl": ip[8], "opts": opts, "data": t[n:].hex()})
     json.dump(seen, open(path, "w"))
 
