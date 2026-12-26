@@ -73,6 +73,7 @@ static const struct row rows[DSY_BUILTIN_N] = {
     {9, "hostfakesplit:host=9e1ca.test:tcp_md5:repeats=1", NULL, NULL},
     {10, "fake:blob=reasm_data:tls_mod=sni=9e1ca.test:tcp_seq=1000000:repeats=1", "multisplit:pos=1,midsld", NULL},
     {11, "oob:urp=midsld", NULL, NULL},
+    {12, "wssize:wsize=1:scale=1:warm", "multidisorder:pos=1,midsld", NULL},
 };
 
 int dsy_golden(int number, struct dsy_profile *p) {

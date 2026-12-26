@@ -1007,7 +1007,7 @@ static int out_of_window(const struct dsy_stage *s) {
 int dsy_decoy_may_arrive(const struct dsy_profile *p) {
     for (int i = 0; i < p->nstages; i++) {
         const struct dsy_stage *s = &p->stage[i];
-        if (s->kind == DSY_SYNDATA && strncmp(s->blob, "0x", 2)) return 1;
+        if (s->kind == DSY_SYNDATA && !dsy_warms(p) && strncmp(s->blob, "0x", 2)) return 1;
         if (dsy_in_handshake(s)) continue;
         if ((s->odd.badsum || s->odd.ttl || s->odd.min) && !dropped_by_all(s) && !out_of_window(s)) return 1;
     }
@@ -1052,7 +1052,7 @@ static int fits_the_handshake(const struct dsy_stage *s, const struct dsy_say *t
     size_t n = 0;
     int rc;
     if (s->kind == DSY_WSSIZE)
-        return s->wsize || s->scaled ? 0 : dsy_refuse(DSY_NO_VALUE, dsy_about(to, "wsize="), "wssize without wsize=");
+        return s->wsize || (s->scaled && !s->warm) ? 0 : dsy_refuse(DSY_NO_VALUE, dsy_about(to, "wsize="), "wssize without wsize=");
     if (s->kind == DSY_PKTMOD && (!o->ttl || hit || s->tcp_ts || s->tcp_md5 || s->ts_up || o->badsum || o->min))
         return dsy_refuse(DSY_NO_HANDSHAKE, dsy_about(to, "pktmod"), "pktmod changes only the ip_ttl of the handshake's ACK");
     if (o->min) return dsy_refuse(DSY_NO_HANDSHAKE, dsy_about(to, "ip_autottl"), "ip_autottl: the distance is not known before the first answer");

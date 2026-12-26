@@ -98,7 +98,7 @@ const char *const dsyf_catalogue[DSYF_CATALOGUE_N] = {
     "fake:blob=0x00000000:tcp_ts=-1000 multisplit:pos=midsld",
     "multisplit:blob=fake_default_tls:tcp_md5:pos=2:nodrop multidisorder:pos=midsld",
     "fake:blob=fake_default_tls:tcp_seq=-3000:tls_mod=rnd,dupsid,padencap",
-    "wssize:wsize=1:scale=1 multidisorder:pos=midsld",
+    "wssize:wsize=1:scale=1:warm multidisorder:pos=midsld",
     "multidisorder:pos=1,midsld fake:blob=tls_clienthello:tcp_seq=-10000",
     "fake:blob=fake_default_tls:tcp_md5 multidisorder:pos=2",
     "hostfakesplit:tcp_md5",

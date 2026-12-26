@@ -67,13 +67,13 @@ def strategy(proto, sid, users):
         return "quic:%d" % sid
     if sid <= 45:
         return "golden:%d" % sid
-    if sid <= 62:
+    if sid <= 63:
         return "silver:%d" % (sid - 45)
-    return "user:%s" % users[sid - 63]
+    return "user:%s" % users[sid - 64]
 
 
 def bounded(slots, proto, users):
-    last = 24 if proto == "quic" else 62 + len(users)
+    last = 24 if proto == "quic" else 63 + len(users)
     return {sid: v for sid, v in slots.items() if sid <= last}
 
 

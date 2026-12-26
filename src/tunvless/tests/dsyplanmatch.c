@@ -1046,7 +1046,66 @@ static void stalled_play_gives_up_after_one_send_timeout(void) {
           WIFEXITED(st) ? WEXITSTATUS(st) : 100 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0));
 }
 
+static struct dsy_profile user_profile(const char *text) {
+    static struct dsy_user u;
+    memset(&u, 0, sizeof u);
+    if (dsy_user_parse(text, &u) != 0) memset(&u, 0, sizeof u);
+    return u.prof;
+}
+
+static void silver_18_warms_and_plays_the_disorder_alone_after_it(void) {
+    struct dsy_hello h = fixture();
+    struct dsy_profile p = golden(63), w, q = user_profile("--lua-desync=multidisorder:pos=1,midsld");
+    static struct dsy_plan a, b;
+    check("silver:18 warms", 1, dsy_warms(&p));
+    struct dsy_profile s17 = golden(62), g1 = golden(1), cold = user_profile("--lua-desync=wssize:wsize=1:scale=1 --lua-desync=multisplit:pos=1");
+    check("silver:17 does not", 0, dsy_warms(&s17));
+    check("golden:1 does not", 0, dsy_warms(&g1));
+    check("wssize without warm does not", 0, dsy_warms(&cold));
+    dsy_warmed(&p, &w);
+    check("one stage is left", 1, w.nstages);
+    check("it is the disorder", DSY_MULTIDISORDER, w.stage[0].kind);
+    check("the number stays", 63, w.number);
+    check("the warmed one builds", 0, dsy_plan_build(&h, &w, &a));
+    check("the parsed one builds", 0, dsy_plan_build(&h, &q, &b));
+    check("three parts", 3, a.n);
+    check("the same packets", b.n, a.n);
+    check("the same bytes used", (long)b.used, (long)a.used);
+    check("the same dropping", b.dropped, a.dropped);
+    check_mem("the same descriptions", b.pkt, a.pkt, (size_t)b.n * sizeof *b.pkt);
+    check_mem("the same payloads", b.buf, a.buf, b.used);
+}
+
+static void a_warmed_profile_with_no_stage_left_is_the_plain_hello(void) {
+    struct dsy_hello h = fixture();
+    struct dsy_profile p = user_profile("--lua-desync=wssize:wsize=1:scale=1:warm"), w;
+    static struct dsy_plan pl;
+    check("it warms", 1, dsy_warms(&p));
+    dsy_warmed(&p, &w);
+    check("no stage is left", 0, w.nstages);
+    check("it builds", 0, dsy_plan_build(&h, &w, &pl));
+    check("nothing is cut", 0, pl.n);
+    check("nothing is dropped", 0, pl.dropped);
+    check("nothing is skipped", 0, pl.skip);
+}
+
+static void warming_keeps_the_other_stages_in_order(void) {
+    struct dsy_profile p = user_profile("--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000 --lua-desync=wssize:wsize=1:warm --lua-desync=multisplit:pos=1"), w;
+    struct dsy_profile plain = user_profile("--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000 --lua-desync=multisplit:pos=1"), same;
+    dsy_warmed(&p, &w);
+    check("two stages are left", 2, w.nstages);
+    check("the fake comes first", DSY_FAKE, w.stage[0].kind);
+    check("the split follows", DSY_MULTISPLIT, w.stage[1].kind);
+    check_mem("they are the stages as they were", &p.stage[0], &w.stage[0], sizeof w.stage[0]);
+    dsy_warmed(&plain, &same);
+    check("a profile without a handshake stage keeps its count", plain.nstages, same.nstages);
+    check_mem("and its stages", plain.stage, same.stage, sizeof plain.stage);
+}
+
 int main(void) {
+    silver_18_warms_and_plays_the_disorder_alone_after_it();
+    a_warmed_profile_with_no_stage_left_is_the_plain_hello();
+    warming_keeps_the_other_stages_in_order();
     profile_1_plan();
     profile_6_plan();
     profile_14_plan();

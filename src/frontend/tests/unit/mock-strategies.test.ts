@@ -47,6 +47,31 @@ describe("the mock's strategy routes", () => {
     assert.strictEqual(s.rows([], true).strategies.filter((r) => r.kind === "user").length, 0);
   });
 
+  it("the warm-up word makes the part warm and not the small window", () => {
+    const s = store();
+    const partsOf = (text: string) => (s.parse(text).body as any).found[0].parts;
+    assert.deepStrictEqual(partsOf("--lua-desync=wssize:wsize=1:scale=1:warm"), [
+      { kind: "warm", arg: "" },
+    ]);
+    assert.deepStrictEqual(partsOf("--lua-desync=wssize:wsize=1:scale=6"), [
+      { kind: "window", arg: "" },
+    ]);
+  });
+
+  it("silver 18 is the last built-in and reads as the warm-up with a disorder", () => {
+    const rows = store().rows([], true).strategies;
+    const row = rows.find((r) => r.id === "silver:18")!;
+    assert.deepStrictEqual(row.parts, [
+      { kind: "warm", arg: "" },
+      { kind: "disorder", arg: "1,midsld" },
+    ]);
+    assert.strictEqual(rows.filter((r) => r.kind === "silver").length, 18);
+    assert.strictEqual(
+      rows.some((r) => r.id === "silver:19"),
+      false,
+    );
+  });
+
   it("a strategy carries its notes as codes, those that matter first, eight at most", () => {
     const s = store();
     const few =

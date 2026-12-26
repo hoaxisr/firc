@@ -155,6 +155,7 @@ static void handshake_tricks_have_words(void) {
     check_str("the hidden ACK", "split(1) ackhide()",
               words("--lua-desync=multisplit:pos=1 --payload=empty '--out-range=s1<d1' --lua-desync=pktmod:ip_ttl=1"));
     check_str("the small window", "window()", words("--lua-desync=wssize:wsize=1:scale=6"));
+    check_str("the warm-up", "warm()", words("--lua-desync=wssize:wsize=1:scale=1:warm"));
     check_str("the urgent byte", "urgent()", words("--lua-desync=oob"));
 }
 
@@ -176,6 +177,8 @@ static void every_golden_and_silver_row_has_a_part_other_than_raw(void) {
     check("rows without words", 0, silent);
     dsy_golden(33, &g);
     check_str("golden:33", "fake(google.com) split(1,midsld)", joined(dsy_describe(&g, part, DSY_PARTS_MAX)));
+    dsy_golden(63, &g);
+    check_str("silver:18", "warm() disorder(1,midsld)", joined(dsy_describe(&g, part, DSY_PARTS_MAX)));
     dsy_golden(47, &g);
     check_str("silver:2", "fake(dl.google.com) split(2) split(1,midsld)", joined(dsy_describe(&g, part, DSY_PARTS_MAX)));
 }

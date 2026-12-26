@@ -23,5 +23,6 @@ void dsycat_verdict(struct dsy_cat *c, int success, uint32_t latency_ms, const c
 void dsycat_end(struct dsy_cat *c);
 void dsycat_front(struct dsy_cat *c, uint8_t id);
 const char *dsycat_dial_reason(int err);
+const char *dsycat_open_reason(const struct dsy_profile *p, int err);
 
 #endif

@@ -111,15 +111,19 @@ enum dsy_try_end dsy_try_tls(int stop_fd, uint32_t mark, const char *host, const
     enum dsy_try_end end = DSY_TRY_UNSENT;
     struct dsyl_hello *hello = malloc(sizeof *hello);
     struct dsy_dialed at = {0};
+    uint64_t t0 = 0;
     int fd = -1;
     *ms = 0;
     if (hello && dsyl_tls_hello(host, hello) == 0) {
-        int err = dsyt_dial(stop_fd, 0, addr, port, prof && dsyttl_wanted(prof), prof, &at, &fd);
-        if (err) end = err == EINTR ? DSY_TRY_STOPPED : prof && dsy_own_handshake(prof) && dsycat_dial_reason(err) ? DSY_TRY_LOST : DSY_TRY_NOCONN;
+        t0 = dsyt_now_ms();
+        int err = dsyt_dial(stop_fd, 0, addr, port, prof && dsyttl_wanted(prof), prof, mark, hello->b, hello->n, &at, &fd);
+        if (err == EINTR) end = DSY_TRY_STOPPED;
+        else if (err == DSY_ENOTTL) end = DSY_TRY_UNFIT;
+        else if (err) end = !prof || !dsy_own_handshake(prof) ? DSY_TRY_NOCONN : dsycat_dial_reason(err) ? DSY_TRY_LOST : DSY_TRY_UNSENT;
     }
     if (fd >= 0) {
-        uint64_t t0 = dsyt_now_ms();
         const char *reason;
+        if (!prof || !dsy_warms(prof)) t0 = dsyt_now_ms();
         int rc = prof ? dsyl_play_bounded(fd, mark, &at, hello->b, hello->n, prof)
                       : dsyt_send_all(stop_fd, fd, hello->b, hello->n);
         int unsent = prof && (rc == DSY_ELOCAL || dsy_play_skipped(rc));
@@ -141,7 +145,7 @@ enum dsy_try_end dsy_try_quic(int stop_fd, uint32_t mark, const char *host, cons
     int fd = -1;
     *ms = 0;
     if (b && dsyl_quic_initials(host, &b->qi, b->init, b->init_n) == 0) {
-        int err = dsyt_dial(stop_fd, 1, addr, port, 0, NULL, &at, &fd);
+        int err = dsyt_dial(stop_fd, 1, addr, port, 0, NULL, 0, NULL, 0, &at, &fd);
         if (err) end = err == EINTR ? DSY_TRY_STOPPED : DSY_TRY_NOCONN;
     }
     if (fd >= 0) {

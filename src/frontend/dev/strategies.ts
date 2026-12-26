@@ -121,6 +121,7 @@ function goldenStages(n: number): string[] {
 
 function silverStages(n: number): string[] {
   if (n === 17) return ["oob:urp=midsld"];
+  if (n === 18) return ["wssize:wsize=1:scale=1:warm", "multidisorder:pos=1,midsld"];
   const site = SITES[Math.floor((n - 1) / 2)];
   return n % 2
     ? [`hostfakesplit:host=${site}:tcp_md5`]
@@ -133,7 +134,7 @@ const BUILTIN = [
     kind: "golden" as const,
     stages: goldenStages(n),
   })),
-  ...range(17).map((n) => ({
+  ...range(18).map((n) => ({
     id: `silver:${n}`,
     kind: "silver" as const,
     stages: silverStages(n),
@@ -359,7 +360,7 @@ export class MockStrategies {
       } else if (kind === "tcpseg" || kind === "drop") {
         read.parts.push({ kind: "raw", arg: kind });
       } else if (kind in HANDSHAKE) {
-        read.parts.push(part(HANDSHAKE[kind]));
+        read.parts.push(part(kind === "wssize" && args.has("warm") ? "warm" : HANDSHAKE[kind]));
       } else if (kind === "synack") {
         return refuse("handshake", kind, `stage ${i + 1}: ${kind} acts on the handshake`);
       } else {

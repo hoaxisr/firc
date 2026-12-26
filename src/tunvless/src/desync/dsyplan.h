@@ -64,6 +64,8 @@ int dsy_pkt_bare(const struct dsy_pkt *k);
 int dsy_odd_dropped(const struct dsy_odd *o);
 int dsy_in_handshake(const struct dsy_stage *s);
 int dsy_own_handshake(const struct dsy_profile *p);
+int dsy_warms(const struct dsy_profile *p);
+void dsy_warmed(const struct dsy_profile *p, struct dsy_profile *out);
 int dsy_plan_build(const struct dsy_hello *h, const struct dsy_profile *p, struct dsy_plan *out);
 uint16_t dsy_seg(uint32_t snd_mss, const struct dsy_pkt *p);
 int dsy_plan_deliver(const struct dsy_plan *p, const struct dsy_hello *h, uint32_t snd_mss, int ts_ok, uint32_t waited, struct dsy_delivery *out);

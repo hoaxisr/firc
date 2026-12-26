@@ -101,7 +101,9 @@ static void add_stage(struct parts *to, const struct dsy_stage *s) {
     case DSY_SYNDATA: add_text(to, "syndata", ""); break;
     case DSY_SEND: add_text(to, "syncopy", ""); break;
     case DSY_PKTMOD: add_text(to, "ackhide", ""); break;
-    case DSY_WSSIZE: add_text(to, "window", ""); break;
+    case DSY_WSSIZE:
+        add_text(to, s->warm ? "warm" : "window", "");
+        break;
     case DSY_OOB: add_text(to, "urgent", ""); break;
     default: break;
     }

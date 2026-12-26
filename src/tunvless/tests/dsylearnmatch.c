@@ -33,6 +33,14 @@
 #include "../src/desync/dsytry.h"
 #include "sockmark.h"
 
+static int g_hellos;
+int __real_dsyl_tls_hello(const char *sni, struct dsyl_hello *h);
+
+int __wrap_dsyl_tls_hello(const char *sni, struct dsyl_hello *h) {
+    __atomic_add_fetch(&g_hellos, 1, __ATOMIC_SEQ_CST);
+    return __real_dsyl_tls_hello(sni, h);
+}
+
 struct ext {
     uint16_t type;
     const uint8_t *body;
@@ -911,9 +919,11 @@ static void backoff_resets_on_epoch_clear_and_fallback_down(void) {
     dsymem_epoch_token(m, "r1");
     uint16_t port = closed_port();
     check("backoff_resets: the learner starts", 0, dsylearn_start(m, 0));
+    __atomic_store_n(&g_hellos, 0, __ATOMIC_SEQ_CST);
     check("backoff_resets: the first sweep queues", 1, dsylearn_submit(DSY_TCP, "r.test", LO, port, mono_ms()));
     check("backoff_resets: two refused dials end the sweep", 1, wait_score(m, "r.test", 0.25));
     check("r.test: its sweep ends", 1, wait_ended("r.test"));
+    check("a_dial_that_fails_builds_no_hello", 0, __atomic_load_n(&g_hellos, __ATOMIC_SEQ_CST));
     check("backoff_resets: the empty sweep blocks the name", 0, dsylearn_submit(DSY_TCP, "r.test", LO, port, mono_ms()));
     check("backoff_resets: another name still queues", 1, dsylearn_submit(DSY_TCP, "r2.test", LO, port, mono_ms()));
     check("backoff_resets: a new route token bumps the epoch", 1, dsylearn_epoch(m, "r2"));
@@ -1535,7 +1545,7 @@ static int load_alone(const char *text) {
     return loaded == 1 ? 0 : 4;
 }
 
-enum { SLOT_63_CHANGED = 10 };
+enum { SLOT_64_CHANGED = 10 };
 
 static int user_slot_child(const char *text, int last, int wins) {
     int rc = load_alone(text);
@@ -1544,30 +1554,30 @@ static int user_slot_child(const char *text, int last, int wins) {
     uint16_t port = start_listener(&s);
     gate(1);
     struct dsy_mem *m = dsymem_new(64);
-    dsymem_record_learn(m, DSY_TCP, "us.test", 63, 1, 6000, "ok", wall_s(), 0);
+    dsymem_record_learn(m, DSY_TCP, "us.test", 64, 1, 6000, "ok", wall_s(), 0);
     uint64_t at = wall_s();
     double before = 0, after = -1;
-    if (dsymem_peek(m, DSY_TCP, "us.test", 63, &before, at) != 0) return 5;
+    if (dsymem_peek(m, DSY_TCP, "us.test", 64, &before, at) != 0) return 5;
     if (dsylearn_start(m, 0) != 0) return 5;
     if (dsylearn_submit(DSY_TCP, "us.test", LO, port, mono_ms()) != 1) return 6;
     struct dsy_top t;
     memset(&t, 0, sizeof t);
     for (int i = 0; i < WAITS && !(row_of(m, "us.test", &t) && t.id == last && (int)t.wins == wins); i++) sleep_ms(50);
     dsylearn_stop();
-    dsymem_peek(m, DSY_TCP, "us.test", 63, &after, at);
+    dsymem_peek(m, DSY_TCP, "us.test", 64, &after, at);
     dsymem_free(m);
     stop_listener(s);
     if (t.id != last) return 7;
     if ((int)t.wins != wins) return 8;
     if (t.losses != 0) return 9;
-    if (last != 63 && before != after) return SLOT_63_CHANGED;
+    if (last != 64 && before != after) return SLOT_64_CHANGED;
     return 0;
 }
 
 static int unproven_child(const char *text, int last, int wins) {
     __atomic_store_n(&g_old_tls, 1, __ATOMIC_SEQ_CST);
     int rc = user_slot_child(text, last, wins);
-    return rc == SLOT_63_CHANGED ? 0 : rc ? rc : 20;
+    return rc == SLOT_64_CHANGED ? 0 : rc ? rc : 20;
 }
 
 static int save(const char *dir, const char *name, const char *text) {
@@ -1597,21 +1607,21 @@ static int skipped_strategy_child(void) {
     port = start_listener(&s);
     gate(1);
     struct dsy_mem *m = dsymem_new(64);
+    dsymem_record_learn(m, DSY_TCP, "us.test", 65, 1, 6000, "ok", wall_s(), 0);
     dsymem_record_learn(m, DSY_TCP, "us.test", 64, 1, 6000, "ok", wall_s(), 0);
-    dsymem_record_learn(m, DSY_TCP, "us.test", 63, 1, 6000, "ok", wall_s(), 0);
-    dsymem_record_learn(m, DSY_TCP, "us.test", 63, 1, 6000, "ok", wall_s(), 0);
+    dsymem_record_learn(m, DSY_TCP, "us.test", 64, 1, 6000, "ok", wall_s(), 0);
     uint8_t order[DSY_MEM_MAX];
     if (dsymem_sweep(m, DSY_TCP, "us.test", DSY_MEM_MAX - 1, order, DSY_MEM_MAX, wall_s()) < 2) return 5;
-    if (order[0] != 63 || order[1] != 64) return 6;
+    if (order[0] != 64 || order[1] != 65) return 6;
     if (dsylearn_start(m, 0) != 0) return 7;
     if (dsylearn_submit(DSY_TCP, "us.test", LO, (uint16_t)port, mono_ms()) != 1) return 7;
     struct dsy_top t;
     memset(&t, 0, sizeof t);
-    for (int i = 0; i < WAITS && !(row_of(m, "us.test", &t) && t.id == 64 && t.wins == 2); i++) sleep_ms(50);
+    for (int i = 0; i < WAITS && !(row_of(m, "us.test", &t) && t.id == 65 && t.wins == 2); i++) sleep_ms(50);
     dsylearn_stop();
     dsymem_free(m);
     stop_listener(s);
-    if (t.id != 64 || t.wins != 2) return 8;
+    if (t.id != 65 || t.wins != 2) return 8;
     if (__atomic_load_n(&g_accepted, __ATOMIC_SEQ_CST) != 1) return 9;
     return 0;
 }
@@ -1648,7 +1658,7 @@ static int lead_after_a_sweep(const char *text, int last, int wins, int leads) {
     uint8_t order[DSY_MEM_MAX];
     dsymem_record_learn(m, DSY_TCP, "us.test", 0, 0, 5, "silent", wall_s(), 1);
     dsymem_rank(m, DSY_TCP, "new.test", order, DSY_MEM_MAX, wall_s());
-    if (order[0] != 0 || order[1] != 63) return 5;
+    if (order[0] != 0 || order[1] != 64) return 5;
     if (dsylearn_start(m, 0) != 0) return 5;
     if (dsylearn_submit(DSY_TCP, "us.test", LO, port, mono_ms()) != 1) return 6;
     struct dsy_top t;
@@ -1656,7 +1666,7 @@ static int lead_after_a_sweep(const char *text, int last, int wins, int leads) {
     for (int i = 0; i < WAITS && !(row_of(m, "us.test", &t) && t.id == last && (int)t.wins == wins); i++) sleep_ms(50);
     dsylearn_stop();
     dsymem_rank(m, DSY_TCP, "new.test", order, DSY_MEM_MAX, wall_s());
-    int still = dsymem_own_leads(m, "new.test", 63, wall_s());
+    int still = dsymem_own_leads(m, "new.test", 64, wall_s());
     dsymem_free(m);
     stop_listener(s);
     if (t.id != last || (int)t.wins != wins) return 7;
@@ -1690,8 +1700,8 @@ static void user_slot(const char *what, int (*child)(const char *, int, int), co
 }
 
 static void learner_plays_a_user_slot(void) {
-    user_slot("user_slot: the sweep plays slot 63 first and it wins again", user_slot_child, "--lua-desync=multisplit:pos=7", 63, 2);
-    user_slot("user_slot: a decoy older than the connect is played", user_slot_child, "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000 --lua-desync=multisplit:pos=7", 63, 2);
+    user_slot("user_slot: the sweep plays slot 64 first and it wins again", user_slot_child, "--lua-desync=multisplit:pos=7", 64, 2);
+    user_slot("user_slot: a decoy older than the connect is played", user_slot_child, "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000 --lua-desync=multisplit:pos=7", 64, 2);
     user_slot("overflow_is_a_skip_not_a_loss: the learner goes on to the plain hello", user_slot_child, "--lua-desync=multisplit:pos=1:repeats=150", 0, 1);
     user_slot("user_slot: a strategy skipped for this hello records no loss", user_slot_child, "--lua-desync=multidisorder:pos=-1:seqovl=600", 0, 1);
     user_slot("user_slot: a win without a proof is a loss when the decoy may arrive", unproven_child, "--lua-desync=fake:blob=fake_default_tls:badsum --lua-desync=multisplit:pos=7", 0, 1);

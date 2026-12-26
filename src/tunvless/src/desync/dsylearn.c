@@ -250,8 +250,14 @@ static void skipped_if_current(struct dsyl_state *l, const struct dsyl_job *j, u
     pthread_mutex_unlock(&l->mu);
 }
 
-static void unopened(struct dsyl_state *l, const struct dsyl_job *j, uint8_t id) {
-    if (record_if_current(l, j, id, 0, 0, "connect", 0)) log_verdict(j, id, "loss", "connect", 0);
+static void log_skipped(const struct dsyl_job *j, uint8_t id) {
+    char h[DSYMEM_HOST_MAX + 1], sid[48];
+    fprintf(stderr, "tunvless[debug]: desync %s: learner strategy %s skipped\n", safe_host(j->name, h, sizeof h),
+            slot_id(DSY_TCP, id, sid, sizeof sid));
+}
+
+static void unopened(struct dsyl_state *l, const struct dsyl_job *j, uint8_t id, const char *why) {
+    if (record_if_current(l, j, id, 0, 0, why, 0)) log_verdict(j, id, "loss", why, 0);
 }
 
 static int is_stale(struct dsyl_state *l, const struct dsyl_job *j) {
@@ -291,6 +297,7 @@ static int sweep(struct dsyl_state *l, struct dsyl_job *j, int *stale) {
     }
     int fd = -1, cfail = 0, won = 0, opened = 0, answers = 0;
     uint8_t unheard = 0;
+    const char *unheard_why = NULL;
     struct dsy_dialed at = {0};
     char h[DSYMEM_HOST_MAX + 1], sid[48];
     uint64_t slice_ms = dsyt_now_ms() + DSYL_SLICE_MS;
@@ -304,28 +311,41 @@ static int sweep(struct dsyl_state *l, struct dsyl_job *j, int *stale) {
         if (!quic && id && dsystrat_tcp(id, &prof) != 0) continue;
         int opens = !quic && id && dsy_own_handshake(&prof);
         int ask = opens && unheard && !answers;
+        int warms = opens && !ask && dsy_warms(&prof);
+        if (warms && dsyl_tls_hello(j->name, hello) != 0) {
+            won = -1;
+            break;
+        }
         if (fd >= 0 && (opens || opened)) {
             close(fd);
             fd = -1;
         }
         if (fd < 0) {
-            if (dsyl_bucket_wait(l->efd, &l->mu, &l->bucket) < 0) break;
+            if (dsyl_bucket_wait(l->efd, &l->mu, &l->bucket) < 0 || (warms && dsyl_bucket_wait(l->efd, &l->mu, &l->bucket) < 0)) break;
             if (is_stale(l, j)) {
                 *stale = 1;
                 break;
             }
             uint64_t t0 = dsyt_now_ms();
-            int err = dsyt_dial(l->efd, quic, j->addr, j->port, dsystrat_reads_ttl(), opens && !ask ? &prof : NULL, &at, &fd);
+            int err = dsyt_dial(l->efd, quic, j->addr, j->port, dsystrat_reads_ttl(), opens && !ask ? &prof : NULL, l->mark,
+                                warms ? hello->b : NULL, warms ? hello->n : 0, &at, &fd);
             opened = opens && !ask;
             if (err == EINTR) break;
             if (err) {
-                const char *why = dsycat_dial_reason(err);
-                fprintf(stderr, "tunvless[debug]: desync %s: learner dial failed (%s) in %llu ms\n",
-                        safe_host(j->name, h, sizeof h), why ? why : "local", (unsigned long long)(dsyt_now_ms() - t0));
+                const char *why = warms ? dsycat_open_reason(&prof, err) : dsycat_dial_reason(err);
+                if (err < 0) log_skipped(j, id);
+                else fprintf(stderr, "tunvless[debug]: desync %s: learner dial failed (%s) in %llu ms\n",
+                             safe_host(j->name, h, sizeof h), why ? why : "local", (unsigned long long)(dsyt_now_ms() - t0));
                 if (opened) {
-                    if (!why) skipped_if_current(l, j, id, 1);
-                    else if (answers) unopened(l, j, id);
-                    else unheard = id;
+                    const char *loss = warms ? why : "connect";
+                    if (!why) {
+                        skipped_if_current(l, j, id, err > 0 || err == DSY_ENOTTL);
+                    } else if (answers) {
+                        unopened(l, j, id, loss);
+                    } else {
+                        unheard = id;
+                        unheard_why = loss;
+                    }
                     continue;
                 }
                 if (!why) {
@@ -343,7 +363,7 @@ static int sweep(struct dsyl_state *l, struct dsyl_job *j, int *stale) {
             cfail = 0;
             answers |= !opened;
             if (answers && unheard) {
-                unopened(l, j, unheard);
+                unopened(l, j, unheard, unheard_why);
                 unheard = 0;
             }
             if (ask) {
@@ -391,7 +411,7 @@ static int sweep(struct dsyl_state *l, struct dsyl_job *j, int *stale) {
             }
             continue;
         }
-        if (dsyl_tls_hello(j->name, hello) != 0) {
+        if (!warms && dsyl_tls_hello(j->name, hello) != 0) {
             won = -1;
             break;
         }
@@ -406,8 +426,7 @@ static int sweep(struct dsyl_state *l, struct dsyl_job *j, int *stale) {
         } else {
             int rc = dsyl_play_bounded(fd, l->mark, &at, hello->b, hello->n, &prof);
             if (dsy_play_skipped(rc)) {
-                fprintf(stderr, "tunvless[debug]: desync %s: learner strategy %s skipped\n",
-                        safe_host(j->name, h, sizeof h), slot_id(DSY_TCP, id, sid, sizeof sid));
+                log_skipped(j, id);
                 skipped_if_current(l, j, id, rc == DSY_ENOTTL);
                 continue;
             }

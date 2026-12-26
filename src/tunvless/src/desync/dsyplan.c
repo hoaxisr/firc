@@ -249,6 +249,21 @@ int dsy_own_handshake(const struct dsy_profile *p) {
     return 0;
 }
 
+int dsy_warms(const struct dsy_profile *p) {
+    for (int i = 0; i < p->nstages; i++)
+        if (p->stage[i].kind == DSY_WSSIZE && p->stage[i].warm) return 1;
+    return 0;
+}
+
+void dsy_warmed(const struct dsy_profile *p, struct dsy_profile *out) {
+    struct dsy_profile w = *p;
+    w.nstages = 0;
+    for (int i = 0; i < p->nstages; i++)
+        if (!dsy_in_handshake(&p->stage[i])) w.stage[w.nstages++] = p->stage[i];
+    memset(&w.stage[w.nstages], 0, (size_t)(DSY_STAGES - w.nstages) * sizeof *w.stage);
+    *out = w;
+}
+
 static int plan(const struct dsy_hello *h, const struct dsy_profile *p, struct dsy_plan *o) {
     int narrow = 0;
     for (int i = 0; i < p->nstages; i++) {

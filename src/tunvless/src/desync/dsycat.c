@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "dsycat.h"
+#include "dsyplan.h"
 #include "dsystrat.h"
 
 void dsycat_begin(struct dsy_cat *c, struct dsy_mem *mem, enum dsy_proto proto, const char *sni, uint64_t now_s) {
@@ -62,6 +63,11 @@ const char *dsycat_dial_reason(int err) {
     default:
         return NULL;
     }
+}
+
+const char *dsycat_open_reason(const struct dsy_profile *p, int err) {
+    const char *why = dsycat_dial_reason(err);
+    return why && dsy_warms(p) ? "warm-up" : why;
 }
 
 void dsycat_front(struct dsy_cat *c, uint8_t id) {

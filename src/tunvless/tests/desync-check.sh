@@ -6,7 +6,7 @@ BIN="${TUNVLESS:-$HERE/../out/tunvless}"
 [ -x "$BIN" ] || skip "no binary $BIN"
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 
-for t in ip ss python3 unshare mount iptables openssl setpriv; do command -v $t >/dev/null 2>&1 || skip "no $t"; done
+for t in ip tc ss python3 unshare mount iptables openssl setpriv; do command -v $t >/dev/null 2>&1 || skip "no $t"; done
 
 if [ "${DCK_INNER:-}" != 1 ]; then
     NS=-mn
@@ -252,6 +252,50 @@ check "a_search_opens_five_connections_a_second_at_most: $took ms" yes "$(within
 check "a_search_opens_five_connections_a_second_at_most: there were many" yes "$(within 4000 $at_least 180000)"
 check "every_packet_of_a_search_carries_the_mark" 0 "$(count dck-c OUTPUT unmarked)"
 
+start_peer "window.test=window-dpi,shut.test=window-rst,quiet.test=silent-all"
+WARM="--lua-desync=wssize:wsize=1:scale=1:warm"
+{ echo "site window.test 10.76.0.2"; echo "site quiet.test 10.76.0.2"
+    line 1 "$WARM --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld"; line 2 "$WARM"; line 3 "$SPLIT"; echo end; } >"$tmp/in"
+start_check
+check "a_check_warms_the_filter_up" "cell 1 window.test end 3 3
+cell 2 window.test end 3 3
+cell 3 window.test end 0 1" "$(grep '^cell . window.test end' "$tmp/out" | sort)"
+check "a_warm_up_that_nobody_answers_is_a_loss" "cell 1 quiet.test end 0 1
+cell 2 quiet.test end 0 1" "$(grep '^cell [12] quiet.test end' "$tmp/out" | sort)"
+cp "$tmp/in" "$tmp/warm.in"
+{ echo "site quiet.test 10.76.0.2"; line 1 "$WARM"; echo end; } >"$tmp/in"
+before="$(grep -c '^NAME quiet.test' "$tmp/peer.out")"
+start_behind
+i=0
+while [ $i -lt 400 ] && [ "$(grep -c '^NAME quiet.test' "$tmp/peer.out")" -lt $((before + 4)) ]; do sleep 0.05; i=$((i + 1)); done
+CP="$(child)"
+t0="$(now_ms)"
+kill -TERM "$CP"
+i=0
+while [ $i -lt 100 ] && [ -e "/proc/$CP" ]; do sleep 0.02; i=$((i + 1)); done
+took=$(($(now_ms) - t0))
+CP=""
+wait $J
+check "a_signal_ends_a_warm_up_at_once: $took ms" "yes 1" "$(within 0 $took 500) $(cat "$tmp/rc")"
+check "a_signal_ends_a_warm_up_at_once: it was under way" "site quiet.test closed 0 3" "$(tail -n 1 "$tmp/out")"
+cp "$tmp/warm.in" "$tmp/in"
+CAPS=-net_raw
+start_check
+CAPS=""
+check "a_warm_up_that_cannot_be_sent_is_no_loss" "cell 1 window.test unsent 0 0
+cell 2 window.test unsent 0 0" "$(grep '^cell [12] window.test' "$tmp/out" | sort)"
+printf 'find quick\nsite shut.test 10.76.0.2\nend\n' >"$tmp/in"
+ip netns exec dck-c sysctl -qw net.ipv4.tcp_timestamps=2 || skip "tcp_timestamps"
+ip netns exec dck-s tc qdisc add dev vs root netem delay 100ms || skip "netem"
+LIMIT=300 start_check
+ip netns exec dck-s tc qdisc del dev vs root
+ip netns exec dck-c sysctl -qw net.ipv4.tcp_timestamps=1
+check "a_search_finds_the_warm_up" "0 1" "$RC $(grep '^found ' "$tmp/out" | cut -d' ' -f5- | grep -cE "^[23] [23] [0-9]+ $WARM --lua-desync=multidisorder:pos=midsld\$")"
+echo "     $(grep -c '^found ' "$tmp/out") finds, $(tail -n 2 "$tmp/out" | paste -sd ' ')"
+check "a_search_finds_the_warm_up: nothing else opens it" 0 "$(grep '^found ' "$tmp/out" | grep -vc ':warm')"
+check "the_time_of_a_find_counts_its_warm_up: 100 ms for each SYN and each first answer" yes "$(within 400 "$(sed -n 's/^found [0-9]* [0-9]* new [23] [23] \([0-9]*\) .*/\1/p' "$tmp/out")" 2000)"
+
+start_peer "md5.test=md5-first,open.test=answer,quiet.test=silent-all"
 printf 'site open.test 10.76.0.2\nfind full\nend\n' >"$tmp/in"
 start_check
 check "an_open_site_needs_no_search" "0 done none 0" "$RC $(tail -n 1 "$tmp/out") $(grep -c '^found' "$tmp/out")"
