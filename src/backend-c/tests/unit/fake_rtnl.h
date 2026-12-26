@@ -31,6 +31,7 @@ typedef struct fake_rtnl fake_rtnl_t;
 fake_rtnl_t *fake_rtnl_start(firc_rtnl_t **out);
 void fake_rtnl_stop(fake_rtnl_t *f);
 
+void fake_rtnl_name_link(fake_rtnl_t *f, int ifindex, const char *name);
 void fake_rtnl_set_link_flags(fake_rtnl_t *f, unsigned flags);
 void fake_rtnl_set_link_reply_padding(fake_rtnl_t *f, size_t bytes);
 void fake_rtnl_set_dump_reply_padding(fake_rtnl_t *f, size_t bytes);

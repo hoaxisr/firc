@@ -81,6 +81,13 @@ typedef bool (*firc_tunnel_dev_fn)(void *ud, const char *iface);
 /* fn says whether iface is a configured tunnel's device, whose absence is said at INFO; NULL: none is. */
 void firc_ipset_to_link_set_tunnel_dev(firc_ipset_to_link_t *l, firc_tunnel_dev_fn fn, void *ud);
 
+#define FIRC_NF_WANS_MAX 16
+typedef struct firc_nf_wans {
+    char name[FIRC_NF_WANS_MAX][16];
+    size_t n;
+} firc_nf_wans_t;
+void firc_ipset_to_link_set_wans(firc_ipset_to_link_t *l, const firc_nf_wans_t *wans);
+
 /* Drops flows whose mark has group_value plus the handled bit; no-op for NULL ct or zero value. */
 void firc_ipset_to_link_flush_mark(firc_ct_t *ct, uint32_t group_value, const char *who);
 
@@ -165,11 +172,10 @@ firc_err_t firc_ipset_to_link_build_subnet_rules(firc_ipt_t *ipt, const char *ch
                                                  size_t n4, const firc_ipv6_subnet_t *v6,
                                                  size_t n6);
 
-/* Same, each rule jumping to the devices chain when dev is active. */
 firc_err_t firc_ipset_to_link_build_subnet_rules_dev(firc_ipt_t *ipt, const char *chain_name, uint32_t mark,
                                                      const firc_ipv4_subnet_t *v4, size_t n4,
                                                      const firc_ipv6_subnet_t *v6, size_t n6,
-                                                     const firc_nf_devices_t *dev);
+                                                     const firc_nf_devices_t *dev, const firc_nf_wans_t *wans);
 
 /* Routes and ip rules only; the chains are the next pass's. On failure *step (nullable) names what failed and everything put in is taken back. */
 firc_err_t firc_ipset_to_link_enable(firc_ipset_to_link_t *l, const char **step);
@@ -203,7 +209,6 @@ firc_err_t firc_ipset_to_link_build_rules_dev(firc_ipt_t *ipt, const char *chain
                                               const firc_fakeip_snapshot_t *snap, const char *group_id,
                                               const firc_nf_devices_t *dev);
 
-/* Same, for every entry of a list of 1..FIRC_IPSET_TO_LINK_IFACES_MAX; a list of 2 or more guards through `<chain>E`. */
 firc_err_t firc_ipset_to_link_build_rules_list(firc_ipt_t *ipt, const char *chain_name, const char *const *ifaces,
                                                size_t n, uint32_t mark, uint32_t mark_field,
                                                const firc_fakeip_snapshot_t *snap, const char *group_id,

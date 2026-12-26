@@ -588,9 +588,9 @@ typedef struct {
     firc_ipt_t *ipt;
 } built_t;
 
-/* Builds group g1 as FIRC_g1 on field 5 through nwg0 over the two-chunk pool with `dev`, committed. */
-static bool build_g1_subnets(built_t *b, firc_ipt_proto_t proto, const firc_nf_devices_t *dev,
-                             const firc_ipv4_subnet_t *v4, size_t n4, const firc_ipv6_subnet_t *v6, size_t n6)
+static bool build_g1_list(built_t *b, firc_ipt_proto_t proto, const char *const *ifaces, size_t n_ifaces,
+                          const firc_nf_devices_t *dev, const firc_ipv4_subnet_t *v4, size_t n4,
+                          const firc_ipv6_subnet_t *v6, size_t n6, const firc_nf_wans_t *wans)
 {
     memset(b, 0, sizeof(*b));
     b->pool = pool_with_two_v4_chunks();
@@ -607,9 +607,17 @@ static bool build_g1_subnets(built_t *b, firc_ipt_proto_t proto, const firc_nf_d
     }
     uint32_t mark = 0;
     if (!firc_mark_for_field(5, &mark)) { return false; }
-    return firc_ipset_to_link_build_rules_dev(b->ipt, "FIRC_g1", "nwg0", mark, 5, b->snap, "g1", dev) == FIRC_OK &&
-           firc_ipset_to_link_build_subnet_rules_dev(b->ipt, "FIRC_g1", mark, v4, n4, v6, n6, dev) == FIRC_OK &&
+    return firc_ipset_to_link_build_rules_list(b->ipt, "FIRC_g1", ifaces, n_ifaces, mark, 5, b->snap, "g1", dev) == FIRC_OK &&
+           firc_ipset_to_link_build_subnet_rules_dev(b->ipt, "FIRC_g1", mark, v4, n4, v6, n6, dev, wans) ==
+               FIRC_OK &&
            firc_ipt_commit(b->ipt) == FIRC_OK;
+}
+
+static bool build_g1_subnets(built_t *b, firc_ipt_proto_t proto, const firc_nf_devices_t *dev,
+                             const firc_ipv4_subnet_t *v4, size_t n4, const firc_ipv6_subnet_t *v6, size_t n6)
+{
+    static const char *const nwg0[] = {"nwg0"};
+    return build_g1_list(b, proto, nwg0, 1, dev, v4, n4, v6, n6, NULL);
 }
 
 static bool build_g1(built_t *b, firc_ipt_proto_t proto, const firc_nf_devices_t *dev)
@@ -679,8 +687,8 @@ TEST a_selector_group_s_bare_prefixes_are_one_jump(void) {
     firc_fake_ipt_t *f4, *f6;
     firc_ipt_t *ipt4 = set_engine(FIRC_IPT_PROTO_IPV4, &f4, "fircAS4");
     firc_ipt_t *ipt6 = set_engine(FIRC_IPT_PROTO_IPV6, &f6, "fircAS6");
-    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_build_subnet_rules_dev(ipt4, "fircA", mark, v4, 2, v6, 1, &dev));
-    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_build_subnet_rules_dev(ipt6, "fircA", mark, v4, 2, v6, 1, &dev));
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_build_subnet_rules_dev(ipt4, "fircA", mark, v4, 2, v6, 1, &dev, NULL));
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_build_subnet_rules_dev(ipt6, "fircA", mark, v4, 2, v6, 1, &dev, NULL));
     ASSERT_EQ(FIRC_OK, firc_ipt_commit(ipt4));
     ASSERT_EQ(FIRC_OK, firc_ipt_commit(ipt6));
     static const char *const want4[] = {A_GUARD " -m set --match-set fircAS4 dst -j fircAD"};
@@ -1558,6 +1566,129 @@ TEST every_group_shares_one_dispatch_chain_and_one_jump(void)
     PASS();
 }
 
+#define G1_REPLY "-m conntrack --ctdir REPLY -j RETURN"
+#define G1_MARK " -j MARK --set-xmark " F5
+#define G1_SAVE " -j CONNMARK --save-mark --nfmask 0x40ff0000 --ctmask 0x40ff0000"
+
+TEST a_wan_is_returned_for_after_the_chunks_and_before_the_subnets(void)
+{
+    static const char *const nwg0[] = {"nwg0"};
+    static const firc_nf_wans_t two = {.name = {"nwg2", "ppp0"}, .n = 2};
+    static const firc_ipv4_subnet_t v4[] = {{.addr = {10, 1, 0, 0}, .cidr = 16}, {.addr = {0}, .cidr = 0}};
+    static const firc_ipv6_subnet_t v6[] = {{.addr = {0x20, 0x01, 0x0d, 0xb8}, .cidr = 32}, {.addr = {0}, .cidr = 0}};
+    static const char *const want4[] = {
+        G1_REPLY,
+        "-d 198.18.0.64/26" G1_MARK,
+        "-d 198.18.0.64/26" G1_SAVE,
+        "-d 198.18.0.0/26" G1_MARK,
+        "-d 198.18.0.0/26" G1_SAVE,
+        "-i nwg2 -j RETURN",
+        "-i ppp0 -j RETURN",
+        A_GUARD " -m set --match-set FIRC_g1S4 dst" G1_MARK,
+        A_SET_SAVE("FIRC_g1S4"),
+        A_GUARD G1_MARK,
+        A_SAVE,
+    };
+    static const char *const want6[] = {
+        G1_REPLY,
+        "-d fd37:9a00::/64" G1_MARK,
+        "-d fd37:9a00::/64" G1_SAVE,
+        "-i nwg2 -j RETURN",
+        "-i ppp0 -j RETURN",
+        A_GUARD " -m set --match-set FIRC_g1S6 dst" G1_MARK,
+        A_SET_SAVE("FIRC_g1S6"),
+        A_GUARD G1_MARK,
+        A_SAVE,
+    };
+    static const char *const none6[] = {
+        G1_REPLY,
+        "-d fd37:9a00::/64" G1_MARK,
+        "-d fd37:9a00::/64" G1_SAVE,
+        A_GUARD " -m set --match-set FIRC_g1S6 dst" G1_MARK,
+        A_SET_SAVE("FIRC_g1S6"),
+        A_GUARD G1_MARK,
+        A_SAVE,
+    };
+    built_t b4, b6, n6;
+    ASSERT(build_g1_list(&b4, FIRC_IPT_PROTO_IPV4, nwg0, 1, NULL, v4, 2, v6, 2, &two));
+    ASSERT(build_g1_list(&b6, FIRC_IPT_PROTO_IPV6, nwg0, 1, NULL, v4, 2, v6, 2, &two));
+    ASSERT(build_g1_list(&n6, FIRC_IPT_PROTO_IPV6, nwg0, 1, NULL, v4, 2, v6, 2, NULL));
+    ASSERT(rules_are(b4.f, "mangle", "FIRC_g1", want4, 11));
+    ASSERT(rules_are(b6.f, "mangle", "FIRC_g1", want6, 9));
+    ASSERT(rules_are(n6.f, "mangle", "FIRC_g1", none6, 7));
+    built_free(&b4);
+    built_free(&b6);
+    built_free(&n6);
+    PASS();
+}
+
+TEST a_group_without_subnet_rules_has_no_wan_return(void)
+{
+    static const char *const nwg0[] = {"nwg0"};
+    static const firc_nf_wans_t one = {.name = {"ppp0"}, .n = 1};
+    static const firc_ipv4_subnet_t v4[] = {{.addr = {0}, .cidr = 0}};
+    static const firc_ipv6_subnet_t v6[] = {{.addr = {0}, .cidr = 0}};
+    static const char *const want4[] = {
+        G1_REPLY,
+        "-d 198.18.0.64/26" G1_MARK,
+        "-d 198.18.0.64/26" G1_SAVE,
+        "-d 198.18.0.0/26" G1_MARK,
+        "-d 198.18.0.0/26" G1_SAVE,
+    };
+    static const char *const want6[] = {
+        G1_REPLY,
+        "-d fd37:9a00::/64" G1_MARK,
+        "-d fd37:9a00::/64" G1_SAVE,
+    };
+    built_t b4, b6;
+    ASSERT(build_g1_list(&b4, FIRC_IPT_PROTO_IPV4, nwg0, 1, NULL, NULL, 0, v6, 1, &one));
+    ASSERT(build_g1_list(&b6, FIRC_IPT_PROTO_IPV6, nwg0, 1, NULL, v4, 1, NULL, 0, &one));
+    ASSERT(rules_are(b4.f, "mangle", "FIRC_g1", want4, 5));
+    ASSERT(rules_are(b6.f, "mangle", "FIRC_g1", want6, 3));
+    built_free(&b4);
+    built_free(&b6);
+    PASS();
+}
+
+TEST a_selector_a_blackhole_and_a_list_group_return_for_a_wan_too(void)
+{
+    static const char *const nwg0[] = {"nwg0"};
+    static const char *const sink[] = {"blackhole"};
+    static const char *const list[] = {"nwg0", "nwg1"};
+    static const firc_nf_wans_t one = {.name = {"ppp0"}, .n = 1};
+    static const firc_ipv4_subnet_t all4[] = {{.addr = {0}, .cidr = 0}};
+    firc_nf_source_t allow[] = {mac_src()};
+    firc_nf_devices_t dev = {.active = true, .allow = allow, .n_allow = 1};
+    static const char *const jumps[] = {
+        G1_REPLY,
+        "-d 198.18.0.64/26 -j FIRC_g1D",
+        "-d 198.18.0.0/26 -j FIRC_g1D",
+        "-i ppp0 -j RETURN",
+        A_GUARD " -j FIRC_g1D",
+    };
+    static const char *const marks[] = {
+        G1_REPLY,
+        "-d 198.18.0.64/26" G1_MARK,
+        "-d 198.18.0.64/26" G1_SAVE,
+        "-d 198.18.0.0/26" G1_MARK,
+        "-d 198.18.0.0/26" G1_SAVE,
+        "-i ppp0 -j RETURN",
+        A_GUARD G1_MARK,
+        A_SAVE,
+    };
+    built_t selector, blackhole, several;
+    ASSERT(build_g1_list(&selector, FIRC_IPT_PROTO_IPV4, nwg0, 1, &dev, all4, 1, NULL, 0, &one));
+    ASSERT(build_g1_list(&blackhole, FIRC_IPT_PROTO_IPV4, sink, 1, NULL, all4, 1, NULL, 0, &one));
+    ASSERT(build_g1_list(&several, FIRC_IPT_PROTO_IPV4, list, 2, NULL, all4, 1, NULL, 0, &one));
+    ASSERT(rules_are(selector.f, "mangle", "FIRC_g1", jumps, 5));
+    ASSERT(rules_are(blackhole.f, "mangle", "FIRC_g1", marks, 8));
+    ASSERT(rules_are(several.f, "mangle", "FIRC_g1", marks, 8));
+    built_free(&selector);
+    built_free(&blackhole);
+    built_free(&several);
+    PASS();
+}
+
 static char *built_filter(const char *const *ifs, size_t n, char **nat)
 {
     firc_fake_ipt_t *f = firc_fake_ipt_new(FIRC_IPT_PROTO_IPV4);
@@ -1867,6 +1998,9 @@ int main(int argc, char **argv)
     RUN_TEST(set_names_are_chain_letter_family);
     RUN_TEST(a_chain_too_long_for_a_set_name_is_refused);
     RUN_TEST(a_link_names_its_chain);
+    RUN_TEST(a_wan_is_returned_for_after_the_chunks_and_before_the_subnets);
+    RUN_TEST(a_group_without_subnet_rules_has_no_wan_return);
+    RUN_TEST(a_selector_a_blackhole_and_a_list_group_return_for_a_wan_too);
     RUN_TEST(a_list_group_accepts_and_masquerades_through_every_entry);
     RUN_TEST(the_egress_subchain_returns_only_listed_interfaces);
     RUN_TEST(a_one_entry_group_keeps_its_single_egress_rule);

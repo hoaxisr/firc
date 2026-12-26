@@ -1,6 +1,7 @@
 #include "firc/mark.h"
 #include "firc/rtnl.h"
 #include "firc/log.h"
+#include "firc/logrep.h"
 #include "firc/nlattr_iter.h"
 
 #include <arpa/inet.h>
@@ -32,6 +33,7 @@ struct firc_rtnl {
     size_t n_hints;
     firc_rtnl_fields_fn on_fields;
     void *on_fields_ud;
+    firc_lograte_t defaults_dropped;
 };
 
 static uint32_t hint_for(const firc_rtnl_t *r, const char *owner) {
@@ -544,10 +546,57 @@ firc_err_t firc_rtnl_link_by_name(firc_rtnl_t *r, const char *name, firc_link_in
 }
 
 typedef struct {
+    char *name;
+    bool found;
+} link_name_ctx_t;
+
+static void link_name_cb(const struct nlmsghdr *h, void *ud) {
+    link_name_ctx_t *ctx = ud;
+    if (h->nlmsg_type != RTM_NEWLINK || !payload_at_least(h, sizeof(struct ifinfomsg))) { return; }
+    firc_nlattr_iter_t it;
+    const struct nlattr *attr;
+    if (!firc_nlattr_iter_init_nlmsg(&it, h, sizeof(struct ifinfomsg))) { return; }
+    while (firc_nlattr_iter_next(&it, &attr)) {
+        if (mnl_attr_get_type(attr) != IFLA_IFNAME) { continue; }
+        size_t len = mnl_attr_get_payload_len(attr);
+        const char *p = mnl_attr_get_payload(attr);
+        if (len == 0 || len > IF_NAMESIZE || memchr(p, 0, len) == NULL) { return; }
+        memcpy(ctx->name, p, len);
+        ctx->found = true;
+        return;
+    }
+}
+
+firc_err_t firc_rtnl_link_name(firc_rtnl_t *r, int ifindex, char name[IF_NAMESIZE], bool *found) {
+    *found = false;
+    uint8_t buf[FIRC_RTNL_REQBUF];
+    memset(buf, 0, sizeof(buf));
+    struct nlmsghdr *nlh = mnl_nlmsg_put_header(buf);
+    nlh->nlmsg_type = RTM_GETLINK;
+    nlh->nlmsg_flags = NLM_F_REQUEST;
+    nlh->nlmsg_seq = ++r->seq;
+    struct ifinfomsg *ifi = mnl_nlmsg_put_extra_header(nlh, sizeof(*ifi));
+    memset(ifi, 0, sizeof(*ifi));
+    ifi->ifi_index = ifindex;
+
+    link_name_ctx_t ctx = {name, false};
+    int code = 0;
+    firc_err_t err = nl_execute(r, nlh, &code, link_name_cb, &ctx);
+    if (err != FIRC_OK) { return err; }
+    if (code != 0 && code != ENODEV) { return firc_err_from_errno(code); }
+    *found = ctx.found;
+    return FIRC_OK;
+}
+
+typedef struct {
     int *oifs;
     size_t cap;
     size_t n;
+    size_t base;
+    bool dropped_base;
     bool routed;
+    bool all;
+    bool dropped;
 } defaults_ctx_t;
 
 bool firc_rtnl_default_counts(uint8_t rtm_type, uint8_t protocol) {
@@ -555,6 +604,15 @@ bool firc_rtnl_default_counts(uint8_t rtm_type, uint8_t protocol) {
 }
 
 static void default_oif(defaults_ctx_t *ctx, int oif) {
+    if (ctx->all) {
+        for (size_t i = 0; i < ctx->n; i++) {
+            if (ctx->oifs[i] == oif) { return; }
+        }
+        if (ctx->n >= ctx->cap) {
+            ctx->dropped = true;
+            return;
+        }
+    }
     if (ctx->n < ctx->cap) { ctx->oifs[ctx->n] = oif; }
     ctx->n++;
 }
@@ -563,7 +621,7 @@ static void defaults_cb(const struct nlmsghdr *h, void *ud) {
     defaults_ctx_t *ctx = ud;
     if (h->nlmsg_type != RTM_NEWROUTE || !payload_at_least(h, sizeof(struct rtmsg))) { return; }
     const struct rtmsg *rtm = mnl_nlmsg_get_payload(h);
-    if (rtm->rtm_family != AF_INET || rtm->rtm_dst_len != 0) { return; }
+    if ((!ctx->all && rtm->rtm_family != AF_INET) || rtm->rtm_dst_len != 0) { return; }
     if (ctx->routed && !firc_rtnl_default_counts(rtm->rtm_type, rtm->rtm_protocol)) { return; }
     uint32_t table = rtm->rtm_table;
     int oif = 0;
@@ -581,7 +639,7 @@ static void defaults_cb(const struct nlmsghdr *h, void *ud) {
             multi = attr;
         }
     }
-    if (table != RT_TABLE_MAIN) { return; }
+    if (!ctx->all && table != RT_TABLE_MAIN) { return; }
     if (oif > 0) { default_oif(ctx, oif); }
     if (multi == NULL) { return; }
     const struct rtnexthop *nh = mnl_attr_get_payload(multi);
@@ -596,14 +654,35 @@ static void defaults_cb(const struct nlmsghdr *h, void *ud) {
 }
 
 static void defaults_begin(void *ud, bool retry) {
-    if (retry) { ((defaults_ctx_t *)ud)->n = 0; }
+    defaults_ctx_t *ctx = ud;
+    if (retry) {
+        ctx->n = ctx->base;
+        ctx->dropped = ctx->dropped_base;
+    }
 }
 
 static firc_err_t main_defaults(firc_rtnl_t *r, int *oifs, size_t cap, size_t *n, bool routed) {
-    defaults_ctx_t ctx = {oifs, cap, 0, routed};
+    defaults_ctx_t ctx = {.oifs = oifs, .cap = cap, .routed = routed};
     firc_err_t err = dump_family(r, RTM_GETROUTE, AF_INET, defaults_cb, &ctx, defaults_begin);
     *n = err == FIRC_OK ? ctx.n : 0;
     return err;
+}
+
+firc_err_t firc_rtnl_default_oifs(firc_rtnl_t *r, int *oifs, size_t cap, size_t *n) {
+    defaults_ctx_t ctx = {.oifs = oifs, .cap = cap, .routed = true, .all = true};
+    *n = 0;
+    firc_err_t err = dump_family(r, RTM_GETROUTE, AF_INET, defaults_cb, &ctx, defaults_begin);
+    if (err != FIRC_OK) { return err; }
+    ctx.base = ctx.n;
+    ctx.dropped_base = ctx.dropped;
+    err = dump_family(r, RTM_GETROUTE, AF_INET6, defaults_cb, &ctx, defaults_begin);
+    if (err != FIRC_OK) { return err; }
+    if (ctx.dropped) {
+        firc_lograte_say(&r->defaults_dropped, 600000, FIRC_LOG_WARN, NULL,
+                         "default routes name more than %zu devices, the rest are not read", cap);
+    }
+    *n = ctx.n;
+    return FIRC_OK;
 }
 
 firc_err_t firc_rtnl_main_defaults(firc_rtnl_t *r, int *oifs, size_t cap, size_t *n) {

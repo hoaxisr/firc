@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include <errno.h>
+#include <linux/rtnetlink.h>
 #include <stdio.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
@@ -2182,6 +2183,251 @@ TEST a_deny_without_an_exact_iface_stages_no_redirect(void) {
     PASS();
 }
 
+enum { IF_PPP0 = 7, IF_BR0 = 8, IF_BR1 = 9, IF_NWG2 = 10 };
+
+static bool g_ppp0_gone;
+
+static unsigned wan_links(const char *name) {
+    if (strcmp(name, "ppp0") == 0) { return g_ppp0_gone ? 0 : IF_PPP0; }
+    if (strcmp(name, "br0") == 0) { return IF_BR0; }
+    if (strcmp(name, "br1") == 0) { return IF_BR1; }
+    if (strcmp(name, "nwg2") == 0) { return IF_NWG2; }
+    return __wrap_if_nametoindex(name);
+}
+
+static void wan_link(tun_rig_t *r, bool there) {
+    g_ppp0_gone = !there;
+    fake_rtnl_name_link(r->kernel, IF_PPP0, there ? "ppp0" : NULL);
+}
+
+static bool wan_rig_up(tun_rig_t *r) {
+    firc_event_reset_for_test();
+    firc_rtnl_set_nametoindex_for_test(wan_links);
+    firc_ip_t f1 = {{0}, 0}, f2 = {{0}, 0};
+    if (!tun_rig_up(r) || !add_tun_group(r, 1, "tunvless3", "a.example", "0.0.0.0/0", &f1) ||
+        !add_tun_group(r, 2, "blackhole", "b.example", "0.0.0.0/0", &f2)) {
+        return false;
+    }
+    wan_link(r, true);
+    fake_rtnl_name_link(r->kernel, IF_BR0, "br0");
+    fake_rtnl_name_link(r->kernel, IF_BR1, "br1");
+    fake_rtnl_name_link(r->kernel, IF_NWG2, "nwg2");
+    return true;
+}
+
+static void wan_rig_down(tun_rig_t *r) {
+    tun_rig_down(r);
+    firc_rtnl_set_nametoindex_for_test(NULL);
+}
+
+static void wan_default(tun_rig_t *r, int family, uint32_t table, uint32_t oif) {
+    static const uint8_t any[16] = {0};
+    fake_rtnl_add_route(r->kernel, family, table, RTN_UNICAST, RTPROT_BOOT, any, 0, 0);
+    fake_rtnl_route_via(r->kernel, oif, NULL, 0);
+}
+
+static size_t wan_returns(tun_rig_t *r, uint8_t tag, const char *iface) {
+    char chain[32];
+    snprintf(chain, sizeof(chain), "FIRC_%02x%02x%02x%02x", tag, tag, tag, tag);
+    const char *want[] = {"-i", iface, "-j", "RETURN"};
+    return count_rule(r->fake, "mangle", chain, want, 4);
+}
+
+static uint64_t passes_asked(tun_rig_t *r) {
+    firc_app_nf_enter(r->app);
+    uint64_t n = firc_app_nf_change_for_test(r->app);
+    firc_app_nf_leave(r->app);
+    return n;
+}
+
+TEST a_default_route_puts_its_device_in_every_groups_chain(void) {
+    tun_rig_t r;
+    ASSERT(wan_rig_up(&r));
+    wan_default(&r, AF_INET, RT_TABLE_MAIN, IF_PPP0);
+    wan_default(&r, AF_INET6, 16391, IF_NWG2);
+    ASSERT(firc_app_refresh_wans(r.app));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    for (uint8_t tag = 1; tag <= 2; tag++) {
+        ASSERT_EQ_FMT((size_t)1, wan_returns(&r, tag, "ppp0"), "%zu");
+        ASSERT_EQ_FMT((size_t)1, wan_returns(&r, tag, "nwg2"), "%zu");
+    }
+    ASSERT_EQ_FMT((size_t)1, said_since(0, "subnet rules do not apply to connections that come in by nwg2, ppp0; "
+                                            "an interface listed in app.link is exempt"), "%zu");
+    wan_rig_down(&r);
+    PASS();
+}
+
+TEST the_home_segment_and_app_link_are_never_a_wan(void) {
+    tun_rig_t r;
+    ASSERT(wan_rig_up(&r));
+    wan_default(&r, AF_INET, RT_TABLE_MAIN, IF_BR0);
+    wan_default(&r, AF_INET, 16391, IF_BR1);
+    ASSERT_EQ_FMT((size_t)1, r.cfg.app.n_link, "%zu");
+    snprintf(r.cfg.app.link[0], 4, "br1");
+    ASSERT(firc_app_refresh_wans(r.app));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_EQ_FMT((size_t)0, wan_returns(&r, 1, "br0"), "%zu");
+    ASSERT_EQ_FMT((size_t)0, wan_returns(&r, 1, "br1"), "%zu");
+    r.cfg.app.n_link = 0;
+    ASSERT(firc_app_refresh_wans(r.app));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_EQ_FMT((size_t)0, wan_returns(&r, 1, "br0"), "%zu");
+    ASSERT_EQ_FMT((size_t)1, wan_returns(&r, 1, "br1"), "%zu");
+    r.cfg.app.n_link = 1;
+    wan_rig_down(&r);
+    PASS();
+}
+
+TEST a_wan_that_vanished_is_still_returned_for(void) {
+    tun_rig_t r;
+    ASSERT(wan_rig_up(&r));
+    wan_default(&r, AF_INET, RT_TABLE_MAIN, IF_PPP0);
+    ASSERT_EQ(FIRC_OK, firc_app_start_netfilter_committer(r.app));
+    bool read = firc_app_refresh_wans(r.app);
+    uint64_t asked = passes_asked(&r);
+    fake_rtnl_clear_routes(r.kernel);
+    wan_link(&r, false);
+    bool reread = firc_app_refresh_wans(r.app);
+    uint64_t asked_after = passes_asked(&r);
+    firc_app_stop_netfilter_committer(r.app);
+    ASSERT(read && reread);
+    ASSERT_EQ_FMT((unsigned long long)asked, (unsigned long long)asked_after, "%llu");
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_EQ_FMT((size_t)1, wan_returns(&r, 1, "ppp0"), "%zu");
+    wan_link(&r, true);
+    ASSERT(firc_app_refresh_wans(r.app));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_EQ_FMT((size_t)0, wan_returns(&r, 1, "ppp0"), "%zu");
+    ASSERT_EQ_FMT((size_t)1, said_since(0, "subnet rules apply to connections that come in by any interface"), "%zu");
+    wan_rig_down(&r);
+    PASS();
+}
+
+TEST an_unmoved_default_route_asks_for_no_pass(void) {
+    tun_rig_t r;
+    ASSERT(wan_rig_up(&r));
+    ASSERT_EQ(FIRC_OK, firc_app_start_netfilter_committer(r.app));
+    uint64_t before = passes_asked(&r);
+    bool none = firc_app_refresh_wans(r.app);
+    uint64_t still = passes_asked(&r);
+    wan_default(&r, AF_INET, RT_TABLE_MAIN, IF_PPP0);
+    bool first = firc_app_refresh_wans(r.app);
+    uint64_t moved = passes_asked(&r);
+    bool second = firc_app_refresh_wans(r.app);
+    uint64_t unmoved = passes_asked(&r);
+    firc_app_stop_netfilter_committer(r.app);
+    ASSERT(none && first && second);
+    ASSERT_EQ_FMT((unsigned long long)before, (unsigned long long)still, "%llu");
+    ASSERT_EQ_FMT((unsigned long long)before + 1, (unsigned long long)moved, "%llu");
+    ASSERT_EQ_FMT((unsigned long long)moved, (unsigned long long)unmoved, "%llu");
+    ASSERT_EQ_FMT((size_t)1, said_since(0, "connections that come in by"), "%zu");
+    wan_rig_down(&r);
+    PASS();
+}
+
+static size_t warned(const char *needle) {
+    static firc_event_t ev[256];
+    uint64_t next = 0, dropped = 0;
+    size_t n = firc_event_read(0, ev, sizeof(ev) / sizeof(ev[0]), &next, &dropped), c = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (ev[i].kind == FIRC_EVENT_LOG && ev[i].u.log.level == FIRC_LOG_WARN &&
+            strstr(ev[i].u.log.text, needle) != NULL) {
+            c++;
+        }
+    }
+    return c;
+}
+
+TEST a_failed_route_read_keeps_the_wans_and_says_so(void) {
+    tun_rig_t r;
+    ASSERT(wan_rig_up(&r));
+    wan_default(&r, AF_INET, RT_TABLE_MAIN, IF_PPP0);
+    ASSERT(firc_app_refresh_wans(r.app));
+    fake_rtnl_clear_routes(r.kernel);
+    wan_default(&r, AF_INET, RT_TABLE_MAIN, IF_NWG2);
+    static const uint16_t reads[] = {RTM_GETROUTE, RTM_GETLINK};
+    for (size_t i = 0; i < 2; i++) {
+        fake_rtnl_fail_next_of(r.kernel, reads[i], EPERM);
+        ASSERT_FALSE(firc_app_refresh_wans(r.app));
+        ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+        ASSERT_EQ_FMT((size_t)1, wan_returns(&r, 1, "ppp0"), "%zu");
+        ASSERT_EQ_FMT((size_t)0, wan_returns(&r, 1, "nwg2"), "%zu");
+        ASSERT_EQ_FMT((size_t)1, warned("the interfaces known before stay"), "%zu");
+    }
+    ASSERT_EQ_FMT((size_t)2, said_since(0, "the interfaces known before stay"), "%zu");
+    ASSERT(firc_app_refresh_wans(r.app));
+    ASSERT_EQ_FMT((size_t)1, said_since(0, "recovered after 2 failures"), "%zu");
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_EQ_FMT((size_t)0, wan_returns(&r, 1, "ppp0"), "%zu");
+    ASSERT_EQ_FMT((size_t)1, wan_returns(&r, 1, "nwg2"), "%zu");
+    wan_rig_down(&r);
+    PASS();
+}
+
+TEST a_wan_whose_link_is_down_is_still_returned_for(void) {
+    tun_rig_t r;
+    ASSERT(wan_rig_up(&r));
+    wan_default(&r, AF_INET, RT_TABLE_MAIN, IF_PPP0);
+    ASSERT_EQ(FIRC_OK, firc_app_start_netfilter_committer(r.app));
+    bool read = firc_app_refresh_wans(r.app);
+    uint64_t asked = passes_asked(&r);
+    fake_rtnl_clear_routes(r.kernel);
+    fake_rtnl_set_link_flags(r.kernel, 0);
+    bool reread = firc_app_refresh_wans(r.app);
+    uint64_t asked_after = passes_asked(&r);
+    firc_app_stop_netfilter_committer(r.app);
+    ASSERT(read && reread);
+    ASSERT_EQ_FMT((unsigned long long)asked, (unsigned long long)asked_after, "%llu");
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_EQ_FMT((size_t)1, wan_returns(&r, 1, "ppp0"), "%zu");
+    fake_rtnl_set_link_flags(r.kernel, 0x1);
+    ASSERT(firc_app_refresh_wans(r.app));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_EQ_FMT((size_t)0, wan_returns(&r, 1, "ppp0"), "%zu");
+    wan_rig_down(&r);
+    PASS();
+}
+
+TEST a_failed_look_at_a_known_wan_keeps_it(void) {
+    tun_rig_t r;
+    ASSERT(wan_rig_up(&r));
+    wan_default(&r, AF_INET, RT_TABLE_MAIN, IF_PPP0);
+    ASSERT(firc_app_refresh_wans(r.app));
+    fake_rtnl_clear_routes(r.kernel);
+    fake_rtnl_fail_next_of(r.kernel, RTM_GETLINK, EPERM);
+    ASSERT_FALSE(firc_app_refresh_wans(r.app));
+    ASSERT_FALSE(fake_rtnl_failure_armed(r.kernel));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_EQ_FMT((size_t)1, wan_returns(&r, 1, "ppp0"), "%zu");
+    wan_rig_down(&r);
+    PASS();
+}
+
+TEST a_vanished_wan_gives_way_to_sixteen_live_ones(void) {
+    tun_rig_t r;
+    ASSERT(wan_rig_up(&r));
+    wan_default(&r, AF_INET, RT_TABLE_MAIN, IF_PPP0);
+    ASSERT(firc_app_refresh_wans(r.app));
+    fake_rtnl_clear_routes(r.kernel);
+    wan_link(&r, false);
+    char name[16];
+    for (int i = 0; i < 16; i++) {
+        snprintf(name, sizeof(name), "wan%02d", i);
+        fake_rtnl_name_link(r.kernel, 100 + i, name);
+        wan_default(&r, AF_INET, 16384u + (uint32_t)i, 100u + (uint32_t)i);
+    }
+    ASSERT(firc_app_refresh_wans(r.app));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    for (int i = 0; i < 16; i++) {
+        snprintf(name, sizeof(name), "wan%02d", i);
+        ASSERT_EQ_FMT((size_t)1, wan_returns(&r, 1, name), "%zu");
+    }
+    ASSERT_EQ_FMT((size_t)0, wan_returns(&r, 1, "ppp0"), "%zu");
+    ASSERT_EQ_FMT((size_t)1, said_since(0, "wan13, wan14, wan15; an interface listed in app.link is exempt"), "%zu");
+    wan_rig_down(&r);
+    PASS();
+}
+
 static tun_rig_t *g_race_rig;
 static bool g_race_done;
 
@@ -2346,5 +2592,13 @@ int main(int argc, char **argv) {
     RUN_TEST(a_missing_redirect_target_says_kernel);
     RUN_TEST(a_refused_redirect_says_refused);
     RUN_TEST(no_redirected_group_says_no_reason);
+    RUN_TEST(a_default_route_puts_its_device_in_every_groups_chain);
+    RUN_TEST(the_home_segment_and_app_link_are_never_a_wan);
+    RUN_TEST(a_wan_that_vanished_is_still_returned_for);
+    RUN_TEST(an_unmoved_default_route_asks_for_no_pass);
+    RUN_TEST(a_failed_route_read_keeps_the_wans_and_says_so);
+    RUN_TEST(a_wan_whose_link_is_down_is_still_returned_for);
+    RUN_TEST(a_failed_look_at_a_known_wan_keeps_it);
+    RUN_TEST(a_vanished_wan_gives_way_to_sixteen_live_ones);
     GREATEST_MAIN_END();
 }

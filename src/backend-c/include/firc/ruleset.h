@@ -39,6 +39,7 @@ typedef struct firc_ruleset_deps {
     const firc_ruleset_lookup_t *lookup;
     firc_tunnel_dev_fn tunnel_dev;
     void *tunnel_ud;
+    const firc_nf_wans_t *wans;
 } firc_ruleset_deps_t;
 
 /* group borrowed (must outlive the ruleset); deps copied. Mutated on the loop thread only. */

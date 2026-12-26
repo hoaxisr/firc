@@ -235,6 +235,8 @@ struct firc_app {
     firc_resolve_router_t *router;   /* borrowed, nullable */
     firc_kn_resolvers_t *resolvers;  /* borrowed, nullable */
     uint32_t start_idx;
+    firc_nf_wans_t wans;
+    firc_logrep_t wans_unread;
     bool running;
 
     firc_ruleset_t **rulesets;
@@ -510,6 +512,7 @@ static firc_ruleset_deps_t ruleset_deps(firc_app_t *app) {
         .lookup = &app->lookup,
         .tunnel_dev = tunnel_dev_of,
         .tunnel_ud = app,
+        .wans = &app->wans,
     };
     return deps;
 }
@@ -6575,6 +6578,76 @@ void firc_app_devices_changed(firc_app_t *app) {
     }
     if (moved && app->committer != NULL) { app_request_more_locked(app); }
     app_nf_leave(app);
+}
+
+static void wans_add(const firc_app_t *app, firc_nf_wans_t *wans, const char *name) {
+    const firc_app_config_t *running = firc_app_running_settings(app);
+    if (wans->n == FIRC_NF_WANS_MAX || strcmp(name, "br0") == 0 || !firc_is_interface_name(name)) { return; }
+    for (size_t i = 0; i < running->n_link; i++) {
+        if (strcmp(running->link[i], name) == 0) { return; }
+    }
+    for (size_t i = 0; i < wans->n; i++) {
+        if (strcmp(wans->name[i], name) == 0) { return; }
+    }
+    snprintf(wans->name[wans->n++], IF_NAMESIZE, "%s", name);
+}
+
+static int wan_cmp(const void *a, const void *b) { return strcmp(a, b); }
+
+static void wans_say(const firc_nf_wans_t *wans) {
+    if (wans->n == 0) {
+        FIRC_INFO("subnet rules apply to connections that come in by any interface");
+        return;
+    }
+    char names[FIRC_NF_WANS_MAX * (IF_NAMESIZE + 2)];
+    size_t len = 0;
+    for (size_t i = 0; i < wans->n; i++) {
+        len += (size_t)snprintf(names + len, sizeof(names) - len, "%s%s", i > 0 ? ", " : "", wans->name[i]);
+    }
+    FIRC_INFO("subnet rules do not apply to connections that come in by %s; an interface listed in app.link is exempt",
+              names);
+}
+
+static firc_err_t wans_read(const firc_app_t *app, firc_nf_wans_t *next) {
+    int oifs[FIRC_NF_WANS_MAX];
+    size_t n = 0;
+    firc_err_t err = firc_rtnl_default_oifs(app->rtnl, oifs, FIRC_NF_WANS_MAX, &n);
+    if (err != FIRC_OK) { return err; }
+    bool found = false;
+    for (size_t i = 0; i < n; i++) {
+        char name[IF_NAMESIZE];
+        err = firc_rtnl_link_name(app->rtnl, oifs[i], name, &found);
+        if (err != FIRC_OK) { return err; }
+        if (found) { wans_add(app, next, name); }
+    }
+    for (size_t i = 0; i < app->wans.n; i++) {
+        firc_link_info_t li;
+        err = firc_rtnl_link_by_name(app->rtnl, app->wans.name[i], &li, &found);
+        if (err != FIRC_OK) { return err; }
+        if (!found || !li.up) { wans_add(app, next, app->wans.name[i]); }
+    }
+    qsort(next->name, next->n, sizeof(next->name[0]), wan_cmp);
+    return FIRC_OK;
+}
+
+bool firc_app_refresh_wans(firc_app_t *app) {
+    if (app->rtnl == NULL) { return true; }
+    firc_nf_wans_t next = {0};
+    firc_err_t err = wans_read(app, &next);
+    if (err != FIRC_OK) {
+        firc_logrep_fail(&app->wans_unread, FIRC_LOG_WARN, NULL,
+                         "cannot read which interfaces lead to the internet: %s; the interfaces known before stay",
+                         firc_err_str(err));
+        return false;
+    }
+    (void)firc_logrep_ok(&app->wans_unread, NULL, "reading which interfaces lead to the internet");
+    if (memcmp(&next, &app->wans, sizeof(next)) == 0) { return true; }
+    app_nf_enter(app);
+    app->wans = next;
+    if (app->committer != NULL) { app_request_more_locked(app); }
+    app_nf_leave(app);
+    wans_say(&next);
+    return true;
 }
 
 /* any missing LAN interface is "one went away": iptables accepts a rule naming one that does not exist */

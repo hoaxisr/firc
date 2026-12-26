@@ -218,6 +218,8 @@ check "the journal names tunvless0's active node" 0 "$?"
 # catches: a tunnel left out when there are several
 wait_ev "\"source\":\"tunvless1\",\"message\":\"active B" 15
 check "tunvless1 runs beside it" 0 "$?"
+check "the WAN is named before the service is started" 1 \
+    "$(awk '/service started/ { exit } index($0, "connections that come in by v0; an") { n++ } END { print n + 0 }' "$W/fircd.log")"
 
 check "tunvless0 runs with the check URL" 1 "$(ours | awk -v p="$(tpid tunvless0)" '$1 == p' | grep -c -- '--check-url http://check.e2e.test/gen_204 ')"
 journal
@@ -601,6 +603,14 @@ check "no request left by another way while the interface was down" "1 0" \
     "$(asked "$W/via.log") $(asked "$W/vtfn.log")"
 check "the only fetch still came from the fetchVia interface's address" "$VME " "$(asker)"
 check "the tunnel keeps running on its cached nodes" "$VPID 2" "$(tpid tunvless4) $(vnodes)"
+ip link add late type dummy
+ip link set late up
+ip route add default dev late metric 600
+i=0
+while [ $i -lt 25 ] && ! grep -q "connections that come in by late, v0, w0; an" "$W/fircd.log"; do sleep 0.2; i=$((i + 1)); done
+check "a later default route makes its device a WAN" 1 \
+    "$(grep -c "connections that come in by late, v0, w0; an" "$W/fircd.log")"
+ip link del late
 kill -TERM "$FP"
 wait "$FP"
 FP=

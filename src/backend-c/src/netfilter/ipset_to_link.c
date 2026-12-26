@@ -36,6 +36,7 @@ struct firc_ipset_to_link {
     void *snap_ud;
     firc_tunnel_dev_fn tunnel_dev;
     void *tunnel_ud;
+    const firc_nf_wans_t *wans;
     char *group_id;
     firc_ipv4_subnet_t *sub4;
     size_t n_sub4;
@@ -371,7 +372,7 @@ static firc_err_t build_iptables_rules(firc_ipset_to_link_t *l, firc_ipt_t *ipt)
                                                          &l->dev);
     if (err != FIRC_OK) { return err; }
     return firc_ipset_to_link_build_subnet_rules_dev(ipt, l->chain_name, l->mark, l->sub4, l->n_sub4,
-                                                     l->sub6, l->n_sub6, &l->dev);
+                                                     l->sub6, l->n_sub6, &l->dev, l->wans);
 }
 
 static firc_err_t bare_of(const firc_ipv4_subnet_t *sub4, size_t n_sub4, const firc_ipv6_subnet_t *sub6,
@@ -854,7 +855,7 @@ static firc_err_t emit_subnet_rule(firc_ipt_t *ipt, const char *chain, const cha
 firc_err_t firc_ipset_to_link_build_subnet_rules_dev(firc_ipt_t *ipt, const char *chain_name, uint32_t mark,
                                                      const firc_ipv4_subnet_t *v4, size_t n4,
                                                      const firc_ipv6_subnet_t *v6, size_t n6,
-                                                     const firc_nf_devices_t *dev) {
+                                                     const firc_nf_devices_t *dev, const firc_nf_wans_t *wans) {
     if (!ipt) { return FIRC_OK; }
     bool with_dev = dev != NULL && dev->active;
     char dchain[128];
@@ -872,6 +873,11 @@ firc_err_t firc_ipset_to_link_build_subnet_rules_dev(firc_ipt_t *ipt, const char
             return FIRC_ERR_INVAL;
         }
         any_bare = any_bare || (is6 ? firc_subnet6_is_bare(&v6[i]) : firc_subnet4_is_bare(&v4[i]));
+    }
+    for (size_t i = 0; n > 0 && wans != NULL && i < wans->n; i++) {
+        const char *in[] = {"-i", wans->name[i], "-j", "RETURN"};
+        firc_err_t err = firc_ipt_append(ipt, "mangle", chain_name, in, 4);
+        if (err != FIRC_OK) { return err; }
     }
     const char *jump = with_dev ? dchain : NULL;
     if (any_bare) {
@@ -904,7 +910,7 @@ firc_err_t firc_ipset_to_link_build_subnet_rules(firc_ipt_t *ipt, const char *ch
                                                  uint32_t mark, const firc_ipv4_subnet_t *v4,
                                                  size_t n4, const firc_ipv6_subnet_t *v6,
                                                  size_t n6) {
-    return firc_ipset_to_link_build_subnet_rules_dev(ipt, chain_name, mark, v4, n4, v6, n6, NULL);
+    return firc_ipset_to_link_build_subnet_rules_dev(ipt, chain_name, mark, v4, n4, v6, n6, NULL, NULL);
 }
 
 firc_err_t firc_ipset_to_link_stage_for_test(firc_ipset_to_link_t *l) {
@@ -1311,6 +1317,8 @@ void firc_ipset_to_link_set_tunnel_dev(firc_ipset_to_link_t *l, firc_tunnel_dev_
     l->tunnel_dev = fn;
     l->tunnel_ud = ud;
 }
+
+void firc_ipset_to_link_set_wans(firc_ipset_to_link_t *l, const firc_nf_wans_t *wans) { l->wans = wans; }
 
 void firc_ipset_to_link_remind(firc_ipset_to_link_t *l) {
     if (!l->enabled || l->blocked || l->link_missing.count == 0 || is_blackhole(l)) { return; }

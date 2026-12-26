@@ -79,6 +79,8 @@ void firc_rtnl_set_nametoindex_for_test(unsigned (*fn)(const char *name));
 /* *found=false with FIRC_OK when the interface does not exist yet. */
 firc_err_t firc_rtnl_link_by_name(firc_rtnl_t *r, const char *name, firc_link_info_t *out, bool *found);
 
+firc_err_t firc_rtnl_link_name(firc_rtnl_t *r, int ifindex, char name[16], bool *found);
+
 /* First gateway of the interface's default route; *found=false with FIRC_OK when none. */
 firc_err_t firc_rtnl_gateway_for_iface(firc_rtnl_t *r, int family, int ifindex, bool *found, uint8_t *gw,
                                    uint8_t *gw_len);
@@ -93,6 +95,8 @@ firc_err_t firc_rtnl_main_defaults(firc_rtnl_t *r, int *oifs, size_t cap, size_t
 
 bool firc_rtnl_default_counts(uint8_t rtm_type, uint8_t protocol);
 firc_err_t firc_rtnl_main_routed_defaults(firc_rtnl_t *r, int *oifs, size_t cap, size_t *n);
+
+firc_err_t firc_rtnl_default_oifs(firc_rtnl_t *r, int *oifs, size_t cap, size_t *n);
 
 /* Whether the interface carries IPv6: a usable global-scope address on it, or a v6 default through it. */
 firc_err_t firc_rtnl_iface_carries_v6(firc_rtnl_t *r, int ifindex, bool *carries);

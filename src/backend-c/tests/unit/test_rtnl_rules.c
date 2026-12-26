@@ -1,11 +1,14 @@
 #include "greatest.h"
 
 #include <errno.h>
+#include <net/if.h>
 #include <stdio.h>
+#include <string.h>
 #include <linux/rtnetlink.h>
 #include <sys/socket.h>
 
 #include "fake_rtnl.h"
+#include "firc/events.h"
 #include "firc/mark.h"
 #include "firc/rtnl.h"
 
@@ -479,6 +482,144 @@ TEST main_defaults_reads_a_dump_filtered_by_table(void) {
     PASS();
 }
 
+TEST a_default_of_any_table_names_its_device_once(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    static const uint8_t any[4] = {0};
+    static const uint8_t net[4] = {192, 0, 2, 0};
+    static const uint8_t any6[16] = {0};
+    fake_rtnl_add_route(f.kernel, AF_INET, RT_TABLE_MAIN, RTN_UNICAST, RTPROT_BOOT, any, 0, 0);
+    fake_rtnl_route_via(f.kernel, 7, NULL, 0);
+    fake_rtnl_add_route(f.kernel, AF_INET, 4096, RTN_UNICAST, RTPROT_BOOT, any, 0, 0);
+    fake_rtnl_route_via(f.kernel, 7, NULL, 0);
+    fake_rtnl_add_route(f.kernel, AF_INET, 16391, RTN_UNICAST, RTPROT_BOOT, any, 0, 0);
+    fake_rtnl_route_via(f.kernel, 9, NULL, 0);
+    fake_rtnl_add_route(f.kernel, AF_INET, RT_TABLE_MAIN, RTN_UNICAST, RTPROT_BOOT, net, 24, 0);
+    fake_rtnl_route_via(f.kernel, 11, NULL, 0);
+    fake_rtnl_add_route(f.kernel, AF_INET, RT_TABLE_MAIN, RTN_UNICAST, FIRC_RTPROT, any, 0, 0);
+    fake_rtnl_route_via(f.kernel, 12, NULL, 0);
+    fake_rtnl_add_route(f.kernel, AF_INET, RT_TABLE_MAIN, RTN_UNREACHABLE, RTPROT_BOOT, any, 0, 0);
+    fake_rtnl_route_via(f.kernel, 1, NULL, 0);
+    fake_rtnl_add_route(f.kernel, AF_INET6, RT_TABLE_MAIN, RTN_UNICAST, RTPROT_BOOT, any6, 0, 0);
+    fake_rtnl_route_via(f.kernel, 5, NULL, 0);
+    int oifs[8] = {0};
+    size_t n = 99;
+    ASSERT_EQ(FIRC_OK, firc_rtnl_default_oifs(f.rtnl, oifs, 8, &n));
+    ASSERT_EQ_FMT((size_t)3, n, "%zu");
+    ASSERT_EQ(7, oifs[0]);
+    ASSERT_EQ(9, oifs[1]);
+    ASSERT_EQ(5, oifs[2]);
+    down(&f);
+    PASS();
+}
+
+TEST every_leg_of_a_multipath_default_is_named(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    static const uint8_t any[4] = {0};
+    static const uint8_t gw[4] = {10, 0, 0, 1};
+    fake_rtnl_add_route(f.kernel, AF_INET, RT_TABLE_MAIN, RTN_UNICAST, RTPROT_BOOT, any, 0, 0);
+    fake_rtnl_route_via(f.kernel, 8, gw, 4);
+    fake_rtnl_route_multipath(f.kernel);
+    int oifs[8] = {0};
+    size_t n = 99;
+    ASSERT_EQ(FIRC_OK, firc_rtnl_default_oifs(f.rtnl, oifs, 8, &n));
+    ASSERT_EQ_FMT((size_t)2, n, "%zu");
+    ASSERT_EQ(108, oifs[0]);
+    ASSERT_EQ(8, oifs[1]);
+    down(&f);
+    PASS();
+}
+
+static size_t cap_warnings(void) {
+    static firc_event_t ev[256];
+    uint64_t next = 0, dropped = 0;
+    size_t n = firc_event_read(0, ev, sizeof(ev) / sizeof(ev[0]), &next, &dropped), c = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (ev[i].kind == FIRC_EVENT_LOG && ev[i].u.log.level == FIRC_LOG_WARN &&
+            strstr(ev[i].u.log.text, "default routes name more than 2 devices") != NULL) {
+            c++;
+        }
+    }
+    return c;
+}
+
+TEST a_device_past_the_cap_is_dropped(void) {
+    firc_event_reset_for_test();
+    fx_t f;
+    ASSERT(up(&f));
+    static const uint8_t any[4] = {0};
+    for (uint32_t oif = 3; oif <= 5; oif++) {
+        fake_rtnl_add_route(f.kernel, AF_INET, RT_TABLE_MAIN, RTN_UNICAST, RTPROT_BOOT, any, 0, oif);
+        fake_rtnl_route_via(f.kernel, oif, NULL, 0);
+    }
+    int oifs[3] = {0, 0, -1};
+    size_t n = 99;
+    ASSERT_EQ(FIRC_OK, firc_rtnl_default_oifs(f.rtnl, oifs, 2, &n));
+    ASSERT_EQ_FMT((size_t)2, n, "%zu");
+    ASSERT_EQ(-1, oifs[2]);
+    ASSERT_EQ_FMT((size_t)1, cap_warnings(), "%zu");
+    ASSERT_EQ(FIRC_OK, firc_rtnl_default_oifs(f.rtnl, oifs, 2, &n));
+    ASSERT_EQ_FMT((size_t)1, cap_warnings(), "%zu");
+    down(&f);
+    PASS();
+}
+
+TEST a_link_is_named_by_its_index(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    fake_rtnl_name_link(f.kernel, 7, "ppp0");
+    char name[IF_NAMESIZE] = "x";
+    bool found = false;
+    ASSERT_EQ(FIRC_OK, firc_rtnl_link_name(f.rtnl, 7, name, &found));
+    ASSERT(found);
+    ASSERT_STR_EQ("ppp0", name);
+    found = true;
+    ASSERT_EQ(FIRC_OK, firc_rtnl_link_name(f.rtnl, 8, name, &found));
+    ASSERT(!found);
+    fake_rtnl_fail_next_of(f.kernel, RTM_GETLINK, ENODEV);
+    found = true;
+    ASSERT_EQ(FIRC_OK, firc_rtnl_link_name(f.rtnl, 7, name, &found));
+    ASSERT(!found);
+    down(&f);
+    PASS();
+}
+
+TEST a_retried_ipv6_dump_keeps_the_ipv4_devices(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    static const uint8_t any[4] = {0};
+    static const uint8_t any6[16] = {0};
+    fake_rtnl_add_route(f.kernel, AF_INET, RT_TABLE_MAIN, RTN_UNICAST, RTPROT_BOOT, any, 0, 0);
+    fake_rtnl_route_via(f.kernel, 7, NULL, 0);
+    fake_rtnl_add_route(f.kernel, AF_INET6, RT_TABLE_MAIN, RTN_UNICAST, RTPROT_BOOT, any6, 0, 0);
+    fake_rtnl_route_via(f.kernel, 5, NULL, 0);
+    fake_rtnl_fail_after_of(f.kernel, RTM_GETROUTE, EAGAIN, 1);
+    int oifs[8] = {0};
+    size_t n = 99;
+    ASSERT_EQ(FIRC_OK, firc_rtnl_default_oifs(f.rtnl, oifs, 8, &n));
+    ASSERT_EQ_FMT((size_t)2, n, "%zu");
+    ASSERT_EQ(7, oifs[0]);
+    ASSERT_EQ(5, oifs[1]);
+    down(&f);
+    PASS();
+}
+
+TEST a_failed_ipv6_dump_fails_the_read(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    static const uint8_t any[4] = {0};
+    fake_rtnl_add_route(f.kernel, AF_INET, RT_TABLE_MAIN, RTN_UNICAST, RTPROT_BOOT, any, 0, 0);
+    fake_rtnl_route_via(f.kernel, 7, NULL, 0);
+    fake_rtnl_fail_after_of(f.kernel, RTM_GETROUTE, EPERM, 1);
+    int oifs[8] = {0};
+    size_t n = 99;
+    ASSERT(firc_rtnl_default_oifs(f.rtnl, oifs, 8, &n) != FIRC_OK);
+    ASSERT_EQ_FMT((size_t)0, n, "%zu");
+    down(&f);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -505,5 +646,11 @@ int main(int argc, char **argv) {
     RUN_TEST(the_table_is_handed_whole_on_demand);
     RUN_TEST(the_reply_delete_names_its_iif);
     RUN_TEST(main_defaults_reads_a_dump_filtered_by_table);
+    RUN_TEST(a_default_of_any_table_names_its_device_once);
+    RUN_TEST(every_leg_of_a_multipath_default_is_named);
+    RUN_TEST(a_device_past_the_cap_is_dropped);
+    RUN_TEST(a_link_is_named_by_its_index);
+    RUN_TEST(a_retried_ipv6_dump_keeps_the_ipv4_devices);
+    RUN_TEST(a_failed_ipv6_dump_fails_the_read);
     GREATEST_MAIN_END();
 }

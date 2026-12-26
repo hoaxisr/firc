@@ -11,6 +11,7 @@
 #include <linux/rtnetlink.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -45,6 +46,12 @@ typedef struct {
 } fake_addr_t;
 #define FAKE_RTNL_MAX_ADDRS 8
 
+typedef struct {
+    int ifindex;
+    char name[16];
+} fake_link_name_t;
+#define FAKE_RTNL_MAX_NAMES 32
+
 struct fake_rtnl {
     int fd;
     pthread_t th;
@@ -52,6 +59,8 @@ struct fake_rtnl {
     fake_rtnl_msg_t msgs[FAKE_RTNL_MAX];
     size_t n;
     unsigned link_flags;
+    fake_link_name_t names[FAKE_RTNL_MAX_NAMES];
+    size_t n_names;
     uint32_t gw_oif;
     uint8_t gw[16];
     uint8_t gw_len;
@@ -437,6 +446,11 @@ static void answer(fake_rtnl_t *f, const struct nlmsghdr *req) {
         ifi->ifi_index = want->ifi_index;
         pthread_mutex_lock(&f->mu);
         ifi->ifi_flags = f->link_flags;
+        for (size_t i = 0; i < f->n_names; i++) {
+            if (f->names[i].ifindex == want->ifi_index) {
+                mnl_attr_put_strz(nlh, IFLA_IFNAME, f->names[i].name);
+            }
+        }
         size_t pad = f->link_padding;
         pthread_mutex_unlock(&f->mu);
         if (pad > 0 && pad < sizeof(buf) - 256) {
@@ -668,6 +682,23 @@ void fake_rtnl_stop(fake_rtnl_t *f) {
     close(f->fd);
     pthread_mutex_destroy(&f->mu);
     free(f);
+}
+
+void fake_rtnl_name_link(fake_rtnl_t *f, int ifindex, const char *name) {
+    pthread_mutex_lock(&f->mu);
+    size_t i = 0;
+    while (i < f->n_names && f->names[i].ifindex != ifindex) { i++; }
+    if (name == NULL || name[0] == '\0') {
+        if (i < f->n_names) { f->names[i] = f->names[--f->n_names]; }
+    } else {
+        if (i == f->n_names) {
+            assert(f->n_names < FAKE_RTNL_MAX_NAMES);
+            f->n_names++;
+        }
+        f->names[i].ifindex = ifindex;
+        snprintf(f->names[i].name, sizeof(f->names[i].name), "%s", name);
+    }
+    pthread_mutex_unlock(&f->mu);
 }
 
 void fake_rtnl_set_link_flags(fake_rtnl_t *f, unsigned flags) {

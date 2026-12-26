@@ -352,7 +352,7 @@ static int do_devchain(int argc, char **argv)
     firc_err_t err = firc_netfilter_register_base_chains(ipt, NULL);
     if (err == FIRC_OK) { err = firc_ipset_to_link_build_rules_dev(ipt, "FIRCSEL", "tun0", mark, field, snap, "g", &dev); }
     if (err == FIRC_OK) {
-        err = firc_ipset_to_link_build_subnet_rules_dev(ipt, "FIRCSEL", mark, g_sub, g_nsub, NULL, 0, &dev);
+        err = firc_ipset_to_link_build_subnet_rules_dev(ipt, "FIRCSEL", mark, g_sub, g_nsub, NULL, 0, &dev, NULL);
     }
     if (err == FIRC_OK) { err = firc_ipt_commit(ipt); }
     fflush(stdout);
@@ -425,7 +425,7 @@ static int sets_commit(bool rules)
             err = firc_ipset_to_link_build_rules(ipt, SETS_CHAIN, "tun0", mark, SETS_FIELD, NULL, NULL);
         }
         if (err == FIRC_OK && rules) {
-            err = firc_ipset_to_link_build_subnet_rules_dev(ipt, SETS_CHAIN, mark, sub4, 2, sub6, 1, NULL);
+            err = firc_ipset_to_link_build_subnet_rules_dev(ipt, SETS_CHAIN, mark, sub4, 2, sub6, 1, NULL, NULL);
         }
         if (err == FIRC_OK) { err = firc_ipt_commit(ipt); }
         firc_ipt_free(ipt);
@@ -742,6 +742,48 @@ static int do_egress(const char *fam_text, const char *iface) {
     return 0;
 }
 
+static int do_wanin(const char *field_text, int n_names, char **names)
+{
+    firc_log_set_fd(STDERR_FILENO);
+    char *end = NULL;
+    uint32_t field = (uint32_t)strtoul(field_text, &end, 10), mark = 0;
+    firc_ipv4_subnet_t all4;
+    firc_ipv6_subnet_t all6;
+    if (end == field_text || *end != '\0' || !firc_mark_for_field(field, &mark) || n_names > FIRC_NF_WANS_MAX ||
+        !firc_rule_parse_subnet4("0.0.0.0/0", &all4) || !firc_rule_parse_subnet6("::/0", &all6)) {
+        return 64;
+    }
+    firc_nf_wans_t wans = {0};
+    for (int i = 0; i < n_names; i++) {
+        snprintf(wans.name[wans.n++], sizeof(wans.name[0]), "%s", names[i]);
+    }
+    const char *iface = "tun0";
+    for (int f = 0; f < 2; f++) {
+        bool v6 = f == 1;
+        firc_xt_t *xt = firc_xt_real_new(v6 ? FIRC_IPT_PROTO_IPV6 : FIRC_IPT_PROTO_IPV4);
+        if (xt == NULL) {
+            perror("x_tables raw socket");
+            return 3;
+        }
+        firc_ipt_t *ipt = firc_ipt_new(xt, "FIRC_");
+        if (ipt == NULL) { return 3; }
+        firc_err_t err = firc_netfilter_register_base_chains(v6 ? NULL : ipt, v6 ? ipt : NULL);
+        if (err == FIRC_OK) {
+            err = firc_ipset_to_link_build_rules_list(ipt, "FIRC_g1", &iface, 1, mark, field, NULL, NULL, NULL);
+        }
+        if (err == FIRC_OK) {
+            err = firc_ipset_to_link_build_subnet_rules_dev(ipt, "FIRC_g1", mark, &all4, 1, &all6, 1, NULL, &wans);
+        }
+        if (err == FIRC_OK) { err = firc_ipt_commit(ipt); }
+        firc_ipt_free(ipt);
+        if (err != FIRC_OK) {
+            fprintf(stderr, "wanin: %s: %s\n", v6 ? "v6" : "v4", firc_err_str(err));
+            return 3;
+        }
+    }
+    return 0;
+}
+
 static bool index_namer(void *ud, uint16_t index, char *out)
 {
     (void)ud;
@@ -939,6 +981,7 @@ int main(int argc, char **argv)
         return do_inject(argv[2], argv[3], argv[4], argv[5], argv[6]);
     }
     if (argc == 4 && strcmp(argv[1], "egress") == 0) { return do_egress(argv[2], argv[3]); }
+    if (argc >= 3 && strcmp(argv[1], "wanin") == 0) { return do_wanin(argv[2], argc - 3, argv + 3); }
     if (argc == 3 && strcmp(argv[1], "localmark") == 0) { return do_localmark(argv[2]); }
     if (argc == 4 && strcmp(argv[1], "tcpserve") == 0) { return do_tcpserve(argv[2], argv[3]); }
     if (argc == 5 && strcmp(argv[1], "tcpreset") == 0) { return do_tcpreset(argv[2], argv[3], argv[4]); }
@@ -953,7 +996,7 @@ int main(int argc, char **argv)
     if (argc == 4 && strcmp(argv[1], "xtparse") == 0) { return do_xtparse(argv[2], argv[3]); }
     if (argc == 4 && strcmp(argv[1], "xtnat") == 0) { return do_xtnat(argv[2], argv[3]); }
     if (argc == 4 && strcmp(argv[1], "xtdump") == 0) { return do_xtdump(argv[2], argv[3]); }
-    fprintf(stderr, "usage: %s send <ipv4> <port> <mark-hex> [source port] | barrier v4|v6 | inject <src> <sport> <dst> <dport> <mark-hex> | egress v4|v6 <iface> | serve <ipv4> <port> [tag] | ask <ipv4> <port> | "
+    fprintf(stderr, "usage: %s send <ipv4> <port> <mark-hex> [source port] | barrier v4|v6 | inject <src> <sport> <dst> <dport> <mark-hex> | egress v4|v6 <iface> | wanin <field> [name...] | serve <ipv4> <port> [tag] | ask <ipv4> <port> | "
                     "devchain <field> [...] | unset <set> | sets write|swap|destroy|sweep | xtparse <file> v4|v6 | xtnat write|output|sweep|probe v4|v6 | xtdump <table> v4|v6\n", argv[0]);
     return 64;
 }
