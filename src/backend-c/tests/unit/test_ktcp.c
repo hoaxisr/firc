@@ -7,17 +7,17 @@
 static void add(firc_ktcp_image_t *im, uint8_t dev, uint8_t f0, uint8_t f1, uint8_t f2, uint8_t f3, uint8_t r0,
                 uint8_t r1, uint8_t r2, uint8_t r3)
 {
-    const uint8_t fake[4] = {f0, f1, f2, f3};
+    const firc_ip_t fake = {{f0, f1, f2, f3}, 4};
     const firc_ip_t real = {{r0, r1, r2, r3}, 4};
-    if (firc_ktcp_image_add(im, dev, fake, &real) != FIRC_OK)
+    if (firc_ktcp_image_add(im, dev, &fake, &real) != FIRC_OK)
         abort();
 }
 
 static void add6(firc_ktcp_image_t *im, uint8_t dev, uint8_t f0, uint8_t f1, uint8_t f2, uint8_t f3, const char *real)
 {
-    const uint8_t fake[4] = {f0, f1, f2, f3};
+    const firc_ip_t fake = {{f0, f1, f2, f3}, 4};
     firc_ip_t r = {{0}, 16};
-    if (inet_pton(AF_INET6, real, r.b) != 1 || firc_ktcp_image_add(im, dev, fake, &r) != FIRC_OK)
+    if (inet_pton(AF_INET6, real, r.b) != 1 || firc_ktcp_image_add(im, dev, &fake, &r) != FIRC_OK)
         abort();
 }
 
@@ -31,23 +31,24 @@ static bool pair_is(const firc_ktcp_pair_t *p, uint8_t dev, const char *fake, co
 
 typedef struct {
     size_t n;
-    char call[16][96];
+    char call[16][100];
 } calls_t;
 
-static void record(uint8_t dev, const uint8_t fake[4], const firc_ip_t *real, void *ud)
+static void ip_text(const firc_ip_t *ip, char out[INET6_ADDRSTRLEN])
+{
+    inet_ntop(ip->len == 16 ? AF_INET6 : AF_INET, ip->b, out, INET6_ADDRSTRLEN);
+}
+
+static void record(uint8_t dev, const firc_ip_t *fake, const firc_ip_t *real, void *ud)
 {
     calls_t *c = ud;
     if (c->n >= 16)
         return;
-    if (real && real->len == 16) {
-        char r[INET6_ADDRSTRLEN];
-        inet_ntop(AF_INET6, real->b, r, sizeof(r));
-        snprintf(c->call[c->n], sizeof(c->call[0]), "%u %u.%u.%u.%u %s", dev, fake[0], fake[1], fake[2], fake[3], r);
-    } else if (real)
-        snprintf(c->call[c->n], sizeof(c->call[0]), "%u %u.%u.%u.%u %u.%u.%u.%u", dev, fake[0], fake[1], fake[2],
-                 fake[3], real->b[0], real->b[1], real->b[2], real->b[3]);
-    else
-        snprintf(c->call[c->n], sizeof(c->call[0]), "%u %u.%u.%u.%u -", dev, fake[0], fake[1], fake[2], fake[3]);
+    char f[INET6_ADDRSTRLEN], r[INET6_ADDRSTRLEN] = "-";
+    ip_text(fake, f);
+    if (real)
+        ip_text(real, r);
+    snprintf(c->call[c->n], sizeof(c->call[0]), "%u %s %s", dev, f, r);
     c->n++;
 }
 
@@ -143,7 +144,6 @@ TEST diff_orders_entered_changed_left(void)
 
 TEST a_device_s_full_set_splits_at_4096_lines(void)
 {
-    /* catches: an off-by-one at the line cap, a missing mapall, a missing terminator, or another device's pairs */
     firc_ktcp_image_t im = {0};
     add(&im, 6, 198, 18, 200, 1, 6, 6, 6, 6);
     for (unsigned i = 0; i < 8193; i++)
@@ -151,7 +151,7 @@ TEST a_device_s_full_set_splits_at_4096_lines(void)
     add(&im, 8, 198, 18, 200, 2, 8, 8, 8, 8);
     firc_ktcp_image_sort(&im);
     firc_ktcp_cmds_t out = {0};
-    ASSERT_EQ(FIRC_OK, firc_ktcp_map_cmds(&im, 7, true, &out));
+    ASSERT_EQ(FIRC_OK, firc_ktcp_map_cmds(&im, 7, true, true, &out));
     ASSERT_EQ(3, out.n_cmds);
     ASSERT_EQ(4096, out.counts[0]);
     ASSERT_EQ(4096, out.counts[1]);
@@ -173,16 +173,15 @@ TEST a_device_s_full_set_splits_at_4096_lines(void)
 
 TEST map_cmds_append_and_an_empty_mapall_still_clears(void)
 {
-    /* catches: out reset or its last command joined by a later call, an empty mapall skipped, or an empty map sent */
     firc_ktcp_image_t im = {0};
     add(&im, 3, 198, 18, 4, 1, 212, 193, 11, 97);
     add(&im, 3, 198, 18, 4, 2, 8, 8, 4, 4);
     firc_ktcp_image_sort(&im);
     firc_ktcp_cmds_t out = {0};
-    ASSERT_EQ(FIRC_OK, firc_ktcp_map_cmds(&im, 3, false, &out));
-    ASSERT_EQ(FIRC_OK, firc_ktcp_map_cmds(&im, 4, false, &out));
-    ASSERT_EQ(FIRC_OK, firc_ktcp_map_cmds(&im, 3, false, &out));
-    ASSERT_EQ(FIRC_OK, firc_ktcp_map_cmds(&im, 4, true, &out));
+    ASSERT_EQ(FIRC_OK, firc_ktcp_map_cmds(&im, 3, false, true, &out));
+    ASSERT_EQ(FIRC_OK, firc_ktcp_map_cmds(&im, 4, false, true, &out));
+    ASSERT_EQ(FIRC_OK, firc_ktcp_map_cmds(&im, 3, false, true, &out));
+    ASSERT_EQ(FIRC_OK, firc_ktcp_map_cmds(&im, 4, true, true, &out));
     ASSERT_STR_EQ("map\n198.18.4.1 212.193.11.97\n198.18.4.2 8.8.4.4\n\n"
                   "map\n198.18.4.1 212.193.11.97\n198.18.4.2 8.8.4.4\n\nmapall\n\n",
                   out.text);
@@ -196,35 +195,41 @@ TEST map_cmds_append_and_an_empty_mapall_still_clears(void)
     PASS();
 }
 
-TEST close_lists_only_v4_prefixes(void)
+TEST close_lists_ipv6_prefixes_only_for_a_child_that_takes_them(void)
 {
-    /* catches: v6 prefixes sent to a v4-only tunvless, a wrong cidr, or an empty close sent */
-    firc_nf_prefix_t p[3] = {
+    firc_nf_prefix_t p[4] = {
         {.family = 4, .cidr = 24, .addr = {198, 18, 4, 0}},
-        {.family = 6, .cidr = 48, .addr = {0xfd, 0x12, 0x34, 0x56}},
+        {.family = 6, .cidr = 120, .addr = {0xfd, 0x12, 0x34, 0x56, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0}},
         {.family = 4, .cidr = 8, .addr = {10, 0, 0, 0}},
+        {.family = 6, .cidr = 128, .addr = {0x20, 0x01, 0x0d, 0xb8, 0xaa, 0xaa, 0xbb, 0xbb, 0xcc, 0xcc, 0xdd, 0xdd,
+                                            0xee, 0xee, 0xff, 0xff}},
     };
     firc_ktcp_cmds_t out = {0};
-    ASSERT_EQ(FIRC_OK, firc_ktcp_close_cmd(&p[1], 1, &out));
+    ASSERT_EQ(FIRC_OK, firc_ktcp_close_cmd(&p[1], 1, false, &out));
     ASSERT_EQ(0, out.n_cmds);
     ASSERT_EQ(0, out.len);
-    ASSERT_EQ(FIRC_OK, firc_ktcp_close_cmd(p, 3, &out));
+    ASSERT_EQ(FIRC_OK, firc_ktcp_close_cmd(p, 4, false, &out));
     ASSERT_STR_EQ("close\n198.18.4.0/24\n10.0.0.0/8\n\n", out.text);
     ASSERT_EQ(strlen(out.text), out.len);
     ASSERT_EQ(1, out.n_cmds);
     ASSERT_EQ(2, out.counts[0]);
+    firc_ktcp_cmds_free(&out);
+    ASSERT_EQ(FIRC_OK, firc_ktcp_close_cmd(p, 4, true, &out));
+    ASSERT_STR_EQ("close\n198.18.4.0/24\nfd12:3456::100/120\n10.0.0.0/8\n2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff/128\n\n",
+                  out.text);
+    ASSERT_EQ(1, out.n_cmds);
+    ASSERT_EQ(4, out.counts[0]);
     firc_ktcp_cmds_free(&out);
     PASS();
 }
 
 TEST close_splits_at_4096_prefixes(void)
 {
-    /* catches: a close list piling past the line cap, or its overflow sent under another command word */
     static firc_nf_prefix_t p[4097];
     for (unsigned i = 0; i < 4097; i++)
         p[i] = (firc_nf_prefix_t){.family = 4, .cidr = 32, .addr = {10, 1, (uint8_t)(i >> 8), (uint8_t)i}};
     firc_ktcp_cmds_t out = {0};
-    ASSERT_EQ(FIRC_OK, firc_ktcp_close_cmd(p, 4097, &out));
+    ASSERT_EQ(FIRC_OK, firc_ktcp_close_cmd(p, 4097, true, &out));
     ASSERT_EQ(2, out.n_cmds);
     ASSERT_EQ(4096, out.counts[0]);
     ASSERT_EQ(1, out.counts[1]);
@@ -237,12 +242,11 @@ TEST close_splits_at_4096_prefixes(void)
 
 TEST firc_ktcp_line_opens_a_new_map_at_the_4097th_line(void)
 {
-    /* catches: delta lines piling past the line cap into one command that tunvless would cut and ack short */
     firc_ktcp_cmds_t out = {0};
     const firc_ip_t real = {{212, 193, 11, 97}, 4};
     for (unsigned i = 0; i < 4097; i++) {
-        const uint8_t fake[4] = {198, 18, (uint8_t)(i >> 8), (uint8_t)i};
-        ASSERT_EQ(FIRC_OK, firc_ktcp_line(&out, fake, i % 2 ? NULL : &real));
+        const firc_ip_t fake = {{198, 18, (uint8_t)(i >> 8), (uint8_t)i}, 4};
+        ASSERT_EQ(FIRC_OK, firc_ktcp_line(&out, &fake, i % 2 ? NULL : &real));
     }
     ASSERT_EQ(2, out.n_cmds);
     ASSERT_EQ(4096, out.counts[0]);
@@ -256,20 +260,19 @@ TEST firc_ktcp_line_opens_a_new_map_at_the_4097th_line(void)
     PASS();
 }
 
-/* Catches: a v6 real written as dotted bytes, cut at 4 bytes, or its text overflowing the line buffer. */
 TEST a_v6_real_is_written_as_its_text(void)
 {
     firc_ktcp_cmds_t out = {0};
-    const uint8_t fake[4] = {198, 18, 1, 2};
+    const firc_ip_t fake = {{198, 18, 1, 2}, 4};
     firc_ip_t r = {{0}, 16};
     ASSERT_EQ(1, inet_pton(AF_INET6, "2a02:e00:ffec:4b8::1", r.b));
-    ASSERT_EQ(FIRC_OK, firc_ktcp_line(&out, fake, &r));
+    ASSERT_EQ(FIRC_OK, firc_ktcp_line(&out, &fake, &r));
     ASSERT_STR_EQ("map\n198.18.1.2 2a02:e00:ffec:4b8::1\n\n", out.text);
     firc_ktcp_cmds_free(&out);
     firc_ktcp_image_t im = {0};
     add6(&im, 5, 198, 18, 1, 3, "2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff");
     firc_ktcp_image_sort(&im);
-    ASSERT_EQ(FIRC_OK, firc_ktcp_map_cmds(&im, 5, true, &out));
+    ASSERT_EQ(FIRC_OK, firc_ktcp_map_cmds(&im, 5, true, true, &out));
     ASSERT_STR_EQ("mapall\n198.18.1.3 2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff\n\n", out.text);
     firc_ktcp_cmds_free(&out);
     firc_ktcp_image_free(&im);
@@ -302,6 +305,86 @@ TEST a_real_moving_from_v6_to_v4_is_a_change(void)
     PASS();
 }
 
+static void add_pair(firc_ktcp_image_t *im, uint8_t dev, const char *fake, const char *real)
+{
+    firc_ip_t f = {{0}, strchr(fake, ':') ? 16 : 4}, r = {{0}, strchr(real, ':') ? 16 : 4};
+    if (inet_pton(f.len == 16 ? AF_INET6 : AF_INET, fake, f.b) != 1 ||
+        inet_pton(r.len == 16 ? AF_INET6 : AF_INET, real, r.b) != 1 || firc_ktcp_image_add(im, dev, &f, &r) != FIRC_OK)
+        abort();
+}
+
+TEST both_families_sort_by_device_then_length_then_bytes(void)
+{
+    firc_ktcp_image_t im = {0};
+    add_pair(&im, 1, "fd00::2", "2001:db8::2");
+    add_pair(&im, 0, "fd00::9", "2001:db8::9");
+    add_pair(&im, 1, "253.0.0.9", "192.0.2.9");
+    add_pair(&im, 1, "fd00::1", "2001:db8::1");
+    add_pair(&im, 1, "253.0.0.0", "192.0.2.1");
+    add_pair(&im, 1, "fd00::1", "2001:db8::7");
+    add_pair(&im, 1, "fd00::1:0:0:1", "2001:db8::3");
+    firc_ktcp_image_sort(&im);
+    firc_ktcp_cmds_t out = {0};
+    ASSERT_EQ(FIRC_OK, firc_ktcp_map_cmds(&im, 0, true, true, &out));
+    ASSERT_EQ(FIRC_OK, firc_ktcp_map_cmds(&im, 1, true, true, &out));
+    ASSERT_STR_EQ("mapall\nfd00::9 2001:db8::9\n\n"
+                  "mapall\n253.0.0.0 192.0.2.1\n253.0.0.9 192.0.2.9\nfd00::1 2001:db8::7\nfd00::2 2001:db8::2\n"
+                  "fd00::1:0:0:1 2001:db8::3\n\n",
+                  out.text);
+    ASSERT_EQ(6, im.n);
+    ASSERT_EQ(0, im.v[0].dev);
+    firc_ktcp_cmds_free(&out);
+    firc_ktcp_image_free(&im);
+    PASS();
+}
+
+TEST a_diff_of_both_families_names_each_pair_once(void)
+{
+    firc_ktcp_image_t prev = {0}, next = {0};
+    add_pair(&prev, 1, "253.0.0.0", "192.0.2.1");
+    add_pair(&prev, 1, "fd00::", "2001:db8::1");
+    add_pair(&prev, 1, "fd00::5", "2001:db8::5");
+    add_pair(&prev, 1, "fd00::6", "2001:db8::6");
+    add_pair(&next, 1, "253.0.0.0", "192.0.2.1");
+    add_pair(&next, 1, "fd00::5", "2001:db8::55");
+    add_pair(&next, 1, "fd00::6", "2001:db8::6");
+    add_pair(&next, 1, "fd00::7", "2001:db8::7");
+    firc_ktcp_image_sort(&prev);
+    firc_ktcp_image_sort(&next);
+    calls_t c = {0};
+    firc_ktcp_image_diff(&prev, &next, record, &c);
+    ASSERT_EQ(3, c.n);
+    ASSERT_STR_EQ("1 fd00:: -", c.call[0]);
+    ASSERT_STR_EQ("1 fd00::5 2001:db8::55", c.call[1]);
+    ASSERT_STR_EQ("1 fd00::7 2001:db8::7", c.call[2]);
+    firc_ktcp_cmds_t out = {0};
+    const firc_ip_t fake = {{0x20, 0x01, 0x0d, 0xb8, 0xaa, 0xaa, 0xbb, 0xbb, 0xcc, 0xcc, 0xdd, 0xdd, 0xee, 0xee, 0xff, 0xff}, 16};
+    ASSERT_EQ(FIRC_OK, firc_ktcp_line(&out, &fake, &fake));
+    ASSERT_EQ(FIRC_OK, firc_ktcp_line(&out, &fake, NULL));
+    ASSERT_STR_EQ("map\n2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff 2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff\n"
+                  "2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff -\n\n",
+                  out.text);
+    firc_ktcp_cmds_free(&out);
+    firc_ktcp_image_free(&prev);
+    firc_ktcp_image_free(&next);
+    PASS();
+}
+
+TEST a_child_without_ipv6_gets_only_the_ipv4_half(void)
+{
+    firc_ktcp_image_t im = {0};
+    add_pair(&im, 1, "198.18.0.1", "2001:db8::1");
+    add_pair(&im, 1, "fd00::1", "2001:db8::1");
+    firc_ktcp_image_sort(&im);
+    firc_ktcp_cmds_t out = {0};
+    ASSERT_EQ(FIRC_OK, firc_ktcp_map_cmds(&im, 1, true, false, &out));
+    ASSERT_STR_EQ("mapall\n198.18.0.1 2001:db8::1\n\n", out.text);
+    ASSERT_EQ(1, out.counts[0]);
+    firc_ktcp_cmds_free(&out);
+    firc_ktcp_image_free(&im);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -312,7 +395,10 @@ int main(int argc, char **argv)
     RUN_TEST(diff_orders_entered_changed_left);
     RUN_TEST(a_device_s_full_set_splits_at_4096_lines);
     RUN_TEST(map_cmds_append_and_an_empty_mapall_still_clears);
-    RUN_TEST(close_lists_only_v4_prefixes);
+    RUN_TEST(close_lists_ipv6_prefixes_only_for_a_child_that_takes_them);
+    RUN_TEST(both_families_sort_by_device_then_length_then_bytes);
+    RUN_TEST(a_diff_of_both_families_names_each_pair_once);
+    RUN_TEST(a_child_without_ipv6_gets_only_the_ipv4_half);
     RUN_TEST(close_splits_at_4096_prefixes);
     RUN_TEST(firc_ktcp_line_opens_a_new_map_at_the_4097th_line);
     RUN_TEST(a_v6_real_is_written_as_its_text);

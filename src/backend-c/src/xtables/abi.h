@@ -178,6 +178,7 @@ typedef struct firc_xt_nat_range {
 #define XT_CT_STATE_ESTABLISHED 0x02u
 #define XT_CT_STATE_RELATED 0x04u
 #define XT_CT_STATE_NEW 0x08u
+#define XT_CT_STATE_DNAT 0x80u
 #define XT_MULTI_PORTS 15
 #define XT_MULTIPORT_DESTINATION 1u
 #define XT_LIMIT_SCALE 10000u

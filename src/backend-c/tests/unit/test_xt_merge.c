@@ -577,15 +577,15 @@ TEST a_relocating_merge_puts_our_jumps_back_in_place(void) {
     PASS();
 }
 
-/* Catches: a full pass leaving the pool barrier or the capture's jump below firmware rules, or reordering the jumps it staged. */
 TEST a_full_pass_puts_the_barrier_and_the_capture_first(void) {
     static const struct { const char *name, *table, *chain, *jump, *kept; } cases[] = {
         {"f-firc", "filter", "FORWARD", "-j FIRC_POOLREJECT",
          "-A FORWARD -j ACME_FWD\n-A FORWARD -j _NDM_FORWARD\n-A FORWARD -j FIRC_g1\n-A FORWARD -j FIRC_bh\n"
          "-A FORWARD -j FIRC_POOLREJECT\n"},
         {"m-tap", "mangle", "FORWARD", "-j FIRC_TAP", "-A FORWARD -j _NDM_QOS\n-A FORWARD -j FIRC_TAP\n"},
+        {"f-redirin", "filter", "INPUT", "-j _NDM_ACL_IN", "-A INPUT -j FIRC_REDIRIN\n-A INPUT -j _NDM_ACL_IN\n"},
     };
-    for (size_t c = 0; c < 2; c++) {
+    for (size_t c = 0; c < 3; c++) {
         for (size_t f = 0; f < 2; f++) {
             for (int relocate = 0; relocate < 2; relocate++) {
                 firc_xt_info_t si, wi, ni;
@@ -663,6 +663,39 @@ TEST a_relocating_merge_of_a_table_in_place_changes_nothing(void) {
             free(want);
             free(nb);
             free(oi);
+        }
+    }
+    PASS();
+}
+
+TEST the_redirin_jump_stays_behind_the_acl_jump_on_every_pass(void) {
+    static const char *const bases[] = {"f-acl", "f-redirin"};
+    for (size_t f = 0; f < 2; f++) {
+        for (size_t b = 0; b < 2; b++) {
+            for (int relocate = 0; relocate < 2; relocate++) {
+                firc_xt_info_t bi, wi, ni;
+                uint8_t *base = NULL, *want = NULL, *nb = NULL;
+                int32_t *oi = NULL;
+                char why[256];
+                ASSERTm(bases[b], firc_test_xt_read(bases[b], k_fams[f], &bi, &base));
+                ASSERTm("f-redirin", firc_test_xt_read("f-redirin", k_fams[f], &wi, &want));
+                firc_test_stage_t *s = firc_test_stage_new();
+                firc_test_stage_rules_file(s, "f-redirin", k_fams[f]);
+                s->stage.sweep_prefix = "FIRC_";
+                s->stage.relocate_jumps = relocate != 0;
+                ASSERT_EQ_FMTm(why, FIRC_OK, run(k_fams[f], &bi, base, &s->stage, &ni, &nb, &oi, why, sizeof(why)), "%d");
+                ASSERTm(bases[b], firc_test_xt_same(k_fams[f], &wi, want, &ni, nb));
+                char *text = firc_test_xt_print(k_fams[f], "filter", &ni, nb);
+                char *input = lines_of(text, "INPUT");
+                ASSERT_STR_EQm(bases[b], "-A INPUT -j _NDM_ACL_IN\n-A INPUT -j FIRC_REDIRIN\n", input);
+                free(input);
+                free(text);
+                firc_test_stage_free(s);
+                free(base);
+                free(want);
+                free(nb);
+                free(oi);
+            }
         }
     }
     PASS();
@@ -792,6 +825,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_relocating_merge_puts_our_jumps_back_in_place);
     RUN_TEST(a_full_pass_puts_the_barrier_and_the_capture_first);
     RUN_TEST(a_relocating_merge_of_a_table_in_place_changes_nothing);
+    RUN_TEST(the_redirin_jump_stays_behind_the_acl_jump_on_every_pass);
     RUN_TEST(relocation_needs_a_sweep_prefix);
     GREATEST_MAIN_END();
 }

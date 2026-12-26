@@ -292,8 +292,8 @@ static void raise_it(void *ud, const char *table) {
     firc_cancel_raise(ud);
 }
 
-static enum greatest_test_res has_after_lacking(bool target, const char *name, uint8_t rev) {
-    firc_fake_xt_t *f = fake_with("firmware", FIRC_IPT_PROTO_IPV4);
+static enum greatest_test_res has_after_lacking(firc_ipt_proto_t fam, bool target, const char *name, uint8_t rev) {
+    firc_fake_xt_t *f = fake_with("firmware", fam);
     firc_fake_xt_lack(f, target, name, rev);
     firc_xt_t *xt = firc_fake_xt_handle(f);
     log_start(FIRC_LOG_INFO);
@@ -310,38 +310,34 @@ static enum greatest_test_res has_after_lacking(bool target, const char *name, u
     PASS();
 }
 
-/* Catches: firc_xt_has answering true for a REDIRECT the probe found missing, or false for what it found. */
 TEST a_missing_redirect_is_reported_by_has(void) {
-    CHECK_CALL(has_after_lacking(true, "REDIRECT", 0));
+    CHECK_CALL(has_after_lacking(FIRC_IPT_PROTO_IPV4, true, "REDIRECT", 0));
+    CHECK_CALL(has_after_lacking(FIRC_IPT_PROTO_IPV6, true, "REDIRECT", 0));
     PASS();
 }
 
-/* Catches: firc_xt_has answering true for an addrtype the probe found missing, or asking another revision of it. */
 TEST a_missing_addrtype_is_reported_by_has(void) {
-    CHECK_CALL(has_after_lacking(false, "addrtype", 1));
+    CHECK_CALL(has_after_lacking(FIRC_IPT_PROTO_IPV4, false, "addrtype", 1));
+    CHECK_CALL(has_after_lacking(FIRC_IPT_PROTO_IPV6, false, "addrtype", 1));
     PASS();
 }
 
-/* Catches: a name matched without its case, so the MARK target answers for the mark match or the other way round. */
 TEST has_tells_a_target_from_its_match_by_case(void) {
-    CHECK_CALL(has_after_lacking(true, "MARK", 2));
-    CHECK_CALL(has_after_lacking(false, "mark", 1));
+    CHECK_CALL(has_after_lacking(FIRC_IPT_PROTO_IPV4, true, "MARK", 2));
+    CHECK_CALL(has_after_lacking(FIRC_IPT_PROTO_IPV4, false, "mark", 1));
     PASS();
 }
 
-/* Catches: firc_xt_has answering yes on a v6 handle for REDIRECT or addrtype, which the encoder refuses in v6. */
-TEST has_says_no_for_what_v6_never_writes(void) {
-    for (size_t i = 0; i < 2; i++) {
-        firc_fake_xt_t *f = firc_fake_xt_new(k_fams[i]);
-        firc_xt_t *xt = firc_fake_xt_handle(f);
-        ASSERT_EQ_FMT(FIRC_OK, firc_xt_probe(xt), "%d");
-        ASSERT_EQ(i == 0, firc_xt_has(xt, "REDIRECT"));
-        ASSERT_EQ(i == 0, firc_xt_has(xt, "addrtype"));
-        ASSERT(firc_xt_has(xt, "DNAT"));
-        ASSERT(firc_xt_has(xt, "mark"));
-        firc_xt_free(xt);
-        firc_fake_xt_free(f);
-    }
+TEST has_says_yes_for_the_v6_redirect_and_addrtype_the_probe_found(void) {
+    firc_fake_xt_t *f = firc_fake_xt_new(FIRC_IPT_PROTO_IPV6);
+    firc_xt_t *xt = firc_fake_xt_handle(f);
+    ASSERT_EQ_FMT(FIRC_OK, firc_xt_probe(xt), "%d");
+    ASSERT(firc_xt_has(xt, "REDIRECT"));
+    ASSERT(firc_xt_has(xt, "addrtype"));
+    ASSERT(firc_xt_has(xt, "DNAT"));
+    ASSERT(firc_xt_has(xt, "mark"));
+    firc_xt_free(xt);
+    firc_fake_xt_free(f);
     PASS();
 }
 
@@ -870,7 +866,6 @@ TEST the_fake_refuses_unknown_ip_flags(void) {
     PASS();
 }
 
-/* Catches: a fake that refuses a table iptables-restore wrote on a real kernel, so the goldens and the fake disagree. */
 TEST the_fake_takes_every_golden(void) {
     for (size_t i = 0; i < firc_test_xt_n_all; i++) {
         for (size_t v = 0; v < 2; v++) {
@@ -879,7 +874,6 @@ TEST the_fake_takes_every_golden(void) {
             if (strcmp(firc_test_xt_all[i].name, "m-tap") == 0 && sizeof(long) == 4) { variant = "ilp32"; }
             if (v == 1 && variant == NULL) { continue; }
             for (size_t fi = 0; fi < 2; fi++) {
-                if (!firc_test_xt_in_family(firc_test_xt_all[i].name, k_fams[fi])) { continue; }
                 firc_fake_xt_t *f = firc_fake_xt_new(k_fams[fi]);
                 firc_xt_info_t info, now;
                 uint8_t *blob = NULL;
@@ -1478,7 +1472,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_missing_redirect_is_reported_by_has);
     RUN_TEST(a_missing_addrtype_is_reported_by_has);
     RUN_TEST(has_tells_a_target_from_its_match_by_case);
-    RUN_TEST(has_says_no_for_what_v6_never_writes);
+    RUN_TEST(has_says_yes_for_the_v6_redirect_and_addrtype_the_probe_found);
     RUN_TEST(a_cancel_stops_the_write);
     RUN_TEST(a_refused_rule_writes_nothing_and_is_quoted);
     RUN_TEST(a_jump_to_a_missing_chain_is_io_and_named);

@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "firc/fakeip_addr.h"
 #include "firc/log.h"
 
 #define FIRC_TUN_LINE_MAX 1024
@@ -61,9 +62,6 @@ typedef enum {
     FIRC_TEV_BAD
 } firc_tev_kind_t;
 
-/* index and active_index are tunvless's node numbers, -1 when absent; pos and active_pos are the
-   positions in the list last given for the tunnel, filled by tunsup, -1 when unknown. For a map ack,
-   tunsup fills expect with the line count sent and sets drift when count differs from it. */
 typedef struct {
     firc_tev_kind_t kind;
     char dev[16];
@@ -83,10 +81,11 @@ typedef struct {
     bool active_v6[8];
     size_t n_active;
     uint16_t tcp_port;
+    uint16_t tcp_port6;
     uint16_t ib_port;
     char istate[16];
     uint32_t rx, tx;
-    uint8_t fake[4];
+    firc_ip_t fake;
     int expect;
     bool drift;
     bool check_ok;

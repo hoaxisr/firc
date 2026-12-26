@@ -442,6 +442,23 @@ TEST a_bad_tcp_port_is_bad(void)
     PASS();
 }
 
+TEST ready_carries_the_ipv6_port_beside_the_ipv4_one(void)
+{
+    firc_tev_t e = parse("{\"type\":\"ready\",\"dev\":\"tunvless3\",\"tcpPort\":3603,\"tcpPort6\":3604}");
+    ASSERT_EQ(FIRC_TEV_READY, e.kind);
+    ASSERT_EQ(3603, e.tcp_port);
+    ASSERT_EQ(3604, e.tcp_port6);
+    e = parse("{\"type\":\"ready\",\"dev\":\"tunvless3\",\"tcpPort\":3603,\"tcpPort6\":0}");
+    ASSERT_EQ(3603, e.tcp_port);
+    ASSERT_EQ(0, e.tcp_port6);
+    e = parse("{\"type\":\"ready\",\"dev\":\"tunvless3\",\"tcpPort\":3603}");
+    ASSERT_EQ(FIRC_TEV_READY, e.kind);
+    ASSERT_EQ(0, e.tcp_port6);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"ready\",\"dev\":\"t\",\"tcpPort\":3603,\"tcpPort6\":65536}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"ready\",\"dev\":\"t\",\"tcpPort\":3603,\"tcpPort6\":\"3603\"}").kind);
+    PASS();
+}
+
 TEST map_and_close_carry_counts(void)
 {
     /* catches: the map or close ack unrecognised, its count not read, or a bad count accepted */
@@ -913,16 +930,21 @@ TEST tunproto_rejects_bad_dsyown(void)
     PASS();
 }
 
-TEST miss_needs_a_dotted_quad_fake(void)
+TEST miss_carries_a_fake_of_either_family(void)
 {
-    /* catches: the fake key misspelt, its bytes reversed, or an IPv6, short or garbage fake accepted */
     firc_tev_t e = parse("{\"type\":\"miss\",\"fake\":\"198.18.11.7\"}");
     ASSERT_EQ(FIRC_TEV_MISS, e.kind);
-    ASSERT_EQ(198, e.fake[0]);
-    ASSERT_EQ(18, e.fake[1]);
-    ASSERT_EQ(11, e.fake[2]);
-    ASSERT_EQ(7, e.fake[3]);
-    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"miss\",\"fake\":\"::1\"}").kind);
+    ASSERT_EQ(198, e.fake.b[0]);
+    ASSERT_EQ(18, e.fake.b[1]);
+    ASSERT_EQ(11, e.fake.b[2]);
+    ASSERT_EQ(7, e.fake.b[3]);
+    ASSERT_EQ(4, e.fake.len);
+    e = parse("{\"type\":\"miss\",\"fake\":\"fd37:9a5c:be10::102\"}");
+    ASSERT_EQ(FIRC_TEV_MISS, e.kind);
+    ASSERT_EQ(16, e.fake.len);
+    static const uint8_t want[16] = {0xfd, 0x37, 0x9a, 0x5c, 0xbe, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2};
+    ASSERT_MEM_EQ(want, e.fake.b, 16);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"miss\",\"fake\":\"fd37::1::2\"}").kind);
     ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"miss\",\"fake\":\"198.18.11\"}").kind);
     ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"miss\",\"fake\":\"198.18.11.256\"}").kind);
     ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"miss\",\"fake\":\"x\"}").kind);
@@ -1264,6 +1286,7 @@ int main(int argc, char **argv)
     RUN_TEST(an_empty_active_list_is_no_live_node);
     RUN_TEST(ready_carries_tcp_port_and_absent_reads_as_zero);
     RUN_TEST(a_bad_tcp_port_is_bad);
+    RUN_TEST(ready_carries_the_ipv6_port_beside_the_ipv4_one);
     RUN_TEST(map_and_close_carry_counts);
     RUN_TEST(bytes_carry_two_u32_counts);
     RUN_TEST(inbound_event_parses);
@@ -1271,7 +1294,7 @@ int main(int argc, char **argv)
     RUN_TEST(inbound_why_is_cut_to_its_field);
     RUN_TEST(ibytes_parse_like_bytes);
     RUN_TEST(inbounds_ack_has_count);
-    RUN_TEST(miss_needs_a_dotted_quad_fake);
+    RUN_TEST(miss_carries_a_fake_of_either_family);
     RUN_TEST(tunproto_parses_dsy);
     RUN_TEST(dsy_user_name_ok_follows_the_name_rule);
     RUN_TEST(parse_dsy_reads_string_ids);

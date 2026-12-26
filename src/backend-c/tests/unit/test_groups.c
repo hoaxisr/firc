@@ -2737,11 +2737,12 @@ static void clash_cb(firc_loop_t *loop, void *ud) {
     (void)loop;
     clash_call_t *c = ud;
     static const uint16_t none[FIRC_KTCP_DEVICES] = {0};
+    static const bool none6[FIRC_KTCP_DEVICES] = {false};
     char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP] = {{0}};
     bool flags[FIRC_KTCP_DEVICES] = {false};
     snprintf(names[1], sizeof names[1], "tunvless1");
     flags[1] = true;
-    firc_app_set_tunnels(c->h->app, none, (const char(*)[FIRC_KTCP_NAME_CAP])names, flags);
+    firc_app_set_tunnels(c->h->app, none, (const char(*)[FIRC_KTCP_NAME_CAP])names, flags, none6);
     static const char *const ids[] = {"0a1b2d05", "0a1b2d06"};
     c->ok = true;
     for (size_t i = 0; i < 2; i++) {

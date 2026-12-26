@@ -356,7 +356,8 @@ int main(void) {
     transport_pin_host("pinned2");
     transport_pin_host("six1");
     transport_pin_host("dlpin1");
-    ctlmap_init(htonl(0xc6120000u), 15);
+    struct cm_addr pool = cm_v4(htonl(0xc6120000u)), fake1 = cm_v4(htonl(0xc6120001u)), fake3 = cm_v4(htonl(0xc6120003u));
+    ctlmap_init(&pool, 15, &(struct cm_addr){ { 0 } }, 0);
     static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear, on_fallback, on_refused, on_svc, on_net, on_names_cmd, on_names_ack };
     check("resolver thread started", 0, ctln_start(&h));
     int p[2];
@@ -369,16 +370,15 @@ int main(void) {
     put("map\n198.18.0.1 1.2.3.4\n198.18.0.2 -\n\nclose\n198.18.0.0/24\n\nmapall\n198.18.0.3 1.2.3.4\n\n");
     cmd((const char *[]){ "hold1", "bad1" }, 2);
     check("ack: one per command, with the usable count", 2, wait_for(&g_ack_n, 1, 1000) == 1 ? g_acks[0] : -1);
-    uint32_t cb[2];
+    struct cm_addr cb[2];
     uint8_t cl[2];
-    /* catches: map and close lines read as nodes, or a nodes command read as map lines */
     check("map and mapall acked apart from nodes", 1,
           wait_for(&g_map_ack_n, 2, 1000) == 2 && g_map_acks[0] == 2 && g_map_acks[1] == 1);
     struct cm_real real;
-    check("mapall read as mapall", 1, ctlmap_lookup(htonl(0xc6120001u), &real) == CM_NONE &&
-          ctlmap_lookup(htonl(0xc6120003u), &real) == CM_REAL);
+    check("mapall read as mapall", 1, ctlmap_lookup(&fake1, &real) == CM_NONE &&
+          ctlmap_lookup(&fake3, &real) == CM_REAL);
     check("close posted, not acked", 1,
-          ctlmap_take_closes(cb, cl, 2, NULL) == 1 && cb[0] == htonl(0xc6120000u) && cl[0] == 24);
+          ctlmap_take_closes(cb, cl, 2, NULL) == 1 && !memcmp(&cb[0], &pool, sizeof pool) && cl[0] == 120);
     put("epoch eth3\nepoch a/b\nepoch \xc3\xa9th\nepoch e\x01h\nepoch abcdefghijklmno\n"
         "epoch abcdefghijklmnop\nepoch\nepoch \nepoch a b\nclear\nclear x\nnet\nnetx\nmap\n198.18.0.4 1.2.3.4\n\n");
     check("verbs read in order before the next map", 3, wait_for(&g_map_ack_n, 3, 1000));

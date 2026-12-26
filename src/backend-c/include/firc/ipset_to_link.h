@@ -140,9 +140,7 @@ const char *firc_ipset_to_link_chain(const firc_ipset_to_link_t *l);
 bool firc_nf_prefixes_narrow(const firc_nf_prefixes_t *was, const firc_nf_prefixes_t *now);
 /* Prefixes of was not covered by now (same family rules as firc_nf_prefixes_narrow); out overwritten. */
 firc_err_t firc_nf_prefixes_lost(const firc_nf_prefixes_t *was, const firc_nf_prefixes_t *now, firc_nf_prefixes_t *out);
-/* Joins the prefixes of p in family into to, which stays sorted and unique; n log n plus linear in to->n.
-   FIRC_ERR_NOMEM leaves to as it was. */
-firc_err_t firc_nf_prefixes_join(firc_nf_prefixes_t *to, const firc_nf_prefix_t *p, size_t n, uint8_t family);
+firc_err_t firc_nf_prefixes_join(firc_nf_prefixes_t *to, const firc_nf_prefix_t *p, size_t n);
 void firc_nf_prefixes_clear(firc_nf_prefixes_t *p);
 
 void firc_nf_devices_clear(firc_nf_devices_t *d);

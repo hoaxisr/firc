@@ -135,6 +135,7 @@ static bool fx_up(fx_t *f, unsigned link_flags)
     unsetenv("FAKE_STDIN_DIR");
     unsetenv("FAKE_SLEEP");
     unsetenv("FAKE_TCPPORT");
+    unsetenv("FAKE_TCPPORT6");
     unsetenv("FAKE_MAPCOUNT");
     unsetenv("FAKE_PINCOUNT");
     unsetenv("FAKE_MISS");
@@ -2263,6 +2264,7 @@ typedef struct {
     uint16_t ports[FIRC_KTCP_DEVICES];
     char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP];
     bool desync[FIRC_KTCP_DEVICES];
+    bool v6[FIRC_KTCP_DEVICES];
     int n_ports;
     const firc_ktcp_image_t *cur;
     firc_ktcp_image_t im[3];
@@ -2284,9 +2286,10 @@ static void kx_reset(void)
 }
 
 static void kx_ports(const uint16_t ports[FIRC_KTCP_DEVICES], const char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP],
-                     const bool desync[FIRC_KTCP_DEVICES], void *ud)
+                     const bool desync[FIRC_KTCP_DEVICES], const bool v6[FIRC_KTCP_DEVICES], void *ud)
 {
     (void)ud;
+    memcpy(g_kx.v6, v6, sizeof g_kx.v6);
     memcpy(g_kx.desync, desync, sizeof g_kx.desync);
     memcpy(g_kx.ports, ports, sizeof g_kx.ports);
     memcpy(g_kx.names, names, sizeof g_kx.names);
@@ -2299,11 +2302,12 @@ static const firc_ktcp_image_t *kx_image(void *ud)
     return g_kx.cur != NULL ? g_kx.cur : &g_kx.im[0];
 }
 
-static bool kx_real_of(uint8_t dev, const uint8_t fake[4], firc_ip_t *real, void *ud)
+static bool kx_real_of(uint8_t dev, const firc_ip_t *fake, firc_ip_t *real, void *ud)
 {
     (void)ud;
     for (size_t i = 0; i < g_kx.real.n; i++) {
-        if (g_kx.real.v[i].dev == dev && memcmp(g_kx.real.v[i].fake, fake, 4) == 0) {
+        if (g_kx.real.v[i].dev == dev && g_kx.real.v[i].fake_len == fake->len &&
+            memcmp(g_kx.real.v[i].fake, fake->b, fake->len) == 0) {
             memset(real, 0, sizeof(*real));
             memcpy(real->b, g_kx.real.v[i].real, 16);
             real->len = g_kx.real.v[i].real_len;
@@ -2343,21 +2347,19 @@ static void kx_attach(fx_t *f)
 
 static void pair(firc_ktcp_image_t *im, uint8_t dev, const char *fake, const char *real)
 {
-    uint8_t a[4];
-    firc_ip_t b = {{0}, 4};
-    inet_pton(AF_INET, fake, a);
+    firc_ip_t a = {{0}, 4}, b = {{0}, 4};
+    inet_pton(AF_INET, fake, a.b);
     inet_pton(AF_INET, real, b.b);
-    (void)firc_ktcp_image_add(im, dev, a, &b);
+    (void)firc_ktcp_image_add(im, dev, &a, &b);
     firc_ktcp_image_sort(im);
 }
 
 static void pair6(firc_ktcp_image_t *im, uint8_t dev, const char *fake, const char *real)
 {
-    uint8_t a[4];
-    firc_ip_t b = {{0}, 16};
-    inet_pton(AF_INET, fake, a);
+    firc_ip_t a = {{0}, strchr(fake, ':') != NULL ? 16 : 4}, b = {{0}, 16};
+    inet_pton(a.len == 16 ? AF_INET6 : AF_INET, fake, a.b);
     inet_pton(AF_INET6, real, b.b);
-    (void)firc_ktcp_image_add(im, dev, a, &b);
+    (void)firc_ktcp_image_add(im, dev, &a, &b);
     firc_ktcp_image_sort(im);
 }
 
@@ -3545,14 +3547,108 @@ TEST attaching_the_hooks_publishes_the_ports_held(void)
     PASS();
 }
 
-/* catches: the pool set through the tunnel runner never reaching a kernel-TCP child's --tcp-pool */
+static void pool6_on(fx_t *f)
+{
+    static const firc_ip_t base = {{0xfd, 0x37, 0x9a, 0x5c, 0xbe, 0x10}, 16};
+    firc_tunrun_set_tcp_pool(f->run, &base, 48);
+}
+
+static const firc_nf_prefix_t k_both[2] = {
+    {.family = 4, .cidr = 24, .addr = {198, 18, 0, 0}},
+    {.family = 6, .cidr = 120, .addr = {0xfd, 0x37, 0x9a, 0x5c, 0xbe, 0x10}},
+};
+
+TEST a_child_with_an_ipv6_port_is_fed_both_families(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    ktcp_env(&f);
+    setenv("FAKE_MISS", "{\"type\":\"miss\",\"fake\":\"fd37:9a5c:be10::107\"}", 1);
+    kx_attach(&f);
+    pool6_on(&f);
+    pair(&g_kx.im[0], 0, "198.18.0.1", "192.0.2.1");
+    pair6(&g_kx.im[0], 0, "fd37:9a5c:be10::1", "2001:db8::1");
+    pair(&g_kx.im[1], 0, "198.18.0.1", "192.0.2.1");
+    pair6(&g_kx.im[1], 0, "fd37:9a5c:be10::2", "2001:db8::2");
+    pair6(&g_kx.real, 0, "fd37:9a5c:be10::107", "2001:db8::77");
+    apply_yaml(&f, "tunnels:\n" KT_TUN("a", "0", KT_ON));
+#define BOTH_FED KT_FIRST "mapall\n198.18.0.1 192.0.2.1\nfd37:9a5c:be10::1 2001:db8::1\n\n"                       \
+                          "map\nfd37:9a5c:be10::107 2001:db8::77\n\n"
+    ASSERT(run_until_tail(&f, "tunvless0", BOTH_FED, 3000));
+    ASSERT_EQ(3600, g_kx.ports[0]);
+    ASSERT(g_kx.v6[0]);
+    ASSERT_FALSE(g_kx.v6[1]);
+    firc_tunrun_map_pushed(f.run, &g_kx.im[0], &g_kx.im[1]);
+    ASSERT_EQ(1, firc_tunrun_close(f.run, 0, k_both, 2));
+    ASSERT(run_until_tail(&f, "tunvless0", BOTH_FED "map\nfd37:9a5c:be10::1 -\nfd37:9a5c:be10::2 2001:db8::2\n\n"
+                                                    "close\n198.18.0.0/24\nfd37:9a5c:be10::/120\n\n", 2000));
+#undef BOTH_FED
+    unsetenv("FAKE_MISS");
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_child_whose_ipv6_port_is_zero_is_fed_ipv4_only(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    ktcp_env(&f);
+    kx_attach(&f);
+    pool6_on(&f);
+    pair(&g_kx.im[0], 0, "198.18.0.1", "192.0.2.1");
+    pair6(&g_kx.im[0], 0, "fd37:9a5c:be10::1", "2001:db8::1");
+    pair(&g_kx.im[1], 0, "198.18.0.2", "192.0.2.2");
+    pair6(&g_kx.im[1], 0, "fd37:9a5c:be10::2", "2001:db8::2");
+    apply_yaml(&f, "tunnels:\n" KT_TUN("a", "0", KT_ON));
+    ASSERT(run_until_port(&f, 0, 3600, 3000));
+    ASSERT(g_kx.v6[0]);
+    setenv("FAKE_TCPPORT6", "0", 1);
+    ASSERT_EQ(FIRC_OK, firc_tunrun_restart(f.run, "a"));
+    ASSERT_EQ(2, run_until_starts(&f, "tunvless0", 2, 3000));
+    ASSERT(run_until_tail(&f, "tunvless0", KT_FIRST "mapall\n198.18.0.1 192.0.2.1\n\n", 3000));
+    ASSERT_EQ(3600, g_kx.ports[0]);
+    ASSERT_FALSE(g_kx.v6[0]);
+    firc_tunrun_map_pushed(f.run, &g_kx.im[0], &g_kx.im[1]);
+    ASSERT_EQ(0, firc_tunrun_close(f.run, 0, &k_both[1], 1));
+    ASSERT_EQ(1, firc_tunrun_close(f.run, 0, k_both, 2));
+    ASSERT(run_until_tail(&f, "tunvless0", KT_FIRST "mapall\n198.18.0.1 192.0.2.1\n\n"
+                                                    "map\n198.18.0.1 -\n198.18.0.2 192.0.2.2\n\n"
+                                                    "close\n198.18.0.0/24\n\n", 2000));
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_tunnel_that_loses_its_port_loses_ipv6_with_it(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    ktcp_env(&f);
+    kx_attach(&f);
+    pool6_on(&f);
+    apply_yaml(&f, "tunnels:\n" KT_TUN("a", "0", KT_ON));
+    ASSERT(run_until_port(&f, 0, 3600, 3000));
+    ASSERT(g_kx.v6[0]);
+    apply_yaml(&f, "tunnels:\n" KT_TUN("a", "0", ""));
+    ASSERT_EQ(0, g_kx.ports[0]);
+    ASSERT_FALSE(g_kx.v6[0]);
+    setenv("FAKE_TCPPORT", "0", 1);
+    setenv("FAKE_TCPPORT6", "3600", 1);
+    apply_yaml(&f, "tunnels:\n" KT_TUN("a", "0", KT_ON));
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "a", FIRC_TUN_ST_UP, 3000));
+    run_ms(&f, 200);
+    ASSERT_EQ(0, g_kx.ports[0]);
+    ASSERT_FALSE(g_kx.v6[0]);
+    fx_down(&f);
+    PASS();
+}
+
 TEST the_pool_set_on_the_runner_reaches_the_child(void)
 {
     static fx_t f;
     ASSERT(fx_up(&f, 0));
     ktcp_env(&f);
-    static const uint8_t base[4] = {198, 18, 0, 0};
-    firc_tunrun_set_tcp_pool(f.run, base, 15);
+    static const firc_ip_t base = {{198, 18, 0, 0}, 4};
+    firc_tunrun_set_tcp_pool(f.run, &base, 15);
     apply_yaml(&f, "tunnels:\n" KT_TUN("a", "0", KT_ON));
     ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
     ASSERT(argv_has(&f, "--tcp-pool"));
@@ -8025,6 +8121,9 @@ SUITE(tunrun)
     RUN_TEST(byte_counters_follow_the_tunnel_not_the_name);
     RUN_TEST(attaching_the_hooks_publishes_the_ports_held);
     RUN_TEST(the_pool_set_on_the_runner_reaches_the_child);
+    RUN_TEST(a_child_with_an_ipv6_port_is_fed_both_families);
+    RUN_TEST(a_child_whose_ipv6_port_is_zero_is_fed_ipv4_only);
+    RUN_TEST(a_tunnel_that_loses_its_port_loses_ipv6_with_it);
     RUN_TEST(inbounds_go_out_after_ready);
     RUN_TEST(a_whole_group_inbound_sends_a_star);
     RUN_TEST(a_restarted_child_gets_them_again);

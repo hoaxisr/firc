@@ -718,17 +718,18 @@ const char *firc_fakeip_name_of(const firc_fakeip_t *f, const firc_ip_t *addr) {
 
 bool firc_fakeip_pair_of(const firc_fakeip_t *f, const firc_ip_t *fake, const char **group_id, firc_ip_t *real) {
     if (f == NULL || fake == NULL) { return false; }
-    for (const mapping_t *m = f->by_addr[FAM_V4][addr_bucket(fake)]; m != NULL; m = m->rnext[FAM_V4]) {
-        if (!ip_equal(&m->addr[FAM_V4], fake)) { continue; }
-        unsigned fi = m->has_real[FAM_V4] ? FAM_V4 : FAM_V6;
-        if (!m->has_real[fi]) { return false; }
+    unsigned fi = fake->len == 4 ? FAM_V4 : FAM_V6;
+    for (const mapping_t *m = f->by_addr[fi][addr_bucket(fake)]; m != NULL; m = m->rnext[fi]) {
+        if (!ip_equal(&m->addr[fi], fake)) { continue; }
+        unsigned ri = m->has_real[fi] ? fi : FAM_V6;
+        if (!m->has_real[ri]) { return false; }
         *group_id = m->owner->id;
-        *real = m->real[fi];
+        *real = m->real[ri];
         return true;
     }
     for (const group_t *g = f->groups; g != NULL; g = g->next) {
         for (unsigned k = 0; k < N_KIND; k++) {
-            for (const quarantined_t *q = list_of_c(g, k, FAM_V4)->q_head; q != NULL; q = q->next) {
+            for (const quarantined_t *q = list_of_c(g, k, fi)->q_head; q != NULL; q = q->next) {
                 if (q->has_real && ip_equal(&q->addr, fake)) {
                     *group_id = g->id;
                     *real = q->real;

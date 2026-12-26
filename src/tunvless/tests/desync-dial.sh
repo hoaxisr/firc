@@ -127,7 +127,7 @@ start_tun() {
 exec 7<>"$tmp/in"
 
 start_tun "$tmp/mem.bin"
-check "nodeless desync tunnel reports ready" '{"type":"ready","dev":"dsd0","tcpPort":3600}' "$(grep '"ready"' "$EV" | head -1)"
+check "nodeless desync tunnel reports ready" '{"type":"ready","dev":"dsd0","tcpPort":3600,"tcpPort6":0}' "$(grep '"ready"' "$EV" | head -1)"
 check "the memory file is created at start" yes "$([ -s "$tmp/mem.bin" ] && echo yes || echo no)"
 check "a map command is acknowledged" '{"type":"map","count":1}' "$(grep '"type":"map"' "$EV" | head -1)"
 

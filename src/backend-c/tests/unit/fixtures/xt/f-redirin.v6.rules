@@ -1,0 +1,5 @@
+*filter
+:FIRC_REDIRIN - [0:0]
+-A FIRC_REDIRIN -p tcp -m mark --mark 0x40000000/0x40000000 -m conntrack --ctstate DNAT -m tcp --dport 3600:3699 -j ACCEPT
+-A INPUT -j FIRC_REDIRIN
+COMMIT

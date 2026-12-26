@@ -16,14 +16,28 @@ static const char *const k_jump[] = {"-p", "tcp", "-m", "mark", "--mark", "0x400
                                      "!", "--dst-type", "LOCAL", "-j", "FIRC_REDIR"};
 static const firc_redir_group_t k_two[] = {{0x40050000u, 3603}, {0x40060000u, 3600}};
 
-static bool rig_up(rig_t *r) {
-    r->fake = firc_fake_ipt_new(FIRC_IPT_PROTO_IPV4);
+static const char *const k_acl_jump[] = {"-j", "_NDM_ACL_IN"};
+static const char *const k_acl_rule[] = {"-i", "br0", "-j", "ACCEPT"};
+static const char *const k_accept[] = {"-p", "tcp", "-m", "mark", "--mark", "0x40000000/0x40000000", "-m",
+                                       "conntrack", "--ctstate", "DNAT", "-m", "tcp", "--dport", "3600:3699", "-j", "ACCEPT"};
+static const char *const k_input_jump[] = {"-j", "FIRC_REDIRIN"};
+
+static bool rig_up_fam(rig_t *r, firc_ipt_proto_t fam) {
+    r->fake = firc_fake_ipt_new(fam);
     const char *const *rules[1] = {k_foreign};
     size_t lens[1] = {4};
     firc_fake_ipt_set_initial_rules(r->fake, "nat", "PREROUTING", rules, lens, 1);
+    const char *const *acl[1] = {k_acl_rule};
+    size_t acl_lens[1] = {4};
+    firc_fake_ipt_set_initial_rules(r->fake, "filter", "_NDM_ACL_IN", acl, acl_lens, 1);
+    const char *const *input[1] = {k_acl_jump};
+    size_t input_lens[1] = {2};
+    firc_fake_ipt_set_initial_rules(r->fake, "filter", "INPUT", input, input_lens, 1);
     r->ipt = firc_ipt_new(firc_fake_ipt_as_xt(r->fake), "FIRC_");
     return r->ipt != NULL;
 }
+
+static bool rig_up(rig_t *r) { return rig_up_fam(r, FIRC_IPT_PROTO_IPV4); }
 
 static void rig_down(rig_t *r) {
     firc_ipt_free(r->ipt);
@@ -137,16 +151,6 @@ TEST the_jump_excludes_local_destinations(void) {
     PASS();
 }
 
-/* Catches: a REDIRECT staged on an IPv6 engine, whose tunnel path cannot dial. */
-TEST a_v6_engine_is_refused(void) {
-    firc_fake_ipt_t *fake = firc_fake_ipt_new(FIRC_IPT_PROTO_IPV6);
-    firc_ipt_t *ipt = firc_ipt_new(firc_fake_ipt_as_xt(fake), "FIRC_");
-    ASSERT(ipt != NULL);
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_redir_build_rules(ipt, "FIRC_", k_two, 2, NULL, 0));
-    firc_ipt_free(ipt);
-    PASS();
-}
-
 static firc_err_t write_skipping(rig_t *r, const firc_redir_group_t *g, size_t n, const char (*skip)[16], size_t ns) {
     firc_err_t err = firc_netfilter_register_base_chains(r->ipt, NULL);
     if (err == FIRC_OK) { err = firc_redir_build_rules(r->ipt, "FIRC_", g, n, skip, ns); }
@@ -191,6 +195,123 @@ TEST skips_without_a_group_stage_nothing(void) {
     PASS();
 }
 
+static firc_err_t write_input(rig_t *r, bool with_groups, bool with_input, bool full) {
+    firc_err_t err = firc_netfilter_register_base_chains(r->ipt, NULL);
+    if (err == FIRC_OK && with_groups) { err = firc_redir_build_rules(r->ipt, "FIRC_", k_two, 2, NULL, 0); }
+    if (err == FIRC_OK && with_input) { err = firc_redir_build_input(r->ipt, "FIRC_"); }
+    if (err != FIRC_OK) {
+        firc_ipt_discard(r->ipt);
+        return err;
+    }
+    return full ? firc_ipt_commit_full(r->ipt) : firc_ipt_commit(r->ipt);
+}
+
+static bool chains_equal(rig_t *a, rig_t *b, const char *table, const char *chain) {
+    firc_ipt_rule_t *const *ra = NULL, *const *rb = NULL;
+    size_t na = 0, nb = 0;
+    if (!firc_fake_ipt_get_rules(a->fake, table, chain, &ra, &na) ||
+        !firc_fake_ipt_get_rules(b->fake, table, chain, &rb, &nb) || na != nb) {
+        return false;
+    }
+    for (size_t i = 0; i < na; i++) {
+        if (!firc_ipt_rule_equal(ra[i], rb[i])) { return false; }
+    }
+    return true;
+}
+
+TEST the_v6_chain_and_jump_equal_the_v4_ones(void) {
+    static const char skip[1][16] = {"br1"};
+    rig_t v4, v6;
+    ASSERT(rig_up_fam(&v4, FIRC_IPT_PROTO_IPV4));
+    ASSERT(rig_up_fam(&v6, FIRC_IPT_PROTO_IPV6));
+    ASSERT_EQ(FIRC_OK, write_skipping(&v4, k_two, 2, skip, 1));
+    ASSERT_EQ(FIRC_OK, write_skipping(&v6, k_two, 2, skip, 1));
+    firc_ipt_rule_t *const *rules = NULL;
+    size_t n = 0;
+    ASSERT(firc_fake_ipt_get_rules(v6.fake, "nat", "FIRC_REDIR", &rules, &n));
+    ASSERT_EQ_FMT((size_t)5, n, "%zu");
+    ASSERT(chains_equal(&v4, &v6, "nat", "FIRC_REDIR"));
+    ASSERT(chains_equal(&v4, &v6, "nat", "PREROUTING"));
+    ASSERT_EQ_FMT((size_t)1, jumps_in(&v6), "%zu");
+    ASSERT(firc_fake_ipt_get_rules(v6.fake, "nat", "PREROUTING", &rules, &n));
+    ASSERT(parts_are(rules[0], k_jump, 13));
+    ASSERT(parts_are(rules[1], k_foreign, 4));
+    rig_down(&v4);
+    rig_down(&v6);
+    PASS();
+}
+
+TEST a_v6_engine_with_no_group_stages_nothing(void) {
+    rig_t r;
+    ASSERT(rig_up_fam(&r, FIRC_IPT_PROTO_IPV6));
+    ASSERT_EQ(FIRC_OK, write_groups(&r, k_two, 2));
+    ASSERT_EQ(FIRC_OK, write_groups(&r, k_two, 0));
+    ASSERT_FALSE(firc_fake_ipt_chain_exists(r.fake, "nat", "FIRC_REDIR"));
+    ASSERT_EQ_FMT((size_t)0, jumps_in(&r), "%zu");
+    rig_down(&r);
+    PASS();
+}
+
+TEST the_input_accept_is_one_rule_in_its_own_chain_behind_the_acl_jump(void) {
+    rig_t r;
+    ASSERT(rig_up_fam(&r, FIRC_IPT_PROTO_IPV6));
+    ASSERT_EQ(FIRC_OK, write_input(&r, true, true, false));
+    firc_ipt_rule_t *const *rules = NULL;
+    size_t n = 0;
+    ASSERT(firc_fake_ipt_get_rules(r.fake, "filter", "FIRC_REDIRIN", &rules, &n));
+    ASSERT_EQ_FMT((size_t)1, n, "%zu");
+    ASSERT(parts_are(rules[0], k_accept, 16));
+    ASSERT(firc_fake_ipt_get_rules(r.fake, "filter", "INPUT", &rules, &n));
+    ASSERT_EQ_FMT((size_t)2, n, "%zu");
+    ASSERT(parts_are(rules[0], k_acl_jump, 2));
+    ASSERT(parts_are(rules[1], k_input_jump, 2));
+    ASSERT(firc_fake_ipt_get_rules(r.fake, "filter", "_NDM_ACL_IN", &rules, &n));
+    ASSERT_EQ_FMT((size_t)1, n, "%zu");
+    rig_down(&r);
+    PASS();
+}
+
+TEST the_input_jump_stays_behind_the_acl_jump_on_every_kind_of_pass(void) {
+    rig_t r;
+    ASSERT(rig_up_fam(&r, FIRC_IPT_PROTO_IPV6));
+    for (int pass = 0; pass < 3; pass++) {
+        ASSERT_EQ(FIRC_OK, write_input(&r, true, true, pass == 2));
+        firc_ipt_rule_t *const *rules = NULL;
+        size_t n = 0;
+        ASSERT(firc_fake_ipt_get_rules(r.fake, "filter", "INPUT", &rules, &n));
+        ASSERT_EQ_FMT((size_t)2, n, "%zu");
+        ASSERT(parts_are(rules[0], k_acl_jump, 2));
+        ASSERT(parts_are(rules[1], k_input_jump, 2));
+    }
+    rig_down(&r);
+    PASS();
+}
+
+TEST a_pass_without_the_input_accept_removes_its_chain_and_jump(void) {
+    rig_t r;
+    ASSERT(rig_up_fam(&r, FIRC_IPT_PROTO_IPV6));
+    ASSERT_EQ(FIRC_OK, write_input(&r, true, true, false));
+    ASSERT(firc_fake_ipt_chain_exists(r.fake, "filter", "FIRC_REDIRIN"));
+    ASSERT_EQ(FIRC_OK, write_input(&r, true, false, false));
+    ASSERT_FALSE(firc_fake_ipt_chain_exists(r.fake, "filter", "FIRC_REDIRIN"));
+    firc_ipt_rule_t *const *rules = NULL;
+    size_t n = 0;
+    ASSERT(firc_fake_ipt_get_rules(r.fake, "filter", "INPUT", &rules, &n));
+    ASSERT_EQ_FMT((size_t)1, n, "%zu");
+    ASSERT(parts_are(rules[0], k_acl_jump, 2));
+    rig_down(&r);
+    PASS();
+}
+
+TEST the_input_accept_refuses_missing_arguments(void) {
+    rig_t r;
+    ASSERT(rig_up_fam(&r, FIRC_IPT_PROTO_IPV6));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_redir_build_input(NULL, "FIRC_"));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_redir_build_input(r.ipt, NULL));
+    rig_down(&r);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -200,7 +321,12 @@ int main(int argc, char **argv) {
     RUN_TEST(no_group_stages_no_chain);
     RUN_TEST(the_jump_is_inserted_at_1_and_tcp_only);
     RUN_TEST(the_jump_excludes_local_destinations);
-    RUN_TEST(a_v6_engine_is_refused);
+    RUN_TEST(the_v6_chain_and_jump_equal_the_v4_ones);
+    RUN_TEST(a_v6_engine_with_no_group_stages_nothing);
+    RUN_TEST(the_input_accept_is_one_rule_in_its_own_chain_behind_the_acl_jump);
+    RUN_TEST(the_input_jump_stays_behind_the_acl_jump_on_every_kind_of_pass);
+    RUN_TEST(a_pass_without_the_input_accept_removes_its_chain_and_jump);
+    RUN_TEST(the_input_accept_refuses_missing_arguments);
     RUN_TEST(skipped_interfaces_return_ahead_of_every_redirect);
     RUN_TEST(skips_without_a_group_stage_nothing);
     GREATEST_MAIN_END();

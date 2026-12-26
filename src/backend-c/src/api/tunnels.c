@@ -1176,15 +1176,29 @@ static cJSON *groups_of(firc_tunnels_ctx_t *ctx, const char *device)
     return a;
 }
 
+static bool skips(const firc_xt_acl_t *acl, const char *iface)
+{
+    for (size_t i = 0; i < acl->n; i++) {
+        if (strcmp(acl->iface[i], iface) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static cJSON *skipped_json(firc_tunnels_ctx_t *ctx, uint16_t port)
 {
     cJSON *a = cJSON_CreateArray();
-    const firc_xt_acl_t *acl = ctx->app != NULL ? firc_app_ktcp_skipped(ctx->app) : NULL;
-    if (a == NULL || port == 0 || acl == NULL) {
+    if (a == NULL || port == 0 || ctx->app == NULL) {
         return a;
     }
-    for (size_t i = 0; i < acl->n; i++) {
-        cJSON *s = cJSON_CreateString(acl->iface[i]);
+    const firc_xt_acl_t *v4 = firc_app_ktcp_skipped(ctx->app, false), *v6 = firc_app_ktcp_skipped(ctx->app, true);
+    for (size_t i = 0; i < v4->n + v6->n; i++) {
+        const char *name = i < v4->n ? v4->iface[i] : v6->iface[i - v4->n];
+        if (i >= v4->n && skips(v4, name)) {
+            continue;
+        }
+        cJSON *s = cJSON_CreateString(name);
         if (s == NULL || !cJSON_AddItemToArray(a, s)) {
             cJSON_Delete(s);
             cJSON_Delete(a);

@@ -1565,7 +1565,7 @@ static void set_port(tun_rig_t *r, int dev, uint16_t port) {
     char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP];
     for (int d = 0; d < FIRC_KTCP_DEVICES; d++) { snprintf(names[d], sizeof names[d], "tunvless%d", d); }
     static const bool none[FIRC_KTCP_DEVICES] = {false};
-    firc_app_set_tunnels(r->app, r->ports, (const char(*)[FIRC_KTCP_NAME_CAP])names, none);
+    firc_app_set_tunnels(r->app, r->ports, (const char(*)[FIRC_KTCP_NAME_CAP])names, none, none);
 }
 
 static size_t redirects_of(tun_rig_t *r, uint8_t tag, uint16_t port) {
@@ -1891,7 +1891,6 @@ static size_t returns_for(tun_rig_t *r, const char *iface) {
     return count_rule(r->fake, "nat", "FIRC_REDIR", want, 4);
 }
 
-/* Catches: a denying segment left redirected (its list bypassed), an ACCEPT-only one given a RETURN, a permitting jump without -i read as a deny, the RETURN behind a REDIRECT, or the list changed by a pass over an unchanged one. */
 TEST denying_segments_keep_the_tun_path(void) {
     tun_rig_t r;
     firc_ip_t f1 = {{0}, 0};
@@ -1913,12 +1912,12 @@ TEST denying_segments_keep_the_tun_path(void) {
     ASSERT_STR_EQ("xfrms1", rules[2]->parts[1]);
     ASSERT_STR_EQ("xfrms2", rules[3]->parts[1]);
     ASSERT_STR_EQ("REDIRECT", rules[4]->parts[7]);
-    const firc_xt_acl_t *sk = firc_app_ktcp_skipped(r.app);
+    const firc_xt_acl_t *sk = firc_app_ktcp_skipped(r.app, false);
     ASSERT_EQ_FMT((size_t)2, sk->n, "%zu");
     ASSERT_STR_EQ("ppp0", sk->iface[0]);
     ASSERT_STR_EQ("br1", sk->iface[1]);
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
-    sk = firc_app_ktcp_skipped(r.app);
+    sk = firc_app_ktcp_skipped(r.app, false);
     ASSERT_EQ_FMT((size_t)2, sk->n, "%zu");
     ASSERT_STR_EQ("ppp0", sk->iface[0]);
     ASSERT_STR_EQ("br1", sk->iface[1]);
@@ -1927,7 +1926,6 @@ TEST denying_segments_keep_the_tun_path(void) {
     PASS();
 }
 
-/* Catches: the daemon's report through the loop dropping the skip list, or never handing it over. */
 TEST the_skip_list_reaches_the_loop_with_the_report(void) {
     firc_loop_t *loop = NULL;
     ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
@@ -1938,10 +1936,10 @@ TEST the_skip_list_reaches_the_loop_with_the_report(void) {
     set_port(&r, 3, 3603);
     ASSERT(seed_lists(&r, true));
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
-    ASSERT_EQ_FMTm("nothing has run on the loop yet", (size_t)0, firc_app_ktcp_skipped(r.app)->n, "%zu");
+    ASSERT_EQ_FMTm("nothing has run on the loop yet", (size_t)0, firc_app_ktcp_skipped(r.app, false)->n, "%zu");
     ASSERT_EQ(FIRC_OK, firc_loop_post(loop, stop_the_loop, NULL));
     ASSERT_EQ(FIRC_OK, firc_loop_run(loop));
-    const firc_xt_acl_t *sk = firc_app_ktcp_skipped(r.app);
+    const firc_xt_acl_t *sk = firc_app_ktcp_skipped(r.app, false);
     ASSERT_EQ_FMT((size_t)2, sk->n, "%zu");
     ASSERT_STR_EQ("ppp0", sk->iface[0]);
     ASSERT_STR_EQ("br1", sk->iface[1]);
@@ -1950,7 +1948,6 @@ TEST the_skip_list_reaches_the_loop_with_the_report(void) {
     PASS();
 }
 
-/* Catches: a RETURN kept after the firmware lifted the deny, a list change taken from an incremental pass's stale read only, or an incremental pass with nothing read yet staging no redirect. */
 TEST the_return_follows_the_list_at_the_next_full_pass(void) {
     tun_rig_t r;
     firc_ip_t f1 = {{0}, 0};
@@ -1961,15 +1958,15 @@ TEST the_return_follows_the_list_at_the_next_full_pass(void) {
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(r.app, NULL, false));
     ASSERT_EQ_FMT((size_t)1, returns_for(&r, "ppp0"), "%zu");
     ASSERT_EQ_FMT((size_t)1, redirects_of(&r, 1, 3603), "%zu");
-    ASSERT_EQ_FMT((size_t)2, firc_app_ktcp_skipped(r.app)->n, "%zu");
+    ASSERT_EQ_FMT((size_t)2, firc_app_ktcp_skipped(r.app, false)->n, "%zu");
     ASSERT(seed_lists(&r, false));
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(r.app, NULL, false));
     ASSERT_EQ_FMT((size_t)1, returns_for(&r, "ppp0"), "%zu");
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
     ASSERT_EQ_FMT((size_t)0, returns_for(&r, "ppp0"), "%zu");
     ASSERT_EQ_FMT((size_t)1, returns_for(&r, "br1"), "%zu");
-    ASSERT_EQ_FMT((size_t)1, firc_app_ktcp_skipped(r.app)->n, "%zu");
-    ASSERT_STR_EQ("br1", firc_app_ktcp_skipped(r.app)->iface[0]);
+    ASSERT_EQ_FMT((size_t)1, firc_app_ktcp_skipped(r.app, false)->n, "%zu");
+    ASSERT_STR_EQ("br1", firc_app_ktcp_skipped(r.app, false)->iface[0]);
     tun_rig_down(&r);
     PASS();
 }
@@ -2018,7 +2015,6 @@ static void loop_rig_down(tun_rig_t *r, firc_loop_t *loop) {
 
 static const char *const w_jo_guest[] = {"-o", "br1", "-j", "@Guest"};
 
-/* Catches: a pass reading _NDM_ACL_IN only, so a segment whose out list denies keeps its redirect and is missing from the report. */
 TEST an_out_only_deny_keeps_its_segment_off_redir(void) {
     tun_rig_t r;
     firc_loop_t *loop = NULL;
@@ -2032,7 +2028,7 @@ TEST an_out_only_deny_keeps_its_segment_off_redir(void) {
     ASSERT(pass_through_loop(&r, loop));
     ASSERT_EQ_FMT((size_t)1, returns_for(&r, "br1"), "%zu");
     ASSERT_EQ_FMT((size_t)1, redirects_of(&r, 1, 3603), "%zu");
-    const firc_xt_acl_t *sk = firc_app_ktcp_skipped(r.app);
+    const firc_xt_acl_t *sk = firc_app_ktcp_skipped(r.app, false);
     ASSERT_EQ_FMT((size_t)1, sk->n, "%zu");
     ASSERT_STR_EQ("br1", sk->iface[0]);
     ASSERT_FALSE(sk->all);
@@ -2040,7 +2036,6 @@ TEST an_out_only_deny_keeps_its_segment_off_redir(void) {
     PASS();
 }
 
-/* Catches: an unreadable list not reported as acl, the reason set before the report lands on the loop, or a reason left after the list is read again. */
 TEST an_unreadable_list_says_acl_through_the_loop(void) {
     tun_rig_t r;
     firc_loop_t *loop = NULL;
@@ -2052,12 +2047,12 @@ TEST an_unreadable_list_says_acl_through_the_loop(void) {
     ASSERT_EQ(FIRC_OK, firc_loop_post(loop, stop_the_loop, NULL));
     ASSERT_EQ(FIRC_OK, firc_loop_run(loop));
     ASSERT_EQ(FIRC_KTCP_OFF_ACL, firc_app_ktcp_off(r.app));
-    ASSERT_EQ_FMT((size_t)0, firc_app_ktcp_skipped(r.app)->n, "%zu");
+    ASSERT_EQ_FMT((size_t)0, firc_app_ktcp_skipped(r.app, false)->n, "%zu");
     ASSERT(seed_permitting(&r));
     ASSERT(pass_through_loop(&r, loop));
     ASSERT_EQ_FMT((size_t)1, redirects_of(&r, 1, 3603), "%zu");
     ASSERT_EQ(FIRC_KTCP_OFF_NONE, firc_app_ktcp_off(r.app));
-    ASSERT_EQ_FMT((size_t)0, firc_app_ktcp_skipped(r.app)->n, "%zu");
+    ASSERT_EQ_FMT((size_t)0, firc_app_ktcp_skipped(r.app, false)->n, "%zu");
     loop_rig_down(&r, loop);
     PASS();
 }
@@ -2221,7 +2216,6 @@ TEST a_moved_filter_table_restarts_the_pass(void) {
     PASS();
 }
 
-/* Catches: a router with kernel TCP off paying a filter read every pass, or a stale skip list shown with no redirect. */
 TEST no_redirected_group_reads_no_list(void) {
     tun_rig_t r;
     firc_ip_t f1 = {{0}, 0};
@@ -2238,7 +2232,7 @@ TEST no_redirected_group_reads_no_list(void) {
     ASSERT_EQ_FMT(plain + 1, redirected, "%zu");
     set_port(&r, 3, 0);
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
-    ASSERT_EQ_FMT((size_t)0, firc_app_ktcp_skipped(r.app)->n, "%zu");
+    ASSERT_EQ_FMT((size_t)0, firc_app_ktcp_skipped(r.app, false)->n, "%zu");
     tun_rig_down(&r);
     PASS();
 }

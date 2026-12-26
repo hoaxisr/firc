@@ -139,12 +139,15 @@ early)
 ktcp)
     sleep "${FAKE_SLEEP:-0}"
     port=0
+    port6=0
     prev=
     for a in "$@"; do
         [ "$prev" = --tcp-port ] && port=$a
+        [ "$a" = --tcp-pool6 ] && port6=$port
         prev=$a
     done
-    printf '{"type":"ready","dev":"%s","tcpPort":%s}\n{"type":"active","nodes":["A"]}\n' "$3" "${FAKE_TCPPORT:-$port}"
+    printf '{"type":"ready","dev":"%s","tcpPort":%s,"tcpPort6":%s}\n{"type":"active","nodes":["A"]}\n' "$3" \
+        "${FAKE_TCPPORT:-$port}" "${FAKE_TCPPORT6:-$port6}"
     answer ;;
 desync)
     port=0

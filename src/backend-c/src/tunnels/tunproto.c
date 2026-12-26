@@ -145,9 +145,9 @@ static bool parse_active(const cJSON *root, firc_tev_t *out)
     return true;
 }
 
-static bool opt_port(const cJSON *root, uint16_t *out)
+static bool opt_port(const cJSON *root, const char *key, uint16_t *out)
 {
-    const cJSON *v = cJSON_GetObjectItemCaseSensitive(root, "tcpPort");
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(root, key);
     if (v == NULL)
         return true;
     if (!cJSON_IsNumber(v) || !(v->valuedouble >= 0) || v->valuedouble > 65535 ||
@@ -157,10 +157,13 @@ static bool opt_port(const cJSON *root, uint16_t *out)
     return true;
 }
 
-static bool parse_fake(const cJSON *root, uint8_t out[4])
+static bool parse_fake(const cJSON *root, firc_ip_t *out)
 {
     const cJSON *v = cJSON_GetObjectItemCaseSensitive(root, "fake");
-    return cJSON_IsString(v) && v->valuestring && inet_pton(AF_INET, v->valuestring, out) == 1;
+    if (!cJSON_IsString(v) || !v->valuestring)
+        return false;
+    out->len = strchr(v->valuestring, ':') != NULL ? 16 : 4;
+    return inet_pton(out->len == 16 ? AF_INET6 : AF_INET, v->valuestring, out->b) == 1;
 }
 
 static bool u32_of(const cJSON *v, uint32_t *out)
@@ -494,7 +497,8 @@ static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
 {
     if (strcmp(type, "ready") == 0) {
         out->kind = FIRC_TEV_READY;
-        return copy_str(root, "dev", out->dev, sizeof(out->dev)) && opt_port(root, &out->tcp_port);
+        return copy_str(root, "dev", out->dev, sizeof(out->dev)) && opt_port(root, "tcpPort", &out->tcp_port) &&
+               opt_port(root, "tcpPort6", &out->tcp_port6);
     }
     if (strcmp(type, "active") == 0) {
         out->kind = FIRC_TEV_ACTIVE;
@@ -539,7 +543,7 @@ static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
     }
     if (strcmp(type, "miss") == 0) {
         out->kind = FIRC_TEV_MISS;
-        return parse_fake(root, out->fake);
+        return parse_fake(root, &out->fake);
     }
     if (strcmp(type, "bytes") == 0) {
         out->kind = FIRC_TEV_BYTES;

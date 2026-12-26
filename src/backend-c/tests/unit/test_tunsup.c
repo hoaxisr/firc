@@ -598,7 +598,6 @@ TEST argv_full_and_no_link(void)
 
 TEST argv_with_every_option_set(void)
 {
-    /* catches: an option dropped or reordered when all are set, or an argv array one slot short under sanitize */
     env_setup("ok");
     char *links[] = {"vless://secret@h1:443#one"};
     firc_tunnel_t t;
@@ -612,8 +611,8 @@ TEST argv_with_every_option_set(void)
     uint32_t marks[] = {0x1a};
     static rec_t r;
     rec_open(&r);
-    const uint8_t pool[4] = {198, 18, 0, 0};
-    firc_tunsup_set_tcp_pool(r.s, pool, 15);
+    const firc_ip_t pool = {{198, 18, 0, 0}, 4};
+    firc_tunsup_set_tcp_pool(r.s, &pool, 15);
     ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, NULL));
     run_ms(&r, 700);
     char buf[512];
@@ -691,7 +690,7 @@ TEST a_nodes_tunnel_is_spawned_with_the_check_url(void)
     PASS();
 }
 
-TEST a_desync_tunnel_is_spawned_without_the_check_url(void)
+TEST a_desync_tunnel_is_spawned_without_the_check_url_and_the_ipv6_pool(void)
 {
     unsetenv("FIRC_TUNNELS_CACHE_DIR");
     env_setup("desync");
@@ -702,12 +701,14 @@ TEST a_desync_tunnel_is_spawned_without_the_check_url(void)
     static rec_t r;
     rec_open(&r);
     firc_tunsup_set_check_url(r.s, "http://check.test/gen_204");
+    firc_tunsup_set_tcp_pool(r.s, &(const firc_ip_t){{198, 18, 0, 0}, 4}, 15);
+    firc_tunsup_set_tcp_pool(r.s, &(const firc_ip_t){{0xfd, 0x37, 0x9a, 0x5c, 0xbe, 0x10}, 16}, 48);
     ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
     run_ms(&r, 700);
     char buf[512];
     read_file(g_argv, buf, sizeof buf);
     ASSERT_STR_EQ("--control\n-d\ntunvless4\n-a\n203.0.113.5/32\n"
-                  "--tcp-port\n3604\n--desync\n--desync-mem\n" FIRC_TUNNELS_CACHE_DIR "/d.desync\n"
+                  "--tcp-port\n3604\n--tcp-pool\n198.18.0.0/15\n--desync\n--desync-mem\n" FIRC_TUNNELS_CACHE_DIR "/d.desync\n"
                   "--desync-strategies\n" FIRC_STRATEGIES_DIR "\n--desync-blobs\n" FIRC_STRATEGY_FILES_DIR "\n",
                   buf);
     rec_close(&r);
@@ -1053,7 +1054,6 @@ TEST a_nodes_child_is_not_up_on_ready_alone(void)
 
 TEST a_kernel_tcp_tunnel_is_spawned_with_its_port_and_pool(void)
 {
-    /* catches: --tcp-port or --tcp-pool missing, a wrong port, or a wrong pool text */
     env_setup("ok");
     char *links[] = {"vless://secret@h1:443#one"};
     firc_tunnel_t t;
@@ -1063,14 +1063,17 @@ TEST a_kernel_tcp_tunnel_is_spawned_with_its_port_and_pool(void)
     uint32_t marks[] = {0};
     static rec_t r;
     rec_open(&r);
-    const uint8_t pool[4] = {198, 18, 0, 0};
-    firc_tunsup_set_tcp_pool(r.s, pool, 15);
+    const firc_ip_t pool = {{198, 18, 0, 0}, 4};
+    const firc_ip_t pool6 = {{0xfd, 0x37, 0x9a, 0x5c, 0xbe, 0x10}, 16};
+    firc_tunsup_set_tcp_pool(r.s, &pool6, 48);
+    firc_tunsup_set_tcp_pool(r.s, &pool, 15);
     ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, marks, NULL));
     run_ms(&r, 700);
     char buf[512];
     read_file(g_argv, buf, sizeof buf);
     ASSERT_STR_EQ("--control\n-d\ntunvless7\n-a\n203.0.113.8/32\n-A\n1\n--by\nlatency\n--interval\n30\n"
-                  "--silence\n10\n-t\n5\n--tcp-port\n3607\n--tcp-pool\n198.18.0.0/15\n",
+                  "--silence\n10\n-t\n5\n--tcp-port\n3607\n--tcp-pool\n198.18.0.0/15\n"
+                  "--tcp-pool6\nfd37:9a5c:be10::/48\n",
                   buf);
     rec_close(&r);
     ASSERT(no_children());
@@ -7127,7 +7130,8 @@ TEST the_longest_argv_fits(void)
     uint32_t mark = 0x10000;
     static rec_t r;
     rec_open(&r);
-    firc_tunsup_set_tcp_pool(r.s, (const uint8_t[4]){198, 18, 0, 0}, 15);
+    firc_tunsup_set_tcp_pool(r.s, &(const firc_ip_t){{198, 18, 0, 0}, 4}, 15);
+    firc_tunsup_set_tcp_pool(r.s, &(const firc_ip_t){{0xfd, 0x37, 0x9a, 0x5c, 0xbe, 0x10}, 16}, 48);
     ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, &mark, NULL));
     run_ms(&r, 700);
     char buf[4096];
@@ -7136,7 +7140,7 @@ TEST the_longest_argv_fits(void)
     for (const char *p = buf; *p != 0; p++) {
         n += *p == '\n';
     }
-    ASSERT_EQ_FMT((size_t)80, n, "%zu");
+    ASSERT_EQ_FMT((size_t)82, n, "%zu");
     ASSERT(strstr(buf, "--check-status\n200-299\n") != NULL);
     free(t.bw.url);
     t.bw.url = NULL;
@@ -7221,7 +7225,7 @@ int main(int argc, char **argv)
     RUN_TEST(argv_full_and_no_link);
     RUN_TEST(argv_with_every_option_set);
     RUN_TEST(a_nodes_tunnel_is_spawned_with_the_check_url);
-    RUN_TEST(a_desync_tunnel_is_spawned_without_the_check_url);
+    RUN_TEST(a_desync_tunnel_is_spawned_without_the_check_url_and_the_ipv6_pool);
     RUN_TEST(a_new_check_url_restarts_each_nodes_child_once);
     RUN_TEST(a_new_check_url_reaches_the_restarted_child);
     RUN_TEST(a_disabled_or_backing_off_tunnel_is_not_spawned_by_a_new_check_url);

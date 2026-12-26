@@ -176,18 +176,15 @@ struct conn {
      * hot record must stay small, and only connections that carry data hold a ring. */
     struct rtx rtx;
     uint64_t rtx_at;
-    uint32_t rto_ms;          /* current timeout, doubles with every resend */
+    uint32_t rto_ms;
     time_t last;
-    /* --- below: what the loop walk does NOT read; packet handling and setup only. --- */
+    struct cm_addr odst;
     struct flow_key key;
-    /* The loop turn the slot was given to this connection (g_turn). Events from that turn's
-     * epoll_wait belong to the slot's previous connection. */
     uint32_t born_turn;
-    int fd;                   /* copy of the session's socket, for epoll_ctl and poll */
+    int fd;
     int cfd;
-    uint32_t odst;
-    int done;                 /* the connector has finished: read only with ACQUIRE */
-    int rc;                   /* its result: 0 or the dialer's error code */
+    int done;
+    int rc;
     /* When the server closed: the start of the wait for ACKs (CLOSE_DRAIN_MS).
      *
      * The connection must NOT be closed at that moment: that destroys the ring, and the last
@@ -245,7 +242,7 @@ struct conn {
     struct oooq *ooo;
 };
 
-typedef char conn_hot_size_check[sizeof(struct conn) <= 240 ? 1 : -1];
+typedef char conn_hot_size_check[sizeof(struct conn) <= 256 ? 1 : -1];
 
 #define ARM_IN  1
 #define ARM_OUT 2
@@ -3341,7 +3338,7 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
 
 struct tcp_offer {
     struct cm_real dst;
-    uint32_t peer, od;
+    struct cm_addr od, peer;
     uint16_t pport, oport;
     int fd;
 };
@@ -3361,7 +3358,7 @@ static int g_tcp_shutdown;
 static uint64_t g_tcp_rx, g_tcp_tx, g_sock_bytes;
 static const char *g_dev, *g_sysfs_net = "/sys/class/net";
 static struct {
-    uint32_t base[CLOSE_BATCH];
+    struct cm_addr base[CLOSE_BATCH];
     uint8_t len[CLOSE_BATCH];
     size_t n;
     int pending, count;
@@ -3420,7 +3417,7 @@ struct loop {
     int close_ends, close_count;
     struct tcp_lane *tcp;
     uint64_t stats_at, loop_at, spare_at;
-    unsigned nodes_seen;
+    unsigned nodes_seen, tcp6_offs;
     struct mux_host mh;
     struct epoll_event evs[EVS_MAX];
     unsigned char pkt[TUNNEL_BUF];
@@ -3428,13 +3425,15 @@ struct loop {
 
 struct parked {
     int fd;
-    uint32_t peer, od;
+    struct cm_addr od, peer;
     uint16_t pport, oport;
     uint64_t at;
 };
 
-static int g_lst_fd = -1;
-static int g_tcp_port;
+static int g_lst[2] = { -1, -1 };
+static int g_tcp_port, g_tcp_port6;
+static int g_tcp6_ask = -1, g_tcp6_up;
+static unsigned g_tcp6_offs;
 static int g_park_room = PARK_MAX;
 static int g_fd_extra;
 static struct parked g_park[PARK_MAX];
@@ -3445,6 +3444,15 @@ static struct {
 } g_miss;
 
 int stack_tcp_port(void) { return g_tcp_port; }
+
+int stack_tcp_port6(void) { return g_tcp_port6; }
+
+int stack_tcp6_ok(void) { return !g_tcp_port6 || __atomic_load_n(&g_tcp6_up, __ATOMIC_ACQUIRE); }
+
+static void lst_shut(int v6) {
+    if (g_lst[v6] >= 0) close(g_lst[v6]);
+    g_lst[v6] = -1;
+}
 
 static int g_stop_efd = -1;
 static int g_stop_loops;
@@ -3870,11 +3878,11 @@ static void ib_stop(void) {
 }
 
 static void stop_reset(const struct tun_dev *tun, int own) {
-    if (own && g_lst_fd >= 0) {
-        close(g_lst_fd);
-        g_lst_fd = -1;
+    if (own) {
+        lst_shut(0);
+        lst_shut(1);
+        ib_stop();
     }
-    if (own) ib_stop();
     for (int li = 0; li < g_live_n; li++) {
         const struct conn *c = &g_conns[g_live[li]];
         if (c->sock) {
@@ -3896,22 +3904,70 @@ void stack_stop(int wait_ms) {
     for (int i = 0; i < wait_ms && __atomic_load_n(&g_stop_loops, __ATOMIC_ACQUIRE) > 0; i++) nanosleep(&ts, NULL);
 }
 
-static int lst_open(int port) {
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+union sa {
+    struct sockaddr any;
+    struct sockaddr_in v4;
+    struct sockaddr_in6 v6;
+};
+
+static struct cm_addr sa_addr(const union sa *a) {
+    if (a->any.sa_family == AF_INET) return cm_v4(a->v4.sin_addr.s_addr);
+    struct cm_addr r;
+    memcpy(r.b, &a->v6.sin6_addr, sizeof r.b);
+    return r;
+}
+
+static uint16_t sa_port(const union sa *a) {
+    return ntohs(a->any.sa_family == AF_INET ? a->v4.sin_port : a->v6.sin6_port);
+}
+
+static int sa_same(const union sa *a, const union sa *b) {
+    struct cm_addr x = sa_addr(a), y = sa_addr(b);
+    return !memcmp(&x, &y, sizeof x) && sa_port(a) == sa_port(b);
+}
+
+static int lst_open(int v6, int port) {
+    int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     int one = 1;
-    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port), .sin_addr = { .s_addr = htonl(INADDR_ANY) } };
-    socklen_t al = sizeof a;
+    union sa a;
+    memset(&a, 0, sizeof a);
+    if (v6) {
+        a.v6.sin6_family = AF_INET6;
+        a.v6.sin6_addr = in6addr_any;
+        a.v6.sin6_port = htons((uint16_t)port);
+    } else {
+        a.v4.sin_family = AF_INET;
+        a.v4.sin_addr.s_addr = INADDR_ANY;
+        a.v4.sin_port = htons((uint16_t)port);
+    }
+    socklen_t al = v6 ? sizeof a.v6 : sizeof a.v4;
     if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) != 0 ||
-        bind(fd, (struct sockaddr *)&a, sizeof a) != 0 || listen(fd, 128) != 0 ||
-        getsockname(fd, (struct sockaddr *)&a, &al) != 0) {
+        (v6 && setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one) != 0) ||
+        bind(fd, &a.any, al) != 0 || listen(fd, 128) != 0 || getsockname(fd, &a.any, &al) != 0) {
         int err = errno;
         if (fd >= 0) close(fd);
-        fprintf(stderr, LOG_W "cannot listen on port %d: %s, TCP stays on the TUN\n", port,
-                strerror(err));
+        return -err;
+    }
+    g_lst[v6] = fd;
+    return sa_port(&a);
+}
+
+static int lst_start(const struct tun_cfg *tc) {
+    g_tcp_port = g_tcp_port6 = 0;
+    int port = lst_open(0, tc->tcp_port);
+    if (port < 0) {
+        fprintf(stderr, LOG_W "cannot listen on port %d: %s, TCP stays on the TUN\n", tc->tcp_port, strerror(-port));
         return -1;
     }
-    g_lst_fd = fd;
-    g_tcp_port = ntohs(a.sin_port);
+    g_tcp_port = port;
+    if (!tc->tcp6) return 0;
+    int port6 = lst_open(1, port);
+    if (port6 < 0) {
+        fprintf(stderr, LOG_W "cannot listen on IPv6 port %d: %s, IPv6 TCP stays on the TUN\n", port, strerror(-port6));
+        return 0;
+    }
+    lst_shut(1);
+    g_tcp_port6 = port6;
     return 0;
 }
 
@@ -3973,8 +4029,8 @@ static int park_cap(void) {
 
 static void mux_fd_extra(int delta) { __atomic_add_fetch(&g_fd_extra, delta, __ATOMIC_RELAXED); }
 
-static void sock_open(const struct tun_dev *tun, int fd, uint32_t peer, uint16_t pport,
-                      const struct cm_real *dst, uint32_t od, uint16_t oport) {
+static void sock_open(const struct tun_dev *tun, int fd, const struct cm_addr *peer, uint16_t pport,
+                      const struct cm_real *dst, const struct cm_addr *od, uint16_t oport) {
     struct conn *c = conn_new(tun);
     if (!c) {
         sock_rst(fd);
@@ -3989,13 +4045,13 @@ static void sock_open(const struct tun_dev *tun, int fd, uint32_t peer, uint16_t
     c->hnext = -1;
     c->born_turn = g_turn;
     c->room_seen = UINT32_MAX;
-    c->key.src.v4 = peer;
+    memcpy(c->key.src.b, cm_real_of(peer).b, sizeof c->key.src.b);
     memcpy(c->key.dst.b, dst->b, sizeof c->key.dst.b);
     c->key.v6 = dst->v6;
     c->key.sport = pport;
     c->key.dport = oport;
     c->key.proto = 6;
-    c->odst = od;
+    c->odst = *od;
     live_put(c);
     c->last = g_now_s;
     c->estab_ns = g_now_ns ? g_now_ns : 1;
@@ -4029,15 +4085,15 @@ static int tcp_pick(void) {
 
 static unsigned mux_loops(void) { return g_loops + (unsigned)(g_tcp_n - 1); }
 
-static void sock_dispatch(const struct tun_dev *tun, int fd, uint32_t peer, uint16_t pport,
-                          const struct cm_real *dst, uint32_t od, uint16_t oport) {
+static void sock_dispatch(const struct tun_dev *tun, int fd, const struct cm_addr *peer, uint16_t pport,
+                          const struct cm_real *dst, const struct cm_addr *od, uint16_t oport) {
     int chosen = 0;
     if (g_tcp_n > 1) {
         pthread_mutex_lock(&g_tcp_mu);
         chosen = tcp_pick();
         if (chosen) {
             struct tcp_lane *w = &g_tcp_lanes[chosen - 1];
-            w->q[w->n++] = (struct tcp_offer){ *dst, peer, od, pport, oport, fd };
+            w->q[w->n++] = (struct tcp_offer){ *dst, *od, *peer, pport, oport, fd };
             if (w->n == 1) efd_wake(w->efd);
         }
         pthread_mutex_unlock(&g_tcp_mu);
@@ -4045,21 +4101,21 @@ static void sock_dispatch(const struct tun_dev *tun, int fd, uint32_t peer, uint
     if (!chosen) sock_open(tun, fd, peer, pport, dst, od, oport);
 }
 
-static int park_has(uint32_t od) {
+static int park_has(const struct cm_addr *od) {
     for (int i = 0; i < g_park_n; i++)
-        if (g_park[i].od == od) return 1;
+        if (!memcmp(&g_park[i].od, od, sizeof *od)) return 1;
     return 0;
 }
 
 static struct parked park_take(int i) {
     struct parked q = g_park[i];
     g_park[i] = g_park[--g_park_n];
-    if (!park_has(q.od)) ctlmap_unask(q.od);
+    if (!park_has(&q.od)) ctlmap_unask(&q.od);
     return q;
 }
 
-static void park(const struct tun_dev *tun, int fd, uint32_t peer, uint16_t pport, uint32_t od,
-                 uint16_t oport) {
+static void park(const struct tun_dev *tun, int fd, const struct cm_addr *peer, uint16_t pport,
+                 const struct cm_addr *od, uint16_t oport) {
     g_miss.miss++;
     if (g_park_n >= park_cap()) {
         sock_rst(fd);
@@ -4073,16 +4129,17 @@ static void park(const struct tun_dev *tun, int fd, uint32_t peer, uint16_t ppor
         return;
     }
     if (a > 0) {
-        char s[INET_ADDRSTRLEN];
-        if (inet_ntop(AF_INET, &od, s, sizeof s)) ctl_emit_miss(s);
+        char s[INET6_ADDRSTRLEN];
+        int v4 = cm_is_v4(od);
+        if (inet_ntop(v4 ? AF_INET : AF_INET6, od->b + (v4 ? 12 : 0), s, sizeof s)) ctl_emit_miss(s);
     }
-    g_park[g_park_n++] = (struct parked){ fd, peer, od, pport, oport, g_now_ns };
+    g_park[g_park_n++] = (struct parked){ fd, *od, *peer, pport, oport, g_now_ns };
 }
 
 static void park_pass(const struct tun_dev *tun) {
     for (int i = 0; i < g_park_n;) {
         struct cm_real real;
-        int st = ctlmap_answer(g_park[i].od, &real);
+        int st = ctlmap_answer(&g_park[i].od, &real);
         uint64_t age = (g_now_ns - g_park[i].at) / 1000000;
         if (st == CM_REAL || st == CM_DENIED) {
             g_miss.answered++;
@@ -4094,7 +4151,7 @@ static void park_pass(const struct tun_dev *tun) {
             g_miss.timed_out++;
         }
         struct parked q = park_take(i);
-        if (st == CM_REAL) sock_dispatch(tun, q.fd, q.peer, q.pport, &real, q.od, q.oport);
+        if (st == CM_REAL) sock_dispatch(tun, q.fd, &q.peer, q.pport, &real, &q.od, q.oport);
         else sock_rst(q.fd);
     }
 }
@@ -4179,61 +4236,110 @@ static void bytes_report(uint64_t now) {
         }
 }
 
-static void sock_take(const struct tun_dev *tun, int fd, const struct sockaddr_in *pa) {
-    struct sockaddr_in od, me;
+static void sock_take(const struct tun_dev *tun, int fd, const union sa *pa) {
+    union sa od, me;
     socklen_t ol = sizeof od, ml = sizeof me;
     sock_linger(fd, 1);
-    if (getsockopt(fd, SOL_IP, SO_ORIGINAL_DST, &od, &ol) != 0 || od.sin_family != AF_INET ||
-        getsockname(fd, (struct sockaddr *)&me, &ml) != 0 ||
-        (od.sin_addr.s_addr == me.sin_addr.s_addr && od.sin_port == me.sin_port)) {
+    if (getsockopt(fd, pa->any.sa_family == AF_INET6 ? SOL_IPV6 : SOL_IP, SO_ORIGINAL_DST, &od, &ol) != 0 ||
+        od.any.sa_family != pa->any.sa_family || getsockname(fd, &me.any, &ml) != 0 || sa_same(&od, &me)) {
         sock_rst(fd);
         return;
     }
-    struct cm_real dst = { { 0 }, 0 };
-    memcpy(dst.b, &od.sin_addr.s_addr, 4);
-    uint16_t pport = ntohs(pa->sin_port), oport = ntohs(od.sin_port);
-    if (ctlmap_in_pool(od.sin_addr.s_addr) && ctlmap_lookup(od.sin_addr.s_addr, &dst) != CM_REAL) {
-        park(tun, fd, pa->sin_addr.s_addr, pport, od.sin_addr.s_addr, oport);
-        return;
-    }
-    sock_dispatch(tun, fd, pa->sin_addr.s_addr, pport, &dst, od.sin_addr.s_addr, oport);
+    struct cm_addr to = sa_addr(&od), peer = sa_addr(pa);
+    struct cm_real dst = cm_real_of(&to);
+    if (ctlmap_in_pool(&to) && ctlmap_lookup(&to, &dst) != CM_REAL) park(tun, fd, &peer, sa_port(pa), &to, sa_port(&od));
+    else sock_dispatch(tun, fd, &peer, sa_port(pa), &dst, &to, sa_port(&od));
 }
 
 static void lst_arm(struct loop *L) {
-    struct epoll_event e = { .events = EPOLLIN, .data = { .u32 = LST_TOKEN } };
-    L->lst_off = g_lst_fd >= 0 && !(epoll_ctl(L->ep, EPOLL_CTL_ADD, g_lst_fd, &e) == 0 || errno == EEXIST);
+    L->lst_off = 0;
+    for (int i = 0; i < 2; i++) {
+        struct epoll_event e = { .events = EPOLLIN, .data = { .u32 = LST_TOKEN } };
+        if (g_lst[i] >= 0 && epoll_ctl(L->ep, EPOLL_CTL_ADD, g_lst[i], &e) != 0 && errno != EEXIST) L->lst_off = 1;
+    }
+}
+
+static void lst_disarm(struct loop *L) {
+    for (int i = 0; i < 2; i++)
+        if (g_lst[i] >= 0) epoll_ctl(L->ep, EPOLL_CTL_DEL, g_lst[i], NULL);
 }
 
 static void lst_accept(struct loop *L) {
-    for (int i = 0; i < ACCEPT_MAX; i++) {
-        struct sockaddr_in pa;
-        socklen_t pl = sizeof pa;
-        int fd = accept4(g_lst_fd, (struct sockaddr *)&pa, &pl, SOCK_NONBLOCK | SOCK_CLOEXEC);
-        if (fd < 0) {
+    for (int i = 0; i < 2; i++) {
+        for (int k = 0; g_lst[i] >= 0 && k < ACCEPT_MAX; k++) {
+            union sa pa;
+            socklen_t pl = sizeof pa;
+            int fd = accept4(g_lst[i], &pa.any, &pl, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (fd >= 0) {
+                sock_take(&L->tun, fd, &pa);
+                continue;
+            }
             if (errno == EINTR || errno == ECONNABORTED) continue;
             if (errno == EMFILE || errno == ENFILE) {
-                epoll_ctl(L->ep, EPOLL_CTL_DEL, g_lst_fd, NULL);
+                lst_disarm(L);
                 L->lst_off = 1;
+                return;
             }
-            return;
+            break;
         }
-        sock_take(&L->tun, fd, &pa);
     }
 }
 
-static int in_prefixes(uint32_t a, const uint32_t *base, const uint8_t *len, size_t k) {
-    for (size_t i = 0; i < k; i++) {
-        uint32_t m = len[i] ? htonl(~0u << (32 - len[i])) : 0;
-        if ((a & m) == base[i]) return 1;
+static int sock_end(struct conn *c, const struct tun_dev *tun) {
+    if (c->pending) {
+        c->client_gone = 1;
+        return 1;
     }
+    conn_reset(c, tun);
     return 0;
 }
 
-static int close_matches(const struct conn *c, const uint32_t *base, const uint8_t *len, size_t k) {
-    return c->sock && !c->ib && !c->client_gone && in_prefixes(c->odst, base, len, k);
+void stack_tcp6(int on) {
+    pthread_mutex_lock(&g_tcp_mu);
+    if (!on) __atomic_add_fetch(&g_tcp6_offs, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tcp6_ask, on != 0, __ATOMIC_RELEASE);
+    efd_wake(g_tcp_main_efd);
+    for (int i = 0; i < g_tcp_n - 1; i++)
+        if (g_tcp_lanes[i].running && !g_tcp_lanes[i].retiring) efd_wake(g_tcp_lanes[i].efd);
+    pthread_mutex_unlock(&g_tcp_mu);
 }
 
-static int close_live(const struct tun_dev *tun, const uint32_t *base, const uint8_t *len, size_t k) {
+static void tcp6_pass(struct loop *L) {
+    static int said;
+    unsigned offs = __atomic_load_n(&g_tcp6_offs, __ATOMIC_ACQUIRE);
+    if (offs != L->tcp6_offs) {
+        L->tcp6_offs = offs;
+        for (int li = 0; li < g_live_n;) {
+            struct conn *c = &g_conns[g_live[li]];
+            if (c->sock && !c->ib && c->key.v6) li += sock_end(c, &L->tun);
+            else li++;
+        }
+    }
+    if (!L->own) return;
+    int ask = __atomic_exchange_n(&g_tcp6_ask, -1, __ATOMIC_ACQ_REL);
+    if (ask == 0) {
+        lst_shut(1);
+        __atomic_store_n(&g_tcp6_up, 0, __ATOMIC_RELEASE);
+        said = 0;
+    }
+    if (ask != 1 || !g_tcp_port6 || g_lst[0] < 0 || g_lst[1] >= 0) return;
+    int port = lst_open(1, g_tcp_port6);
+    if (port < 0) {
+        if (!said) fprintf(stderr, LOG_W "cannot listen on IPv6 port %d: %s, IPv6 clients are refused\n", g_tcp_port6,
+                           strerror(-port));
+        said = 1;
+        return;
+    }
+    said = 0;
+    __atomic_store_n(&g_tcp6_up, 1, __ATOMIC_RELEASE);
+    if (!L->lst_off && !L->lst_paused) lst_arm(L);
+}
+
+static int close_matches(const struct conn *c, const struct cm_addr *base, const uint8_t *len, size_t k) {
+    return c->sock && !c->ib && !c->client_gone && cm_in_prefixes(&c->odst, base, len, k);
+}
+
+static int close_live(const struct tun_dev *tun, const struct cm_addr *base, const uint8_t *len, size_t k) {
     int n = 0;
     for (int li = 0; li < g_live_n;) {
         struct conn *c = &g_conns[g_live[li]];
@@ -4242,17 +4348,12 @@ static int close_live(const struct tun_dev *tun, const uint32_t *base, const uin
             continue;
         }
         n++;
-        if (c->pending) {
-            c->client_gone = 1;
-            li++;
-        } else {
-            conn_reset(c, tun);
-        }
+        li += sock_end(c, tun);
     }
     return n;
 }
 
-static int tcp_close_start(const uint32_t *base, const uint8_t *len, size_t k) {
+static int tcp_close_start(const struct cm_addr *base, const uint8_t *len, size_t k) {
     if (g_tcp_n == 1 || !k) return 0;
     pthread_mutex_lock(&g_tcp_mu);
     memcpy(g_tcp_close.base, base, k * sizeof *base);
@@ -4290,11 +4391,11 @@ static void tcp_handoffs(struct loop *L) {
     int closed = closing ? close_live(&L->tun, g_tcp_close.base, g_tcp_close.len, g_tcp_close.n) : 0;
     for (int i = 0; i < n; i++) {
         const struct tcp_offer *o = &q[i];
-        if (closing && in_prefixes(o->od, g_tcp_close.base, g_tcp_close.len, g_tcp_close.n)) {
+        if (closing && cm_in_prefixes(&o->od, g_tcp_close.base, g_tcp_close.len, g_tcp_close.n)) {
             sock_rst(o->fd);
             closed++;
         } else {
-            sock_open(&L->tun, o->fd, o->peer, o->pport, &o->dst, o->od, o->oport);
+            sock_open(&L->tun, o->fd, &o->peer, o->pport, &o->dst, &o->od, o->oport);
         }
     }
     if (closing) {
@@ -4311,7 +4412,7 @@ static void tcp_retire(struct tcp_lane *w, int graceful) {
     int n = 0, closing = w->closing;
     size_t k = closing ? g_tcp_close.n : 0;
     for (int i = 0; i < w->n; i++) {
-        if (k && in_prefixes(w->q[i].od, g_tcp_close.base, g_tcp_close.len, k)) n++;
+        if (k && cm_in_prefixes(&w->q[i].od, g_tcp_close.base, g_tcp_close.len, k)) n++;
         sock_rst(w->q[i].fd);
     }
     w->n = 0;
@@ -4372,7 +4473,7 @@ static void ctl_pass(struct loop *L) {
         if (read(L->ctl, &v, sizeof v) == (ssize_t)sizeof v)
             TR("map applied at %llu ms\n", (unsigned long long)(g_now_ns / 1000000));
     }
-    uint32_t base[CLOSE_BATCH];
+    struct cm_addr base[CLOSE_BATCH];
     uint8_t len[CLOSE_BATCH];
     for (;;) {
         if (L->close_waiting) {
@@ -4389,10 +4490,18 @@ static void ctl_pass(struct loop *L) {
             L->close_ends--;
         }
         size_t k = ctlmap_take_closes(base, len, CLOSE_BATCH, &L->close_ends);
+        if (L->close_ends < 0) {
+            base[0] = (struct cm_addr){ { 0 } };
+            len[0] = 0;
+            base[1] = cm_v4(0);
+            len[1] = 96;
+            k = 2;
+            L->close_ends = -L->close_ends;
+        }
         if (!k && !L->close_ends) break;
         L->close_count += close_live(&L->tun, base, len, k);
         for (int i = 0; i < g_park_n;) {
-            if (!in_prefixes(g_park[i].od, base, len, k)) {
+            if (!cm_in_prefixes(&g_park[i].od, base, len, k)) {
                 i++;
                 continue;
             }
@@ -4400,7 +4509,7 @@ static void ctl_pass(struct loop *L) {
             L->close_count++;
         }
         if (tcp_close_start(base, len, k)) {
-            if (!L->lst_paused && g_lst_fd >= 0) epoll_ctl(L->ep, EPOLL_CTL_DEL, g_lst_fd, NULL);
+            lst_disarm(L);
             L->lst_paused = L->close_waiting = 1;
             return;
         }
@@ -4511,19 +4620,6 @@ static void mux_pass(int phase) {
     if (phase == MUXP_LATE) g_mux_due = due;
 }
 
-/* epoll, not poll. poll takes the whole descriptor LIST on every call: with 1024 live
- * connections and two thousand turns a second that is two million descriptor checks a
- * second, of which a few matter, and on a router one poll over 320 descriptors costs hundreds
- * of microseconds — the loop hit it before the crypto. epoll keeps the set in the kernel and
- * returns ONLY what is ready; in exchange the set must be maintained, which is what the armed
- * field is for: epoll_ctl on a state change, not on every turn.
- *
- * The TUN and eventfd tokens cannot collide with a connection index: there are MAX_CONNS
- * slots, the tokens are above.
- *
- * Wakeups from connectors: without them a finished handshake waits for the 20 ms poll, adding
- * up to 20 ms to EVERY new connection. If the kernel gives no eventfd, polling remains the
- * fallback, at that cost. */
 static int loop_open(struct loop *L, const struct tun_dev *tun, int own) {
     memset(L, 0, offsetof(struct loop, evs));
     L->tun = *tun;
@@ -4531,6 +4627,7 @@ static int loop_open(struct loop *L, const struct tun_dev *tun, int own) {
     L->own = (uint8_t)(own != 0);
     L->stats_at = g_stats ? now_ns() : 0;
     L->nodes_seen = __atomic_load_n(&g_nodes_epoch, __ATOMIC_ACQUIRE);
+    L->tcp6_offs = __atomic_load_n(&g_tcp6_offs, __ATOMIC_ACQUIRE);
     L->ep = epoll_create1(0);
     if (L->ep < 0) return -1;
     struct epoll_event e = { .events = EPOLLIN, .data = { .u32 = TUN_TOKEN } };
@@ -4554,7 +4651,7 @@ static int loop_open(struct loop *L, const struct tun_dev *tun, int own) {
         __atomic_add_fetch(&g_stop_loops, 1, __ATOMIC_ACQ_REL);
     }
     if (own) {
-        if (g_lst_fd >= 0) lst_arm(L);
+        lst_arm(L);
         int cfd = ctlmap_wake_fd();
         e.data.u32 = CTL_TOKEN;
         if (cfd >= 0 && epoll_ctl(L->ep, EPOLL_CTL_ADD, cfd, &e) == 0) L->ctl = cfd;
@@ -4573,7 +4670,12 @@ static void loop_close(struct loop *L) {
     }
     raw_pool_close(&g_raw_pool);
     if (L->stop_in) __atomic_sub_fetch(&g_stop_loops, 1, __ATOMIC_ACQ_REL);
-    if (L->efd >= 0) close(L->efd);
+    if (L->efd >= 0) {
+        pthread_mutex_lock(&g_tcp_mu);
+        if (g_tcp_main_efd == L->efd) g_tcp_main_efd = -1;
+        close(L->efd);
+        pthread_mutex_unlock(&g_tcp_mu);
+    }
     g_conn_efd = -1;
     close(L->ep);
 }
@@ -4581,15 +4683,11 @@ static void loop_close(struct loop *L) {
 static int loop_turn(struct loop *L, int max_ms) {
     struct tun_dev *tun = &L->tun;
     if (L->tcp && __atomic_load_n(&g_tcp_shutdown, __ATOMIC_ACQUIRE)) return 1;
-    /* Time is read ONCE per turn into g_now_ns/g_now_s; why, see their declaration. */
     uint64_t now = now_ns();
     g_now_ns = now;
     g_now_s = (time_t)(now / 1000000000ull);
+    tcp6_pass(L);
 
-    /* Turn period: the time since the last wait returned, i.e. the WORKING part, not the time
-     * waiting: the RTO floor must cover how long we are busy, and a sleep is cut short by an
-     * arriving ACK anyway. 1/8 smoothing, as in TCP's RTT estimate, so that one long turn
-     * does not raise the floor for long. */
     if (L->loop_at) {
         uint64_t busy64 = (now - L->loop_at) / 1000000;
         uint32_t busy = busy64 > 5000 ? 5000 : (uint32_t)busy64;
@@ -4801,7 +4899,7 @@ static int loop_turn(struct loop *L, int max_ms) {
         flush_acks(tun);
     }
     if (L->tcp && wake) tcp_handoffs(L);
-    if (lst && g_lst_fd >= 0 && !L->lst_off && !L->lst_paused) lst_accept(L);
+    if (lst && !L->lst_off && !L->lst_paused) lst_accept(L);
     if (ctl || L->close_waiting) ctl_pass(L);
     if (ibw && L->ibw >= 0) ib_apply(L);
     int out_woke = 0;
@@ -5015,10 +5113,10 @@ static void *worker_loop(void *arg) {
             loop_close(L);
             return NULL;
         }
-    } else if (L->own && g_lst_fd >= 0) {
+    } else if (L->own && g_lst[0] >= 0) {
         tcp_listener_ready(L->efd);
     }
-    w->served = 1;      /* the queue is in epoll: from now on it carries traffic */
+    w->served = 1;
 
     while ((rc = loop_turn(L, 1000)) == 0) {}
     if (w->tcp) {
@@ -5132,7 +5230,7 @@ int stack_run(const struct tun_cfg *tc, const struct dialer *d, stack_ready_fn r
     fd_limits_init();
     if (g_tcp_n < tcp_requested)
         fprintf(stderr, LOG_W "open file limit allows %d of %d kernel TCP workers\n", g_tcp_n, tcp_requested);
-    if (tc->tcp_port && lst_open(tc->tcp_port) != 0 && g_tcp_n > 1) {
+    if (tc->tcp_port && lst_start(tc) != 0 && g_tcp_n > 1) {
         g_tcp_n = 1;
         fd_limits_init();
     }

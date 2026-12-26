@@ -2,6 +2,7 @@
 #define TUNVLESS_OPTS_H
 #include <stddef.h>
 #include <stdint.h>
+#include "ctlmap.h"
 #include "pool.h"
 #include "stack.h"
 #include "urlcheck.h"
@@ -44,6 +45,8 @@ struct opts {
     int check_status_set;
     int args_n, not_for_check;
     struct tun_cfg tc;
+    struct cm_addr pool4, pool6;
+    int pool4_len, pool6_len;
     struct route routes[ROUTES_MAX];
     int routes_n;
 };

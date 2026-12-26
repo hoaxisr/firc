@@ -40,7 +40,7 @@ ALL_CASES="grpc-gun grpc-multi xhttp-auto xhttp-stream-one xhttp-stream-up xhttp
            xhttp-obfs-header xhttp-obfs-cookie xhttp-obfs-query xhttp-obfs-qih xhttp-tokenish xhttp-tokenish-query
            xhttp-method-put xhttp-method-get xhttp-table xhttp-headers xhttp-no-grpc xhttp-max-hdr
            xhttp-neg-obfs xhttp-neg-sess xhttp-neg-data xhttp-reality-firefox xhttp-tls-p384 xhttp-tls-p384-neg xhttp-tls-p384-cache
-           v6-carry-tcp v6-carry-xhttp v6-second v6-none v6-noroute
+           v6-carry-tcp v6-carry-xhttp v6-second v6-none v6-noroute kernel6
            node6-tcp node6-xhttp node6-name node6-dual
            xhttp-dl-reality-auto xhttp-dl-packet-tls xhttp-dl-none xhttp-dl-extra xhttp-dl-post-main
            xhttp-dl-name xhttp-dl-route xhttp-dl-neg-path xhttp-dl-neg-sess
@@ -286,6 +286,7 @@ case_cfg() {
     xhttp-headers)           xh packet-up '"headers":{"X-Custom":"v1","User-Agent":"tv-test"}' ;;
     xhttp-no-grpc)           xh stream-up '"noGRPCHeader":true' ;;
     xhttp-max-hdr)           xh packet-up '"uplinkDataPlacement":"header","serverMaxHeaderBytes":4096,"scMinPostsIntervalMs":"10-50"' ;;
+    kernel6)           V6=carry; NET='"network":"tcp"'; Q="type=tcp" ;;
     v6-carry-tcp)      V6=carry; NET='"network":"tcp"'; Q="type=tcp" ;;
     v6-second)         V6=second; NET='"network":"tcp"'; Q="type=tcp" ;;
     v6-none)           V6=none; NET='"network":"tcp"'; Q="type=tcp" ;;
@@ -665,14 +666,17 @@ while True:
 print("upload: %s" % r.split(b"\r\n\r\n", 1)[-1].decode())
 sys.exit(0 if r.endswith(b"ok 200000") else 1)' "$TGT"
 }
-inb_up() {
+ctl_up() {
     rm -f "$W/kin"; mkfifo "$W/kin"; : > "$W/kev"
-    ip netns exec "$NSC" "$BIN" $TUN_ARGS --control -d vl -A 1 --interval 3600 --tcp-port 3600 \
-        --tcp-pool 198.18.0.0/15 < "$W/kin" > "$W/kev" 2> "$W/tun-$MODE-$1.log" &
+    ip netns exec "$NSC" "$BIN" $TUN_ARGS --control -d vl -A 1 --interval "$2" --tcp-port 3600 \
+        --tcp-pool 198.18.0.0/15 --tcp-pool6 fd12:3456:789a::/48 < "$W/kin" > "$W/kev" 2> "$W/tun-$MODE-$1.log" &
     SPID=$!; PIDS="$PIDS $SPID"
     exec 7> "$W/kin"
     cat "$W/sub.txt" >&7; echo >&7
     evwait '"ready"' || { echo "run-xray: FAIL — no ready event:"; tail -5 "$W/tun-$MODE-$1.log"; exec 7>&-; return 1; }
+}
+inb_up() {
+    ctl_up "$1" 3600 || return 1
     printf 'inbounds\n%s:1081 - - %s\n\n' "$C_IP" "$(cat "$W/sub.txt")" >&7
     evwait '"type":"inbound","port":1081,"state":"up"' || {
         echo "run-xray: FAIL — the inbound on $C_IP:1081 did not come up"; exec 7>&-; return 1; }
@@ -970,10 +974,29 @@ NFT
         for f in tun redir socks; do echo "run-xray: $f:"; sed 's/^/    /' "$W/load-$MODE-$f.log"; done
         exec 7>&-
         set -- $(est_stat "$W/est-$MODE-k")
-        want "connections at once, least over the load (most $2, distinct $3)" "$1" eq 3
+        want "connections at once, least over the load (most $2, distinct $3)" "$1" eq 5
         want "redirected connections" "$(ip netns exec "$NSC" nft list table ip xredir | sed -n 's/.*packets \([0-9]*\) .*/\1/p')" eq 5
         grep -q '"type":"bytes"' "$W/kev" && echo "run-xray: tunvless reported redirected bytes" || {
             echo "run-xray: FAIL — no bytes event for the redirected flows"; XR=1; } ;;
+    kernel6)
+        bg_in "$NSS" "$W/echo-$MODE.log" python3 tests/tcp-echo.py serve "$TARGET6" 9001
+        ctl_up k 5 || return 1
+        grep '"ready"' "$W/kev"
+        want "tcpPort6 of the ready line" "$(sed -n 's/.*"type":"ready".*"tcpPort6":\([0-9]*\)}.*/\1/p' "$W/kev")" eq 3600
+        printf 'map\nfd12:3456:789a::5 %s\n\n' "$TARGET6" >&7
+        evwait '"type":"map","count":1' || XR=1
+        evwait '"v6":[true]' || { echo "run-xray: FAIL — the node does not carry IPv6"; XR=1; }
+        ip netns exec "$NSC" ip -6 route replace fd12:3456:789a::/48 dev grc0
+        ip netns exec "$NSC" nft -f - <<NFT
+table ip6 xredir { chain out { type nat hook output priority -100; policy accept; ip6 daddr fd12:3456:789a::/48 meta l4proto tcp counter redirect to :3600; }; }
+NFT
+        ip netns exec "$NSC" timeout 90 python3 tests/tcp-echo.py client fd12:3456:789a::5 9001 5000000 "$W/held" &
+        P1=$!; PIDS="$PIDS $P1"
+        i=0; while [ $i -lt 300 ] && [ ! -e "$W/held" ] && kill -0 "$P1" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+        want "redirected IPv6 connections" "$(ip netns exec "$NSC" nft list table ip6 xredir | sed -n 's/.*packets \([0-9]*\) .*/\1/p')" ge 2
+        srv_v6 del
+        wait "$P1" || XR=1
+        exec 7>&- ;;
     ua-*)
         h2_run t || return 1
         h2_run x || return 1
@@ -1689,7 +1712,7 @@ for MODE in $CASES; do
         echo "run-xray: case $MODE — SKIPPED (no TUNVLESS_BASE binary; not passed)"
         SKIPPED="$SKIPPED $MODE"; continue
     fi
-    case "$MODE" in xmux-*)
+    case "$MODE" in xmux-*|kernel6)
         if [ -z "$DLNFT" ]; then
             echo "run-xray: case $MODE — SKIPPED (no nft counters in the server namespace; not passed)"
             SKIPPED="$SKIPPED $MODE"; continue
@@ -1805,7 +1828,7 @@ EOF
         continue
     fi
     [ "$warm" -eq 1 ] || { echo "run-xray: FAIL — the node did not answer the probe within a minute: $out"; FAIL=1; tap_down; kill "$XPID" 2>/dev/null || true; continue; }
-    case "$MODE" in xmux-*|h2-*|rec-*|vis-*|ua-*)
+    case "$MODE" in xmux-*|h2-*|rec-*|vis-*|ua-*|kernel6)
         SPID=""; CPID=""; LPID=""
         rc=0; xmux_case "$MODE" || rc=1
         tun_down; xc_down; tap_down

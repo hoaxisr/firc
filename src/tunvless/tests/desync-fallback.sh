@@ -194,11 +194,11 @@ case_option_refused_without_desync_and_zero() {
     done
     start_tun "$tmp/opt.bin" 4660 --desync-fallback-mark $DFB
     check "option_refused_without_desync_and_zero: a nonzero hex mark with --desync starts" \
-        '{"type":"ready","dev":"dsd0","tcpPort":3600}' "$(grep '"ready"' "$EV" | head -n 1)"
+        '{"type":"ready","dev":"dsd0","tcpPort":3600,"tcpPort6":0}' "$(grep '"ready"' "$EV" | head -n 1)"
     stop_tun
     start_tun "$tmp/opt.bin" 4660 --desync-fallback-mark 11206656
     check "option_refused_without_desync_and_zero: a nonzero decimal mark with --desync starts" \
-        '{"type":"ready","dev":"dsd0","tcpPort":3600}' "$(grep '"ready"' "$EV" | head -n 1)"
+        '{"type":"ready","dev":"dsd0","tcpPort":3600,"tcpPort6":0}' "$(grep '"ready"' "$EV" | head -n 1)"
     stop_tun
 }
 

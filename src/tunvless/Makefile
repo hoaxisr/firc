@@ -308,7 +308,7 @@ $(T)/ctlmatch: tests/ctlmatch.c src/control.c src/control.h src/lib/ckcode.c src
 
 $(T)/ctlmapmatch: tests/ctlmapmatch.c src/ctlmap.c src/ctlmap.h src/ctlframe.c src/ctlframe.h
 	@mkdir -p $(T)
-	$(CC) $(T_CFLAGS) -o $@ tests/ctlmapmatch.c src/ctlmap.c src/ctlframe.c -lpthread
+	$(CC) $(T_CFLAGS) -Wl,--wrap=calloc -o $@ tests/ctlmapmatch.c src/ctlmap.c src/ctlframe.c -lpthread
 
 $(T)/nodesmatch: tests/nodesmatch.c src/tunnel/nodes.c src/proto/transport/trdial.c src/proto/transport/sockmark.c $(HDR)
 	@mkdir -p $(T)

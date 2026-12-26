@@ -267,7 +267,7 @@
             "Always on for a desync tunnel: the kernel accepts the connection and hands it to tunvless. QUIC is desynced too; a name it cannot open is refused, so the browser falls back to TCP. Names routed into it get no IPv6 addresses",
           )
         : t(
-            "Faster for TCP: the kernel accepts the connection and hands it to tunvless without TUN. IPv4 only; UDP and IPv6 go as before",
+            "Faster for TCP: the kernel accepts the connection and hands it to tunvless without TUN. UDP goes as before",
           )}
     </div>
     {#if notes && tcpOff !== ""}

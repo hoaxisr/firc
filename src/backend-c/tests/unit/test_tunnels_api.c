@@ -2403,17 +2403,23 @@ TEST state_reports_tcp_port(void)
     PASS();
 }
 
-static firc_xt_acl_t g_skip;
+static firc_xt_acl_t g_skip[2];
 static firc_ktcp_off_t g_off;
-static void set_skip(hx_t *h) { firc_app_set_ktcp_skipped_for_test(h->app, &g_skip, g_off); }
+static void set_skip(hx_t *h) { firc_app_set_ktcp_skipped_for_test(h->app, g_skip, g_off); }
+
+static void skip_in(const char *const *names, size_t n, size_t family)
+{
+    memset(&g_skip[family], 0, sizeof g_skip[family]);
+    for (size_t i = 0; i < n; i++) {
+        snprintf(g_skip[family].iface[i], sizeof g_skip[family].iface[i], "%s", names[i]);
+    }
+    g_skip[family].n = n;
+}
 
 static void skip_of(const char *const *names, size_t n)
 {
-    memset(&g_skip, 0, sizeof g_skip);
-    for (size_t i = 0; i < n; i++) {
-        snprintf(g_skip.iface[i], sizeof g_skip.iface[i], "%s", names[i]);
-    }
-    g_skip.n = n;
+    skip_in(names, n, 0);
+    skip_in(NULL, 0, 1);
 }
 
 #define KTCP_TUNS "tunnels:\n  - id: a\n    device: tunvless0\n    advanced: { kernelTcp: true }\n    sources:\n" \
@@ -2442,6 +2448,24 @@ TEST tcp_skipped_lists_kernel_names_for_a_tunnel_with_a_port(void)
     on_loop(g_hx, set_skip);
     ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
     ASSERT(same_json(at(tunnel_named(ans, "a"), "tcpSkipped"), "[\"br1\"]"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST tcp_skipped_names_a_segment_of_either_family_once(void)
+{
+    setenv("FAKE_MODE", "ktcp", 1);
+    ASSERT(hx_start(KTCP_TUNS, 0) != NULL);
+    ASSERT(wait_for_status("a", "up", 3000));
+    static const char *const v4[] = {"br1", "ppp0"}, *const v6[] = {"nwg2", "br1", "br3"};
+    skip_in(v4, 2, 0);
+    skip_in(v6, 3, 1);
+    g_off = FIRC_KTCP_OFF_NONE;
+    on_loop(g_hx, set_skip);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    ASSERT(same_json(at(tunnel_named(ans, "a"), "tcpSkipped"), "[\"br1\",\"ppp0\",\"nwg2\",\"br3\"]"));
+    ASSERT(same_json(at(tunnel_named(ans, "b"), "tcpSkipped"), "[]"));
     cJSON_Delete(ans);
     PASS();
 }
@@ -3529,6 +3553,7 @@ SUITE(tunnels_api)
     RUN_TEST(put_fingerprint_safari_is_400);
     RUN_TEST(state_reports_tcp_port);
     RUN_TEST(tcp_skipped_lists_kernel_names_for_a_tunnel_with_a_port);
+    RUN_TEST(tcp_skipped_names_a_segment_of_either_family_once);
     RUN_TEST(tcp_off_names_the_reason_for_a_tunnel_with_a_port);
     RUN_TEST(tcp_off_kernel_reaches_a_tunnel_whose_kernel_lacks_redirect);
     RUN_TEST(the_default_headers_route_lists_the_set);

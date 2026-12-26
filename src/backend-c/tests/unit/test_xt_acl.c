@@ -15,8 +15,8 @@ typedef struct {
     size_t n;
 } seed_t;
 
-static firc_fake_xt_t *filter_with(const seed_t *s, size_t n) {
-    firc_fake_xt_t *f = firc_fake_xt_new(FIRC_IPT_PROTO_IPV4);
+static firc_fake_xt_t *filter_with_fam(firc_ipt_proto_t fam, const seed_t *s, size_t n) {
+    firc_fake_xt_t *f = firc_fake_xt_new(fam);
     for (size_t i = 0; i < n; i++) {
         firc_test_stage_t *st = firc_test_stage_new();
         firc_test_stage_override(st, s[i].chain, s[i].lines, s[i].n);
@@ -28,6 +28,8 @@ static firc_fake_xt_t *filter_with(const seed_t *s, size_t n) {
     }
     return f;
 }
+
+static firc_fake_xt_t *filter_with(const seed_t *s, size_t n) { return filter_with_fam(FIRC_IPT_PROTO_IPV4, s, n); }
 
 static firc_err_t read_acl(firc_fake_xt_t *f, firc_xt_acl_t *out) {
     firc_xt_t *xt = firc_fake_xt_handle(f);
@@ -366,13 +368,73 @@ TEST in_and_out_count_toward_one_cap(void) {
     PASS();
 }
 
-/* Catches: the read asked of a v6 handle, where the REDIR chain never exists. */
-TEST a_v6_handle_is_refused(void) {
-    firc_fake_xt_t *f = firc_fake_xt_new(FIRC_IPT_PROTO_IPV6);
-    firc_xt_t *xt = firc_fake_xt_handle(f);
+static const firc_ipt_proto_t k_fams[2] = {FIRC_IPT_PROTO_IPV4, FIRC_IPT_PROTO_IPV6};
+
+static firc_fake_xt_t *filter_from_golden(firc_ipt_proto_t fam, const char *golden) {
+    firc_fake_xt_t *f = firc_fake_xt_new(fam);
+    firc_xt_info_t info;
+    uint8_t *blob = NULL;
+    if (!firc_test_xt_read(golden, fam, &info, &blob) || !firc_fake_xt_load(f, "filter", &info, blob)) { abort(); }
+    free(blob);
+    return f;
+}
+
+TEST a_captured_table_with_a_denying_segment_names_it_in_both_families(void) {
+    static const char *const goldens[] = {"f-acl", "f-redirin"};
+    for (size_t f = 0; f < 2; f++) {
+        for (size_t g = 0; g < 2; g++) {
+            firc_fake_xt_t *fx = filter_from_golden(k_fams[f], goldens[g]);
+            firc_xt_acl_t out;
+            ASSERT_EQ_FMTm(goldens[g], FIRC_OK, read_acl(fx, &out), "%d");
+            ASSERT_EQ_FMTm(goldens[g], (size_t)1, out.n, "%zu");
+            ASSERT_STR_EQm(goldens[g], "br1", out.iface[0]);
+            ASSERT_FALSEm(goldens[g], out.all);
+            firc_fake_xt_free(fx);
+        }
+    }
+    PASS();
+}
+
+TEST a_v6_table_with_permitting_segments_only_denies_nothing(void) {
+    static const char *const acl[] = {"-i br0 -j @Bridge0", "-i br9 -j ACCEPT", "-i br8 -j RETURN"};
+    static const char *const bridge[] = {"-s 2001:db8::5/128 -j ACCEPT", "-d 2001:db8:1::/64 -j ACCEPT", "-j RETURN"};
+    const seed_t s[] = {{"@Bridge0", bridge, 3}, {"_NDM_ACL_IN", acl, 3}};
+    firc_fake_xt_t *f = filter_with_fam(FIRC_IPT_PROTO_IPV6, s, 2);
     firc_xt_acl_t out;
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_xt_acl_denying(xt, "filter", "_NDM_ACL_IN", "_NDM_ACL_OUT", &out));
-    firc_xt_free(xt);
+    ASSERT_EQ(FIRC_OK, read_acl(f, &out));
+    ASSERT_EQ_FMT((size_t)0, out.n, "%zu");
+    ASSERT_FALSE(out.all);
+    firc_fake_xt_free(f);
+    PASS();
+}
+
+TEST a_v6_deny_without_an_exact_in_iface_sets_all(void) {
+    static const char *const guest[] = {"-p tcp -j REJECT --reject-with icmp6-addr-unreachable", "-j DROP"};
+    static const char *const noif[] = {"-j @Guest"};
+    static const char *const inv[] = {"! -i br3 -j @Guest"};
+    static const char *const bare[] = {"-j DROP"};
+    const char *const *cases[] = {noif, inv, bare};
+    for (int k = 0; k < 3; k++) {
+        const seed_t s[] = {{"@Guest", guest, 2}, {"_NDM_ACL_IN", cases[k], 1}};
+        firc_fake_xt_t *f = filter_with_fam(FIRC_IPT_PROTO_IPV6, s, 2);
+        firc_xt_acl_t out;
+        ASSERT_EQ(FIRC_OK, read_acl(f, &out));
+        ASSERT(out.all);
+        ASSERT_EQ_FMT((size_t)0, out.n, "%zu");
+        firc_fake_xt_free(f);
+    }
+    PASS();
+}
+
+TEST a_v6_out_list_names_its_exact_out_iface(void) {
+    static const char *const guest[] = {"-j DROP"};
+    static const char *const out_acl[] = {"-o br1 -j @Guest", "-o br2 -j ACCEPT"};
+    const seed_t s[] = {{"@Guest", guest, 1}, {"_NDM_ACL_OUT", out_acl, 2}};
+    firc_fake_xt_t *f = filter_with_fam(FIRC_IPT_PROTO_IPV6, s, 2);
+    firc_xt_acl_t out;
+    ASSERT_EQ(FIRC_OK, read_acl(f, &out));
+    ASSERT_EQ_FMT((size_t)1, out.n, "%zu");
+    ASSERT_STR_EQ("br1", out.iface[0]);
     firc_fake_xt_free(f);
     PASS();
 }
@@ -391,7 +453,10 @@ int main(int argc, char **argv) {
     RUN_TEST(a_rule_without_a_target_decides_nothing);
     RUN_TEST(a_table_without_the_chain_is_an_empty_list);
     RUN_TEST(more_than_32_denying_interfaces_is_limit);
-    RUN_TEST(a_v6_handle_is_refused);
+    RUN_TEST(a_captured_table_with_a_denying_segment_names_it_in_both_families);
+    RUN_TEST(a_v6_table_with_permitting_segments_only_denies_nothing);
+    RUN_TEST(a_v6_deny_without_an_exact_in_iface_sets_all);
+    RUN_TEST(a_v6_out_list_names_its_exact_out_iface);
     RUN_TEST(a_listed_name_is_zero_after_its_nul);
     RUN_TEST(an_out_list_names_its_exact_out_iface);
     RUN_TEST(a_segment_denying_in_both_lists_is_named_once);

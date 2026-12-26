@@ -154,8 +154,7 @@ struct firc_tunsup {
     bool stopped;
     uint64_t seq;
     uint32_t gate_seq;
-    uint8_t tcp_pool[4];
-    uint8_t tcp_pool_len;
+    char tcp_pool[2][INET6_ADDRSTRLEN + 4];
     char *check_url;
     int svc_interval_s;
     int settle_timer;
@@ -1568,7 +1567,6 @@ static void spawn_past(slot_t *sl, bool open)
     char mark[16];
     char dfb_mark[16];
     char tcp_port[8];
-    char tcp_pool[24];
     char uplink[sizeof t->uplink_ref + 8];
     char mem[PATH_MAX];
     bool bw = !t->desync && t->bw.url != NULL && t->bw.url[0] != '\0';
@@ -1581,8 +1579,6 @@ static void spawn_past(slot_t *sl, bool open)
         return;
     }
     snprintf(tcp_port, sizeof tcp_port, "%u", (unsigned)firc_tunnel_tcp_port(t));
-    snprintf(tcp_pool, sizeof tcp_pool, "%u.%u.%u.%u/%u", s->tcp_pool[0], s->tcp_pool[1], s->tcp_pool[2],
-             s->tcp_pool[3], s->tcp_pool_len);
     snprintf(active, sizeof active, "%d", t->active);
     snprintf(interval, sizeof interval, "%d", t->interval_s);
     snprintf(silence, sizeof silence, "%d", t->silence_s);
@@ -1680,9 +1676,13 @@ static void spawn_past(slot_t *sl, bool open)
     if (firc_tunnel_tcp_port(t) != 0) {
         argv[a++] = "--tcp-port";
         argv[a++] = tcp_port;
-        if (s->tcp_pool_len != 0) {
+        if (s->tcp_pool[0][0] != '\0') {
             argv[a++] = "--tcp-pool";
-            argv[a++] = tcp_pool;
+            argv[a++] = s->tcp_pool[0];
+        }
+        if (s->tcp_pool[1][0] != '\0' && !t->desync) {
+            argv[a++] = "--tcp-pool6";
+            argv[a++] = s->tcp_pool[1];
         }
     }
     if (!t->desync) {
@@ -2437,10 +2437,14 @@ void firc_tunsup_set_check_url(firc_tunsup_t *s, const char *url)
     }
 }
 
-void firc_tunsup_set_tcp_pool(firc_tunsup_t *s, const uint8_t base[4], uint8_t len)
+void firc_tunsup_set_tcp_pool(firc_tunsup_t *s, const firc_ip_t *base, uint8_t len)
 {
-    memcpy(s->tcp_pool, base, sizeof s->tcp_pool);
-    s->tcp_pool_len = len;
+    char text[INET6_ADDRSTRLEN];
+    bool v6 = base->len == 16;
+    s->tcp_pool[v6][0] = '\0';
+    if (len != 0 && inet_ntop(v6 ? AF_INET6 : AF_INET, base->b, text, sizeof text) != NULL) {
+        snprintf(s->tcp_pool[v6], sizeof s->tcp_pool[v6], "%s/%u", text, len);
+    }
 }
 
 static bool live(const slot_t *sl)

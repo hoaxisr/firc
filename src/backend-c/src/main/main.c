@@ -217,9 +217,9 @@ static bool tunnel_down(void *ud, const char *iface)
 
 static void ktcp_tunnels(const uint16_t ports[FIRC_KTCP_DEVICES],
                          const char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP],
-                         const bool desync[FIRC_KTCP_DEVICES], void *ud)
+                         const bool desync[FIRC_KTCP_DEVICES], const bool v6[FIRC_KTCP_DEVICES], void *ud)
 {
-    firc_app_set_tunnels(ud, ports, names, desync);
+    firc_app_set_tunnels(ud, ports, names, desync, v6);
 }
 
 static void fetch_routes(bool present, void *ud)
@@ -300,7 +300,7 @@ static const firc_ktcp_image_t *ktcp_image(void *ud)
     return firc_app_ktcp_image(ud);
 }
 
-static bool ktcp_real_of(uint8_t dev, const uint8_t fake[4], firc_ip_t *real, void *ud)
+static bool ktcp_real_of(uint8_t dev, const firc_ip_t *fake, firc_ip_t *real, void *ud)
 {
     return firc_app_ktcp_real_of(ud, dev, fake, real);
 }
@@ -2012,10 +2012,13 @@ int main(int argc, char **argv)
         firc_tunrun_set_subs(d.tunrun, d.tunsubs);
         firc_tunrun_set_path(d.tunrun, firc_tunnels_path());
         firc_app_set_tunnel_down(d.app, tunnel_down, d.tunrun);
-        firc_ip_t pool4;
-        uint8_t pool4_len = 0;
-        if (firc_fakeip_pool_prefix(d.pool, FIRC_FAM_V4, &pool4, &pool4_len)) {
-            firc_tunrun_set_tcp_pool(d.tunrun, pool4.b, pool4_len);
+        firc_ip_t pool;
+        uint8_t pool_len = 0;
+        if (firc_fakeip_pool_prefix(d.pool, FIRC_FAM_V4, &pool, &pool_len)) {
+            firc_tunrun_set_tcp_pool(d.tunrun, &pool, pool_len);
+        }
+        if (d.ipt6 != NULL && firc_fakeip_pool_prefix(d.pool, FIRC_FAM_V6, &pool, &pool_len)) {
+            firc_tunrun_set_tcp_pool(d.tunrun, &pool, pool_len);
         }
         const firc_tunrun_ktcp_t hooks = {ktcp_tunnels, ktcp_image, ktcp_real_of, d.app, ktcp_closed, ktcp_ready,
                                           ktcp_pins};

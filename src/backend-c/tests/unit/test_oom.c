@@ -743,10 +743,10 @@ static bool cmds_same(cmds_snap_t *s, const firc_ktcp_cmds_t *c) {
 }
 
 static void ktcp_base(firc_ktcp_cmds_t *c) {
-    const uint8_t fake[4] = {198, 18, 200, 1};
+    const firc_ip_t fake = {{198, 18, 200, 1}, 4};
     const firc_ip_t real = {{8, 8, 4, 4}, 4};
     memset(c, 0, sizeof(*c));
-    if (firc_ktcp_line(c, fake, &real) != FIRC_OK) { abort(); }
+    if (firc_ktcp_line(c, &fake, &real) != FIRC_OK) { abort(); }
 }
 
 static void octets_of_digits(unsigned digits, uint8_t o[4]) {
@@ -757,7 +757,7 @@ static void octets_of_digits(unsigned digits, uint8_t o[4]) {
     }
 }
 
-static firc_err_t line_unchanged_on_failure(firc_ktcp_cmds_t *out, const uint8_t fake[4], const firc_ip_t *real,
+static firc_err_t line_unchanged_on_failure(firc_ktcp_cmds_t *out, const firc_ip_t *fake, const firc_ip_t *real,
                                             long *failed, bool *changed) {
     for (long at = 0;; at++) {
         cmds_snap_t snap;
@@ -773,27 +773,25 @@ static firc_err_t line_unchanged_on_failure(firc_ktcp_cmds_t *out, const uint8_t
     }
 }
 
-/* Catches: a delta line that ran out of memory overwriting the last command's terminator or its counts. */
 TEST a_failed_delta_line_leaves_the_commands_as_they_were(void) {
     long failed = 0;
     bool changed = false;
     for (unsigned first = 9; first <= 31; first++) {
         firc_ktcp_cmds_t out = {0};
-        uint8_t fake[4];
-        firc_ip_t real = {{0}, 4};
+        firc_ip_t fake = {{0}, 4}, real = {{0}, 4};
         if (first <= 17) {
-            octets_of_digits(first - 5, fake);
-            ASSERT_EQ(FIRC_OK, line_unchanged_on_failure(&out, fake, NULL, &failed, &changed));
+            octets_of_digits(first - 5, fake.b);
+            ASSERT_EQ(FIRC_OK, line_unchanged_on_failure(&out, &fake, NULL, &failed, &changed));
         } else {
-            octets_of_digits(first - 7 - (first - 7) / 2, fake);
+            octets_of_digits(first - 7 - (first - 7) / 2, fake.b);
             octets_of_digits((first - 7) / 2, real.b);
-            ASSERT_EQ(FIRC_OK, line_unchanged_on_failure(&out, fake, &real, &failed, &changed));
+            ASSERT_EQ(FIRC_OK, line_unchanged_on_failure(&out, &fake, &real, &failed, &changed));
         }
         ASSERT_EQ_FMT((size_t)first + 6, out.len, "%zu");
         unsigned lines = first == 9 ? 4200 : 300;
         for (unsigned i = 1; i < lines; i++) {
-            const uint8_t f[4] = {198, 18, 100, (uint8_t)(100 + i % 100)};
-            ASSERT_EQ(FIRC_OK, line_unchanged_on_failure(&out, f, NULL, &failed, &changed));
+            const firc_ip_t f = {{198, 18, 100, (uint8_t)(100 + i % 100)}, 4};
+            ASSERT_EQ(FIRC_OK, line_unchanged_on_failure(&out, &f, NULL, &failed, &changed));
         }
         ASSERTm("a failed line changed the commands", !changed);
         ASSERT_EQ_FMT(first == 9 ? (size_t)2 : (size_t)1, out.n_cmds, "%zu");
@@ -806,15 +804,14 @@ TEST a_failed_delta_line_leaves_the_commands_as_they_were(void) {
     PASS();
 }
 
-/* Catches: a map or close set that ran out of memory midway leaving its first commands or lines in out. */
 TEST a_failed_map_or_close_set_leaves_the_commands_as_they_were(void) {
     firc_ktcp_image_t im = {0};
     firc_nf_prefix_t *p = __real_calloc(5000, sizeof(*p));
     ASSERT(p != NULL);
     for (unsigned i = 0; i < 5000; i++) {
-        const uint8_t fake[4] = {198, 18, (uint8_t)(i >> 8), (uint8_t)i};
+        const firc_ip_t fake = {{198, 18, (uint8_t)(i >> 8), (uint8_t)i}, 4};
         const firc_ip_t real = {{10, 0, (uint8_t)(i >> 8), (uint8_t)i}, 4};
-        ASSERT_EQ(FIRC_OK, firc_ktcp_image_add(&im, 1, fake, &real));
+        ASSERT_EQ(FIRC_OK, firc_ktcp_image_add(&im, 1, &fake, &real));
         p[i] = (firc_nf_prefix_t){.family = 4, .cidr = 32, .addr = {10, 1, (uint8_t)(i >> 8), (uint8_t)i}};
     }
     for (int kind = 0; kind < 3; kind++) {
@@ -825,7 +822,7 @@ TEST a_failed_map_or_close_set_leaves_the_commands_as_they_were(void) {
             cmds_snap_t snap;
             cmds_take(&snap, &out);
             arm(at);
-            firc_err_t err = kind == 2 ? firc_ktcp_close_cmd(p, 5000, &out) : firc_ktcp_map_cmds(&im, 1, kind == 1, &out);
+            firc_err_t err = kind == 2 ? firc_ktcp_close_cmd(p, 5000, true, &out) : firc_ktcp_map_cmds(&im, 1, kind == 1, true, &out);
             disarm();
             bool same = cmds_same(&snap, &out);
             if (err == FIRC_OK) {
@@ -874,7 +871,6 @@ static firc_rule_t *oom_rule(const char *type, const char *text) {
     return r;
 }
 
-/* Catches: a flush that could not be queued paid at once while the redirected flows it names are never closed. */
 TEST a_flush_that_cannot_be_queued_closes_at_once(void) {
     firc_fakeip_cfg_t pc = {0};
     pc.v4.base.len = 4; pc.v4.base.b[0] = 198; pc.v4.base.b[1] = 18;
@@ -908,7 +904,7 @@ TEST a_flush_that_cannot_be_queued_closes_at_once(void) {
         static const uint16_t ports[FIRC_KTCP_DEVICES] = {0};
         static const char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP] = {[3] = "tunvless3"};
         static const bool none[FIRC_KTCP_DEVICES] = {false};
-        firc_app_set_tunnels(app, ports, names, none);
+        firc_app_set_tunnels(app, ports, names, none, none);
         firc_group_t *g = firc_group_new();
         g->id = (firc_id_t){{1, 1, 1, 1}};
         g->name = strdup("t");
@@ -930,7 +926,7 @@ TEST a_flush_that_cannot_be_queued_closes_at_once(void) {
         disarm();
         firc_fake_ipt_refuse_rules_containing(fake[0], NULL);
         ASSERTm("the allocator seam intercepted nothing -- the test proves nothing", seen > 0);
-        if (seen_close.calls > 0 && seen_close.n == 2 && at_once < 0) { at_once = at; }
+        if (seen_close.calls > 0 && seen_close.n == 3 && at_once < 0) { at_once = at; }
         bool done = seen <= at;
         if (done) { ASSERT_EQ_FMTm("fixture: a queued flush closes nothing before its pass", 0, seen_close.calls, "%d"); }
         firc_app_set_ktcp_sink(app, NULL);
@@ -1124,8 +1120,8 @@ TEST an_answer_with_many_desync_groups_allocates_nothing(void) {
     firc_app_set_ktcp_sink(app, &sink);
     static const uint16_t ports[FIRC_KTCP_DEVICES] = {0};
     static const char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP] = {[1] = "tunvless1"};
-    static const bool desync[FIRC_KTCP_DEVICES] = {[1] = true};
-    firc_app_set_tunnels(app, ports, names, desync);
+    static const bool desync[FIRC_KTCP_DEVICES] = {[1] = true}, none[FIRC_KTCP_DEVICES] = {false};
+    firc_app_set_tunnels(app, ports, names, desync, none);
     for (uint8_t i = 1; i <= 17; i++) {
         firc_group_t *g = firc_group_new();
         g->id = (firc_id_t){{i, i, i, i}};
@@ -1200,8 +1196,8 @@ TEST pinned_names_that_ran_out_of_memory_keep_the_last_table(void) {
         firc_app_set_ktcp_sink(app, &sink);
         static const uint16_t ports[FIRC_KTCP_DEVICES] = {0};
         static const char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP] = {[1] = "tunvless1"};
-        static const bool desync[FIRC_KTCP_DEVICES] = {[1] = true};
-        firc_app_set_tunnels(app, ports, names, desync);
+        static const bool desync[FIRC_KTCP_DEVICES] = {[1] = true}, none[FIRC_KTCP_DEVICES] = {false};
+        firc_app_set_tunnels(app, ports, names, desync, none);
         firc_group_t *g = firc_group_new();
         g->id = g_id;
         g->name = strdup("t");
@@ -1261,7 +1257,7 @@ TEST pinned_names_that_ran_out_of_memory_keep_the_last_table(void) {
         ASSERT_STR_EQ("pins\nb.test tcp=golden:3\n\n", rec.text);
         static const bool plain[FIRC_KTCP_DEVICES] = {false};
         arm(at);
-        firc_app_set_tunnels(app, ports, names, plain);
+        firc_app_set_tunnels(app, ports, names, plain, plain);
         long seen_rebuild = intercepted();
         disarm();
         ASSERTm("the allocator seam intercepted nothing -- the test proves nothing", seen_rebuild > 0);

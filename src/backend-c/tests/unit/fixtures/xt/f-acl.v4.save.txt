@@ -1,0 +1,15 @@
+*filter
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:@Bridge0 - [0:0]
+:@Guest - [0:0]
+:_NDM_ACL_IN - [0:0]
+-A INPUT -j _NDM_ACL_IN
+-A @Bridge0 -j ACCEPT
+-A @Guest -p tcp -j REJECT --reject-with icmp-host-unreachable
+-A @Guest -j DROP
+-A _NDM_ACL_IN -i br0 -j @Bridge0
+-A _NDM_ACL_IN -i br1 -j @Guest
+-A _NDM_ACL_IN -i br2 -j ACCEPT
+COMMIT

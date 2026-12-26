@@ -46,8 +46,7 @@ uint8_t firc_xt_mac_rev(const firc_xt_t *xt) { return xt->mac_rev; }
 bool firc_xt_has(const firc_xt_t *xt, const char *name) {
     for (size_t i = 0; i < firc_xt_n_exts; i++) {
         if (strcmp(firc_xt_exts[i].name, name) != 0) { continue; }
-        bool written = xt->fam == FIRC_IPT_PROTO_IPV4 || (firc_xt_exts[i].bit & FIRC_XT_EXT_V4_ONLY) == 0;
-        return written && (xt->missing & firc_xt_exts[i].bit) == 0;
+        return (xt->missing & firc_xt_exts[i].bit) == 0;
     }
     return false;
 }
@@ -374,10 +373,7 @@ bool firc_xt_shape_is(firc_xt_t *xt, const char *table, const firc_xt_info_t *wa
 firc_err_t firc_xt_acl_denying(firc_xt_t *xt, const char *table, const char *in_chain, const char *out_chain,
                                firc_xt_acl_t *out) {
     if (out != NULL) { memset(out, 0, sizeof(*out)); }
-    if (xt == NULL || table == NULL || in_chain == NULL || out_chain == NULL || out == NULL ||
-        xt->fam != FIRC_IPT_PROTO_IPV4) {
-        return FIRC_ERR_INVAL;
-    }
+    if (xt == NULL || table == NULL || in_chain == NULL || out_chain == NULL || out == NULL) { return FIRC_ERR_INVAL; }
     firc_xt_info_t info;
     if (xt->ops->get_info(xt->ud, xt->fam, table, &info) != 0) { return FIRC_ERR_IO; }
     uint8_t *raw = malloc(FIRC_XT_HEADROOM + (info.size ? info.size : 1));

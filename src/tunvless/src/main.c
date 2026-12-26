@@ -129,6 +129,7 @@ static void usage(FILE *f) {
 "                         \"find quick|full|quic\" there search for strategies that open one site\n"
 "      --tcp-pool CIDR    the fake address pool: a destination in it is mapped to its\n"
 "                         real address by the map commands on stdin\n"
+"      --tcp-pool6 CIDR   the same for IPv6 fake addresses\n"
 "\n"
 "Failover (the first candidate that answers is active at startup; a dead active node\n"
 "is replaced by the next candidate that answers, without a restart):\n"
@@ -226,12 +227,11 @@ static int add_nodes(const char *s) {
     }
 }
 
-static int parse_pool(const char *s) {
-    const char *sl = strchr(s, '/');
-    if (!sl || !sl[1] || strlen(sl + 1) > 2 || strspn(sl + 1, "0123456789") != strlen(sl + 1))
-        return -1;
-    if (ifcfg_parse_cidr(s, &g.tc.tcp_pool_be, &g.tc.tcp_pool_len) != 0) return -1;
-    return g.tc.tcp_pool_len ? 0 : -1;
+static int parse_pool(const char *s, int v4, struct cm_addr *pool, int *len) {
+    uint8_t n;
+    if (cm_parse_prefix(s, pool, &n) != 0 || cm_is_v4(pool) != v4) return -1;
+    *len = v4 ? n - 96 : n;
+    return *len ? 0 : -1;
 }
 
 static void raise_nofile(void) {
@@ -244,7 +244,7 @@ static void raise_nofile(void) {
 }
 
 enum { OPT_NO_PROBE = 256, OPT_INSECURE, OPT_CA, OPT_SILENCE, OPT_NO_RETRY, OPT_BY, OPT_INTERVAL, OPT_CONTROL,
-       OPT_TCP_PORT, OPT_TCP_POOL, OPT_FP, OPT_FAILBACK, OPT_DESYNC, OPT_DESYNC_MEM, OPT_DESYNC_STRATEGIES,
+       OPT_TCP_PORT, OPT_TCP_POOL, OPT_TCP_POOL6, OPT_FP, OPT_FAILBACK, OPT_DESYNC, OPT_DESYNC_MEM, OPT_DESYNC_STRATEGIES,
        OPT_DESYNC_BLOBS, OPT_DESYNC_CHECK, OPT_DESYNC_FALLBACK_MARK, OPT_CHECK_URL, OPT_CHECK_STATUS, OPT_SELECT,
        OPT_SELECTED_CHECK_INTERVAL, OPT_TOLERANCE, OPT_IDLE_TIMEOUT,
        OPT_BW_URL, OPT_BW_STRATEGY, OPT_BW_MIN_MBPS, OPT_BW_SPEED_TOL, OPT_BW_INTERVAL,
@@ -278,6 +278,7 @@ static int parse_args(int argc, char **argv) {
         { "control",  no_argument,       NULL, OPT_CONTROL },
         { "tcp-port", required_argument, NULL, OPT_TCP_PORT },
         { "tcp-pool", required_argument, NULL, OPT_TCP_POOL },
+        { "tcp-pool6", required_argument, NULL, OPT_TCP_POOL6 },
         { "desync",   no_argument,       NULL, OPT_DESYNC },
         { "desync-mem", required_argument, NULL, OPT_DESYNC_MEM },
         { "desync-strategies", required_argument, NULL, OPT_DESYNC_STRATEGIES },
@@ -483,7 +484,10 @@ static int parse_args(int argc, char **argv) {
             g.tc.tcp_port = (int)v;
             break;
         case OPT_TCP_POOL:
-            if (parse_pool(optarg) != 0) goto bad;
+            if (parse_pool(optarg, 1, &g.pool4, &g.pool4_len) != 0) goto bad;
+            break;
+        case OPT_TCP_POOL6:
+            if (parse_pool(optarg, 0, &g.pool6, &g.pool6_len) != 0) goto bad;
             break;
         case 'V': printf("tunvless %s\n", TUNVLESS_VERSION); exit(0);
         case 'h': usage(stdout); exit(0);
@@ -1239,11 +1243,11 @@ static void on_ready(void *arg, const char *dev) {
     if (g.routes_n)
         fprintf(stderr, LOG_I "%s: %d of %d routes added%s\n", dev, ok, g.routes_n,
                 g.table ? " (table set with --table)" : "");
-    ctl_emit_ready(dev, stack_tcp_port());
+    ctl_emit_ready(dev, stack_tcp_port(), stack_tcp_port6());
     if (g.control) ctl_start();
 }
 
-static int on_v6(int on) {
+static int addr6_set(int on) {
     unsigned char a6[16];
     char s[INET6_ADDRSTRLEN];
     ifcfg_addr6_of(g.tc.addr, a6);
@@ -1256,6 +1260,15 @@ static int on_v6(int on) {
     else
         fprintf(stderr, LOG_I "%s: IPv6 address %s/128 %s\n", g.tc.dev, s, on ? "added" : "removed");
     return rc;
+}
+
+static int on_v6(int on) {
+    static int has;
+    if (on) stack_tcp6(1);
+    int rc = has == on ? 0 : addr6_set(on);
+    if (!rc) has = on;
+    if (!on) stack_tcp6(0);
+    return rc ? rc : on && !stack_tcp6_ok();
 }
 
 /* ---- stopping ------------------------------------------------------------------------- */
@@ -1295,7 +1308,7 @@ static void stop_on_signals(void) {
 
 static void desync_ready(void *arg, const char *dev) {
     (void)arg;
-    ctl_emit_ready(dev, stack_tcp_port());
+    ctl_emit_ready(dev, stack_tcp_port(), stack_tcp_port6());
     desync_tunnel_snapshot();
     if (g.control) ctl_start_map();
 }
@@ -1323,7 +1336,7 @@ int main(int argc, char **argv) {
         prctl(PR_SET_PDEATHSIG, SIGTERM);
         if (getppid() == 1) _exit(1);
     }
-    ctlmap_init(g.tc.tcp_pool_be, g.tc.tcp_pool_len);
+    ctlmap_init(&g.pool4, g.pool4_len, &g.pool6, g.pool6_len);
     if (ctlinb_init() != 0)
         fprintf(stderr, LOG_E "no eventfd for inbounds (%s) — inbound ports stay closed\n", strerror(errno));
 
@@ -1387,6 +1400,7 @@ int main(int argc, char **argv) {
         .init_lat = checked && g.select == POOL_SELECT_LATENCY ? g_init_lat : NULL,
         .v6_changed = on_v6,
     };
+    g.tc.tcp6 = g.pool6_len > 0;
     rc = vless_tunnel_run(&g.tc, &pc, on_ready, NULL);
     free(g_init_lat);
     g_init_lat = NULL;

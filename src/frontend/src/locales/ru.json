@@ -604,7 +604,7 @@
   "One vless://, hysteria2://, hy2:// or tt:// link": "Одна ссылка vless://, hysteria2://, hy2:// или tt://",
   "Own CA": "Свой CA",
   "TCP through the kernel": "TCP через ядро",
-  "Faster for TCP: the kernel accepts the connection and hands it to tunvless without TUN. IPv4 only; UDP and IPv6 go as before": "Быстрее для TCP: соединение принимает ядро и передаёт tunvless без TUN. Только IPv4; UDP и IPv6 идут как раньше",
+  "Faster for TCP: the kernel accepts the connection and hands it to tunvless without TUN. UDP goes as before": "Быстрее для TCP: соединение принимает ядро и передаёт tunvless без TUN. UDP идёт как раньше",
   "Now: tunvless listens on port {port}": "Сейчас: tunvless слушает порт {port}",
   "Not used for: {names} (access list denies)": "Не используется для: {names} (список доступа запрещает)",
   "Not working now: an access list cannot be read or judged, TCP goes through the TUN. Details in the journal": "Сейчас не работает: список доступа нельзя прочитать или разобрать, TCP идёт через TUN. Подробности в журнале",

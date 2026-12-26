@@ -139,8 +139,6 @@ firc_err_t firc_xt_probe_capture(firc_xt_t *xt);
 /* The mac match revision the probe confirmed: 1 when the kernel has it (Keenetic), else 0. */
 uint8_t firc_xt_mac_rev(const firc_xt_t *xt);
 
-/* False when the probe marked the extension named name (a target or a match, as the kernel spells it) missing,
- * or firc never writes it in the handle's family. */
 bool firc_xt_has(const firc_xt_t *xt, const char *name);
 
 /* A table the kernel refuses is written to dir/refused-<family>-<table>.bin, one file per table, overwritten; NULL turns it off. */
@@ -165,9 +163,6 @@ typedef struct firc_xt_acl {
     bool all;
 } firc_xt_acl_t;
 
-/* Lists, once each in rule order, in_chain's -i then out_chain's -o interfaces whose rule (a jump or goto followed one
- * level) can meet anything but ACCEPT or RETURN; such a rule without an exact name sets all. A missing chain adds none.
- * AGAIN when the table moved while read, LIMIT past FIRC_XT_ACL_MAX, INVAL on a v6 handle. */
 firc_err_t firc_xt_acl_denying(firc_xt_t *xt, const char *table, const char *in_chain, const char *out_chain,
                                firc_xt_acl_t *out);
 

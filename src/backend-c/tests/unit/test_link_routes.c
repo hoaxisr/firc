@@ -1256,10 +1256,9 @@ static void prefix4(firc_nf_prefix_t *p, uint32_t addr, uint8_t cidr) {
     p->addr[3] = (uint8_t)addr;
 }
 
-/* Catches: a join that keeps duplicates, takes the other family, loses a prefix of either side, or leaves to unsorted. */
-TEST a_join_is_the_sorted_union_of_one_family(void) {
-    static const char *const was[] = {"10.1.0.0/16", "10.3.0.0/16", "2001:db8::/32", NULL};
-    static const char *const add[] = {"10.2.0.0/16", "10.1.0.0/16", "10.0.0.0/8", "2001:db8:1::/48", NULL};
+TEST a_join_is_the_sorted_union_of_both_families(void) {
+    static const char *const was[] = {"10.1.0.0/16", "10.3.0.0/16", "2001:db8:2::/48", NULL};
+    static const char *const add[] = {"10.2.0.0/16", "10.1.0.0/16", "10.0.0.0/8", "2001:db8:1::/48", "2001:db8:2::/48", NULL};
     firc_nf_prefixes_t to = {0}, more = {0};
     ASSERT(prefixes_from(was, &to));
     ASSERT(prefixes_from(add, &more));
@@ -1267,13 +1266,13 @@ TEST a_join_is_the_sorted_union_of_one_family(void) {
     unsorted[0] = more.v[0];
     prefix4(&unsorted[1], 0x0a050000u, 16);
     prefix4(&unsorted[2], 0x0a040000u, 16);
-    ASSERT_EQ(FIRC_OK, firc_nf_prefixes_join(&to, more.v, more.n, 4));
-    ASSERT_EQ(FIRC_OK, firc_nf_prefixes_join(&to, unsorted, 3, 4));
+    ASSERT_EQ(FIRC_OK, firc_nf_prefixes_join(&to, more.v, more.n));
+    ASSERT_EQ(FIRC_OK, firc_nf_prefixes_join(&to, unsorted, 3));
     char got[256];
     prefixes_text(&to, got, sizeof(got));
     firc_nf_prefixes_clear(&to);
     firc_nf_prefixes_clear(&more);
-    ASSERT_STR_EQ("10.0.0.0/8 10.1.0.0/16 10.2.0.0/16 10.3.0.0/16 10.4.0.0/16 10.5.0.0/16 2001:db8::/32", got);
+    ASSERT_STR_EQ("10.0.0.0/8 10.1.0.0/16 10.2.0.0/16 10.3.0.0/16 10.4.0.0/16 10.5.0.0/16 2001:db8:1::/48 2001:db8:2::/48", got);
     PASS();
 }
 
@@ -1283,7 +1282,6 @@ static double mono_s(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
-/* Catches: a join quadratic in its inputs, which blocks the loop for seconds on a list of a hundred thousand prefixes. */
 TEST a_join_of_large_lists_is_not_quadratic(void) {
     enum { HALF = 150000 };
     firc_nf_prefix_t *a = calloc(HALF, sizeof(*a)), *b = calloc(HALF, sizeof(*b));
@@ -1294,8 +1292,8 @@ TEST a_join_of_large_lists_is_not_quadratic(void) {
     }
     firc_nf_prefixes_t to = {0};
     double t0 = mono_s();
-    firc_err_t e1 = firc_nf_prefixes_join(&to, a, HALF, 4);
-    firc_err_t e2 = firc_nf_prefixes_join(&to, b, HALF, 4);
+    firc_err_t e1 = firc_nf_prefixes_join(&to, a, HALF);
+    firc_err_t e2 = firc_nf_prefixes_join(&to, b, HALF);
     double took = mono_s() - t0;
     size_t n = to.n;
     bool sorted = true;
@@ -1549,7 +1547,7 @@ int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(link_up_reinstalls_the_interface_route_even_when_nothing_changed);
     RUN_TEST(lost_prefixes_are_those_no_prefix_of_now_covers);
-    RUN_TEST(a_join_is_the_sorted_union_of_one_family);
+    RUN_TEST(a_join_is_the_sorted_union_of_both_families);
     RUN_TEST(a_join_of_large_lists_is_not_quadratic);
     RUN_TEST(a_groups_own_routes_replace_what_sits_at_the_key);
     RUN_TEST(a_changed_gateway_replaces_the_route);

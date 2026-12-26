@@ -5,14 +5,12 @@
 #include <stdint.h>
 #include "dialer.h"
 
-/* The device the stack creates and brings up. */
 struct tun_cfg {
-    const char *dev;    /* name as asked; the kernel's limit is 15 characters */
-    uint32_t addr;      /* IPv4 address of the device, network order */
-    int prefix;         /* its prefix length */
+    const char *dev;
+    uint32_t addr;
+    int prefix;
     int tcp_port;
-    uint32_t tcp_pool_be;
-    int tcp_pool_len;
+    int tcp6;
 };
 
 /* The device is up, has its address and is ready to carry traffic: called once, from the
@@ -32,6 +30,9 @@ int stack_run(const struct tun_cfg *tc, const struct dialer *d, stack_ready_fn r
 void stack_nodes_changed(void);
 
 int stack_tcp_port(void);
+int stack_tcp_port6(void);
+void stack_tcp6(int on);
+int stack_tcp6_ok(void);
 
 uint64_t stack_user_bytes(void);
 

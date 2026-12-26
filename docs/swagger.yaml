@@ -2034,7 +2034,7 @@ definitions:
         example: false
         type: boolean
       kernelTcp:
-        description: 'The kernel terminates IPv4 TCP from groups routed into this tunnel and hands it to tunvless. Omitted values remain false in the API and saved configuration.'
+        description: 'The kernel terminates the IPv4 and IPv6 TCP from groups routed into this tunnel and hands it to tunvless. Omitted values remain false in the API and saved configuration.'
         example: false
         type: boolean
       timeout:
@@ -2625,12 +2625,12 @@ definitions:
         example: 0
         type: integer
       tcpSkipped:
-        description: 'Kernel interface names of the segments whose access list can deny; their TCP keeps the TUN path. A WAN interface may appear (the WebUI hides it). Empty while tcpPort is 0'
+        description: 'Kernel interface names of the segments whose IPv4 or IPv6 access list can deny; their TCP of that family keeps the TUN path. A WAN interface may appear (the WebUI hides it). Empty while tcpPort is 0'
         items:
           type: string
         type: array
       tcpOff:
-        description: 'Why no TCP of this tunnel is redirected now (acl: an access list cannot be read or judged; kernel: no REDIRECT or addrtype; refused: the kernel refused the rule). Empty while kernel TCP is off for the tunnel'
+        description: 'Why no TCP of this tunnel is redirected now (acl: an access list cannot be read or judged; kernel: no REDIRECT or addrtype; refused: the kernel refused the rule). IPv6 alone kept on the TUN path is told in the journal, not here. Empty while kernel TCP is off for the tunnel'
         enum:
         - ""
         - acl

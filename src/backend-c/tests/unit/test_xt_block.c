@@ -477,7 +477,6 @@ TEST the_barrier_is_neither_a_mark_nor_a_rewrite(void) {
     PASS();
 }
 
-/* Catches: a REDIRECT or its addrtype jump taken for a rewrite or a mark, so the coverage check refuses or trusts it. */
 TEST a_redirect_is_neither_a_mark_nor_a_rewrite(void) {
     static const char *const lines[] = {
         "-p tcp -m mark --mark 0x40050000/0x40ff0000 -j REDIRECT --to-ports 3603",
@@ -490,6 +489,17 @@ TEST a_redirect_is_neither_a_mark_nor_a_rewrite(void) {
         {FIRC_XT_ROLE_OTHER, NULL, 0},
     };
     CHECK_CALL(roles_are(FIRC_IPT_PROTO_IPV4, lines, want, 3));
+    static const char *const lines6[] = {
+        "-p tcp -m mark --mark 0x40050000/0x40ff0000 -j REDIRECT --to-ports 3601",
+        "-d fd37:9a00::/48 -p tcp -j REDIRECT --to-ports 3600-3601",
+        "-p tcp -m mark --mark 0x40000000/0x40000000 -m addrtype ! --dst-type LOCAL -j FIRC_REDIR",
+    };
+    static const want_role_t want6[] = {
+        {FIRC_XT_ROLE_OTHER, NULL, 0},
+        {FIRC_XT_ROLE_OTHER, "fd37:9a00::", 48},
+        {FIRC_XT_ROLE_OTHER, NULL, 0},
+    };
+    CHECK_CALL(roles_are(FIRC_IPT_PROTO_IPV6, lines6, want6, 3));
     PASS();
 }
 

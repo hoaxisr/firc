@@ -15,9 +15,10 @@ static void refused_odd(void) { ctl_emit_refused(1, "parse", "a\"b\\c\x01"); }
 static char g_long_why[401];
 static void refused_long(void) { ctl_emit_refused(4096, "parse", g_long_why); }
 static void full(void) { ctl_emit_pins_full(); }
-static void ready0(void) { ctl_emit_ready("tv0", 0); }
-static void ready_odd(void) { ctl_emit_ready("t\"v\\0", 1); }
-static void ready3600(void) { ctl_emit_ready("tv0", 3600); }
+static void ready0(void) { ctl_emit_ready("tv0", 0, 0); }
+static void ready_odd(void) { ctl_emit_ready("t\"v\\0", 1, 0); }
+static void ready3600(void) { ctl_emit_ready("tv0", 3600, 0); }
+static void ready_both(void) { ctl_emit_ready("tv0", 3600, 3601); }
 static void map3(void) { ctl_emit_map(3); }
 static void close2(void) { ctl_emit_close(2); }
 static void miss1(void) { ctl_emit_miss("198.18.0.1"); }
@@ -157,12 +158,14 @@ int main(void) {
                   (capture(got, sizeof got, refused_long), got));
     }
     check_str("pins full", "{\"type\":\"pins_full\"}\n", (capture(ev, sizeof ev, full), ev));
-    check_str("ready with port 0", "{\"type\":\"ready\",\"dev\":\"tv0\",\"tcpPort\":0}\n",
+    check_str("ready with port 0", "{\"type\":\"ready\",\"dev\":\"tv0\",\"tcpPort\":0,\"tcpPort6\":0}\n",
               (capture(ev, sizeof ev, ready0), ev));
-    check_str("ready escapes the device", "{\"type\":\"ready\",\"dev\":\"t\\\"v\\\\0\",\"tcpPort\":1}\n",
+    check_str("ready escapes the device", "{\"type\":\"ready\",\"dev\":\"t\\\"v\\\\0\",\"tcpPort\":1,\"tcpPort6\":0}\n",
               (capture(ev, sizeof ev, ready_odd), ev));
-    check_str("ready with a port", "{\"type\":\"ready\",\"dev\":\"tv0\",\"tcpPort\":3600}\n",
+    check_str("ready with a port", "{\"type\":\"ready\",\"dev\":\"tv0\",\"tcpPort\":3600,\"tcpPort6\":0}\n",
               (capture(ev, sizeof ev, ready3600), ev));
+    check_str("ready with both ports", "{\"type\":\"ready\",\"dev\":\"tv0\",\"tcpPort\":3600,\"tcpPort6\":3601}\n",
+              (capture(ev, sizeof ev, ready_both), ev));
     check_str("map ack", "{\"type\":\"map\",\"count\":3}\n", (capture(ev, sizeof ev, map3), ev));
     check_str("close ack", "{\"type\":\"close\",\"count\":2}\n", (capture(ev, sizeof ev, close2), ev));
     check_str("miss", "{\"type\":\"miss\",\"fake\":\"198.18.0.1\"}\n", (capture(ev, sizeof ev, miss1), ev));

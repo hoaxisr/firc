@@ -657,25 +657,20 @@ firc_err_t firc_nf_prefixes_lost(const firc_nf_prefixes_t *was, const firc_nf_pr
     return FIRC_OK;
 }
 
-firc_err_t firc_nf_prefixes_join(firc_nf_prefixes_t *to, const firc_nf_prefix_t *p, size_t n, uint8_t family) {
-    size_t m = 0;
-    for (size_t i = 0; i < n; i++) { m += p[i].family == family; }
-    if (m == 0) { return FIRC_OK; }
-    firc_nf_prefix_t *add = malloc(m * sizeof(*add));
-    firc_nf_prefix_t *out = malloc((to->n + m) * sizeof(*out));
+firc_err_t firc_nf_prefixes_join(firc_nf_prefixes_t *to, const firc_nf_prefix_t *p, size_t n) {
+    if (n == 0) { return FIRC_OK; }
+    firc_nf_prefix_t *add = malloc(n * sizeof(*add));
+    firc_nf_prefix_t *out = malloc((to->n + n) * sizeof(*out));
     if (add == NULL || out == NULL) {
         free(add);
         free(out);
         return FIRC_ERR_NOMEM;
     }
-    m = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (p[i].family == family) { add[m++] = p[i]; }
-    }
-    qsort(add, m, sizeof(*add), prefix_cmp);
+    memcpy(add, p, n * sizeof(*add));
+    qsort(add, n, sizeof(*add), prefix_cmp);
     size_t i = 0, j = 0, k = 0;
-    while (i < to->n || j < m) {
-        const firc_nf_prefix_t *next = j >= m || (i < to->n && prefix_cmp(&to->v[i], &add[j]) <= 0) ? &to->v[i++] : &add[j++];
+    while (i < to->n || j < n) {
+        const firc_nf_prefix_t *next = j >= n || (i < to->n && prefix_cmp(&to->v[i], &add[j]) <= 0) ? &to->v[i++] : &add[j++];
         if (k == 0 || prefix_cmp(&out[k - 1], next) != 0) { out[k++] = *next; }
     }
     free(add);

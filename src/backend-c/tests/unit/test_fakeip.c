@@ -2086,7 +2086,6 @@ TEST a_v4_real_beats_the_v6_one_for_the_v4_fake(void) {
     PASS();
 }
 
-/* Catches: pair_of answering true for an address no mapping holds, or for a mapping with no real. */
 TEST pair_of_an_unknown_fake_is_false(void) {
     firc_fakeip_cfg_t c = base_cfg();
     firc_fakeip_t *f = NULL;
@@ -2096,6 +2095,19 @@ TEST pair_of_an_unknown_fake_is_false(void) {
     const firc_ip_t nobody = {{198, 18, 0, 99}, 4};
     ASSERT_FALSE(real_behind(f, &nobody, &got));
     ASSERT_FALSEm("a mapping with no real at all", real_behind(f, &v4, &got));
+    firc_fakeip_free(f);
+    PASS();
+}
+
+TEST a_v6_fake_beside_a_v4_real_only_has_no_real(void) {
+    firc_fakeip_cfg_t c = base_cfg();
+    firc_fakeip_t *f = NULL;
+    ASSERT_EQ(FIRC_OK, firc_fakeip_new(&c, &f));
+    firc_ip_t v4, v6, got = {{0}, 0};
+    ASSERT_EQ(FIRC_OK, firc_fakeip_get(f, "a.example.com", "g1", T0, &v4, &v6));
+    ASSERT_EQ(FIRC_OK, firc_fakeip_set_reals(f, "a.example.com", "g1", T0, &R4A, 1, NULL));
+    ASSERT(real_behind(f, &v4, &got));
+    ASSERT_FALSE(real_behind(f, &v6, &got));
     firc_fakeip_free(f);
     PASS();
 }
@@ -2155,7 +2167,6 @@ TEST a_cleared_v4_real_lets_the_v6_pair(void) {
     PASS();
 }
 
-/* Catches: a parked pair missed, a pair without a real answered, the wrong group, a v6 address taken, or a dropped group's pair kept. */
 TEST pair_of_finds_parked_mappings(void) {
     firc_fakeip_cfg_t c = base_cfg();
     firc_fakeip_t *f = NULL;
@@ -2176,7 +2187,11 @@ TEST pair_of_finds_parked_mappings(void) {
     ASSERT(firc_fakeip_pair_of(f, &v4, &gid, &got));
     ASSERT_STR_EQ("g1", gid);
     ASSERT_STR_EQ("93.184.216.34", s4(&got, b));
-    ASSERT_FALSEm("a v6 fake is not asked about", firc_fakeip_pair_of(f, &v6, &gid, &got));
+    gid = NULL;
+    ASSERTm("the v6 fake", firc_fakeip_pair_of(f, &v6, &gid, &got));
+    ASSERT_STR_EQ("g1", gid);
+    ASSERT_EQ(16, got.len);
+    ASSERT_MEM_EQ(real6.b, got.b, 16);
     ASSERT_FALSEm("b.example.com has no real address", firc_fakeip_pair_of(f, &b4, &gid, &got));
 
     firc_ip_t other = {{0}, 0};
@@ -2189,12 +2204,17 @@ TEST pair_of_finds_parked_mappings(void) {
     ASSERTm("the parked pair is found", firc_fakeip_pair_of(f, &v4, &gid, &got));
     ASSERT_STR_EQ("g1", gid);
     ASSERT_STR_EQ("93.184.216.34", s4(&got, b));
+    memset(&got, 0, sizeof(got));
+    ASSERTm("the parked v6 pair is found", firc_fakeip_pair_of(f, &v6, &gid, &got));
+    ASSERT_EQ(16, got.len);
+    ASSERT_MEM_EQ(real6.b, got.b, 16);
     ASSERT_FALSEm("a parked address that never had a real", firc_fakeip_pair_of(f, &b4, &gid, &got));
 
     const firc_ip_t elsewhere = {{198, 18, 0, 200}, 4};
     ASSERT_FALSE(firc_fakeip_pair_of(f, &elsewhere, &gid, &got));
     firc_fakeip_drop_group(f, "g1", T0);
     ASSERT_FALSEm("a dropped group's parked pair is gone", firc_fakeip_pair_of(f, &v4, &gid, &got));
+    ASSERT_FALSEm("and its v6 half", firc_fakeip_pair_of(f, &v6, &gid, &got));
     firc_fakeip_free(f);
     PASS();
 }
@@ -3321,6 +3341,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_v6_real_pairs_with_the_v4_fake_when_no_v4_real);
     RUN_TEST(a_v4_real_beats_the_v6_one_for_the_v4_fake);
     RUN_TEST(pair_of_an_unknown_fake_is_false);
+    RUN_TEST(a_v6_fake_beside_a_v4_real_only_has_no_real);
     RUN_TEST(a_v6_real_for_the_v4_fake_needs_a_commit);
     RUN_TEST(a_cleared_v4_real_lets_the_v6_pair);
     RUN_TEST(a_cf_name_gets_its_fake_from_a_chunk_of_its_own);

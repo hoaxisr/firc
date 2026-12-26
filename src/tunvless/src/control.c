@@ -93,10 +93,11 @@ static void emit1(const char *type, const char *key, const char *val) {
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
 }
 
-void ctl_emit_ready(const char *dev, int tcp_port) {
+void ctl_emit_ready(const char *dev, int tcp_port, int tcp_port6) {
     char v[300], l[1024];
     ctl_json_str_trunc(v, sizeof v, dev);
-    int n = snprintf(l, sizeof l, "{\"type\":\"ready\",\"dev\":%s,\"tcpPort\":%d}\n", v, tcp_port);
+    int n = snprintf(l, sizeof l, "{\"type\":\"ready\",\"dev\":%s,\"tcpPort\":%d,\"tcpPort6\":%d}\n", v,
+                     tcp_port, tcp_port6);
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
 }
 

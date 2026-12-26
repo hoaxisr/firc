@@ -8959,9 +8959,9 @@ static void ls_check(void *u, size_t k, struct pool_lat_res *r) {
             break;
         }
     g_ls_busy--;
-    pthread_mutex_unlock(&g_ls_mu);
     r->ok = g_ls_lat[k] > 0;
     r->ttfb = g_ls_lat[k];
+    pthread_mutex_unlock(&g_ls_mu);
 }
 
 static void ls_done(void *u, size_t k, const struct pool_lat_res *r) {
@@ -8972,8 +8972,10 @@ static void ls_done(void *u, size_t k, const struct pool_lat_res *r) {
 }
 
 static void ls_reset(int hold) {
+    pthread_mutex_lock(&g_ls_mu);
     g_ls_calls = g_ls_busy = g_ls_peak = g_ls_done = g_ls_open = g_ls_expired = 0;
     g_ls_hold = hold;
+    pthread_mutex_unlock(&g_ls_mu);
 }
 
 static int ls_threads(void) {
@@ -8994,8 +8996,8 @@ static int ls_same(const int *lat, int from, int to, int v) {
 static void t_startup_does_not_wait_for_slow_checks(void) {
     static int lat[20];
     memset(lat, 0, sizeof lat);
-    for (int k = 0; k < 20; k++) g_ls_lat[k] = k >= 3 && k < 11 ? -1 : 100 + k;
     ls_reset(3);
+    for (int k = 0; k < 20; k++) g_ls_lat[k] = k >= 3 && k < 11 ? -1 : 100 + k;
     int threads = ls_threads();
     pool_lat_start(lat, 20, 1, 4, ls_check, ls_done, NULL);
     pthread_mutex_lock(&g_ls_mu);
@@ -9013,25 +9015,25 @@ static void t_startup_does_not_wait_for_slow_checks(void) {
 
 static void t_startup_serves_once_enough_nodes_passed(void) {
     int lat[20];
+    ls_reset(0);
     for (int k = 0; k < 20; k++) g_ls_lat[k] = k < 10 ? -1 : 100 + k;
     memset(lat, 0, sizeof lat);
-    ls_reset(0);
     pool_lat_start(lat, 20, 2, 1, ls_check, ls_done, NULL);
     check(g_ls_calls == 12 && g_ls_done == 12 && ls_same(lat, 0, 10, -1) && lat[10] == 110 && lat[11] == 111 &&
               ls_same(lat, 12, 20, 0),
           "startup: the second pass ends the search for two nodes");
 
+    ls_reset(0);
     memset(lat, 0, sizeof lat);
     for (int k = 0; k < 20; k++) g_ls_lat[k] = k == 6 ? 106 : -1;
-    ls_reset(0);
     pool_lat_start(lat, 20, 2, 4, ls_check, ls_done, NULL);
     check(g_ls_calls == 20 && g_ls_done == 20 && lat[6] == 106 && ls_same(lat, 0, 6, -1) && ls_same(lat, 7, 20, -1),
           "startup: too few passes check every node");
 
+    ls_reset(0);
     for (int k = 0; k < 20; k++) g_ls_lat[k] = 100 + k;
     memset(lat, 0, sizeof lat);
     for (int k = 0; k < 8; k++) lat[k] = -1;
-    ls_reset(0);
     pool_lat_start(lat, 20, 1, 1, ls_check, ls_done, NULL);
     check(g_ls_calls == 1 && ls_same(lat, 0, 8, -1) && lat[8] == 108 && ls_same(lat, 9, 20, 0),
           "startup: unreached nodes are not probed and not counted");
@@ -12942,7 +12944,12 @@ static void cd_settle(void) {
         pthread_mutex_lock(&g_cq.mu);
         int n = (int)g_cq.n;
         pthread_mutex_unlock(&g_cq.mu);
-        if (!n && !__atomic_load_n(&g_cd_busy, __ATOMIC_SEQ_CST)) { usleep(20000); return; }
+        if (!n && !__atomic_load_n(&g_cd_busy, __ATOMIC_SEQ_CST)) {
+            usleep(20000);
+            pthread_mutex_lock(&g_spare_mu);
+            pthread_mutex_unlock(&g_spare_mu);
+            return;
+        }
         usleep(5000);
     }
 }
@@ -15317,7 +15324,7 @@ static int stack_part(void) {
     return 0;
 }
 
-struct odent { uint16_t cport; uint32_t a; uint16_t p; };
+struct odent { uint16_t cport; struct cm_addr a; uint16_t p; };
 static struct odent g_od[1024];
 static int g_od_n;
 static struct loop g_L;
@@ -15326,16 +15333,19 @@ static int g_kport;
 int getsockopt(int fd, int level, int opt, void *val, socklen_t *len) {
     static int (*real)(int, int, int, void *, socklen_t *);
     if (!real) real = (int (*)(int, int, int, void *, socklen_t *))dlsym(RTLD_NEXT, "getsockopt");
-    if (level != SOL_IP || opt != SO_ORIGINAL_DST) return real(fd, level, opt, val, len);
-    struct sockaddr_in p;
-    socklen_t pl = sizeof p;
-    if (getpeername(fd, (struct sockaddr *)&p, &pl) == 0 && *len >= sizeof(struct sockaddr_in))
+    if ((level != SOL_IP && level != SOL_IPV6) || opt != 80) return real(fd, level, opt, val, len);
+    struct sockaddr_in6 p;
+    socklen_t pl = sizeof p, need = level == SOL_IP ? sizeof(struct sockaddr_in) : sizeof p;
+    if (getpeername(fd, (struct sockaddr *)&p, &pl) == 0 && *len >= need)
         for (int i = g_od_n - 1; i >= 0; i--) {
-            if (g_od[i].cport != ntohs(p.sin_port)) continue;
-            struct sockaddr_in o = { .sin_family = AF_INET, .sin_port = htons(g_od[i].p) };
-            o.sin_addr.s_addr = g_od[i].a;
-            memcpy(val, &o, sizeof o);
-            *len = sizeof o;
+            const struct odent *e = &g_od[i];
+            if (e->cport != ntohs(p.sin6_port) || cm_is_v4(&e->a) != (level == SOL_IP)) continue;
+            struct sockaddr_in o4 = { .sin_family = AF_INET, .sin_port = htons(e->p) };
+            struct sockaddr_in6 o6 = { .sin6_family = AF_INET6, .sin6_port = htons(e->p) };
+            memcpy(&o4.sin_addr, e->a.b + 12, 4);
+            memcpy(&o6.sin6_addr, e->a.b, 16);
+            memcpy(val, level == SOL_IP ? (void *)&o4 : (void *)&o6, need);
+            *len = need;
             return 0;
         }
     errno = ENOENT;
@@ -15346,25 +15356,40 @@ static uint32_t ip4(int a, int b, int c, int d) {
     return htonl((uint32_t)a << 24 | (uint32_t)b << 16 | (uint32_t)c << 8 | (uint32_t)d);
 }
 
-static int k_sock(uint32_t a, uint16_t p, int reg) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in me = { .sin_family = AF_INET };
-    me.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    socklen_t ml = sizeof me;
+static int k_sock_to(const struct cm_addr *a, uint16_t p, int reg) {
+    int v4 = cm_is_v4(a), fd = socket(v4 ? AF_INET : AF_INET6, SOCK_STREAM, 0);
+    struct sockaddr_in6 me = { .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT };
+    struct sockaddr_in me4 = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t ml = v4 ? sizeof me4 : sizeof me;
+    if (v4) memcpy(&me, &me4, sizeof me4);
     if (fd < 0) return -1;
-    if (bind(fd, (struct sockaddr *)&me, sizeof me) != 0 ||
-        getsockname(fd, (struct sockaddr *)&me, &ml) != 0) {
+    if (bind(fd, (struct sockaddr *)&me, ml) != 0 || getsockname(fd, (struct sockaddr *)&me, &ml) != 0) {
         close(fd);
         return -1;
     }
-    if (reg && g_od_n < 1024) g_od[g_od_n++] = (struct odent){ ntohs(me.sin_port), a, p };
+    if (reg && g_od_n < 1024) g_od[g_od_n++] = (struct odent){ ntohs(me.sin6_port), *a, p };
     return fd;
 }
 
+static int k_sock(uint32_t a, uint16_t p, int reg) {
+    struct cm_addr to = cm_v4(a);
+    return k_sock_to(&to, p, reg);
+}
+
 static int k_connect(int fd) {
-    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons((uint16_t)g_kport) };
-    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (fd < 0 || connect(fd, (struct sockaddr *)&to, sizeof to) != 0) return -1;
+    struct sockaddr_in6 to;
+    socklen_t tl = sizeof to;
+    if (fd < 0 || getsockname(fd, (struct sockaddr *)&to, &tl) != 0) return -1;
+    to.sin6_port = htons((uint16_t)g_kport);
+    return connect(fd, (struct sockaddr *)&to, tl) == 0 ? fd : -1;
+}
+
+static int k6_dial(const struct cm_addr *a, uint16_t p, int reg) {
+    int fd = k_sock_to(a, p, reg);
+    if (fd >= 0 && k_connect(fd) < 0) {
+        close(fd);
+        return -1;
+    }
     return fd;
 }
 
@@ -15400,12 +15425,13 @@ static int k_wait(int fd, int turns) {
 }
 
 static struct conn *k_conn_of(int fd) {
-    struct sockaddr_in me;
+    struct sockaddr_in6 me;
     socklen_t ml = sizeof me;
     if (fd < 0 || getsockname(fd, (struct sockaddr *)&me, &ml) != 0) return NULL;
     for (int li = 0; li < g_live_n; li++) {
         struct conn *c = &g_conns[g_live[li]];
-        if (c->sock && c->key.sport == ntohs(me.sin_port)) return c;
+        if (c->sock && c->key.sport == ntohs(me.sin6_port) &&
+            (me.sin6_family == AF_INET6) == !memcmp(c->key.src.b, &in6addr_loopback, 16)) return c;
     }
     return NULL;
 }
@@ -15782,6 +15808,11 @@ static unsigned char pat(size_t i) { return (unsigned char)(i * 7 + i / 251); }
 
 #define FAKE(x) ip4(198, 18, 0, x)
 
+static int od_is(const struct cm_addr *od, uint32_t v4) {
+    struct cm_addr want = cm_v4(v4);
+    return !memcmp(od, &want, sizeof want);
+}
+
 /* Catches serving the open port: a connection with no original destination must be reset. */
 static void t_k_direct(void) {
     k_vless();
@@ -15800,7 +15831,6 @@ static void t_k_listener_itself(void) {
     if (fd >= 0) close(fd);
 }
 
-/* Catches dialling the fake address: the node must be asked for the mapped real one. */
 static void t_k_mapped(void) {
     k_vless();
     k_cmd("198.18.0.10 10.1.2.3\n\n", 0);
@@ -15814,7 +15844,7 @@ static void t_k_mapped(void) {
         spin(1);
         n = wire_of(c, w, sizeof w);
     }
-    check(c && c->odst == FAKE(10) && c->key.dst.v4 == ip4(10, 1, 2, 3) && n == 31 && g_miss.miss == miss0 &&
+    check(c && od_is(&c->odst, FAKE(10)) && c->key.dst.v4 == ip4(10, 1, 2, 3) && n == 31 && g_miss.miss == miss0 &&
               header_is(w, n, ip4(10, 1, 2, 3), 443) && !memcmp(w + 26, "hello", 5),
           "a mapped fake dials the real address (VLESS header carries 10.1.2.3:443)");
     if (fd >= 0) close(fd);
@@ -16097,15 +16127,15 @@ static void t_k_ask_once(int *a, int *b) {
           "two accepts to one unmapped fake: both parked, one miss asked");
 }
 
-/* Catches fail-open and an ask let go while a parked socket still waits for it. */
 static void t_k_answer(int a, int b) {
     k_cmd("198.18.0.20 10.9.9.9\n\n", 0);
     for (int i = 0; i < 10 && g_park_n; i++) spin(1);
     struct conn *ca = k_conn_of(a), *cb = k_conn_of(b);
     struct cm_real r;
+    struct cm_addr fake = cm_v4(FAKE(20));
     check(!g_park_n && ca && cb && ca->key.dst.v4 == ip4(10, 9, 9, 9) && cb->key.dst.v4 == ip4(10, 9, 9, 9) &&
-              ca->odst == FAKE(20) && k_seen(a) == 'W' && k_seen(b) == 'W' &&
-              ctlmap_answer(FAKE(20), &r) == CM_NONE,
+              od_is(&ca->odst, FAKE(20)) && k_seen(a) == 'W' && k_seen(b) == 'W' &&
+              ctlmap_answer(&fake, &r) == CM_NONE,
           "an answer opens both parked connections and the ask is let go after the last");
     if (a >= 0) close(a);
     if (b >= 0) close(b);
@@ -16306,7 +16336,6 @@ static void t_k_full_client(void) {
     close(fd);
 }
 
-/* Catches a close that resets outside its prefixes, skips parked sockets or miscounts. */
 static void t_k_close(void) {
     k_vless();
     k_cmd("198.18.4.1 10.4.4.1\n198.18.5.1 10.5.5.1\n\n", 0);
@@ -16322,11 +16351,76 @@ static void t_k_close(void) {
     k_cmd("198.18.4.0/24\n10.0.0.0/8\n\n", 1);
     spin(3);
     out_end(out, sizeof out);
+    struct cm_addr fake = cm_v4(ip4(198, 18, 4, 9));
     check(strstr(out, "{\"type\":\"close\",\"count\":3}") != NULL && k_wait(a, 5) == 'R' &&
               k_wait(d, 5) == 'R' && k_wait(p, 5) == 'R' && k_seen(b) == 'W' && k_conn_of(b) == cb &&
-              g_park_n == 0 && ctlmap_answer(ip4(198, 18, 4, 9), &(struct cm_real){ { 0 }, 0 }) == CM_NONE,
+              g_park_n == 0 && ctlmap_answer(&fake, &(struct cm_real){ { 0 }, 0 }) == CM_NONE,
           "close resets only inside the prefixes and counts them (3)");
     close(a); close(b); close(d); close(p);
+}
+
+static struct cm_addr db8(uint8_t last) {
+    return (struct cm_addr){ { 0x20, 0x01, 0x0d, 0xb8, [15] = last } };
+}
+
+static void t_k_close_takes_a_v6_fake(void) {
+    k_vless();
+    int a = k_dial(ip4(10, 0, 0, 21), 443, 1), b = k_dial(ip4(10, 0, 0, 22), 443, 1);
+    struct conn *ca = k_ready(a, 200), *cb = k_ready(b, 200);
+    if (ca) ca->odst = db8(1);
+    char out[4096];
+    out_start();
+    k_cmd("0.0.0.0/0\n\n", 1);
+    spin(3);
+    out_end(out, sizeof out);
+    check(ca && cb && strstr(out, "{\"type\":\"close\",\"count\":1}") && k_wait(b, 5) == 'R' && k_seen(a) == 'W',
+          "close 0.0.0.0/0: the v4 flow ends, the v6 one stays");
+    out_start();
+    k_cmd("2001:db8::/64\n\n", 1);
+    spin(3);
+    out_end(out, sizeof out);
+    check(strstr(out, "{\"type\":\"close\",\"count\":1}") && k_wait(a, 5) == 'R', "close 2001:db8::/64: the v6 flow ends");
+    close(a);
+    close(b);
+}
+
+static void t_k_overflow_closes_both_families(void) {
+    k_vless();
+    int a = k_dial(ip4(10, 0, 0, 23), 443, 1), b = k_dial(ip4(10, 0, 0, 24), 443, 1);
+    struct conn *ca = k_ready(a, 200), *cb = k_ready(b, 200);
+    if (ca) ca->odst = db8(1);
+    static char big[4096 * 16 + 2];
+    size_t n = 0;
+    for (int i = 0; i < 4096; i++) n += (size_t)sprintf(big + n, "192.0.2.1/32\n");
+    strcpy(big + n, "\n");
+    char out[4096];
+    out_start();
+    for (int i = 0; i < 5; i++) k_cmd(big, 1);
+    spin(3);
+    out_end(out, sizeof out);
+    check(ca && cb && k_wait(a, 5) == 'R' && k_wait(b, 5) == 'R', "an overflow of the close queue ends a v4 and a v6 flow");
+    check(strstr(out, "{\"type\":\"close\",\"count\":2}") && count_of(out, "\"close\"") == 5,
+          "  and every one of the five commands is acked");
+    close(a);
+    close(b);
+}
+
+static void t_k_v6_miss(void) {
+    k_vless();
+    int sv[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv) != 0) check(0, "fixture: a socket pair");
+    struct cm_addr fake = db8(9), peer = cm_v4(ip4(10, 0, 0, 1));
+    char out[4096];
+    out_start();
+    g_now_ns = now_ns();
+    park(&g_tun, sv[0], &peer, 1234, &fake, 443);
+    out_end(out, sizeof out);
+    check(strstr(out, "{\"type\":\"miss\",\"fake\":\"2001:db8::9\"}") && g_park_n == 1,
+          "a v6 fake without a pair is parked and asked as v6 text");
+    k_cmd("2001:db8::9 -\n\n", 0);
+    spin(3);
+    check(g_park_n == 0 && k_seen(sv[1]) == 'F', "  and its dash lets it go");
+    close(sv[1]);
 }
 
 /* Catches: two close commands drained in one pass acked once, so fircd waits out the second's deadline. */
@@ -16796,8 +16890,8 @@ static void t_tcp_close_fence(void) {
     memset(g_tcp_lanes, 0, sizeof g_tcp_lanes);
     g_tcp_lanes[0] = (struct tcp_lane){ .running = 1, .efd = e0 };
     g_tcp_lanes[1] = (struct tcp_lane){ .running = 0, .efd = -1 };
-    uint32_t base = ip4(10, 9, 0, 0);
-    uint8_t len = 16;
+    struct cm_addr base = cm_v4(ip4(10, 9, 0, 0));
+    uint8_t len = 112;
     int started = tcp_close_start(&base, &len, 1);
     uint64_t v = 0;
     check(started && g_tcp_close.pending == 1 && g_tcp_lanes[0].closing && !g_tcp_lanes[1].closing &&
@@ -16827,10 +16921,10 @@ static void t_tcp_retire_counts_queued(void) {
     memset(g_tcp_lanes, 0, sizeof g_tcp_lanes);
     struct tcp_lane *w = &g_tcp_lanes[0];
     *w = (struct tcp_lane){ .running = 1, .closing = 1, .efd = -1, .n = 2 };
-    w->q[0] = (struct tcp_offer){ .od = ip4(10, 9, 0, 1), .fd = socket(AF_INET, SOCK_STREAM, 0) };
-    w->q[1] = (struct tcp_offer){ .od = ip4(10, 10, 0, 1), .fd = socket(AF_INET, SOCK_STREAM, 0) };
-    g_tcp_close.base[0] = ip4(10, 9, 0, 0);
-    g_tcp_close.len[0] = 16;
+    w->q[0] = (struct tcp_offer){ .od = cm_v4(ip4(10, 9, 0, 1)), .fd = socket(AF_INET, SOCK_STREAM, 0) };
+    w->q[1] = (struct tcp_offer){ .od = cm_v4(ip4(10, 10, 0, 1)), .fd = socket(AF_INET, SOCK_STREAM, 0) };
+    g_tcp_close.base[0] = cm_v4(ip4(10, 9, 0, 0));
+    g_tcp_close.len[0] = 112;
     g_tcp_close.n = 1;
     g_tcp_close.pending = 1;
     g_tcp_close.count = 0;
@@ -16885,10 +16979,10 @@ static void t_tcp_retire_keeps_pending(void) {
     check(ok && p.kept, "retire: a session still with its connector stays in the table");
 
     *p.w = (struct tcp_lane){ .running = 1, .closing = 1, .efd = -1, .n = 2 };
-    p.w->q[0] = (struct tcp_offer){ .od = ip4(10, 9, 0, 1), .fd = socket(AF_INET, SOCK_STREAM, 0) };
-    p.w->q[1] = (struct tcp_offer){ .od = ip4(10, 9, 0, 2), .fd = socket(AF_INET, SOCK_STREAM, 0) };
-    g_tcp_close.base[0] = ip4(10, 9, 0, 0);
-    g_tcp_close.len[0] = 16;
+    p.w->q[0] = (struct tcp_offer){ .od = cm_v4(ip4(10, 9, 0, 1)), .fd = socket(AF_INET, SOCK_STREAM, 0) };
+    p.w->q[1] = (struct tcp_offer){ .od = cm_v4(ip4(10, 9, 0, 2)), .fd = socket(AF_INET, SOCK_STREAM, 0) };
+    g_tcp_close.base[0] = cm_v4(ip4(10, 9, 0, 0));
+    g_tcp_close.len[0] = 112;
     g_tcp_close.n = 1;
     g_tcp_close.pending = 1;
     ok = pthread_create(&t, NULL, handoff_thread, &p) == 0;
@@ -17013,7 +17107,7 @@ static void t_k_worker_handoffs(void) {
     g_tcp_cursor = 1;
     int waiting = k_dial(ip4(10, 7, 0, 7), 443, 1);
     k_cmd("10.7.0.7/32\n\n", 1);
-    struct pollfd ready[] = {{g_lst_fd, POLLIN, 0}, {g_L.ctl, POLLIN, 0}};
+    struct pollfd ready[] = {{g_lst[0], POLLIN, 0}, {g_L.ctl, POLLIN, 0}};
     check(waiting >= 0 && poll(ready, 2, 0) == 2 &&
               (ready[0].revents & POLLIN) && (ready[1].revents & POLLIN),
           "fixture: a redirected client and its matching close are ready in the same turn");
@@ -17071,6 +17165,23 @@ static void t_k_worker_handoffs(void) {
     tcp_step(&f);
     check(!f.live && k_seen(stale) == 'R', "  the auxiliary observes a failover epoch");
     g_tcp_fixture_stale = 0;
+
+    g_tcp_cursor = 1;
+    k_cmd("198.18.0.203 2001:db8::40\n\n", 0);
+    int six = k_dial(FAKE(203), 443, 1);
+    spin(1);
+    for (int i = 0; i < 100 && f.upstream < 0; i++) {
+        tcp_step(&f);
+        if (f.upstream < 0) usleep(1000);
+    }
+    check(f.live == 1 && f.upstream >= 0, "fixture: a flow with an IPv6 real on the auxiliary loop");
+    struct pollfd woken = { g_tcp_lanes[0].efd, POLLIN, 0 };
+    int before = poll(&woken, 1, 0);
+    stack_tcp6(0);
+    check(before == 0 && poll(&woken, 1, 0) == 1, "  the end of IPv6 wakes the auxiliary");
+    tcp_step(&f);
+    check(!f.live && k_seen(six) == 'R', "  and it resets its flow");
+    if (six >= 0) close(six);
 
     g_tcp_cursor = 1;
     int leaving = k_dial(ip4(10, 7, 0, 5), 443, 1);
@@ -17151,16 +17262,6 @@ static void t_k_flush_error(void) {
     check(held && gone, "a client error while the tail is held resets the connection");
 }
 
-/* Catches a prefix match that drops the length guard (/0) or ignores the mask (/32, /24). */
-static void t_k_prefixes(void) {
-    uint32_t b[3] = { 0, ip4(10, 0, 0, 7), ip4(192, 168, 1, 0) };
-    uint8_t l[3] = { 0, 32, 24 };
-    check(in_prefixes(ip4(203, 0, 113, 9), b, l, 1) && in_prefixes(ip4(10, 0, 0, 7), b + 1, l + 1, 1) &&
-              !in_prefixes(ip4(10, 0, 0, 6), b + 1, l + 1, 1) && in_prefixes(ip4(192, 168, 1, 255), b + 2, l + 2, 1) &&
-              !in_prefixes(ip4(192, 168, 2, 0), b + 2, l + 2, 1),
-          "close prefixes: /0 takes all, /32 one address, /24 its block only");
-}
-
 /* Catches a failed connect left open instead of reset. */
 static void t_k_no_node(void) {
     k_fake();
@@ -17199,9 +17300,13 @@ static void quiet_minute(void *arg) {
     miss_report(60000000001ull);
 }
 
-static void lst_busy(void *arg) { lst_open(*(int *)arg); }
+static void v6_wish(int on) {
+    stack_tcp6(on);
+    spin(1);
+}
 
-/* Catches: a socket connection in slot 0 taken for the stop token, which resets every TUN connection and spends the stop. */
+static void lst_begin(void *arg) { lst_start(arg); }
+
 static void t_k_slot0_not_stop(void) {
     k_vless();
     k_cmd("198.18.0.11 10.1.2.3\n\n", 0);
@@ -17245,12 +17350,11 @@ static void t_k_slot0_not_stop(void) {
     ssize_t rd = read(g_stop_efd, &v, sizeof v);
     (void)rd;
     close(fd);
-    if (lst_open(0) != 0) check(0, "fixture: listener reopened");
+    if (lst_start(&(struct tun_cfg){ .tcp6 = 1 }) != 0) check(0, "fixture: listener reopened");
     g_kport = stack_tcp_port();
     lst_arm(&g_L);
 }
 
-/* Catches: a stop that lets exit close redirected sockets with a FIN, so a cut download without a length looks complete. */
 static void t_k_stop_resets_sockets(void) {
     k_vless();
     k_cmd("198.18.0.12 10.1.2.4\n\n", 0);
@@ -17261,6 +17365,8 @@ static void t_k_stop_resets_sockets(void) {
     struct conn *d = k_ready(dfd, 200);
     int tfd = k_dial(FAKE(14), 443, 1);
     struct conn *t = k_ready(tfd, 200);
+    v6_wish(1);
+    int six = g_lst[1] >= 0;
     int pfd = k_dial(FAKE(23), 443, 1);
     for (int i = 0; i < 10 && !g_park_n; i++) spin(1);
     if (!s || s->cfd < 0 || !d || d->cfd < 0 || !t || t->cfd < 0 || g_park_n != 1) {
@@ -17286,14 +17392,14 @@ static void t_k_stop_resets_sockets(void) {
     g_park_n = 0;
     check(k_seen(fd) == 'R' && k_seen(pfd) == 'R',
           "stop: an open and a parked redirected socket are reset when the process closes them");
-    /* catches: a finished node's tail still in rtx taken as done, so the client reads a short body as complete */
     check(k_seen(tfd) == 'R', "  a finished node whose tail is still held is reset");
     close(tfd);
-    /* catches: a connection already finishing at the stop cut by linger 0, losing its unsent tail */
     check(k_seen(dfd) == 'F', "  a connection the node already finished ends with a FIN");
     int late = k_sock(FAKE(12), 443, 1);
-    /* catches: the listener left armed, so a connection accepted in the exit window ends with a FIN */
-    check(g_lst_fd < 0 && k_connect(late) < 0, "  and the listener is closed, so nothing is accepted after the stop");
+    check(six && g_lst[0] < 0 && g_lst[1] < 0 && k_connect(late) < 0,
+          "  and both listeners are closed, so nothing is accepted after the stop");
+    v6_wish(1);
+    check(g_lst[1] < 0, "  and the wish for IPv6 does not open one after the stop");
     if (late >= 0) close(late);
     close(fd);
     close(dfd);
@@ -17838,7 +17944,6 @@ static void t_ib_not_in_kernel_bytes(void) {
     if (fd >= 0) close(fd);
 }
 
-/* Catches a close prefix that resets an inbound flow (its odst is 0, inside 0.0.0.0/0). */
 static void t_ib_close_prefix_skips(void) {
     ib_fixture();
     uint16_t p = free_port(LO);
@@ -17849,11 +17954,11 @@ static void t_ib_close_prefix_skips(void) {
     int s;
     int fd = ib_open(p, ip4(10, 9, 8, 7), &c, &s);
     out_start();
-    k_cmd("0.0.0.0/0\n\n", 1);
+    k_cmd("0.0.0.0/0\n::/0\n\n", 1);
     spin(3);
     out_end(out, sizeof out);
     check(c && strstr(out, "{\"type\":\"close\",\"count\":0}") && k_seen(fd) == 'W' && ib_echo(fd, s),
-          "close 0.0.0.0/0: the inbound flow is not counted and still echoes");
+          "close of both families: the inbound flow is not counted and still echoes");
     if (fd >= 0) close(fd);
 }
 
@@ -19840,7 +19945,7 @@ static void t_ktcp_v6_real_dials_a_v6_node(void) {
     for (int i = 0; i < 8; i++) {
         int fd = k_dial(FAKE(40), 443, 1);
         struct conn *c = k_ready(fd, 200);
-        if (!k6_on(c, six) || c->odst != FAKE(40)) all = 0;
+        if (!k6_on(c, six) || !od_is(&c->odst, FAKE(40))) all = 0;
         if (fd >= 0) close(fd);
         k_reset();
     }
@@ -19850,7 +19955,7 @@ static void t_ktcp_v6_real_dials_a_v6_node(void) {
     int parked = g_park_n == 1;
     k_cmd("198.18.0.41 2001:db8::40\n\n", 0);
     struct conn *c = k_ready(fd, 200);
-    check(parked && !g_park_n && k6_on(c, six) && c->odst == FAKE(41),
+    check(parked && !g_park_n && k6_on(c, six) && od_is(&c->odst, FAKE(41)),
           "a miss answered with a v6 real opens the parked socket with the v6 key");
     if (fd >= 0) close(fd);
     k_vless();
@@ -19901,11 +20006,301 @@ static void t_ktcp_v4_real_unchanged(void) {
     k_reset();
 }
 
+static int v6_port_hold(int port) {
+    struct sockaddr_in6 a = { .sin6_family = AF_INET6, .sin6_port = htons((uint16_t)port) };
+    int one = 1, fd = socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd >= 0 && setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one) == 0 &&
+        bind(fd, (struct sockaddr *)&a, sizeof a) == 0 && listen(fd, 1) == 0) return fd;
+    if (fd >= 0) close(fd);
+    return -1;
+}
+
+static int v6_listens(void) {
+    static const struct cm_addr any = { { 0x26 } };
+    int fd = k6_dial(&any, 443, 0);
+    if (fd >= 0) close(fd);
+    return fd >= 0;
+}
+
+static int lst_armed(int v6) {
+    struct epoll_event e = { .events = EPOLLIN, .data = { .u32 = LST_TOKEN } };
+    return g_lst[v6] >= 0 && epoll_ctl(g_L.ep, EPOLL_CTL_MOD, g_lst[v6], &e) == 0;
+}
+
+static void v6_wish_on(void *arg) {
+    (void)arg;
+    v6_wish(1);
+}
+
+static void t_k6_port_is_proved_at_the_start(void) {
+    char err[4096], want[96];
+    struct tun_cfg tc = { .tcp6 = 1 };
+    int ok = lst_start(&tc) == 0, port = stack_tcp_port();
+    g_kport = port;
+    check(ok && port > 0 && stack_tcp_port6() == port && g_lst[0] >= 0 && g_lst[1] < 0 && !v6_listens(),
+          "start: the IPv6 port is the IPv4 one, proved and closed again");
+    check(!stack_tcp6_ok(), "  and the IPv6 listener is not open yet");
+    lst_shut(0);
+    tc.tcp_port = port;
+    int hold = v6_port_hold(port);
+    stderr_of(lst_begin, &tc, err, sizeof err);
+    snprintf(want, sizeof want, "tunvless[warn] tunnel: cannot listen on IPv6 port %d: ", port);
+    int four = k_dial(ip4(10, 0, 0, 1), 443, 0);
+    check(hold >= 0 && strstr(err, want) && stack_tcp_port() == port && stack_tcp_port6() == 0 && four >= 0,
+          "a taken IPv6 port: tcpPort6 0, one warn line, IPv4 listens");
+    check(stack_tcp6_ok(), "  and there is nothing to retry");
+    if (four >= 0) close(four);
+    lst_shut(0);
+    tc.tcp6 = 0;
+    stderr_of(lst_begin, &tc, err, sizeof err);
+    check(!err[0] && stack_tcp_port() == port && stack_tcp_port6() == 0, "no IPv6 pool: tcpPort6 0 without a word");
+    lst_shut(0);
+    if (hold >= 0) close(hold);
+}
+
+static void t_k6_listener_follows_the_wish(void) {
+    k_vless();
+    check(!v6_listens(), "the IPv6 port is closed until the pool carries IPv6");
+    v6_wish(1);
+    int fd = g_lst[1];
+    check(fd >= 0 && v6_listens() && stack_tcp6_ok(), "wish on: the IPv6 port listens");
+    char err[4096];
+    stderr_of(v6_wish_on, NULL, err, sizeof err);
+    check(g_lst[1] == fd && v6_listens() && !err[0], "  twice on: the same listener, without a word");
+    v6_wish(0);
+    int four = k_dial(ip4(10, 0, 0, 1), 443, 1);
+    check(g_lst[1] < 0 && !v6_listens() && !stack_tcp6_ok() && k_ready(four, 200),
+          "wish off: IPv6 is refused, IPv4 goes on");
+    v6_wish(0);
+    check(g_lst[1] < 0 && !v6_listens() && k_conn_of(four) && k_seen(four) == 'W', "  twice off: nothing more");
+    if (four >= 0) close(four);
+}
+
+static void *v6_wish_later(void *arg) {
+    usleep(50000);
+    uint64_t t0 = now_ns();
+    stack_tcp6(1);
+    while (!stack_tcp6_ok() && now_ns() - t0 < 1000000000ull) usleep(1000);
+    *(uint64_t *)arg = (now_ns() - t0) / 1000000;
+    return NULL;
+}
+
+static void t_k6_wish_wakes_the_loop(void) {
+    k_vless();
+    spin(2);
+    tcp_listener_ready(g_L.efd);
+    uint64_t ms = 1000;
+    pthread_t t;
+    if (pthread_create(&t, NULL, v6_wish_later, &ms) != 0) {
+        check(0, "fixture: a second thread");
+        return;
+    }
+    for (int i = 0; i < 3 && g_lst[1] < 0; i++) loop_turn(&g_L, 1500);
+    pthread_join(t, NULL);
+    check(g_lst[1] >= 0 && ms < 500, "a wish of another thread opens the listener at once, by the sleeping loop");
+    g_tcp_main_efd = -1;
+    v6_wish(0);
+}
+
+static void t_k6_flow(void) {
+    k_vless();
+    v6_wish(1);
+    k_cmd("2001:db8::50 2001:db8::40\n2001:db8::51 ::ffff:10.5.1.1\n\n", 0);
+    struct cm_addr real6 = db8(0x50), real4 = db8(0x51), miss = db8(0x52);
+    struct cm_addr site = { { 0x26, 0x06, 0x47, [15] = 0x11 } };
+    int a = k6_dial(&real6, 8443, 1), b = k6_dial(&real4, 443, 1), d = k6_dial(&site, 443, 1);
+    struct conn *ca = k_ready(a, 200), *cb = k_ready(b, 200), *cd = k_ready(d, 200);
+    check(ca && ca->key.v6 && !memcmp(ca->key.dst.b, g_k6_real, 16) && !memcmp(&ca->odst, &real6, 16) &&
+              !memcmp(ca->key.src.b, &in6addr_loopback, 16) && ca->key.dport == 8443,
+          "an IPv6 client of a fake dials its IPv6 real, the key carries the client's whole address");
+    if (a >= 0 && send(a, "hello", 5, 0) != 5) check(0, "fixture: client send failed");
+    static unsigned char w[4096];
+    size_t n = 0;
+    for (int i = 0; ca && i < 100 && n < 43; i++) {
+        spin(1);
+        n = wire_of(ca, w, sizeof w);
+    }
+    check(n == 43 && w[19] == 0x20 && w[20] == 0xfb && w[21] == 3 && !memcmp(w + 22, g_k6_real, 16) &&
+              !memcmp(w + 38, "hello", 5),
+          "  its bytes follow a request for the real address");
+    check(cb && !cb->key.v6 && cb->key.dst.v4 == ip4(10, 5, 1, 1) && !memcmp(cb->key.src.b, &in6addr_loopback, 16),
+          "an IPv6 client of a fake with an IPv4 real dials IPv4");
+    check(cd && cd->key.v6 && !memcmp(cd->key.dst.b, site.b, 16), "an IPv6 address outside the pool is dialled as is");
+    char out[4096];
+    out_start();
+    int m = k6_dial(&miss, 443, 1);
+    for (int i = 0; i < 10 && !g_park_n; i++) spin(1);
+    int parked = g_park_n;
+    k_cmd("2001:db8::52 2001:db8::40\n\n", 0);
+    struct conn *cm = k_ready(m, 200);
+    out_end(out, sizeof out);
+    check(parked == 1 && strstr(out, "{\"type\":\"miss\",\"fake\":\"2001:db8::52\"}") && cm && cm->key.v6 &&
+              !memcmp(cm->key.dst.b, g_k6_real, 16) && !memcmp(cm->key.src.b, &in6addr_loopback, 16),
+          "an IPv6 client of an unknown fake waits for the answer and opens with it");
+    close(a); close(b); close(d); close(m);
+    v6_wish(0);
+}
+
+static void t_k6_direct_and_itself(void) {
+    k_vless();
+    v6_wish(1);
+    struct cm_addr lo;
+    memcpy(&lo, &in6addr_loopback, sizeof lo);
+    int direct = k6_dial(&lo, 0, 0), itself = k6_dial(&lo, (uint16_t)g_kport, 1);
+    check(direct >= 0 && k_wait(direct, 50) == 'R' && itself >= 0 && k_wait(itself, 50) == 'R' && !g_live_n && !g_park_n,
+          "an IPv6 client without a redirect, or sent to the listener itself, is reset");
+    close(direct); close(itself);
+    v6_wish(0);
+}
+
+static int k6_both_wait(int four, int six) { return k_conn_of(four) == NULL && k_conn_of(six) == NULL; }
+
+static void t_k6_paused_with_the_other(void) {
+    k_vless();
+    g_tcp_close.pending = 1;
+    g_L.close_waiting = g_L.lst_paused = 1;
+    lst_disarm(&g_L);
+    v6_wish(1);
+    struct cm_addr to = { { 0x26, [15] = 0x21 } };
+    int four = k_dial(ip4(10, 0, 0, 1), 443, 1), six = k6_dial(&to, 443, 1);
+    spin(3);
+    check(four >= 0 && six >= 0 && g_L.lst_paused && k6_both_wait(four, six) && g_lst[1] >= 0 && !lst_armed(0) &&
+              !lst_armed(1),
+          "a listener opened while a close pauses the other one accepts nothing and is not armed");
+    g_tcp_close.pending = 0;
+    check(k_ready(four, 200) && k_ready(six, 200) && !g_L.lst_paused, "  both accept once the close is done");
+    close(four); close(six);
+    v6_wish(0);
+}
+
+static void t_k6_off_for_fds_with_the_other(void) {
+    k_vless();
+    lst_disarm(&g_L);
+    g_L.lst_off = 1;
+    stack_tcp6(1);
+    tcp6_pass(&g_L);
+    check(g_lst[1] >= 0 && !lst_armed(1) && g_L.lst_off, "a listener opened while the other one is off for fds is not armed");
+    struct cm_addr to = { { 0x26, [15] = 0x22 } };
+    int four = k_sock(ip4(10, 0, 0, 1), 443, 1), six = k_sock_to(&to, 443, 1), top = open("/dev/null", O_RDONLY);
+    spin(1);
+    check(!g_L.lst_off, "  the next turn arms both");
+    struct rlimit save, rl;
+    getrlimit(RLIMIT_NOFILE, &save);
+    rl = save;
+    rl.rlim_cur = (rlim_t)top + 8;
+    static int fill[256];
+    int nf = 0, x;
+    setrlimit(RLIMIT_NOFILE, &rl);
+    while (nf < 256 && (x = open("/dev/null", O_RDONLY)) >= 0) fill[nf++] = x;
+    k_connect(six);
+    for (int i = 0; i < 3; i++) loop_turn(&g_L, 0);
+    k_connect(four);
+    uint64_t t0 = now_ns();
+    loop_turn(&g_L, 1000);
+    uint64_t ms = (now_ns() - t0) / 1000000;
+    check(g_L.lst_off && !lst_armed(0) && !lst_armed(1) && ms >= 5 && k6_both_wait(four, six), "no fds for an IPv6 client takes both listeners off");
+    setrlimit(RLIMIT_NOFILE, &save);
+    while (nf) close(fill[--nf]);
+    check(k_ready(four, 200) && k_ready(six, 200) && !g_L.lst_off, "  and both accept again with fds back");
+    close(top); close(four); close(six);
+    v6_wish(0);
+}
+
+static void t_k6_off_resets_v6_reals(void) {
+    k_vless();
+    v6_wish(1);
+    k_cmd("2001:db8::60 2001:db8::40\n2001:db8::61 ::ffff:10.6.1.1\n198.18.0.62 2001:db8::40\n198.18.0.63 10.6.3.1\n\n", 0);
+    struct cm_addr six_six = db8(0x60), six_four = db8(0x61);
+    int a = k6_dial(&six_six, 443, 1), b = k6_dial(&six_four, 443, 1), c = k_dial(FAKE(62), 443, 1),
+        d = k_dial(FAKE(63), 443, 1);
+    check(k_ready(a, 200) && k_ready(b, 200) && k_ready(c, 200) && k_ready(d, 200) && g_live_n == 4, "fixture: four open");
+    v6_wish(0);
+    check(k_wait(a, 5) == 'R' && k_wait(c, 5) == 'R' && !k_conn_of(a) && !k_conn_of(c),
+          "wish off: the flows with an IPv6 real are reset, whatever the family of the fake");
+    check(k_seen(b) == 'W' && k_seen(d) == 'W' && k_conn_of(b) && k_conn_of(d) && g_live_n == 2,
+          "  those with an IPv4 real stay");
+    close(a); close(b); close(c); close(d);
+}
+
+static void t_k6_off_marks_a_pending(void) {
+    k_vless();
+    v6_wish(1);
+    k_cmd("2001:db8::64 2001:db8::40\n\n", 0);
+    struct cm_addr to = db8(0x64);
+    int in0 = __atomic_load_n(&g_connect_in, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_connect_hold, 1, __ATOMIC_RELEASE);
+    int fd = k6_dial(&to, 443, 1);
+    for (int i = 0; i < 500 && __atomic_load_n(&g_connect_in, __ATOMIC_ACQUIRE) == in0; i++) spin(1);
+    struct conn *c = k_conn_of(fd);
+    int pend = c && c->pending;
+    v6_wish(0);
+    int marked = k_conn_of(fd) == c && c && c->pending && c->client_gone && k_seen(fd) == 'W';
+    __atomic_store_n(&g_connect_hold, 0, __ATOMIC_RELEASE);
+    check(pend && marked && k_wait(fd, 100) == 'R' && !k_conn_of(fd),
+          "wish off during a connector job: the flow is reset when the connector reports");
+    close(fd);
+}
+
+static void t_k6_parked_outlives_the_listener(void) {
+    k_vless();
+    v6_wish(1);
+    struct cm_addr to = db8(0x65);
+    int fd = k6_dial(&to, 443, 1);
+    for (int i = 0; i < 10 && !g_park_n; i++) spin(1);
+    v6_wish(0);
+    int parked = g_park_n == 1 && k_seen(fd) == 'W';
+    k_cmd("2001:db8::65 ::ffff:10.6.5.1\n\n", 0);
+    struct conn *c = k_ready(fd, 200);
+    check(parked && c && !c->key.v6 && c->key.dst.v4 == ip4(10, 6, 5, 1),
+          "a parked IPv6 client still opens when its answer is an IPv4 real");
+    close(fd);
+}
+
+static void t_k6_close_prefix(void) {
+    k_vless();
+    v6_wish(1);
+    struct cm_addr one = db8(1), two = db8(2);
+    one.b[5] = 1;
+    two.b[5] = 2;
+    k_cmd("2001:db8:1::1 ::ffff:10.7.1.1\n2001:db8:2::2 ::ffff:10.7.2.1\n\n", 0);
+    int a = k6_dial(&one, 443, 1), b = k6_dial(&two, 443, 1), d = k_dial(ip4(10, 0, 0, 30), 443, 1);
+    struct conn *ca = k_ready(a, 200), *cb = k_ready(b, 200), *cd = k_ready(d, 200);
+    char out[4096];
+    out_start();
+    k_cmd("2001:db8:1::/48\n\n", 1);
+    spin(3);
+    out_end(out, sizeof out);
+    check(ca && cb && cd && strstr(out, "{\"type\":\"close\",\"count\":1}") && k_wait(a, 5) == 'R' && k_seen(b) == 'W' &&
+              k_conn_of(b) == cb && k_seen(d) == 'W' && k_conn_of(d) == cd,
+          "close 2001:db8:1::/48 ends the matching IPv6 client and no other");
+    close(a); close(b); close(d);
+    v6_wish(0);
+}
+
+static void t_k6_a_taken_port_is_retried(void) {
+    k_vless();
+    int hold = v6_port_hold(g_kport);
+    char err[4096], want[96];
+    snprintf(want, sizeof want, "tunvless[warn] tunnel: cannot listen on IPv6 port %d: ", g_kport);
+    stderr_of(v6_wish_on, NULL, err, sizeof err);
+    int four = k_dial(ip4(10, 0, 0, 1), 443, 1);
+    check(hold >= 0 && g_lst[1] < 0 && count_of(err, "cannot listen") == 1 && strstr(err, want) && !stack_tcp6_ok() &&
+              k_ready(four, 200),
+          "the IPv6 port taken later: one warn line, not ok, IPv4 goes on");
+    stderr_of(v6_wish_on, NULL, err, sizeof err);
+    check(g_lst[1] < 0 && !err[0], "  a repeat that fails too says nothing");
+    if (hold >= 0) close(hold);
+    v6_wish(1);
+    check(g_lst[1] >= 0 && v6_listens() && stack_tcp6_ok(), "  a repeat with the port free opens it");
+    v6_wish(0);
+    close(four);
+}
+
 static void sock_part(int workers_only) {
     int fl = fcntl(g_tun.fd, F_GETFL, 0);
     fcntl(g_tun.fd, F_SETFL, fl | O_NONBLOCK);
     signal(SIGPIPE, SIG_IGN);
-    check(sizeof(struct conn) <= 240, "the hot record stays within 240 bytes");
+    check(sizeof(struct conn) <= 256, "the hot record stays within 256 bytes");
 
     int busy = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in ba = { .sin_family = AF_INET };
@@ -19916,7 +20311,8 @@ static void sock_part(int workers_only) {
         bport = ntohs(ba.sin_port);
     char want[96];
     snprintf(want, sizeof want, "tunvless[warn] tunnel: cannot listen on port %d: ", bport);
-    check(bport > 0 && stderr_has(lst_busy, &bport, want) && stack_tcp_port() == 0 && g_lst_fd < 0,
+    check(bport > 0 && stderr_has(lst_begin, &(struct tun_cfg){ .tcp_port = bport, .tcp6 = 1 }, want) &&
+              stack_tcp_port() == 0 && stack_tcp_port6() == 0 && g_lst[0] < 0,
           "a taken port: tcpPort 0 and one warn line");
     if (busy >= 0) close(busy);
 
@@ -19927,8 +20323,10 @@ static void sock_part(int workers_only) {
           "misses: one line a minute with answered, max and timed out");
     check(!stderr_has(quiet_minute, NULL, "misses"), "  and none for a minute without misses");
 
-    ctlmap_init(ip4(198, 18, 0, 0), 15);
-    if (ctlinb_init() != 0 || lst_open(0) != 0 || loop_open(&g_L, &g_tun, 1) != 0) {
+    struct cm_addr pool4 = cm_v4(ip4(198, 18, 0, 0)), pool6 = db8(0);
+    ctlmap_init(&pool4, 15, &pool6, 32);
+    t_k6_port_is_proved_at_the_start();
+    if (ctlinb_init() != 0 || lst_start(&(struct tun_cfg){ .tcp6 = 1 }) != 0 || loop_open(&g_L, &g_tun, 1) != 0) {
         check(0, "fixture: listener and loop");
         return;
     }
@@ -19965,6 +20363,9 @@ static void sock_part(int workers_only) {
     t_k_fd_table();
     t_k_close();
     t_k_close_two_cmds();
+    t_k_close_takes_a_v6_fake();
+    t_k_overflow_closes_both_families();
+    t_k_v6_miss();
     t_k_bytes();
     t_user_bytes_sums_every_worker();
     t_user_bytes_count_the_tun_device();
@@ -19978,10 +20379,20 @@ static void sock_part(int workers_only) {
     t_ktcp_v6_real_dials_a_v6_node();
     t_ktcp_v6_real_without_v6_node_is_refused();
     t_ktcp_v4_real_unchanged();
+    t_k6_listener_follows_the_wish();
+    t_k6_wish_wakes_the_loop();
+    t_k6_flow();
+    t_k6_direct_and_itself();
+    t_k6_paused_with_the_other();
+    t_k6_off_for_fds_with_the_other();
+    t_k6_off_resets_v6_reals();
+    t_k6_off_marks_a_pending();
+    t_k6_parked_outlives_the_listener();
+    t_k6_close_prefix();
+    t_k6_a_taken_port_is_retried();
     t_k_two_loops();
     t_k_worker_handoffs();
     t_k_flush_error();
-    t_k_prefixes();
     mux_part();
     t_k_slot0_not_stop();
     t_k_stop_resets_sockets();

@@ -19,13 +19,9 @@ const firc_test_xt_fixture_t firc_test_xt_all[] = {
     {"empty", "nat"}, {"firmware", "nat"}, {"firmware-firc", "nat"}, {"firmware-firc-remove", "nat"},
     {"sweep", "nat"}, {"dedupe-seed", "nat"}, {"dedupe", "nat"}, {"kept-seed", "nat"}, {"dnat2000-mark", "nat"},
     {"tiny", "nat"}, {"dnat-mark", "nat"}, {"redir-mark", "nat"}, {"f-empty", "filter"}, {"f-firmware", "filter"}, {"f-firc", "filter"},
-    {"f-egress", "filter"}, {"f-egress-list", "filter"}, {"m-empty", "mangle"}, {"m-firmware", "mangle"}, {"m-firc", "mangle"}, {"m-tap", "mangle"}, {"m-firc2", "mangle"}, {"m-mss", "mangle"}, {"m-fall", "mangle"}, {"m-local", "mangle"},
+    {"f-egress", "filter"}, {"f-egress-list", "filter"}, {"f-acl", "filter"}, {"f-redirin", "filter"}, {"m-empty", "mangle"}, {"m-firmware", "mangle"}, {"m-firc", "mangle"}, {"m-tap", "mangle"}, {"m-firc2", "mangle"}, {"m-mss", "mangle"}, {"m-fall", "mangle"}, {"m-local", "mangle"},
 };
 const size_t firc_test_xt_n_all = sizeof(firc_test_xt_all) / sizeof(firc_test_xt_all[0]);
-
-bool firc_test_xt_in_family(const char *name, firc_ipt_proto_t fam) {
-    return fam == FIRC_IPT_PROTO_IPV4 || strcmp(name, "redir-mark") != 0;
-}
 
 static const char *const k_hooks[XT_NUMHOOKS] = {"PREROUTING", "INPUT", "FORWARD", "OUTPUT", "POSTROUTING"};
 
@@ -112,8 +108,9 @@ static bool host_payload(firc_ipt_proto_t fam, const char *name, uint8_t rev, ui
         host32(p + 4);
         return true;
     }
-    bool v6_range = strcmp(name, "MASQUERADE") == 0 ? rev == 0 : rev == 1;
-    if (target && v6 && (strcmp(name, "DNAT") == 0 || strcmp(name, "SNAT") == 0 || strcmp(name, "MASQUERADE") == 0) && v6_range) {
+    bool v6_range = strcmp(name, "MASQUERADE") == 0 || strcmp(name, "REDIRECT") == 0 ? rev == 0 : rev == 1;
+    if (target && v6 && (strcmp(name, "DNAT") == 0 || strcmp(name, "SNAT") == 0 || strcmp(name, "MASQUERADE") == 0 ||
+                         strcmp(name, "REDIRECT") == 0) && v6_range) {
         if (room < sizeof(xt_nat_range_t)) { return false; }
         host32(p);
         return true;
@@ -173,7 +170,7 @@ static bool host_payload(firc_ipt_proto_t fam, const char *name, uint8_t rev, ui
         host32(p + 4);
         return true;
     }
-    if (!target && !v6 && strcmp(name, "addrtype") == 0 && rev == 1) {
+    if (!target && strcmp(name, "addrtype") == 0 && rev == 1) {
         if (room < sizeof(xt_addrtype_info_v1_t)) { return false; }
         host16(p);
         host16(p + 2);
@@ -391,8 +388,10 @@ static bool say_conntrack(out_t *o, bool v6, const uint8_t *p) {
         static const struct { uint16_t bit; const char *name; } states[] = {
             {XT_CT_STATE_INVALID, "INVALID"}, {XT_CT_STATE_NEW, "NEW"},
             {XT_CT_STATE_RELATED, "RELATED"}, {XT_CT_STATE_ESTABLISHED, "ESTABLISHED"},
+            {XT_CT_STATE_DNAT, "DNAT"},
         };
-        uint16_t known = XT_CT_STATE_INVALID | XT_CT_STATE_NEW | XT_CT_STATE_RELATED | XT_CT_STATE_ESTABLISHED;
+        uint16_t known = XT_CT_STATE_INVALID | XT_CT_STATE_NEW | XT_CT_STATE_RELATED | XT_CT_STATE_ESTABLISHED |
+                          XT_CT_STATE_DNAT;
         if ((c.state_mask & ~known) != 0) { return false; }
         if (c.invert_flags & XT_CT_STATE) { say(o, " !"); }
         say(o, " --ctstate");
@@ -535,7 +534,7 @@ static bool say_match(out_t *o, const view_t *v, bool v6, const char *name, uint
             (unsigned long long)cb.to, modes[cb.what], dirs[cb.direction]);
     } else if (strcmp(name, "string") == 0 && rev == 1) {
         return say_string(o, p);
-    } else if (!v6 && strcmp(name, "addrtype") == 0 && rev == 1) {
+    } else if (strcmp(name, "addrtype") == 0 && rev == 1) {
         xt_addrtype_info_v1_t at;
         memcpy(&at, p, sizeof(at));
         if (at.source != 0 || at.dest != XT_ADDRTYPE_LOCAL || (at.flags & ~XT_ADDRTYPE_INVERT_DEST) != 0) { return false; }
@@ -568,15 +567,30 @@ static bool say_target(out_t *o, bool v6, const char *tname, uint8_t rev, const 
         if (c.mode != XT_CONNMARK_MODE_SAVE && c.mode != XT_CONNMARK_MODE_RESTORE) { return false; }
         say(o, " -j CONNMARK --%s-mark --nfmask 0x%x --ctmask 0x%x",
             c.mode == XT_CONNMARK_MODE_SAVE ? "save" : "restore", c.nfmask, c.ctmask);
-    } else if (!v6 && strcmp(tname, "REDIRECT") == 0 && rev == 0) {
-        xt_nat_ipv4_compat_t c;
-        memcpy(&c, p, sizeof(c));
-        static const uint8_t none[4];
-        if (c.rangesize != 1 || c.range[0].flags != XT_NAT_PROTO_SPECIFIED || memcmp(c.range[0].min_ip, none, 4) != 0 ||
-            memcmp(c.range[0].max_ip, none, 4) != 0) {
-            return false;
+    } else if (strcmp(tname, "REDIRECT") == 0 && rev == 0) {
+        uint16_t lo_be, hi_be;
+        if (v6) {
+            xt_nat_range_t r;
+            memcpy(&r, p, sizeof(r));
+            static const uint8_t none[16];
+            if (r.flags != XT_NAT_PROTO_SPECIFIED || memcmp(r.min_addr, none, 16) != 0 ||
+                memcmp(r.max_addr, none, 16) != 0) {
+                return false;
+            }
+            lo_be = r.min_proto;
+            hi_be = r.max_proto;
+        } else {
+            xt_nat_ipv4_compat_t c;
+            memcpy(&c, p, sizeof(c));
+            static const uint8_t none[4];
+            if (c.rangesize != 1 || c.range[0].flags != XT_NAT_PROTO_SPECIFIED ||
+                memcmp(c.range[0].min_ip, none, 4) != 0 || memcmp(c.range[0].max_ip, none, 4) != 0) {
+                return false;
+            }
+            lo_be = c.range[0].min_port;
+            hi_be = c.range[0].max_port;
         }
-        uint16_t lo = ntohs(c.range[0].min_port), hi = ntohs(c.range[0].max_port);
+        uint16_t lo = ntohs(lo_be), hi = ntohs(hi_be);
         if (lo == 0 || lo > hi) { return false; }
         say(o, " -j REDIRECT --to-ports %u", lo);
         if (hi != lo) { say(o, "-%u", hi); }

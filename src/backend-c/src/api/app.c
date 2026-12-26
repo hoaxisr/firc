@@ -170,6 +170,18 @@ typedef struct staged_from {
     size_t len;
 } staged_from_t;
 
+typedef struct redir_family {
+    firc_xt_acl_t acl;
+    bool acl_known, acl_fail_said, acl_all_said, lack_said, refused_said;
+    bool off, staged;
+} redir_family_t;
+
+typedef struct redir_seen {
+    firc_xt_acl_t skip[2];
+    firc_ktcp_off_t off;
+    bool v6;
+} redir_seen_t;
+
 struct firc_app {
     firc_lograte_t said_snapshot;
     firc_lograte_t said_pins;
@@ -362,17 +374,16 @@ struct firc_app {
 
     bool pass_refused;
     uint16_t ktcp_ports[FIRC_KTCP_DEVICES];
+    bool ktcp_v6[FIRC_KTCP_DEVICES];
     bool desync[FIRC_KTCP_DEVICES];
     char tun_names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP];
     firc_ktcp_image_t pass_image;
     bool pass_image_same;
     firc_ktcp_image_t last_image;
-    firc_xt_acl_t acl_cached, pass_skip, last_skip;
-    bool acl_known, acl_fail_said, acl_all_said;
-    firc_ktcp_off_t pass_off, last_off;
+    redir_family_t redir[2];
+    redir_seen_t pass_redir, last_redir;
     firc_app_ktcp_sink_t ktcp_sink;
-    bool ktcp_lack_said, ktcp_cap_said, redir_refused_said;
-    bool redir_off, redir_staged;
+    bool ktcp_cap_said[FIRC_KTCP_DEVICES];
     bool mss_off[2], mss_staged[2], mss_refused_said, refused_v6;
     bool local_off[2], local_staged[2], local_refused_said, local_wanted;
     atomic_bool local_saved[2];
@@ -401,7 +412,7 @@ static void on_tap_deadline(firc_loop_t *loop, void *ud);
 static firc_err_t capture_end(firc_app_t *app, const char *token, const char *how);
 static void autolist_stop(firc_app_t *app);
 static void report_committed(firc_app_t *app, uint64_t gen, bool full, uint64_t ticket, firc_ktcp_image_t *image,
-                             const firc_xt_acl_t *skip, firc_ktcp_off_t off, bool sets_failed);
+                             const redir_seen_t *redir, bool sets_failed);
 static const firc_fakeip_snapshot_t *rules_snapshot(void *ud);
 static void pool_forget_group_id(firc_app_t *app, firc_id_t gid);
 static void pool_drop_group_id(firc_app_t *app, firc_id_t gid);
@@ -605,10 +616,6 @@ static void sweep_stale_field(firc_app_t *app, uint32_t value, const char *who) 
     }
 }
 
-static bool prefixes_add_v4(firc_nf_prefixes_t *to, const firc_nf_prefix_t *p, size_t n) {
-    return firc_nf_prefixes_join(to, p, n, 4) == FIRC_OK;
-}
-
 typedef struct {
     firc_nf_prefix_t *v;
     size_t n, cap;
@@ -618,7 +625,7 @@ typedef struct {
 static void chunk_prefix(void *ud, const char *group_id, unsigned family, const firc_ip_t *base, uint8_t prefix) {
     chunk_walk_t *w = ud;
     (void)group_id;
-    if (family != FIRC_FAM_V4 || !w->ok) { return; }
+    if (!w->ok) { return; }
     if (w->n == w->cap) {
         size_t cap = w->cap != 0 ? w->cap * 2 : 8;
         firc_nf_prefix_t *v = realloc(w->v, cap * sizeof(*v));
@@ -629,8 +636,8 @@ static void chunk_prefix(void *ud, const char *group_id, unsigned family, const 
         w->v = v;
         w->cap = cap;
     }
-    firc_nf_prefix_t p = {.family = 4, .cidr = prefix};
-    memcpy(p.addr, base->b, 4);
+    firc_nf_prefix_t p = {.family = family == FIRC_FAM_V4 ? 4 : 6, .cidr = prefix};
+    memcpy(p.addr, base->b, base->len);
     w->v[w->n++] = p;
 }
 
@@ -663,8 +670,8 @@ static void close_capture(const firc_app_t *app, const firc_ruleset_t *rs, firc_
     chunk_walk_t w = {NULL, 0, 0, true};
     firc_fakeip_walk_chunks(app->pool, id, chunk_prefix, &w);
     firc_nf_prefixes_t subs = {NULL, 0};
-    bool ok = w.ok && prefixes_add_v4(out, w.v, w.n) && firc_ruleset_prefixes(rs, &subs) == FIRC_OK &&
-              prefixes_add_v4(out, subs.v, subs.n);
+    bool ok = w.ok && firc_nf_prefixes_join(out, w.v, w.n) == FIRC_OK && firc_ruleset_prefixes(rs, &subs) == FIRC_OK &&
+              firc_nf_prefixes_join(out, subs.v, subs.n) == FIRC_OK;
     free(w.v);
     firc_nf_prefixes_clear(&subs);
     if (!ok) { FIRC_WARN("group %s: no memory to name every redirected flow to close; the rest end on their own", id); }
@@ -677,7 +684,8 @@ static void lost_capture(const firc_app_t *app, const firc_ruleset_t *rs, const 
     const firc_group_t *g = firc_ruleset_group(rs);
     if (group_tunnel(app, rs) < 0) { return; }
     firc_nf_prefixes_t lost = {NULL, 0};
-    if (firc_nf_prefixes_lost(was, now, &lost) != FIRC_OK || !prefixes_add_v4(out, lost.v, lost.n)) {
+    if (firc_nf_prefixes_lost(was, now, &lost) != FIRC_OK ||
+        firc_nf_prefixes_join(out, lost.v, lost.n) != FIRC_OK) {
         char id[FIRC_ID_STR_LEN];
         firc_id_format(g->id, id);
         FIRC_WARN("group %s: no memory to name the redirected flows of a lost prefix; they end on their own", id);
@@ -816,7 +824,6 @@ static void note_close_lost(const char *who) {
     FIRC_WARN("group %s: no memory to add to the redirected flows to close; some end on their own", who);
 }
 
-/* a field already queued keeps its entry (and interface) with the new ticket, so A->B->A leaves flows where they were */
 static void flush_queue_add(firc_app_t *app, uint32_t value, const firc_group_t *g, const char *iface,
                             flush_kind_t kind, const firc_nf_prefixes_t *close) {
     uint64_t ticket = ++app->nf_change;
@@ -827,16 +834,16 @@ static void flush_queue_add(firc_app_t *app, uint32_t value, const firc_group_t 
         nf_flush_t *e = &app->flushes[i];
         if (e->value == value) {
             e->ticket = ticket;
-            e->narrowed = e->narrowed || narrowed; /* never cleared by a merge */
+            e->narrowed = e->narrowed || narrowed;
             e->sweep = e->sweep || sweep;
-            if (!prefixes_add_v4(sweep ? &e->lost : &e->close, close->v, close->n)) { note_close_lost(who); }
+            if (firc_nf_prefixes_join(sweep ? &e->lost : &e->close, close->v, close->n) != FIRC_OK) { note_close_lost(who); }
             return;
         }
     }
     if (app->n_flushes == app->cap_flushes) {
         size_t cap = app->cap_flushes != 0 ? app->cap_flushes * 2 : 8;
         nf_flush_t *grown = realloc(app->flushes, cap * sizeof(*grown));
-        if (grown == NULL) { /* early rather than never, as a teardown flush always did */
+        if (grown == NULL) {
             FIRC_WARN("no memory to queue the flush of group %s; flushing now", who);
             withdraw(app, iface, tun_dev(app, iface), value, g->id, who,
                      sweep ? WD_SWEEP : narrowed ? WD_UNCOND : WD_FLUSH, false, false, close, NULL);
@@ -856,7 +863,7 @@ static void flush_queue_add(firc_app_t *app, uint32_t value, const firc_group_t 
     e->sweep = sweep;
     e->close = (firc_nf_prefixes_t){NULL, 0};
     e->lost = (firc_nf_prefixes_t){NULL, 0};
-    if (!prefixes_add_v4(sweep ? &e->lost : &e->close, close->v, close->n)) { note_close_lost(who); }
+    if (firc_nf_prefixes_join(sweep ? &e->lost : &e->close, close->v, close->n) != FIRC_OK) { note_close_lost(who); }
 }
 
 static void release_link(firc_ipset_to_link_t *link, const firc_ipset_to_link_t *newer) {
@@ -894,7 +901,6 @@ static void release_held(firc_app_t *app, uint64_t ticket, const firc_id_t *owne
     app->n_held = kept;
 }
 
-/* an owner routed again the same way (A->B->A) holds its field again, so its flows are skipped unpaid */
 static void pay_flushes(firc_app_t *app, uint64_t ticket) {
     for (size_t i = 0; i < app->n_rulesets; i++) {
         firc_ruleset_t *rs = app->rulesets[i];
@@ -927,7 +933,7 @@ static void pay_flushes(firc_app_t *app, uint64_t ticket) {
             flush_entry_clear(&e);
             continue;
         }
-        bool joined = prefixes_add_v4(&e.close, e.lost.v, e.lost.n);
+        bool joined = firc_nf_prefixes_join(&e.close, e.lost.v, e.lost.n) == FIRC_OK;
         withdraw(app, e.iface, e.dev, e.value, e.owner, e.owner_s, e.narrowed ? WD_UNCOND : WD_FLUSH, e.sweep, field_owner_gone(rs),
                  &e.close, joined ? NULL : &e.lost);
         flush_entry_clear(&e);
@@ -1735,7 +1741,7 @@ static void rebuild_resolve_routes(firc_app_t *app) {
         in[i].blackhole = blocked || firc_iface_is_sink(active);
         in[i].desync = group_on_desync(app, rs);
         in[i].v6_route = firc_group_is_dns(g) || (firc_ruleset_has_iface_route(rs, AF_INET6) && !in[i].desync);
-        in[i].ktcp = ktcp_redirected(app, group_tunnel(app, rs)) && app->last_off == FIRC_KTCP_OFF_NONE;
+        in[i].ktcp = ktcp_redirected(app, group_tunnel(app, rs)) && app->last_redir.off == FIRC_KTCP_OFF_NONE;
         in[i].firmware = fw[i];
         in[i].n_firmware = firc_kn_resolvers_for(app->resolvers, active, fw[i], FIRC_RESOLVE_MAX_SERVERS);
         in[i].n_firmware = firc_resolve_drop_pool(fw[i], in[i].n_firmware, app->pool);
@@ -4462,31 +4468,31 @@ static bool staged_in_pass(const firc_ruleset_t *rs, const firc_ruleset_t *skip)
 typedef struct redir_id {
     char id[FIRC_ID_STR_LEN];
     uint8_t dev;
+    bool v6;
 } redir_id_t;
 
 typedef struct {
     firc_app_t *app;
     const redir_id_t *ids;
     size_t n;
+    size_t held[FIRC_KTCP_DEVICES];
     firc_err_t err;
 } image_walk_t;
 
 static void image_add(void *ud, const char *group_id, const firc_ip_t *fake, const firc_ip_t *real) {
     image_walk_t *w = ud;
-    if (w->err != FIRC_OK || group_id == NULL || fake == NULL || fake->len != 4 || real == NULL) {
-        return;
-    }
+    if (w->err != FIRC_OK || group_id == NULL || fake == NULL || real == NULL) { return; }
     const redir_id_t *hit = bsearch(group_id, w->ids, w->n, sizeof(*w->ids), routed_id_cmp);
-    if (hit == NULL) { return; }
-    if (w->app->pass_image.n >= FIRC_KTCP_MAP_MAX) {
-        if (!w->app->ktcp_cap_said) {
-            w->app->ktcp_cap_said = true;
-            FIRC_WARN("kernel TCP map is full at %u addresses; the rest are left to the miss query",
-                      (unsigned)FIRC_KTCP_MAP_MAX);
+    if (hit == NULL || (fake->len == 16 && !hit->v6)) { return; }
+    if (w->held[hit->dev]++ >= FIRC_KTCP_MAP_MAX) {
+        if (!w->app->ktcp_cap_said[hit->dev]) {
+            w->app->ktcp_cap_said[hit->dev] = true;
+            FIRC_WARN("kernel TCP map of %s is full at %u addresses; the rest are left to the miss query",
+                      w->app->tun_names[hit->dev], (unsigned)FIRC_KTCP_MAP_MAX);
         }
         return;
     }
-    w->err = firc_ktcp_image_add(&w->app->pass_image, hit->dev, fake->b, real);
+    w->err = firc_ktcp_image_add(&w->app->pass_image, hit->dev, fake, real);
 }
 
 static void image_pair(void *ud, const char *group_id, unsigned family, const firc_ip_t *fake, const firc_ip_t *real) {
@@ -4494,100 +4500,124 @@ static void image_pair(void *ud, const char *group_id, unsigned family, const fi
     image_add(ud, group_id, fake, real);
 }
 
+static const char *const k_redir_word[2] = {"", "IPv6 "};
+
+static firc_err_t redir_gate(redir_family_t *r, firc_ipt_t *ipt, const char *word, firc_ktcp_off_t *off) {
+    *off = FIRC_KTCP_OFF_NONE;
+    if (!firc_ipt_has(ipt, "REDIRECT") || !firc_ipt_has(ipt, "addrtype")) {
+        if (!r->lack_said) {
+            r->lack_said = true;
+            FIRC_ERROR("kernel TCP needs the %sREDIRECT target and the addrtype match; %sTCP stays on the TUN", word, word);
+        }
+        *off = FIRC_KTCP_OFF_KERNEL;
+        return FIRC_OK;
+    }
+    if (r->off) {
+        *off = FIRC_KTCP_OFF_REFUSED;
+        return FIRC_OK;
+    }
+    if (!r->acl_known) {
+        firc_xt_acl_t acl;
+        firc_err_t rd = firc_ipt_acl_denying(ipt, "filter", FIRC_REDIR_ACL_CHAIN, FIRC_REDIR_ACL_OUT_CHAIN, &acl);
+        if (rd == FIRC_ERR_AGAIN) { return rd; }
+        r->acl_known = rd == FIRC_OK;
+        if (rd == FIRC_OK) {
+            r->acl = acl;
+            if (r->acl_fail_said) {
+                r->acl_fail_said = false;
+                FIRC_INFO("kernel TCP reads the segments' %saccess lists again", word);
+            }
+        } else if (!r->acl_fail_said) {
+            r->acl_fail_said = true;
+            FIRC_ERROR("kernel TCP cannot read the segments' %saccess lists (%s); %sTCP stays on the TUN", word,
+                       firc_err_str(rd), word);
+        }
+    }
+    if (!r->acl_known) {
+        *off = FIRC_KTCP_OFF_ACL;
+        return FIRC_OK;
+    }
+    if (r->acl.all) {
+        *off = FIRC_KTCP_OFF_ACL;
+        if (!r->acl_all_said) {
+            FIRC_ERROR("kernel TCP cannot tell which segments an %saccess list covers; %sTCP stays on the TUN", word, word);
+        }
+    }
+    r->acl_all_said = r->acl.all;
+    return FIRC_OK;
+}
+
+static firc_err_t stage_redir_family(firc_app_t *app, size_t f, const char *prefix, const firc_redir_group_t *groups,
+                                     size_t n) {
+    firc_ipt_t *ipt = f == 0 ? app->ipt4 : app->ipt6;
+    if (ipt == NULL || n == 0) { return FIRC_OK; }
+    redir_family_t *r = &app->redir[f];
+    firc_ktcp_off_t off;
+    firc_err_t err = redir_gate(r, ipt, k_redir_word[f], &off);
+    if (f == 0) { app->pass_redir.off = off; }
+    if (err != FIRC_OK || off != FIRC_KTCP_OFF_NONE) { return err; }
+    err = firc_redir_build_rules(ipt, prefix, groups, n, (const char (*)[16])r->acl.iface, r->acl.n);
+    if (err == FIRC_OK && f == 1) { err = firc_redir_build_input(ipt, prefix); }
+    if (err != FIRC_OK) { return err; }
+    r->staged = true;
+    app->pass_redir.skip[f] = r->acl;
+    return FIRC_OK;
+}
+
+static firc_err_t stage_image(firc_app_t *app, redir_id_t *ids, size_t n) {
+    qsort(ids, n, sizeof(*ids), routed_id_cmp);
+    app->pass_image_same = from_same(&app->image_from, app->pass_snap_no, ids, n * sizeof(*ids));
+    firc_err_t err = FIRC_OK;
+    if (!app->pass_image_same) {
+        image_walk_t w = {.app = app, .ids = ids, .n = n, .err = FIRC_OK};
+        firc_fakeip_snapshot_walk(app->pass_snap, image_pair, &w);
+        firc_fakeip_snapshot_cross_walk(app->pass_snap, image_add, &w);
+        err = w.err;
+        firc_ktcp_image_sort(&app->pass_image);
+    }
+    from_set(&app->image_next, app->pass_snap_no, ids, n * sizeof(*ids));
+    return err;
+}
+
 static firc_err_t stage_redir(firc_app_t *app, const firc_ruleset_t *skip, const char *prefix, bool full) {
     firc_ktcp_image_free(&app->pass_image);
     app->pass_image_same = false;
     from_set(&app->image_next, 0, NULL, 0);
-    app->pass_off = FIRC_KTCP_OFF_NONE;
-    if (app->ipt4 == NULL) { return FIRC_OK; }
-    firc_redir_group_t *groups = NULL;
-    redir_id_t *ids = NULL;
-    if (app->n_rulesets != 0) {
-        groups = calloc(app->n_rulesets, sizeof(*groups));
-        ids = calloc(app->n_rulesets, sizeof(*ids));
-        if (groups == NULL || ids == NULL) {
-            free(groups);
-            free(ids);
-            return FIRC_ERR_NOMEM;
-        }
+    memset(&app->pass_redir, 0, sizeof(app->pass_redir));
+    app->redir[0].staged = app->redir[1].staged = false;
+    if (full) { app->redir[0].acl_known = app->redir[1].acl_known = false; }
+    if (app->ipt4 == NULL || app->n_rulesets == 0) { return FIRC_OK; }
+    firc_redir_group_t *groups = calloc(2 * app->n_rulesets, sizeof(*groups));
+    redir_id_t *ids = calloc(app->n_rulesets, sizeof(*ids));
+    if (groups == NULL || ids == NULL) {
+        free(groups);
+        free(ids);
+        return FIRC_ERR_NOMEM;
     }
-    size_t n = 0;
+    firc_redir_group_t *groups6 = groups + app->n_rulesets;
+    size_t n = 0, n6 = 0;
     for (size_t i = 0; i < app->n_rulesets; i++) {
         const firc_ruleset_t *rs = app->rulesets[i];
         if (!staged_in_pass(rs, skip)) { continue; }
-        const firc_group_t *g = firc_ruleset_group(rs);
         int dev = group_tunnel(app, rs);
         if (dev < 0 || app->ktcp_ports[dev] == 0) { continue; }
         groups[n].mark = FIRC_MARK_HANDLED | firc_ruleset_mark_field(rs);
         groups[n].port = app->ktcp_ports[dev];
-        firc_id_format(g->id, ids[n].id);
+        firc_id_format(firc_ruleset_group(rs)->id, ids[n].id);
         ids[n].dev = (uint8_t)dev;
+        ids[n].v6 = app->ktcp_v6[dev];
+        if (ids[n].v6) { groups6[n6++] = groups[n]; }
         n++;
     }
-    if (n > 0 && !(firc_ipt_has(app->ipt4, "REDIRECT") && firc_ipt_has(app->ipt4, "addrtype"))) {
-        if (!app->ktcp_lack_said) {
-            app->ktcp_lack_said = true;
-            FIRC_ERROR("kernel TCP needs the REDIRECT target and the addrtype match; TCP stays on the TUN");
+    firc_err_t err = stage_redir_family(app, 0, prefix, groups, n);
+    if (err == FIRC_OK && app->redir[0].staged) {
+        err = stage_redir_family(app, 1, prefix, groups6, n6);
+        app->pass_redir.v6 = app->redir[1].staged;
+        for (size_t i = 0; i < n; i++) { ids[i].v6 = ids[i].v6 && app->redir[1].staged; }
+        if (err == FIRC_OK && app->pass_snap != NULL) {
+            err = stage_image(app, ids, n);
+            ids = NULL;
         }
-        app->pass_off = FIRC_KTCP_OFF_KERNEL;
-        n = 0;
-    }
-    if (n > 0 && app->redir_off) {
-        app->pass_off = FIRC_KTCP_OFF_REFUSED;
-        n = 0;
-    }
-    memset(&app->pass_skip, 0, sizeof(app->pass_skip));
-    if (n > 0 && (full || !app->acl_known)) {
-        firc_xt_acl_t acl;
-        firc_err_t rd = firc_ipt_acl_denying(app->ipt4, "filter", FIRC_REDIR_ACL_CHAIN, FIRC_REDIR_ACL_OUT_CHAIN, &acl);
-        if (rd == FIRC_ERR_AGAIN) {
-            free(groups);
-            free(ids);
-            return rd;
-        }
-        app->acl_known = rd == FIRC_OK;
-        if (rd == FIRC_OK) {
-            app->acl_cached = acl;
-            if (app->acl_fail_said) {
-                app->acl_fail_said = false;
-                FIRC_INFO("kernel TCP reads the segments' access lists again");
-            }
-        } else if (!app->acl_fail_said) {
-            app->acl_fail_said = true;
-            FIRC_ERROR("kernel TCP cannot read the segments' access lists (%s); TCP stays on the TUN",
-                       firc_err_str(rd));
-        }
-    }
-    if (n > 0 && app->acl_known && app->acl_cached.all) {
-        if (!app->acl_all_said) {
-            app->acl_all_said = true;
-            FIRC_ERROR("kernel TCP cannot tell which segments an access list covers; TCP stays on the TUN");
-        }
-        app->pass_off = FIRC_KTCP_OFF_ACL;
-        n = 0;
-    } else if (n > 0 && app->acl_known) {
-        app->acl_all_said = false;
-    }
-    if (n > 0 && !app->acl_known) {
-        app->pass_off = FIRC_KTCP_OFF_ACL;
-        n = 0;
-    }
-    if (n > 0) { app->pass_skip = app->acl_cached; }
-    app->redir_staged = n > 0;
-    firc_err_t err = firc_redir_build_rules(app->ipt4, prefix, groups, n, (const char (*)[16])app->pass_skip.iface,
-                                            app->pass_skip.n);
-    if (err == FIRC_OK && n > 0 && app->pass_snap != NULL) {
-        qsort(ids, n, sizeof(*ids), routed_id_cmp);
-        app->pass_image_same = from_same(&app->image_from, app->pass_snap_no, ids, n * sizeof(*ids));
-        if (!app->pass_image_same) {
-            image_walk_t w = {.app = app, .ids = ids, .n = n, .err = FIRC_OK};
-            firc_fakeip_snapshot_walk(app->pass_snap, image_pair, &w);
-            firc_fakeip_snapshot_cross_walk(app->pass_snap, image_add, &w);
-            err = w.err;
-            firc_ktcp_image_sort(&app->pass_image);
-        }
-        from_set(&app->image_next, app->pass_snap_no, ids, n * sizeof(*ids));
-        ids = NULL;
     }
     free(groups);
     free(ids);
@@ -4958,7 +4988,7 @@ static firc_err_t rebuild_netfilter_locked(firc_app_t *app, firc_cancel_t *cance
     err = firc_port_remap_prepare_iptables(app->port_remap);
     if (err != FIRC_OK) { return err; }
 
-    err = firc_app_stage_tap(app); /* every pass while a capture runs: the pass after a rewrite puts its rules back */
+    err = firc_app_stage_tap(app);
     if (err != FIRC_OK) { return err; }
     err = firc_app_stage_autolist(app);
     if (err != FIRC_OK) { return err; }
@@ -5047,84 +5077,99 @@ static bool refused_rule(firc_err_t err, int refusal) {
     return err == FIRC_ERR_IO && (refusal == EINVAL || refusal == ENOENT || refusal == ELOOP);
 }
 
-static firc_err_t restore_dropped(firc_app_t *app, firc_cancel_t *cancel, bool full, int *refusal) {
-    bool *const offs[] = {&app->local_off[0], &app->local_off[1], &app->mss_off[0], &app->mss_off[1], &app->redir_off};
-    static const int table[] = {0, 1, 0, 1, 2};
-    size_t n = sizeof(offs) / sizeof(offs[0]);
-    for (size_t i = 0; i < n; i++) {
-        bool shared = false;
-        for (size_t j = 0; j < n && !shared; j++) { shared = j != i && *offs[j] && table[j] == table[i]; }
-        if (!*offs[i] || !shared) { continue; }
-        *offs[i] = false;
-        firc_ipt_discard(app->ipt4);
-        firc_ipt_discard(app->ipt6);
-        firc_err_t err = rebuild_netfilter_locked(app, cancel, full, NULL, refusal);
+static firc_err_t rebuild_again(firc_app_t *app, firc_cancel_t *cancel, bool full, const firc_ruleset_t *skip,
+                                int *refusal) {
+    firc_ipt_discard(app->ipt4);
+    firc_ipt_discard(app->ipt6);
+    return rebuild_netfilter_locked(app, cancel, full, skip, refusal);
+}
+
+#define N_PIECES 6
+
+static bool *dropped(firc_app_t *app, size_t i) {
+    bool *const offs[N_PIECES] = {&app->local_off[0], &app->local_off[1], &app->mss_off[0],
+                                  &app->mss_off[1],   &app->redir[0].off, &app->redir[1].off};
+    return offs[i];
+}
+
+static bool any_dropped(firc_app_t *app) {
+    for (size_t i = 0; i < N_PIECES; i++) {
+        if (*dropped(app, i)) { return true; }
+    }
+    return false;
+}
+
+static void forget_dropped(firc_app_t *app) {
+    for (size_t i = 0; i < N_PIECES; i++) { *dropped(app, i) = false; }
+}
+
+static bool drop_piece(firc_app_t *app) {
+    if (app->refused_table == NULL) { return false; }
+    int f = app->refused_v6 ? 1 : 0;
+    bool mangle = strcmp(app->refused_table, "mangle") == 0;
+    if (mangle && app->local_staged[f] && !app->local_off[f]) {
+        app->local_off[f] = true;
+    } else if (mangle && app->mss_staged[f] && !app->mss_off[f]) {
+        app->mss_off[f] = true;
+    } else if ((strcmp(app->refused_table, "nat") == 0 || (f == 1 && strcmp(app->refused_table, "filter") == 0)) &&
+               app->redir[f].staged && !app->redir[f].off) {
+        app->redir[f].off = true;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static firc_err_t restore_dropped(firc_app_t *app, firc_cancel_t *cancel, bool full, const firc_ruleset_t *skip,
+                                  int *refusal) {
+    static const int table[N_PIECES] = {0, 1, 0, 1, 2, 3};
+    for (size_t i = 0; i < N_PIECES; i++) {
+        bool *off = dropped(app, i);
+        bool suspect = skip != NULL;
+        for (size_t j = 0; j < N_PIECES && !suspect; j++) {
+            suspect = j != i && *dropped(app, j) && table[j] == table[i];
+        }
+        if (!*off || !suspect) { continue; }
+        *off = false;
+        firc_err_t err = rebuild_again(app, cancel, full, skip, refusal);
         if (err == FIRC_OK) { continue; }
         if (!refused_rule(err, *refusal)) { return err; }
-        *offs[i] = true;
-        firc_ipt_discard(app->ipt4);
-        firc_ipt_discard(app->ipt6);
-        err = rebuild_netfilter_locked(app, cancel, full, NULL, refusal);
+        *off = true;
+        err = rebuild_again(app, cancel, full, skip, refusal);
         if (err != FIRC_OK) { return err; }
     }
     return FIRC_OK;
 }
 
+static firc_err_t rebuild_dropping(firc_app_t *app, firc_cancel_t *cancel, bool full, const firc_ruleset_t *skip,
+                                   int *refusal) {
+    firc_err_t err = rebuild_again(app, cancel, full, skip, refusal);
+    while (refused_rule(err, *refusal) && drop_piece(app)) { err = rebuild_again(app, cancel, full, skip, refusal); }
+    return err == FIRC_OK && any_dropped(app) ? restore_dropped(app, cancel, full, skip, refusal) : err;
+}
+
+static void say_dropped(firc_app_t *app) {
+    if ((app->local_off[0] || app->local_off[1]) && !app->local_refused_said) {
+        app->local_refused_said = true;
+        FIRC_ERROR("the kernel refused the local connection mark; the router's own resets leave by main");
+    }
+    if ((app->mss_off[0] || app->mss_off[1]) && !app->mss_refused_said) {
+        app->mss_refused_said = true;
+        FIRC_ERROR("the kernel refused the TCP MSS clamp; TCP into tunvless keeps the client's MSS");
+    }
+    for (size_t f = 0; f < 2; f++) {
+        if (!app->redir[f].off || app->redir[f].refused_said) { continue; }
+        app->redir[f].refused_said = true;
+        FIRC_ERROR("the kernel refused the %skernel TCP redirect; %sTCP stays on the TUN", k_redir_word[f],
+                   k_redir_word[f]);
+    }
+}
+
 static firc_err_t rebuild_leaving_out(firc_app_t *app, firc_cancel_t *cancel, bool full, bool *set_gone) {
     *set_gone = false;
     int refusal = 0;
-    app->redir_staged = false;
-    firc_err_t err = rebuild_netfilter_locked(app, cancel, full, NULL, &refusal);
-    bool tried = false;
-    while (refused_rule(err, refusal) && app->refused_table != NULL) {
-        int f = app->refused_v6 ? 1 : 0;
-        if (strcmp(app->refused_table, "mangle") == 0 && app->local_staged[f] && !app->local_off[f]) {
-            app->local_off[f] = true;
-        } else if (strcmp(app->refused_table, "mangle") == 0 && app->mss_staged[f] && !app->mss_off[f]) {
-            app->mss_off[f] = true;
-        } else if (strcmp(app->refused_table, "nat") == 0 && !app->refused_v6 && app->redir_staged &&
-                   !app->redir_off) {
-            app->redir_off = true;
-        } else {
-            break;
-        }
-        tried = true;
-        firc_ipt_discard(app->ipt4);
-        firc_ipt_discard(app->ipt6);
-        err = rebuild_netfilter_locked(app, cancel, full, NULL, &refusal);
-    }
-    if (tried && err == FIRC_OK) {
-        err = restore_dropped(app, cancel, full, &refusal);
-        if (err != FIRC_OK && !refused_rule(err, refusal)) {
-            app->mss_off[0] = app->mss_off[1] = false;
-            app->local_off[0] = app->local_off[1] = false;
-            app->redir_off = false;
-            return err;
-        }
-    }
-    bool mss_dropped = app->mss_off[0] || app->mss_off[1], redir_dropped = app->redir_off;
-    bool local_dropped = app->local_off[0] || app->local_off[1];
-    app->mss_off[0] = app->mss_off[1] = false;
-    app->local_off[0] = app->local_off[1] = false;
-    app->redir_off = false;
-    if (tried && err == FIRC_OK) {
-        if (local_dropped && !app->local_refused_said) {
-            app->local_refused_said = true;
-            FIRC_ERROR("the kernel refused the local connection mark; the router's own resets leave by main");
-        }
-        if (mss_dropped && !app->mss_refused_said) {
-            app->mss_refused_said = true;
-            FIRC_ERROR("the kernel refused the TCP MSS clamp; TCP into tunvless keeps the client's MSS");
-        }
-        if (redir_dropped && !app->redir_refused_said) {
-            app->redir_refused_said = true;
-            FIRC_ERROR("the kernel refused the kernel TCP redirect; TCP stays on the TUN");
-        }
-    } else if (tried) {
-        firc_ipt_discard(app->ipt4);
-        firc_ipt_discard(app->ipt6);
-        err = rebuild_netfilter_locked(app, cancel, full, NULL, &refusal);
-    }
+    firc_err_t err = rebuild_dropping(app, cancel, full, NULL, &refusal);
+    int why = refusal;
     bool refused = refused_rule(err, refusal);
     bool search = refused && app->pass_refused;
     if (err != FIRC_ERR_CANCELED && err != FIRC_ERR_AGAIN) { app->pass_refused = refused; }
@@ -5132,21 +5177,21 @@ static firc_err_t rebuild_leaving_out(firc_app_t *app, firc_cancel_t *cancel, bo
     for (size_t i = 0; search && refused && i < app->n_rulesets; i++) {
         firc_ruleset_t *rs = app->rulesets[i];
         if (!staged_in_pass(rs, NULL)) { continue; }
-        firc_ipt_discard(app->ipt4);
-        firc_ipt_discard(app->ipt6);
-        firc_err_t again = rebuild_netfilter_locked(app, cancel, full, rs, &refusal);
+        firc_err_t again = rebuild_dropping(app, cancel, full, rs, &refusal);
         if (again == FIRC_OK) { out = rs; }
         refused = refused_rule(again, refusal);
-        if (!refused) { err = again; }
+        if (!refused) {
+            err = again;
+            why = refusal;
+        }
     }
-    if (search && out == NULL) {
-        firc_ipt_discard(app->ipt4);
-        firc_ipt_discard(app->ipt6);
-        (void)rebuild_netfilter_locked(app, cancel, full, NULL, &refusal);
-        if (refused) { app->pass_refused = false; }
-    }
+    if (err == FIRC_OK) { say_dropped(app); }
+    bool write_back = err != FIRC_OK && (search || (refused && any_dropped(app)));
+    forget_dropped(app);
+    if (write_back) { (void)rebuild_again(app, cancel, full, NULL, &refusal); }
+    if (search && refused) { app->pass_refused = false; }
     if (err != FIRC_OK) {
-        *set_gone = refused_rule(err, refusal) && refusal == ENOENT;
+        *set_gone = refused_rule(err, why) && why == ENOENT;
         return err;
     }
     owe_set_left(app);
@@ -6814,9 +6859,8 @@ static firc_err_t firc_app_rebuild_netfilter_locked(firc_app_t *app, firc_cancel
     sets_mark_stale(app);
     set_jobs_free(jobs, n_jobs);
     if (err == FIRC_OK && (!sets_whole || firc_cancel_raised(cancel))) { err = FIRC_ERR_CANCELED; }
-    uint64_t ticket = app->nf_change; /* every mutation made before this pass took the lock */
+    uint64_t ticket = app->nf_change;
 
-    /* attached for exactly this pass: leaving it on would also abort a synchronous API commit on the loop thread */
     if (app->ipt4) { firc_ipt_set_cancel(app->ipt4, cancel); }
     if (app->ipt6) { firc_ipt_set_cancel(app->ipt6, cancel); }
 
@@ -6844,21 +6888,20 @@ static firc_err_t firc_app_rebuild_netfilter_locked(firc_app_t *app, firc_cancel
                (long long)((pass_t1.tv_sec - pass_t0.tv_sec) * 1000 + (pass_t1.tv_nsec - pass_t0.tv_nsec) / 1000000),
                firc_err_str(err), app->ipt4 ? report4 : "off", app->ipt6 ? report6 : "off");
 
-    if (err != FIRC_OK) { /* discard, or the next commit on this engine would carry out what was only staged */
+    if (err != FIRC_OK) {
         firc_ipt_discard(app->ipt4);
         firc_ipt_discard(app->ipt6);
     }
     firc_ktcp_image_t image = app->pass_image;
     memset(&app->pass_image, 0, sizeof(app->pass_image));
-    firc_xt_acl_t skip_list = app->pass_skip;
-    firc_ktcp_off_t off = app->pass_off;
+    redir_seen_t redir = app->pass_redir;
     if (err != FIRC_OK) { firc_ktcp_image_free(&image); }
 
     if (app->ipt4) { firc_ipt_set_cancel(app->ipt4, NULL); }
     if (app->ipt6) { firc_ipt_set_cancel(app->ipt6, NULL); }
 
     if (app->nf_mu_ready) { pthread_mutex_unlock(&app->nf_mu); }
-    if (err == FIRC_OK) { report_committed(app, gen, full, ticket, &image, &skip_list, off, sets_failed); }
+    if (err == FIRC_OK) { report_committed(app, gen, full, ticket, &image, &redir, sets_failed); }
     return err;
 }
 
@@ -6897,7 +6940,6 @@ static void sweep_fail_open_flows(firc_app_t *app) {
     }
 }
 
-/* reported on the loop thread: the pool, the proxy and the conntrack handle are all loop-thread objects */
 typedef struct committed_report {
     firc_app_t *app;
     uint64_t gen;
@@ -6905,8 +6947,7 @@ typedef struct committed_report {
     uint64_t ticket;
     firc_ktcp_image_t image;
     bool image_same;
-    firc_xt_acl_t skip;
-    firc_ktcp_off_t off;
+    redir_seen_t redir;
     bool sets_failed;
 } committed_report_t;
 
@@ -6917,10 +6958,25 @@ static void push_image(firc_app_t *app, firc_ktcp_image_t *image) {
     memset(image, 0, sizeof(*image));
 }
 
-static void take_skip(firc_app_t *app, const firc_xt_acl_t *skip, firc_ktcp_off_t off) {
-    app->last_skip = *skip;
-    bool moved = app->last_off != off;
-    app->last_off = off;
+static void close_ipv6(firc_app_t *app) {
+    for (size_t i = 0; i < app->n_rulesets; i++) {
+        const firc_ruleset_t *rs = app->rulesets[i];
+        int dev = group_tunnel(app, rs);
+        if (dev < 0 || !app->ktcp_v6[dev] || !firc_ruleset_routed(rs)) { continue; }
+        firc_nf_prefixes_t all;
+        close_capture(app, rs, &all);
+        size_t v4 = 0;
+        while (v4 < all.n && all.v[v4].family == 4) { v4++; }
+        const firc_nf_prefixes_t v6 = {all.v + v4, all.n - v4};
+        owe(app, dev, send_close(app, dev, &v6), app->child_gen[dev]);
+        firc_nf_prefixes_clear(&all);
+    }
+}
+
+static void take_redir(firc_app_t *app, const redir_seen_t *now) {
+    bool moved = app->last_redir.off != now->off, v6_gone = app->last_redir.v6 && !now->v6;
+    app->last_redir = *now;
+    if (v6_gone) { close_ipv6(app); }
     if (moved) { firc_app_republish_resolve_routes(app); }
 }
 
@@ -6936,12 +6992,12 @@ static void on_committed_posted(firc_loop_t *loop, void *ud) {
     committed_report_t *r = ud;
     r->app->owed_full_sweep = false;
     if (!r->image_same) { push_image(r->app, &r->image); }
-    take_skip(r->app, &r->skip, r->off);
+    take_redir(r->app, &r->redir);
     firc_app_pass_committed(r->app, r->gen);
     if (r->full) { sweep_fail_open_flows(r->app); }
-    pay_flushes(r->app, r->ticket); /* the flushes this pass carried */
+    pay_flushes(r->app, r->ticket);
     waits_due(r->app);
-    firc_app_retry_groups(r->app, NULL); /* a group whose enable failed is tried again when due */
+    firc_app_retry_groups(r->app, NULL);
     set_retry_arm(r->app, r->sets_failed);
     drop_report(r);
 }
@@ -6954,12 +7010,12 @@ static void image_landed(firc_app_t *app, bool landed) {
 }
 
 static void report_committed(firc_app_t *app, uint64_t gen, bool full, uint64_t ticket, firc_ktcp_image_t *image,
-                             const firc_xt_acl_t *skip, firc_ktcp_off_t off, bool sets_failed) {
+                             const redir_seen_t *redir, bool sets_failed) {
     if (app->loop == NULL) {
         if (app->nf_mu_ready) { pthread_mutex_lock(&app->nf_mu); }
         if (!app->pass_image_same) { push_image(app, image); }
         image_landed(app, true);
-        take_skip(app, skip, off);
+        take_redir(app, redir);
         firc_app_pass_committed(app, gen);
         if (full) { sweep_fail_open_flows(app); }
         pay_flushes(app, ticket);
@@ -6976,8 +7032,7 @@ static void report_committed(firc_app_t *app, uint64_t gen, bool full, uint64_t 
         r->image = *image;
         r->image_same = app->pass_image_same;
         memset(image, 0, sizeof(*image));
-        r->skip = *skip;
-        r->off = off;
+        r->redir = *redir;
         r->sets_failed = sets_failed;
     }
     bool posted = r != NULL && firc_loop_post_with_drop(app->loop, on_committed_posted, r, drop_report) == FIRC_OK;
@@ -6986,7 +7041,6 @@ static void report_committed(firc_app_t *app, uint64_t gen, bool full, uint64_t 
         firc_ktcp_image_free(image);
         drop_report(r);
         if (full) {
-            /* the sweep's report could not post; an incremental follow-up would not sweep, so a full one is asked, once */
             if (app->owed_full_sweep) {
                 FIRC_WARN("could not report a completed rebuild again; the flows of its fail-open "
                           "window are left unswept rather than asking for a third pass that would "
@@ -7615,17 +7669,21 @@ firc_err_t firc_app_force_commit_iptables(firc_app_t *app) {
 
 void firc_app_set_tunnels(firc_app_t *app, const uint16_t ports[FIRC_KTCP_DEVICES],
                           const char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP],
-                          const bool desync[FIRC_KTCP_DEVICES]) {
-    if (app == NULL || ports == NULL || names == NULL || desync == NULL ||
-        (memcmp(app->ktcp_ports, ports, sizeof(app->ktcp_ports)) == 0 &&
-         memcmp(app->desync, desync, sizeof(app->desync)) == 0 &&
-         memcmp(app->tun_names, names, sizeof(app->tun_names)) == 0)) {
+                          const bool desync[FIRC_KTCP_DEVICES], const bool v6[FIRC_KTCP_DEVICES]) {
+    if (app == NULL || ports == NULL || names == NULL || desync == NULL || v6 == NULL) { return; }
+    bool takes6[FIRC_KTCP_DEVICES];
+    for (int d = 0; d < FIRC_KTCP_DEVICES; d++) { takes6[d] = v6[d] && !desync[d]; }
+    if (memcmp(app->ktcp_ports, ports, sizeof(app->ktcp_ports)) == 0 &&
+        memcmp(app->ktcp_v6, takes6, sizeof(app->ktcp_v6)) == 0 &&
+        memcmp(app->desync, desync, sizeof(app->desync)) == 0 &&
+        memcmp(app->tun_names, names, sizeof(app->tun_names)) == 0) {
         return;
     }
     bool pins_moved = memcmp(app->desync, desync, sizeof(app->desync)) != 0 ||
                       memcmp(app->tun_names, names, sizeof(app->tun_names)) != 0;
     app_nf_enter(app);
     memcpy(app->ktcp_ports, ports, sizeof(app->ktcp_ports));
+    memcpy(app->ktcp_v6, takes6, sizeof(app->ktcp_v6));
     memcpy(app->desync, desync, sizeof(app->desync));
     memcpy(app->tun_names, names, sizeof(app->tun_names));
     app_request_more_locked(app);
@@ -7700,23 +7758,25 @@ void firc_app_ktcp_due_for_test(firc_app_t *app) {
 
 const firc_ktcp_image_t *firc_app_ktcp_image(const firc_app_t *app) { return app != NULL ? &app->last_image : NULL; }
 
-const firc_xt_acl_t *firc_app_ktcp_skipped(const firc_app_t *app) {
-    return app != NULL ? &app->last_skip : NULL;
+const firc_xt_acl_t *firc_app_ktcp_skipped(const firc_app_t *app, bool v6) {
+    return app != NULL ? &app->last_redir.skip[v6] : NULL;
 }
 
-firc_ktcp_off_t firc_app_ktcp_off(const firc_app_t *app) { return app != NULL ? app->last_off : FIRC_KTCP_OFF_NONE; }
+firc_ktcp_off_t firc_app_ktcp_off(const firc_app_t *app) { return app != NULL ? app->last_redir.off : FIRC_KTCP_OFF_NONE; }
 
-void firc_app_set_ktcp_skipped_for_test(firc_app_t *app, const firc_xt_acl_t *acl, firc_ktcp_off_t off) {
-    take_skip(app, acl, off);
+void firc_app_set_ktcp_skipped_for_test(firc_app_t *app, const firc_xt_acl_t acl[2], firc_ktcp_off_t off) {
+    take_redir(app, &(redir_seen_t){.skip = {acl[0], acl[1]}, .off = off});
 }
 
-bool firc_app_ktcp_real_of(firc_app_t *app, uint8_t dev, const uint8_t fake[4], firc_ip_t *real) {
-    if (app == NULL || dev >= FIRC_KTCP_DEVICES || app->ktcp_ports[dev] == 0) { return false; }
-    firc_ip_t f = {{0}, 4}, r = {{0}, 0};
-    memcpy(f.b, fake, 4);
+bool firc_app_ktcp_real_of(firc_app_t *app, uint8_t dev, const firc_ip_t *fake, firc_ip_t *real) {
+    if (app == NULL || dev >= FIRC_KTCP_DEVICES || app->ktcp_ports[dev] == 0 ||
+        (fake->len == 16 && !app->ktcp_v6[dev])) {
+        return false;
+    }
+    firc_ip_t r = {{0}, 0};
     const char *gid = NULL;
     firc_id_t id;
-    if (!firc_fakeip_pair_of(app->pool, &f, &gid, &r) || firc_id_parse(gid, &id) != FIRC_OK) { return false; }
+    if (!firc_fakeip_pair_of(app->pool, fake, &gid, &r) || firc_id_parse(gid, &id) != FIRC_OK) { return false; }
     const firc_ruleset_t *rs = firc_app_find_group_by_id(app, id);
     if (rs == NULL || !firc_ruleset_routed(rs) || group_tunnel(app, rs) != dev) {
         return false;

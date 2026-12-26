@@ -1035,12 +1035,38 @@ TEST a_failed_save_of_an_earlier_run_s_removal_warns(void) {
     PASS();
 }
 
+TEST the_input_accept_chain_and_its_jump_are_removed_and_a_foreign_input_rule_stays(void) {
+    for (int release = 0; release < 2; release++) {
+        fx_t f;
+        ASSERT(up(&f));
+        static const char *accept[] = {"-p", "tcp", "-m", "mark", "--mark", "0x40000000/0x40000000", "-m",
+                                       "conntrack", "--ctstate", "DNAT", "-m", "tcp", "--dport", "3600:3699", "-j", "ACCEPT"};
+        const char *const *redirin[1] = {accept};
+        size_t redirin_lens[1] = {16};
+        firc_fake_ipt_set_initial_rules(f.fake6, "filter", "FIRC_REDIRIN", redirin, redirin_lens, 1);
+        static const char *foreign[] = {"-i", "eth0", "-j", "ACCEPT"};
+        static const char *jump[] = {"-j", "FIRC_REDIRIN"};
+        const char *const *input[2] = {foreign, jump};
+        size_t input_lens[2] = {4, 2};
+        firc_fake_ipt_set_initial_rules(f.fake6, "filter", "INPUT", input, input_lens, 2);
+        firc_purge_paths_t p = paths_of(&f);
+        firc_purge_report_t rep;
+        ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, release ? NULL : &p, &rep));
+        ASSERT_FALSE(firc_fake_ipt_chain_exists(f.fake6, "filter", "FIRC_REDIRIN"));
+        ASSERT_EQ_FMT((size_t)0, count_rule(f.fake6, "filter", "INPUT", jump, 2), "%zu");
+        ASSERT_EQ_FMT((size_t)1, count_rule(f.fake6, "filter", "INPUT", foreign, 4), "%zu");
+        down(&f);
+    }
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(nothing_of_ours_is_left_and_nothing_of_anyone_elses_is_touched);
+    RUN_TEST(the_input_accept_chain_and_its_jump_are_removed_and_a_foreign_input_rule_stays);
     RUN_TEST(a_raced_iptables_write_is_retried);
     RUN_TEST(a_route_the_kernel_will_not_delete_is_reported_not_hidden);
     RUN_TEST(a_route_still_there_after_a_tolerated_delete_is_reported);

@@ -191,17 +191,15 @@ void firc_tunrun_free(firc_tunrun_t *t);
 
 typedef struct firc_tunrun_ktcp {
     void (*tunnels)(const uint16_t ports[FIRC_KTCP_DEVICES], const char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP],
-                    const bool desync[FIRC_KTCP_DEVICES], void *ud);
+                    const bool desync[FIRC_KTCP_DEVICES], const bool v6[FIRC_KTCP_DEVICES], void *ud);
     const firc_ktcp_image_t *(*image)(void *ud);
-    bool (*real_of)(uint8_t dev, const uint8_t fake[4], firc_ip_t *real, void *ud);
+    bool (*real_of)(uint8_t dev, const firc_ip_t *fake, firc_ip_t *real, void *ud);
     void *ud;
     void (*closed)(uint8_t dev, void *ud);
     void (*ready)(uint8_t dev, void *ud);
     const firc_pin_table_t *(*pins)(uint8_t dev, void *ud);
 } firc_tunrun_ktcp_t;
 
-/* Takes a copy of k and calls its tunnels() with the ports and the configured devices, by N, at once and on every
-   change; NULL detaches. */
 void firc_tunrun_set_ktcp(firc_tunrun_t *t, const firc_tunrun_ktcp_t *k);
 
 typedef void (*firc_tunrun_via_fn)(void *ud, const firc_tun_route_t *v, size_t n);
@@ -242,8 +240,7 @@ bool firc_tunrun_pin_lost(const firc_tunrun_t *t, const char *device, const char
 
 void firc_tunrun_pin_lost_for_test(firc_tunrun_t *t, const char *device, const char *id, bool quic);
 
-/* Passes base/len as --tcp-pool to kernel-TCP tunnels from their next start; len 0 passes none. */
-void firc_tunrun_set_tcp_pool(firc_tunrun_t *t, const uint8_t base[4], uint8_t len);
+void firc_tunrun_set_tcp_pool(firc_tunrun_t *t, const firc_ip_t *base, uint8_t len);
 
 void firc_tunrun_set_check_url(firc_tunrun_t *t, const char *url);
 

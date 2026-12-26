@@ -10,39 +10,61 @@
 #include <unistd.h>
 
 #define LOG_W "tunvless[warn]: "
-#define SLOTS (1u << 17)
+#define SLOTS_MIN 1024
 #define MAP_MAX 65536
 #define ASK_MAX 256
 #define CLOSE_MAX 16384
-#define CM_V6_CAP 4096
 
-struct slot { uint32_t fake, real; };
-struct ask { uint32_t fake; struct cm_real real; int state; };
-struct pfx { uint32_t base; uint8_t len, none; uint32_t ends; };
-struct six { uint32_t fake; uint8_t real[16]; };
-struct pend { uint32_t a, b; uint8_t six[16]; uint8_t v6; };
+struct pair { struct cm_addr fake, real; };
+struct ask { struct pair p; int state; };
+struct pfx { struct cm_addr base; uint8_t len, none; uint32_t ends; };
 
 static struct {
     pthread_mutex_t mu;
-    uint32_t pool, mask;
-    int on, wake, told_full;
-    struct slot *t;
-    size_t n, asks, closes, n6;
+    struct cm_addr pool[2];
+    uint8_t len[2];
+    int wake, told_full;
+    struct pair *t;
+    size_t slots, n, asks, closes;
+    uint32_t all_ends;
     struct ask ask[ASK_MAX];
-    struct six six[CM_V6_CAP];
     struct pfx close[CLOSE_MAX];
 } g = { .mu = PTHREAD_MUTEX_INITIALIZER, .wake = -1 };
 
-static struct pend g_buf[CTLFRAME_LINES];
+static union { struct pair map; struct pfx close; } g_buf[CTLFRAME_LINES];
 
-static uint32_t mask_of(int len) { return len ? htonl(~0u << (32 - len)) : 0; }
+static const struct cm_addr g_no_real;
 
-int ctlmap_init(uint32_t pool_be, int pool_len) {
-    if (pool_len < 0 || pool_len > 32) return -1;
+static int same(const struct cm_addr *a, const struct cm_addr *b) { return !memcmp(a->b, b->b, sizeof a->b); }
+
+struct cm_addr cm_v4(uint32_t a_be) {
+    struct cm_addr a = { { [10] = 0xff, [11] = 0xff } };
+    memcpy(a.b + 12, &a_be, 4);
+    return a;
+}
+
+int cm_is_v4(const struct cm_addr *a) {
+    static const uint8_t mapped[12] = { [10] = 0xff, [11] = 0xff };
+    return !memcmp(a->b, mapped, sizeof mapped);
+}
+
+int cm_in_prefixes(const struct cm_addr *a, const struct cm_addr *base, const uint8_t *len, size_t k) {
+    for (size_t i = 0; i < k; i++) {
+        size_t n = len[i] / 8, rest = len[i] % 8;
+        if (cm_is_v4(a) == cm_is_v4(&base[i]) && !memcmp(a->b, base[i].b, n) &&
+            (!rest || !((a->b[n] ^ base[i].b[n]) >> (8 - rest))))
+            return 1;
+    }
+    return 0;
+}
+
+int ctlmap_init(const struct cm_addr *pool4, int len4, const struct cm_addr *pool6, int len6) {
+    if (len4 < 0 || len4 > 32 || len6 < 0 || len6 > 128) return -1;
     pthread_mutex_lock(&g.mu);
-    g.mask = mask_of(pool_len);
-    g.pool = pool_be & g.mask;
-    g.on = pool_len > 0;
+    g.pool[0] = *pool4;
+    g.len[0] = (uint8_t)(len4 ? 96 + len4 : 0);
+    g.pool[1] = *pool6;
+    g.len[1] = (uint8_t)len6;
     if (g.wake < 0) g.wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     pthread_mutex_unlock(&g.mu);
     return 0;
@@ -63,234 +85,206 @@ static void bump(void) {
     }
 }
 
-int ctlmap_in_pool(uint32_t a_be) {
+int ctlmap_in_pool(const struct cm_addr *a) {
+    int i = !cm_is_v4(a);
     pthread_mutex_lock(&g.mu);
-    int in = g.on && (a_be & g.mask) == g.pool;
+    int in = g.len[i] && cm_in_prefixes(a, &g.pool[i], &g.len[i], 1);
     pthread_mutex_unlock(&g.mu);
     return in;
 }
 
-static size_t home(uint32_t fake) { return (ntohl(fake) * 2654435761u) >> 15; }
-
-static size_t find(uint32_t fake, int *found) {
-    size_t i = home(fake);
-    while (g.t[i].fake && g.t[i].fake != fake) i = (i + 1) & (SLOTS - 1);
-    *found = g.t[i].fake != 0;
-    return i;
+static size_t home(const struct cm_addr *fake) {
+    uint32_t w[4], h = 0;
+    memcpy(w, fake->b, sizeof w);
+    for (int i = 0; i < 4; i++) h = (h ^ ntohl(w[i])) * 2654435761u;
+    return (size_t)((uint64_t)h * g.slots >> 32);
 }
 
-static void drop(size_t i) {
-    for (size_t j = i;;) {
-        j = (j + 1) & (SLOTS - 1);
-        if (!g.t[j].fake) break;
-        size_t h = home(g.t[j].fake);
-        if (((j - h) & (SLOTS - 1)) >= ((j - i) & (SLOTS - 1))) {
-            g.t[i] = g.t[j];
-            i = j;
-        }
+static struct pair *find(const struct cm_addr *fake) {
+    size_t i = home(fake);
+    while (!same(&g.t[i].real, &g_no_real) && !same(&g.t[i].fake, fake)) i = (i + 1) & (g.slots - 1);
+    return &g.t[i];
+}
+
+static struct pair *known(const struct cm_addr *fake) {
+    struct pair *p = g.t ? find(fake) : NULL;
+    return p && !same(&p->real, &g_no_real) ? p : NULL;
+}
+
+static void drop(struct pair *p) {
+    size_t i = (size_t)(p - g.t), last = g.slots - 1;
+    for (size_t j = (i + 1) & last; !same(&g.t[j].real, &g_no_real); j = (j + 1) & last) {
+        if (((j - home(&g.t[j].fake)) & last) < ((j - i) & last)) continue;
+        g.t[i] = g.t[j];
+        i = j;
     }
-    g.t[i].fake = 0;
+    g.t[i].real = g_no_real;
     g.n--;
 }
 
-static struct cm_real v4_real(uint32_t a) {
-    struct cm_real r = { { 0 }, 0 };
-    memcpy(r.b, &a, 4);
+static int grow(void) {
+    struct pair *old = g.t;
+    size_t was = g.slots, slots = was ? 2 * was : SLOTS_MIN;
+    struct pair *t = calloc(slots, sizeof *t);
+    if (!t) return -1;
+    g.t = t;
+    g.slots = slots;
+    for (size_t i = 0; i < was; i++)
+        if (!same(&old[i].real, &g_no_real)) *find(&old[i].fake) = old[i];
+    free(old);
+    return 0;
+}
+
+struct cm_real cm_real_of(const struct cm_addr *real) {
+    struct cm_real r = { { 0 }, !cm_is_v4(real) };
+    if (r.v6) memcpy(r.b, real->b, 16);
+    else memcpy(r.b, real->b + 12, 4);
     return r;
 }
 
-static struct cm_real v6_real(const uint8_t *b) {
-    struct cm_real r = { { 0 }, 1 };
-    memcpy(r.b, b, 16);
-    return r;
-}
-
-static size_t six_find(uint32_t fake) {
-    size_t i = 0;
-    while (i < g.n6 && g.six[i].fake != fake) i++;
-    return i;
-}
-
-static void six_drop(size_t i) { g.six[i] = g.six[--g.n6]; }
-
-static int known(uint32_t fake, struct cm_real *real) {
-    int found = 0;
-    if (!fake) return 0;
-    if (g.t) {
-        size_t i = find(fake, &found);
-        if (found) *real = v4_real(g.t[i].real);
-    }
-    if (!found) {
-        size_t j = six_find(fake);
-        if (j < g.n6) {
-            *real = v6_real(g.six[j].real);
-            found = 1;
-        }
-    }
-    return found;
-}
-
-int ctlmap_lookup(uint32_t fake_be, struct cm_real *real) {
+int ctlmap_lookup(const struct cm_addr *fake, struct cm_real *real) {
     pthread_mutex_lock(&g.mu);
-    int found = known(fake_be, real);
-    pthread_mutex_unlock(&g.mu);
-    return found ? CM_REAL : CM_NONE;
-}
-
-static struct ask *asked(uint32_t fake) {
-    for (size_t i = 0; i < g.asks; i++)
-        if (g.ask[i].fake == fake) return &g.ask[i];
-    return NULL;
-}
-
-int ctlmap_ask(uint32_t fake_be) {
-    int r = 1;
-    struct cm_real real;
-    pthread_mutex_lock(&g.mu);
-    if (asked(fake_be)) r = 0;
-    else if (g.asks == ASK_MAX) r = -1;
-    else if (known(fake_be, &real)) {
-        g.ask[g.asks++] = (struct ask){ fake_be, real, CM_REAL };
-        r = 0;
-    } else g.ask[g.asks++] = (struct ask){ fake_be, { { 0 }, 0 }, CM_PENDING };
-    pthread_mutex_unlock(&g.mu);
-    return r;
-}
-
-int ctlmap_answer(uint32_t fake_be, struct cm_real *real) {
-    pthread_mutex_lock(&g.mu);
-    struct ask *a = asked(fake_be);
-    int st = a ? a->state : CM_NONE;
-    if (st == CM_REAL) *real = a->real;
+    const struct pair *p = known(fake);
+    int st = p ? CM_REAL : CM_NONE;
+    if (p) *real = cm_real_of(&p->real);
     pthread_mutex_unlock(&g.mu);
     return st;
 }
 
-void ctlmap_unask(uint32_t fake_be) {
+static struct ask *asked(const struct cm_addr *fake) {
+    for (size_t i = 0; i < g.asks; i++)
+        if (same(&g.ask[i].p.fake, fake)) return &g.ask[i];
+    return NULL;
+}
+
+int ctlmap_ask(const struct cm_addr *fake) {
+    int r = 0;
     pthread_mutex_lock(&g.mu);
-    struct ask *a = asked(fake_be);
+    if (!asked(fake)) {
+        const struct pair *p = known(fake);
+        if (g.asks == ASK_MAX) r = -1;
+        else if (p) g.ask[g.asks++] = (struct ask){ *p, CM_REAL };
+        else {
+            g.ask[g.asks++] = (struct ask){ { *fake, g_no_real }, CM_PENDING };
+            r = 1;
+        }
+    }
+    pthread_mutex_unlock(&g.mu);
+    return r;
+}
+
+int ctlmap_answer(const struct cm_addr *fake, struct cm_real *real) {
+    pthread_mutex_lock(&g.mu);
+    const struct ask *a = asked(fake);
+    int st = a ? a->state : CM_NONE;
+    if (st == CM_REAL) *real = cm_real_of(&a->p.real);
+    pthread_mutex_unlock(&g.mu);
+    return st;
+}
+
+void ctlmap_unask(const struct cm_addr *fake) {
+    pthread_mutex_lock(&g.mu);
+    struct ask *a = asked(fake);
     if (a) *a = g.ask[--g.asks];
     pthread_mutex_unlock(&g.mu);
 }
 
-static int addr6(const char *s, uint8_t *a) {
-    char b[INET6_ADDRSTRLEN];
-    size_t n = strlen(s);
-    if (n >= sizeof b) return -1;
-    memcpy(b, s, n + 1);
-    return inet_pton(AF_INET6, b, a) == 1 ? 0 : -1;
+static int parse_addr(const char *s, size_t n, struct cm_addr *a) {
+    char t[INET6_ADDRSTRLEN];
+    struct in_addr four;
+    if (n >= sizeof t) return -1;
+    memcpy(t, s, n);
+    t[n] = 0;
+    if (inet_pton(AF_INET, t, &four) == 1) {
+        *a = cm_v4(four.s_addr);
+        return AF_INET;
+    }
+    return inet_pton(AF_INET6, t, a->b) == 1 ? AF_INET6 : -1;
 }
 
-static int addr(const char *s, size_t n, uint32_t *a) {
-    char b[16];
-    struct in_addr x;
-    if (n == 0 || n >= sizeof b) return -1;
-    memcpy(b, s, n);
-    b[n] = 0;
-    if (inet_pton(AF_INET, b, &x) != 1) return -1;
-    *a = x.s_addr;
+static int parse_own(const char *s, size_t n, struct cm_addr *a) {
+    int af = parse_addr(s, n, a);
+    return af < 0 || (af == AF_INET6 && cm_is_v4(a)) ? -1 : 0;
+}
+
+int cm_parse_prefix(const char *s, struct cm_addr *base, uint8_t *len) {
+    const char *sl = strchr(s, '/');
+    if (!sl || parse_own(s, (size_t)(sl - s), base) != 0) return -1;
+    int v4 = cm_is_v4(base);
+    size_t k = strlen(sl + 1);
+    if (k < 1 || k > (v4 ? 2 : 3) || strspn(sl + 1, "0123456789") != k) return -1;
+    int n = atoi(sl + 1);
+    if (n > (v4 ? 32 : 128)) return -1;
+    *len = (uint8_t)(v4 ? 96 + n : n);
     return 0;
 }
 
-static int parse_map(const char *l, struct pend *p) {
+static int take_map(const char *l, void *ud) {
+    size_t *n = ud;
+    struct pair *p = &g_buf[*n].map;
     const char *sp = strchr(l, ' ');
-    if (!sp || addr(l, (size_t)(sp - l), &p->a) != 0 || !p->a || !ctlmap_in_pool(p->a)) return -1;
-    p->b = 0;
-    p->v6 = strchr(sp + 1, ':') != NULL;
-    if (p->v6) return addr6(sp + 1, p->six);
-    if (!strcmp(sp + 1, "-")) return 0;
-    return addr(sp + 1, strlen(sp + 1), &p->b) != 0 ? -1 : 0;
-}
-
-static int parse_close(const char *l, struct pend *p) {
-    const char *sl = strchr(l, '/');
-    if (!sl || addr(l, (size_t)(sl - l), &p->a) != 0) return -1;
-    const char *d = sl + 1;
-    size_t k = strlen(d);
-    if (k < 1 || k > 2 || strspn(d, "0123456789") != k || atoi(d) > 32) return -1;
-    p->b = (uint32_t)atoi(d);
-    p->a &= mask_of((int)p->b);
+    if (!sp || parse_own(l, (size_t)(sp - l), &p->fake) != 0 || !ctlmap_in_pool(&p->fake)) return -1;
+    if (!strcmp(sp + 1, "-")) p->real = g_no_real;
+    else {
+        const struct cm_addr zero = cm_v4(0);
+        int af = parse_addr(sp + 1, strlen(sp + 1), &p->real);
+        if (af < 0 || (af == AF_INET && !cm_is_v4(&p->fake))) return -1;
+        if (same(&p->real, &zero)) p->real = g_no_real;
+    }
+    ++*n;
     return 0;
 }
 
-struct gctx {
-    int (*parse)(const char *, struct pend *);
-    size_t n;
-};
-
-static int take_line(const char *l, void *ud) {
-    struct gctx *c = ud;
-    if (c->parse(l, &g_buf[c->n]) != 0) return -1;
-    c->n++;
+static int take_close(const char *l, void *ud) {
+    size_t *n = ud;
+    struct pfx *p = &g_buf[*n].close;
+    *p = (struct pfx){ 0 };
+    if (cm_parse_prefix(l, &p->base, &p->len) != 0) return -1;
+    ++*n;
     return 0;
-}
-
-static int gather(FILE *in, char **line, size_t *cap, const char *what,
-                  int (*parse)(const char *, struct pend *), size_t *bad) {
-    struct gctx c = { parse, 0 };
-    if (ctlframe_read(in, line, cap, what, take_line, &c, bad) != 0) return -1;
-    return (int)c.n;
 }
 
 static void said_bad(const char *what, size_t bad) {
     if (bad) fprintf(stderr, LOG_W "%s: %zu malformed lines left out\n", what, bad);
 }
 
-static int apply_line(const struct pend *p, int *full, int *nomem) {
-    struct ask *a = asked(p->a);
-    if (a) {
-        a->state = p->v6 || p->b ? CM_REAL : CM_DENIED;
-        a->real = p->v6 ? v6_real(p->six) : v4_real(p->b);
-    }
-    int found;
-    size_t i;
-    if (g.t && !p->b) {
-        i = find(p->a, &found);
-        if (found) drop(i);
-    }
-    size_t j = six_find(p->a);
-    if (p->v6) {
-        if (j == g.n6) {
-            if (g.n6 >= CM_V6_CAP) return a ? 1 : -1;
-            g.six[g.n6++].fake = p->a;
-        }
-        memcpy(g.six[j].real, p->six, 16);
+static int apply_line(const struct pair *l, int *full, int *nomem) {
+    int dash = same(&l->real, &g_no_real);
+    struct ask *a = asked(&l->fake);
+    if (a) *a = (struct ask){ *l, dash ? CM_DENIED : CM_REAL };
+    struct pair *p = known(&l->fake);
+    if (dash) {
+        if (p) drop(p);
         return 1;
     }
-    if (j < g.n6) six_drop(j);
-    if (!p->b) return 1;
-    if (!g.t && !(g.t = calloc(SLOTS, sizeof(*g.t)))) {
+    if (p) {
+        *p = *l;
+        return 1;
+    }
+    if (g.n == MAP_MAX) {
+        if (!a) *full = 1;
+        return a != NULL;
+    }
+    if (g.n * 4 >= g.slots * 3 && grow() != 0) {
         *nomem = 1;
         return 0;
     }
-    i = find(p->a, &found);
-    if (!found && g.n >= MAP_MAX) {
-        if (a) return 1;
-        *full = 1;
-        return 0;
-    }
-    if (!found) g.n++;
-    g.t[i] = (struct slot){ p->a, p->b };
+    *find(&l->fake) = *l;
+    g.n++;
     return 1;
 }
 
 int ctlmap_read_cmd(FILE *in, char **line, size_t *cap, int all) {
     const char *what = all ? "mapall" : "map";
-    size_t bad;
-    int n = gather(in, line, cap, what, parse_map, &bad);
-    if (n < 0) return -1;
+    size_t n = 0, bad;
+    if (ctlframe_read(in, line, cap, what, take_map, &n, &bad) != 0) return -1;
     int took = 0, full = 0, warn = 0, nomem = 0;
     pthread_mutex_lock(&g.mu);
     if (all && g.t) {
-        memset(g.t, 0, SLOTS * sizeof(*g.t));
+        memset(g.t, 0, g.slots * sizeof(*g.t));
         g.n = 0;
     }
-    if (all) g.n6 = 0;
-    for (int i = 0; i < n; i++) {
-        int r = apply_line(&g_buf[i], &full, &nomem);
-        if (r > 0) took++;
-        else if (r < 0) bad++;
-    }
+    for (size_t i = 0; i < n; i++) took += apply_line(&g_buf[i].map, &full, &nomem);
     if (full && !g.told_full) g.told_full = warn = 1;
     bump();
     pthread_mutex_unlock(&g.mu);
@@ -301,51 +295,46 @@ int ctlmap_read_cmd(FILE *in, char **line, size_t *cap, int all) {
 }
 
 int ctlmap_read_close(FILE *in, char **line, size_t *cap) {
-    size_t bad;
-    int n = gather(in, line, cap, "close", parse_close, &bad);
-    if (n < 0) return -1;
+    size_t n = 0, bad;
+    if (ctlframe_read(in, line, cap, "close", take_close, &n, &bad) != 0) return -1;
     said_bad("close", bad);
     int over = 0;
     pthread_mutex_lock(&g.mu);
-    for (int i = 0; i < n; i++) {
+    for (size_t i = 0; i < n; i++) {
         if (g.closes == CLOSE_MAX) {
-            uint32_t ends = 0;
-            for (size_t j = 0; j < g.closes; j++) ends += g.close[j].ends;
-            g.close[0] = (struct pfx){ 0, 0, 0, ends };
-            g.closes = 1;
+            for (size_t j = 0; j < g.closes; j++) g.all_ends += g.close[j].ends;
+            g.closes = 0;
             over = 1;
         }
-        g.close[g.closes++] = (struct pfx){ g_buf[i].a, (uint8_t)g_buf[i].b, 0, 0 };
+        g.close[g.closes++] = g_buf[i].close;
     }
     if (g.closes > 0) g.close[g.closes - 1].ends++;
-    else g.close[g.closes++] = (struct pfx){ 0, 0, 1, 1 };
+    else g.close[g.closes++] = (struct pfx){ .none = 1, .ends = 1 };
     bump();
     pthread_mutex_unlock(&g.mu);
     if (over) fprintf(stderr, LOG_W "%d prefixes wait to be closed — every connection is closed\n", CLOSE_MAX);
-    return n;
+    return (int)n;
 }
 
-size_t ctlmap_take_closes(uint32_t *base_be, uint8_t *len, size_t cap, int *ends) {
+size_t ctlmap_take_closes(struct cm_addr *base, uint8_t *len, size_t cap, int *ends) {
     pthread_mutex_lock(&g.mu);
     size_t k = 0, i = 0;
-    uint32_t e = 0;
-    while (i < g.closes) {
+    int e = -(int)g.all_ends;
+    g.all_ends = 0;
+    while (!e && i < g.closes) {
         const struct pfx *p = &g.close[i];
         if (!p->none) {
             if (k == cap) break;
-            base_be[k] = p->base;
+            base[k] = p->base;
             len[k] = p->len;
             k++;
         }
         i++;
-        if (p->ends) {
-            e = p->ends;
-            break;
-        }
+        e = (int)p->ends;
     }
     memmove(g.close, g.close + i, (g.closes - i) * sizeof(g.close[0]));
     g.closes -= i;
     pthread_mutex_unlock(&g.mu);
-    if (ends) *ends = (int)e;
+    if (ends) *ends = e;
     return k;
 }

@@ -246,6 +246,7 @@ struct firc_tunrun {
     uint16_t ports[FIRC_KTCP_DEVICES];
     char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP];
     bool desync[FIRC_KTCP_DEVICES];
+    bool v6[FIRC_KTCP_DEVICES];
     uint8_t drifts[FIRC_KTCP_DEVICES];
     uint8_t pin_drifts[FIRC_KTCP_DEVICES];
     bool pin_owed[FIRC_KTCP_DEVICES];
@@ -594,14 +595,15 @@ static void track_nodes(firc_tunrun_t *t, const firc_tun_state_t *st, const firc
 static void publish(const firc_tunrun_t *t)
 {
     if (t->has_k && t->k.tunnels != NULL) {
-        t->k.tunnels(t->ports, (const char(*)[FIRC_KTCP_NAME_CAP])t->names, t->desync, t->k.ud);
+        t->k.tunnels(t->ports, (const char(*)[FIRC_KTCP_NAME_CAP])t->names, t->desync, t->v6, t->k.ud);
     }
 }
 
-static void set_port(firc_tunrun_t *t, int dev, uint16_t port)
+static void set_port(firc_tunrun_t *t, int dev, uint16_t port, bool v6)
 {
-    if (t->ports[dev] != port) {
+    if (t->ports[dev] != port || t->v6[dev] != v6) {
         t->ports[dev] = port;
+        t->v6[dev] = v6;
         publish(t);
     }
 }
@@ -623,7 +625,7 @@ static void send_mapall(firc_tunrun_t *t, const firc_tunnel_t *tun, int dev, con
 {
     static const firc_ktcp_image_t none = {0};
     firc_ktcp_cmds_t c = {0};
-    if (firc_ktcp_map_cmds(im != NULL ? im : &none, (uint8_t)dev, true, &c) == FIRC_OK) {
+    if (firc_ktcp_map_cmds(im != NULL ? im : &none, (uint8_t)dev, true, t->v6[dev], &c) == FIRC_OK) {
         send_cmds(t, tun, FIRC_TUN_CMD_MAP, &c);
     } else {
         firc_log_from(FIRC_LOG_WARN, tun->device, "out of memory, the address map is not sent");
@@ -636,7 +638,7 @@ static const firc_ktcp_image_t *image_now(const firc_tunrun_t *t)
     return t->has_k && t->k.image != NULL ? t->k.image(t->k.ud) : NULL;
 }
 
-static void ready_port(firc_tunrun_t *t, const firc_tunnel_t *tun, int dev, uint16_t got)
+static void ready_port(firc_tunrun_t *t, const firc_tunnel_t *tun, int dev, uint16_t got, uint16_t got6)
 {
     uint16_t want = firc_tunnel_tcp_port(tun);
     t->drifts[dev] = 0;
@@ -646,7 +648,7 @@ static void ready_port(firc_tunrun_t *t, const firc_tunnel_t *tun, int dev, uint
         firc_log_from(FIRC_LOG_WARN, tun->device, "tunvless reported port %u, not %u; TCP stays on the TUN",
                       (unsigned)got, (unsigned)want);
     }
-    set_port(t, dev, got == want ? want : 0);
+    set_port(t, dev, got == want ? want : 0, got != 0 && got == want && got6 == want);
     if (t->ports[dev] != 0) {
         send_mapall(t, tun, dev, image_now(t));
     }
@@ -729,7 +731,7 @@ static void lost_add(firc_tunrun_t *t, int dev, const char *id, bool quic)
     snprintf(e->id, sizeof e->id, "%s", id);
 }
 
-static void answer_miss(firc_tunrun_t *t, const firc_tunnel_t *tun, int dev, const uint8_t fake[4])
+static void answer_miss(firc_tunrun_t *t, const firc_tunnel_t *tun, int dev, const firc_ip_t *fake)
 {
     firc_ip_t real = {{0}, 0};
     bool known = t->has_k && t->k.real_of != NULL && t->k.real_of((uint8_t)dev, fake, &real, t->k.ud);
@@ -785,7 +787,7 @@ static void ktcp_event(firc_tunrun_t *t, const firc_tun_state_t *st, const firc_
             lost_clear(t, dev);
             send_pinall(t, tun, dev);
         }
-        ready_port(t, tun, dev, ev->tcp_port);
+        ready_port(t, tun, dev, ev->tcp_port, ev->tcp_port6);
         break;
     case FIRC_TEV_PINS:
         if (ev->drift && tun->desync) {
@@ -806,7 +808,7 @@ static void ktcp_event(firc_tunrun_t *t, const firc_tun_state_t *st, const firc_
         break;
     case FIRC_TEV_MISS:
         if (t->ports[dev] != 0) {
-            answer_miss(t, tun, dev, ev->fake);
+            answer_miss(t, tun, dev, &ev->fake);
         }
         break;
     case FIRC_TEV_CLOSE:
@@ -2693,6 +2695,7 @@ static void sync_tunnels(firc_tunrun_t *t)
         }
         if (t->ports[dev] != 0 && !kept) {
             t->ports[dev] = 0;
+            t->v6[dev] = false;
             t->drifts[dev] = 0;
             changed = true;
         }
@@ -3646,12 +3649,13 @@ typedef struct {
     firc_ktcp_cmds_t per[FIRC_KTCP_DEVICES];
     const firc_tunnel_t *to[FIRC_KTCP_DEVICES];
     bool failed[FIRC_KTCP_DEVICES];
+    const bool *v6;
 } push_t;
 
-static void delta_line(uint8_t dev, const uint8_t fake[4], const firc_ip_t *real, void *ud)
+static void delta_line(uint8_t dev, const firc_ip_t *fake, const firc_ip_t *real, void *ud)
 {
     push_t *p = ud;
-    if (dev < FIRC_KTCP_DEVICES && p->to[dev] != NULL && !p->failed[dev] &&
+    if (dev < FIRC_KTCP_DEVICES && p->to[dev] != NULL && !p->failed[dev] && (fake->len == 4 || p->v6[dev]) &&
         firc_ktcp_line(&p->per[dev], fake, real) != FIRC_OK) {
         p->failed[dev] = true;
     }
@@ -3677,6 +3681,7 @@ void firc_tunrun_map_pushed(firc_tunrun_t *t, const firc_ktcp_image_t *prev, con
         FIRC_WARN("tunnels: out of memory, address map changes not sent");
         return;
     }
+    p->v6 = t->v6;
     bool any = false;
     for (int dev = 0; dev < FIRC_KTCP_DEVICES; dev++) {
         p->to[dev] = live_with_port(t, dev);
@@ -3731,7 +3736,7 @@ void firc_tunrun_set_ktcp_usable(firc_tunrun_t *t, bool usable)
     t->ktcp_unusable = !usable;
 }
 
-void firc_tunrun_set_tcp_pool(firc_tunrun_t *t, const uint8_t base[4], uint8_t len)
+void firc_tunrun_set_tcp_pool(firc_tunrun_t *t, const firc_ip_t *base, uint8_t len)
 {
     firc_tunsup_set_tcp_pool(t->sup, base, len);
 }
@@ -3749,7 +3754,7 @@ int firc_tunrun_close(firc_tunrun_t *t, uint8_t dev, const firc_nf_prefix_t *p, 
     }
     firc_ktcp_cmds_t c = {0};
     int sent = 0;
-    if (firc_ktcp_close_cmd(p, n, &c) == FIRC_OK) {
+    if (firc_ktcp_close_cmd(p, n, t->v6[dev], &c) == FIRC_OK) {
         sent = send_cmds(t, tun, FIRC_TUN_CMD_CLOSE, &c);
     } else {
         firc_log_from(FIRC_LOG_WARN, tun->device, "out of memory, close not sent");

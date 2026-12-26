@@ -62,6 +62,17 @@ static const rule_case_t k_redir_rules[] = {
      FIRC_XT_EXT_MARK | FIRC_XT_EXT_ADDRTYPE},
 };
 
+static const rule_case_t k_redir6_rules[] = {
+    {"FIRC_REDIR", 0, NULL, "-i br1 -j RETURN", 0},
+    {"FIRC_REDIR", 1, NULL, "-i xfrms1 -j RETURN", 0},
+    {"FIRC_REDIR", 2, NULL, "-i xfrms2 -j RETURN", 0},
+    {"FIRC_REDIR", 3, NULL, "-p tcp -m mark --mark 0x40050000/0x40ff0000 -j REDIRECT --to-ports 3601", FIRC_XT_EXT_MARK | FIRC_XT_EXT_REDIRECT},
+    {"FIRC_REDIR", 4, NULL, "-p tcp -m mark --mark 0x40060000/0x40ff0000 -j REDIRECT --to-ports 3600-3601",
+     FIRC_XT_EXT_MARK | FIRC_XT_EXT_REDIRECT},
+    {"PREROUTING", 0, NULL, "-p tcp -m mark --mark 0x40000000/0x40000000 -m addrtype ! --dst-type LOCAL -j FIRC_REDIR",
+     FIRC_XT_EXT_MARK | FIRC_XT_EXT_ADDRTYPE},
+};
+
 static const rule_case_t k_mss_rules[] = {
     {"FIRC_MSS", 0, "-o tunvless1 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
      "-o tunvless1 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu", FIRC_XT_EXT_TCP | FIRC_XT_EXT_TCPMSS},
@@ -114,13 +125,14 @@ static enum greatest_test_res rules_encode_as_golden(const char *fixture, firc_i
     PASS();
 }
 
-/* Catches: an encoded rule differing from iptables-restore's bytes for the same words (a field, revision, match order or byte order). */
 TEST every_builder_rule_encodes_as_iptables_restore_wrote_it(void) {
     for (size_t f = 0; f < 2; f++) {
         CHECK_CALL(rules_encode_as_golden("firmware-firc", k_fams[f], k_rules, sizeof(k_rules) / sizeof(k_rules[0])));
     }
     CHECK_CALL(rules_encode_as_golden("redir-mark", FIRC_IPT_PROTO_IPV4, k_redir_rules,
                                       sizeof(k_redir_rules) / sizeof(k_redir_rules[0])));
+    CHECK_CALL(rules_encode_as_golden("redir-mark", FIRC_IPT_PROTO_IPV6, k_redir6_rules,
+                                      sizeof(k_redir6_rules) / sizeof(k_redir6_rules[0])));
     PASS();
 }
 
@@ -181,9 +193,8 @@ TEST the_mss_clamp_needs_a_syn_match(void) {
     PASS();
 }
 
-/* Catches: a REDIRECT written without the protocol 1.4.21 demands, with a port or range the kernel would misread, twice, or in v6. */
 TEST redirect_needs_a_protocol_and_a_valid_range(void) {
-    static const char *const v4[] = {
+    static const char *const bad[] = {
         "-j REDIRECT --to-ports 3603",
         "-m mark --mark 0x1/0x1 -j REDIRECT --to-ports 3603",
         "-p tcp -j REDIRECT --to-ports 0",
@@ -199,8 +210,9 @@ TEST redirect_needs_a_protocol_and_a_valid_range(void) {
         "-p tcp -j REDIRECT --to-ports",
         "-p tcp -j REDIRECT --random",
     };
-    for (size_t i = 0; i < sizeof(v4) / sizeof(v4[0]); i++) { CHECK_CALL(refused(FIRC_IPT_PROTO_IPV4, v4[i])); }
-    CHECK_CALL(refused(FIRC_IPT_PROTO_IPV6, "-p tcp -j REDIRECT --to-ports 3603"));
+    for (size_t f = 0; f < 2; f++) {
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) { CHECK_CALL(refused(k_fams[f], bad[i])); }
+    }
     static const struct { const char *line; uint16_t lo, hi; } ok[] = {
         {"-p udp -j REDIRECT --to-ports 1", 1, 1},
         {"-p tcp -j REDIRECT --to-ports 65535", 65535, 65535},
@@ -220,11 +232,24 @@ TEST redirect_needs_a_protocol_and_a_valid_range(void) {
         ASSERT_STR_EQm(ok[i].line, "REDIRECT", (const char *)t + 2);
         ASSERT_MEM_EQm(ok[i].line, want, t + 32, 24);
         firc_xt_entry_clear(&e);
+        ASSERT_EQ_FMTm(ok[i].line, FIRC_OK, enc(FIRC_IPT_PROTO_IPV6, ok[i].line, &e, &exts), "%d");
+        ASSERT_EQ_FMTm(ok[i].line, 168u + 72u, e.len, "%u");
+        t = e.bytes + 168;
+        uint8_t want6[40] = {0};
+        uint32_t flags = 2;
+        memcpy(want6, &flags, 4);
+        want6[36] = (uint8_t)(ok[i].lo >> 8);
+        want6[37] = (uint8_t)ok[i].lo;
+        want6[38] = (uint8_t)(ok[i].hi >> 8);
+        want6[39] = (uint8_t)ok[i].hi;
+        ASSERT_STR_EQm(ok[i].line, "REDIRECT", (const char *)t + 2);
+        ASSERT_EQ_FMTm(ok[i].line, 0u, (unsigned)t[31], "%u");
+        ASSERT_MEM_EQm(ok[i].line, want6, t + 32, 40);
+        firc_xt_entry_clear(&e);
     }
     PASS();
 }
 
-/* Catches: an addrtype word accepted that firc never writes and the golden never checked, or one written in v6. */
 TEST addrtype_takes_only_the_local_destination(void) {
     static const char *const v4[] = {
         "-m addrtype ! --dst-type UNICAST -j RETURN",
@@ -239,31 +264,33 @@ TEST addrtype_takes_only_the_local_destination(void) {
         "-m addrtype --dst-type local -j RETURN",
         "-m mark ! --dst-type LOCAL -j RETURN",
     };
-    for (size_t i = 0; i < sizeof(v4) / sizeof(v4[0]); i++) { CHECK_CALL(refused(FIRC_IPT_PROTO_IPV4, v4[i])); }
-    CHECK_CALL(refused(FIRC_IPT_PROTO_IPV6, "-m addrtype ! --dst-type LOCAL -j RETURN"));
-    CHECK_CALL(refused(FIRC_IPT_PROTO_IPV6, "-m addrtype --dst-type LOCAL -j RETURN"));
+    for (size_t f = 0; f < 2; f++) {
+        for (size_t i = 0; i < sizeof(v4) / sizeof(v4[0]); i++) { CHECK_CALL(refused(k_fams[f], v4[i])); }
+    }
     static const struct { const char *line; uint32_t flags; } ok[] = {
         {"-m addrtype --dst-type LOCAL -j RETURN", 0},
         {"-m addrtype ! --dst-type LOCAL -j RETURN", 2},
     };
-    for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) {
-        firc_xt_entry_t e;
-        uint32_t exts = 0;
-        ASSERT_EQ_FMTm(ok[i].line, FIRC_OK, enc(FIRC_IPT_PROTO_IPV4, ok[i].line, &e, &exts), "%d");
-        const uint8_t *m = match_named(FIRC_IPT_PROTO_IPV4, &e, "addrtype");
-        ASSERTm(ok[i].line, m != NULL);
-        ASSERT_EQ_FMTm(ok[i].line, 40u, (unsigned)firc_xt_rd16(m - XT_MATCH_HDR_LEN), "%u");
-        ASSERT_EQ_FMTm(ok[i].line, 1u, (unsigned)m[-1], "%u");
-        uint16_t src, dst;
-        uint32_t flags;
-        memcpy(&src, m, 2);
-        memcpy(&dst, m + 2, 2);
-        memcpy(&flags, m + 4, 4);
-        ASSERT_EQ_FMTm(ok[i].line, 0u, (unsigned)src, "%u");
-        ASSERT_EQ_FMTm(ok[i].line, 4u, (unsigned)dst, "%u");
-        ASSERT_EQ_FMTm(ok[i].line, ok[i].flags, flags, "%u");
-        ASSERT_EQ_FMTm(ok[i].line, (uint32_t)FIRC_XT_EXT_ADDRTYPE, exts, "%u");
-        firc_xt_entry_clear(&e);
+    for (size_t f = 0; f < 2; f++) {
+        for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) {
+            firc_xt_entry_t e;
+            uint32_t exts = 0;
+            ASSERT_EQ_FMTm(ok[i].line, FIRC_OK, enc(k_fams[f], ok[i].line, &e, &exts), "%d");
+            const uint8_t *m = match_named(k_fams[f], &e, "addrtype");
+            ASSERTm(ok[i].line, m != NULL);
+            ASSERT_EQ_FMTm(ok[i].line, 40u, (unsigned)firc_xt_rd16(m - XT_MATCH_HDR_LEN), "%u");
+            ASSERT_EQ_FMTm(ok[i].line, 1u, (unsigned)m[-1], "%u");
+            uint16_t src, dst;
+            uint32_t flags;
+            memcpy(&src, m, 2);
+            memcpy(&dst, m + 2, 2);
+            memcpy(&flags, m + 4, 4);
+            ASSERT_EQ_FMTm(ok[i].line, 0u, (unsigned)src, "%u");
+            ASSERT_EQ_FMTm(ok[i].line, 4u, (unsigned)dst, "%u");
+            ASSERT_EQ_FMTm(ok[i].line, ok[i].flags, flags, "%u");
+            ASSERT_EQ_FMTm(ok[i].line, (uint32_t)FIRC_XT_EXT_ADDRTYPE, exts, "%u");
+            firc_xt_entry_clear(&e);
+        }
     }
     PASS();
 }
@@ -382,7 +409,6 @@ TEST a_rule_outside_the_vocabulary_is_refused(void) {
     PASS();
 }
 
-/* Catches: the probe asking the kernel for a revision other than the one the encoder writes, or a capture extension not marked as the capture's. */
 TEST the_probe_list_names_what_the_encoder_writes(void) {
     static const struct { uint32_t bit; const char *v4; const char *v6; } uses[] = {
         {FIRC_XT_EXT_DNAT, "-d 1.2.3.4/32 -j DNAT --to-destination 5.6.7.8", "-d ::1/128 -j DNAT --to-destination ::2"},
@@ -403,8 +429,8 @@ TEST the_probe_list_names_what_the_encoder_writes(void) {
         {FIRC_XT_EXT_STRING, "-m string --algo bm --string x -j RETURN", "-m string --algo bm --string x -j RETURN"},
         {FIRC_XT_EXT_NFLOG, "-j NFLOG", "-j NFLOG"},
         {FIRC_XT_EXT_CONNMARK_MATCH, "-m connmark --mark 1 -j RETURN", "-m connmark --mark 1 -j RETURN"},
-        {FIRC_XT_EXT_REDIRECT, "-p tcp -j REDIRECT --to-ports 1", NULL},
-        {FIRC_XT_EXT_ADDRTYPE, "-m addrtype --dst-type LOCAL -j RETURN", NULL},
+        {FIRC_XT_EXT_REDIRECT, "-p tcp -j REDIRECT --to-ports 1", "-p tcp -j REDIRECT --to-ports 1"},
+        {FIRC_XT_EXT_ADDRTYPE, "-m addrtype --dst-type LOCAL -j RETURN", "-m addrtype --dst-type LOCAL -j RETURN"},
         {FIRC_XT_EXT_TCPMSS, "-p tcp --tcp-flags SYN SYN -j TCPMSS --clamp-mss-to-pmtu",
          "-p tcp --tcp-flags SYN SYN -j TCPMSS --clamp-mss-to-pmtu"},
     };
@@ -828,6 +854,15 @@ TEST the_filter_and_mangle_values(void) {
     ASSERT_EQ_FMT(0x1001u, (unsigned)ct.match_flags, "%x");
     ASSERT_EQ_FMT(0u, (unsigned)ct.invert_flags, "%x");
     ASSERT_EQ_FMT(0x0fu, (unsigned)ct.state_mask, "%x");
+    firc_xt_entry_clear(&e);
+    ASSERT_EQ_FMT(FIRC_OK, enc(FIRC_IPT_PROTO_IPV6, "-m conntrack --ctstate DNAT -j RETURN", &e, &exts), "%d");
+    memcpy(&ct, match_named(FIRC_IPT_PROTO_IPV6, &e, "conntrack"), sizeof(ct));
+    ASSERT_EQ_FMT(0x0001u, (unsigned)ct.match_flags, "%x");
+    ASSERT_EQ_FMT(0x0080u, (unsigned)ct.state_mask, "%x");
+    firc_xt_entry_clear(&e);
+    ASSERT_EQ_FMT(FIRC_OK, enc(FIRC_IPT_PROTO_IPV4, "-m conntrack --ctstate ESTABLISHED,DNAT -j RETURN", &e, &exts), "%d");
+    memcpy(&ct, match_named(FIRC_IPT_PROTO_IPV4, &e, "conntrack"), sizeof(ct));
+    ASSERT_EQ_FMT(0x0082u, (unsigned)ct.state_mask, "%x");
     firc_xt_entry_clear(&e);
     ASSERT_EQ_FMT(FIRC_OK, enc(FIRC_IPT_PROTO_IPV4, "-m conntrack --ctdir REPLY -j RETURN", &e, &exts), "%d");
     memcpy(&ct, match_named(FIRC_IPT_PROTO_IPV4, &e, "conntrack"), sizeof(ct));

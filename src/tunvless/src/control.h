@@ -12,7 +12,7 @@ struct ctln_ack { size_t lines, count, refused; int next; };
 
 void ctl_init(int enabled);
 void ctl_close_inherited_fds(void);
-void ctl_emit_ready(const char *dev, int tcp_port);
+void ctl_emit_ready(const char *dev, int tcp_port, int tcp_port6);
 void ctl_emit_map(int count);
 void ctl_emit_close(int count);
 void ctl_emit_pins(int count);

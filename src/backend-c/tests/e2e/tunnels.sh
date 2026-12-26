@@ -32,7 +32,11 @@ check() {
     fi
 }
 cleanup() {
-    [ -n "${FP:-}" ] && kill "$FP" 2>/dev/null && wait "$FP" 2>/dev/null
+    if [ -n "${FP:-}" ]; then
+        kill "$FP" 2>/dev/null
+        kill -CONT "$FP" 2>/dev/null
+        wait "$FP" 2>/dev/null
+    fi
     for p in ${SRV_A:-} ${SRV_B:-} ${WEB:-} ${VWEB:-} ${VTFN:-} ${VDOH:-} ${DECOY:-} ${HSTUB:-} ${STUB:-} ${SQ:-} ${LOC:-} ${KS:-}; do kill "$p" 2>/dev/null; done
     for ns in $N ${X:-} ${Y:-}; do
         ip netns pids "$ns" 2>/dev/null | xargs -r kill 2>/dev/null
@@ -617,6 +621,7 @@ Y=
 X=tfl
 LAN=10.80.0.1 CL=10.80.0.2 C=10.79.0.3 REAL=10.85.0.9 REAL6=2001:db8:85::9 STUBP=5354 DNSP=13597
 LX() { ip netns exec $X "$@"; }
+LAN6=fd00:80::1 CL6=fd00:80::2
 miss=
 command -v iptables-legacy >/dev/null && command -v iptables-legacy-save >/dev/null || miss=" iptables-legacy"
 iptables-legacy -t nat -N KTCP_PROBE >/dev/null 2>&1
@@ -628,6 +633,25 @@ iptables-legacy -t nat -X KTCP_PROBE >/dev/null 2>&1
 check "the kernel takes REDIRECT and addrtype from a user namespace" "" "$miss"
 if [ -n "$miss" ]; then
     echo "kernel TCP e2e cannot run: missing$miss; load on the host: modprobe xt_REDIRECT xt_addrtype"
+    echo "tunnels e2e: $pass ok, $fail fail"
+    exit 1
+fi
+miss6=
+command -v ip6tables-legacy >/dev/null && command -v ip6tables-legacy-save >/dev/null || miss6=" ip6tables-legacy"
+ip6tables-legacy -t nat -N KTCP_PROBE >/dev/null 2>&1
+ip6tables-legacy -t nat -A KTCP_PROBE -p tcp -j REDIRECT --to-ports 3600 >/dev/null 2>&1 || miss6="$miss6 ip6_REDIRECT"
+ip6tables-legacy -t nat -A KTCP_PROBE -m addrtype ! --dst-type LOCAL -j RETURN >/dev/null 2>&1 || miss6="$miss6 ip6_addrtype"
+ip6tables-legacy -t nat -F KTCP_PROBE >/dev/null 2>&1
+ip6tables-legacy -t nat -X KTCP_PROBE >/dev/null 2>&1
+ip6tables-legacy -t filter -N KTCP_PROBE >/dev/null 2>&1
+ip6tables-legacy -t filter -A KTCP_PROBE -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT >/dev/null 2>&1 || miss6="$miss6 ip6_conntrack"
+ip6tables-legacy -t filter -A KTCP_PROBE -p ipv6-icmp -j ACCEPT >/dev/null 2>&1 || miss6="$miss6 ip6_icmp"
+ip6tables-legacy -t filter -A KTCP_PROBE -p tcp -m mark --mark 0x40000000/0x40000000 -m conntrack --ctstate DNAT -m tcp --dport 3600:3699 -j ACCEPT >/dev/null 2>&1 || miss6="$miss6 ip6_mark"
+ip6tables-legacy -t filter -F KTCP_PROBE >/dev/null 2>&1
+ip6tables-legacy -t filter -X KTCP_PROBE >/dev/null 2>&1
+check "the kernel takes IPv6 REDIRECT, addrtype, conntrack and mark from a user namespace" "" "$miss6"
+if [ -n "$miss6" ]; then
+    echo "IPv6 kernel TCP e2e cannot run: missing$miss6; load on the host: modprobe ip6table_nat ip6table_filter xt_REDIRECT xt_addrtype xt_conntrack xt_mark xt_tcpudp"
     echo "tunnels e2e: $pass ok, $fail fail"
     exit 1
 fi
@@ -664,11 +688,11 @@ def serve(port, name, addr, name6="", addr6=""):
         s.sendto(hdr + q[12:end + 4] + ans, peer)
 
 
-def q(server, port, name, rc=""):
+def q(server, port, name, rc="", qt="1"):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(3)
     m = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
-    m += b"".join(bytes([len(l)]) + l.encode() for l in name.split(".")) + b"\x00\x00\x01\x00\x01"
+    m += b"".join(bytes([len(l)]) + l.encode() for l in name.split(".")) + b"\x00" + struct.pack("!HH", int(qt), 1)
     s.sendto(m, (server, int(port)))
     r = s.recv(4096)
     _, i = qname(r, 12)
@@ -680,6 +704,8 @@ def q(server, port, name, rc=""):
         i += 10
         if t == 1:
             out.append(socket.inet_ntoa(r[i:i + 4]))
+        elif t == 28:
+            out.append(socket.inet_ntop(socket.AF_INET6, r[i:i + 16]))
         i += ln
     print(" ".join(["rcode%d" % (r[3] & 15)] + out) if rc else "\n".join(out))
 
@@ -687,11 +713,12 @@ def q(server, port, name, rc=""):
 def conn(host, port, wait, sport="0", started=""):
     t0 = time.monotonic()
     got, kind = b"", "data"
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    v6 = ":" in host
+    s = socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(float(wait))
     try:
         if int(sport):
-            s.bind(("0.0.0.0", int(sport)))
+            s.bind(("::" if v6 else "0.0.0.0", int(sport)))
         s.connect((host, int(port)))
         s.sendall(b"GET / HTTP/1.0\r\nHost: t\r\n\r\n")
         while True:
@@ -796,6 +823,10 @@ LX sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0
 LX ip addr add $CL/24 dev v3
 LX ip link set v3 up
 LX ip route add default via $LAN
+sysctl -qw net.ipv6.conf.all.forwarding=1
+ip addr add $LAN6/64 dev v2 nodad
+LX ip addr add $CL6/64 dev v3 nodad
+LX ip -6 route add default via $LAN6
 NX ip addr add $C/32 dev lo
 NX python3 "$TV/tests/fake-vless.py" --port $PORT --uuid $UUID --mb 1 --bind $A --log-dst "$W/dst" \
     > "$W/srv-A.log" 2>&1 &
@@ -1333,6 +1364,143 @@ FP=
 ip route del prohibit $CUT 2>/dev/null
 for p in $KS; do kill "$p" 2>/dev/null; done
 KS=
+
+nat6() { ip6tables-legacy-save -c -t nat 2>&1; }
+redirect6() { nat6 | grep -c -- "-j REDIRECT --to-ports $1\$"; }
+redirect6_pkts() {
+    v=$(nat6 | sed -n 's/^\[\([0-9]*\):[0-9]*\] -A FIRC_REDIR .*-j REDIRECT --to-ports 3600$/\1/p' | head -n 1)
+    echo "${v:-0}"
+}
+wait_redirect6() {
+    i=0
+    while [ $i -lt 50 ]; do
+        [ "$(redirect6 "$1")" = "$2" ] && return 0
+        sleep 0.2; i=$((i + 1))
+    done
+    return 1
+}
+REDIRIN6='-A FIRC_REDIRIN -p tcp -m mark --mark 0x40000000/0x40000000 -m conntrack --ctstate DNAT -m tcp --dport 3600:3699 -j ACCEPT'
+redirin6() { ip6tables-legacy-save -t filter 2>&1 | grep -cxF -- "$REDIRIN6"; }
+wait_redirin6() {
+    i=0
+    while [ $i -lt 50 ]; do
+        [ "$(redirin6)" = "$1" ] && return 0
+        sleep 0.2; i=$((i + 1))
+    done
+    return 1
+}
+aaaa() {
+    i=0
+    while [ $i -lt 50 ]; do
+        r=$(LX python3 "$KT" q $LAN $DNSP v6.test "" 28 2>/dev/null)
+        case "$r" in fd*) echo "$r"; return 0 ;; esac
+        sleep 0.2; i=$((i + 1))
+    done
+    echo "$r"
+    return 1
+}
+dl6() {
+    end=$(($(date +%s) + $2))
+    while :; do
+        r=$(LX python3 "$KT" conn "$1" 80 3 | cut -d' ' -f1,2)
+        [ "${r%% *}" = data ] && break
+        [ "$(date +%s)" -ge "$end" ] && break
+        sleep 0.2
+    done
+    echo "$r"
+}
+ip6tables-legacy -P INPUT DROP
+ip6tables-legacy -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+ip6tables-legacy -A INPUT -p ipv6-icmp -j ACCEPT
+check "the IPv6 INPUT policy is DROP with only established and ICMPv6 accepted" "DROP 2" \
+    "$(ip6tables-legacy-save -t filter | sed -n 's/^:INPUT \([A-Z]*\) .*/\1/p') $(ip6tables-legacy-save -t filter | grep -c '^-A INPUT ')"
+
+node_a
+: > "$W/req"
+groups with0
+ktun $A true
+start_fircd
+wait_state tunvless0 15 "up 3600"
+wait_v6 tunvless0 15 "active v6"
+wait_redirect6 3600 1
+check "an active IPv6 node stages the IPv6 REDIRECT to 3600 and its accept rule" "1 1" \
+    "$(redirect6 3600) $(redirin6)"
+FA6=$(aaaa)
+nat6 > "$W/nat6"
+check "an AAAA for v6.test is a pool address with a DNAT rule of its own" "yes 1" \
+    "$(case "$FA6" in fd*) echo yes ;; *) echo "no ($FA6)" ;; esac) $(grep -c -- "-d $FA6/128 .*-j DNAT" "$W/nat6")"
+RX0=$(rx tunvless0)
+r=$(LX python3 "$KT" conn "$FA6" 80 10 | cut -d' ' -f1,2)
+RXD=$(($(rx tunvless0) - RX0))
+check "a 1 MB IPv6 download to the fake reaches the node as the real IPv6 address" "data 1048576 1 0" \
+    "$r $(seen "$W/req" "ipv6 $REAL6:80") $(grep -c '^ipv6 fd' "$W/req")"
+check "it went by the REDIRECT, not the TUN" "yes yes" \
+    "$([ "$(redirect6_pkts)" -ge 1 ] && echo yes || echo "no ($(redirect6_pkts))") $([ "$RXD" -lt 65536 ] && echo yes || echo "no ($RXD)")"
+check "the INPUT policy is still DROP after the passes" DROP "$(ip6tables-legacy-save -t filter | sed -n 's/^:INPUT \([A-Z]*\) .*/\1/p')"
+kill -STOP "$FP"
+ip6tables-legacy -F FIRC_REDIRIN
+r=$(LX python3 "$KT" conn "$FA6" 80 2.5 | cut -d' ' -f1)
+check "with the accept rule flushed the IPv6 download times out" "0 timeout" "$(redirin6) $r"
+kill -CONT "$FP"
+hook
+wait_redirin6 1
+RX0=$(rx tunvless0)
+r=$(dl6 "$FA6" 10)
+RXD=$(($(rx tunvless0) - RX0))
+check "after the next pass the accept rule is back and the download works by the REDIRECT" "1 data 1048576 yes" \
+    "$(redirin6) $r $([ "$RXD" -lt 65536 ] && echo yes || echo "no ($RXD)")"
+
+F=$(LX python3 "$KT" q $LAN $DNSP dl.test)
+node_a --no-v6
+wait_v6 tunvless0 30 "active v4"
+r=$(LX python3 "$KT" conn "$FA6" 80 3)
+check "with the last IPv6 node gone a new IPv6 connection is refused within 1 s ($r)" "refused yes" \
+    "${r%% *} $([ "${r##* }" -lt 1000 ] && echo yes || echo no)"
+RX0=$(rx tunvless0)
+r=$(LX python3 "$KT" conn "$F" 80 10 | cut -d' ' -f1,2)
+RXD=$(($(rx tunvless0) - RX0))
+check "IPv4 goes on through the kernel TCP" "data 1048576 yes" "$r $([ "$RXD" -lt 65536 ] && echo yes || echo "no ($RXD)")"
+node_a
+wait_v6 tunvless0 30 "active v6"
+RX0=$(rx tunvless0)
+r=$(dl6 "$FA6" 20)
+RXD=$(($(rx tunvless0) - RX0))
+check "with an IPv6 node back the download works again by the REDIRECT" "data 1048576 yes" \
+    "$r $([ "$RXD" -lt 65536 ] && echo yes || echo "no ($RXD)")"
+kill -TERM "$FP"
+wait "$FP"
+FP=
+check "fircd's stop leaves no IPv6 REDIR or accept rule" "0 0" \
+    "$(nat6 | grep -c FIRC_REDIR) $(ip6tables-legacy-save -t filter | grep -c FIRC_REDIRIN)"
+
+groups with0
+ktun $C true
+start_fircd
+wait_state tunvless0 15 "up 3600"
+wait_v6 tunvless0 15 "active v6"
+wait_redirect6 3600 1
+FA6=$(aaaa)
+LX python3 "$KT" conn "$FA6" 80 30 0 "$W/st6" > "$W/slow6" &
+S6=$!
+i=0
+while [ $i -lt 50 ] && [ ! -e "$W/st6" ]; do sleep 0.1; i=$((i + 1)); done
+check "an open IPv6 download of the slow node is redirected" "yes yes" \
+    "$([ -e "$W/st6" ] && echo yes || echo no) $([ "$(redirect6_pkts)" -ge 1 ] && echo yes || echo "no ($(redirect6_pkts))")"
+N6=$(seen "$W/dst-slow" "$REAL6:80")
+groups without0
+kill -HUP "$FP"
+wait_file "$W/slow6" 5
+check "removing G0 resets its open redirected IPv6 download within a pass" reset "$(cut -d' ' -f1 "$W/slow6")"
+kill "$S6" 2>/dev/null; wait "$S6" 2>/dev/null
+r=$(LX python3 "$KT" conn "$FA6" 80 3 | cut -d' ' -f1)
+check "after the removal a new IPv6 connection to the fake fails and reaches no node" "no $N6" \
+    "$([ "$r" = data ] && echo yes || echo no) $(seen "$W/dst-slow" "$REAL6:80")"
+kill -TERM "$FP"
+wait "$FP"
+FP=
+ip6tables-legacy -D INPUT -p ipv6-icmp -j ACCEPT
+ip6tables-legacy -D INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+ip6tables-legacy -P INPUT ACCEPT
 
 echo "tunnels e2e: $pass ok, $fail fail"
 [ "$fail" = 0 ]

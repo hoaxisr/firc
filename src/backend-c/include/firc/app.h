@@ -391,11 +391,9 @@ void firc_app_set_port_remap(firc_app_t *app, firc_port_remap_t *remap);
  * and asks for a pass; loop thread */
 void firc_app_refresh_remap(firc_app_t *app, const char *iface);
 
-/* The ports each tunnel's tunvless reported and the devices tunnels.yaml names, by N (0 or "": none); only a device
-   named here is a tunnel's; a change asks for a pass. Loop thread. */
 void firc_app_set_tunnels(firc_app_t *app, const uint16_t ports[FIRC_KTCP_DEVICES],
                           const char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP],
-                          const bool desync[FIRC_KTCP_DEVICES]);
+                          const bool desync[FIRC_KTCP_DEVICES], const bool v6[FIRC_KTCP_DEVICES]);
 
 typedef struct {
     void (*pushed)(const firc_ktcp_image_t *prev, const firc_ktcp_image_t *next, void *ud);
@@ -435,15 +433,12 @@ const firc_ktcp_image_t *firc_app_ktcp_image(const firc_app_t *app);
 
 typedef enum { FIRC_KTCP_OFF_NONE = 0, FIRC_KTCP_OFF_ACL, FIRC_KTCP_OFF_KERNEL, FIRC_KTCP_OFF_REFUSED } firc_ktcp_off_t;
 
-/* The interfaces the last completed pass kept on the TUN path. Loop thread. */
-const firc_xt_acl_t *firc_app_ktcp_skipped(const firc_app_t *app);
+const firc_xt_acl_t *firc_app_ktcp_skipped(const firc_app_t *app, bool v6);
 /* Why the last completed pass staged no redirect for groups that would have had one; NONE otherwise. Loop thread. */
 firc_ktcp_off_t firc_app_ktcp_off(const firc_app_t *app);
-void firc_app_set_ktcp_skipped_for_test(firc_app_t *app, const firc_xt_acl_t *acl,
-                                        firc_ktcp_off_t off); /* test seam: as a report would */
+void firc_app_set_ktcp_skipped_for_test(firc_app_t *app, const firc_xt_acl_t acl[2], firc_ktcp_off_t off);
 
-/* real of fake when its group is routed into the device of N dev with a port; false answers "-". Loop thread. */
-bool firc_app_ktcp_real_of(firc_app_t *app, uint8_t dev, const uint8_t fake[4], firc_ip_t *real);
+bool firc_app_ktcp_real_of(firc_app_t *app, uint8_t dev, const firc_ip_t *fake, firc_ip_t *real);
 
 /* stages the pool's FORWARD reject barrier on both engines without committing; every pass does this */
 firc_err_t firc_app_stage_pool_reject(firc_app_t *app);

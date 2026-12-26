@@ -181,7 +181,7 @@ tv_pid() {
 }
 HX "$BIN" --control -d tvc0 -A 1 --interval 5 < "$W/nodes" > "$W/ev" 2> "$W/tun.log" 9< "$W/nodes" & TP=$!
 sleep 4
-check "ready line" '{"type":"ready","dev":"tvc0","tcpPort":0}' "$(grep '"ready"' "$W/ev" | head -1)"
+check "ready line" '{"type":"ready","dev":"tvc0","tcpPort":0,"tcpPort6":0}' "$(grep '"ready"' "$W/ev" | head -1)"
 check "first active" '{"type":"active","nodes":["A"],"index":[0],"v6":[false]}' "$(grep '"active"' "$W/ev" | head -1)"
 check "start pass: the first check is A passing with its timings" 1 \
     "$(grep '"type":"check"' "$W/ev" | head -1 | grep -cE '^\{"type":"check","node":"A","index":0,"ok":true,"handshake_ms":[0-9]+,"first_byte_ms":[0-9]+\}$')"
@@ -237,27 +237,38 @@ wait_in() {
 }
 mkfifo "$W/ink"
 ip netns exec $H sh -c 'ulimit -Sn 512; exec "$@"' sh "$BIN" --control -d tvk0 -A 1 -t 3 --tcp-port 3600 \
-    --tcp-pool 198.18.0.0/15 < "$W/ink" > "$W/evk" 2> "$W/tunk.log" & TK=$!
+    --tcp-pool 198.18.0.0/15 --tcp-pool6 fd12:3456:789a::/48 < "$W/ink" > "$W/evk" 2> "$W/tunk.log" & TK=$!
 exec 7> "$W/ink"
 cat "$W/nodes" >&7
 wait_in "$W/evk" '"ready"'
-check "--tcp-port and --tcp-pool: ready" '{"type":"ready","dev":"tvk0","tcpPort":3600}' "$(grep '"ready"' "$W/evk" | head -1)"
+check "--tcp-port and both pools: ready" '{"type":"ready","dev":"tvk0","tcpPort":3600,"tcpPort6":3600}' "$(grep '"ready"' "$W/evk" | head -1)"
 check "the open file limit is raised to the hard limit" raised \
     "$(awk '/^Max open files/ { print ($4 == $5) ? "raised" : $4 " of " $5 }' "/proc/$TK/limits" 2>/dev/null)"
-check "a direct connection to the port is reset" reset "$(HX python3 -c '
-import socket
+direct() {
+    HX python3 -c '
+import socket, sys
 try:
-    s = socket.create_connection(("127.0.0.1", 3600), 3)
+    s = socket.create_connection((sys.argv[1], int(sys.argv[2])), 3)
     s.settimeout(3)
     print("eof" if s.recv(1) == b"" else "data")
 except ConnectionResetError:
     print("reset")
+except ConnectionRefusedError:
+    print("refused")
 except socket.timeout:
     print("timeout")
-')"
-printf 'map\n198.18.0.5 10.0.0.1\n198.18.0.6 -\n\n' >&7
+' "$1" "$2"
+}
+direct_until() {
+    i=0
+    while [ $i -lt 100 ] && [ "$(direct "$1" "$2")" != "$3" ]; do sleep 0.2; i=$((i + 1)); done
+    direct "$1" "$2"
+}
+check "a direct connection to the port is reset" reset "$(direct 127.0.0.1 3600)"
+check "a direct IPv6 connection is reset, the node carries IPv6" reset "$(direct_until ::1 3600 reset)"
+printf 'map\n198.18.0.5 10.0.0.1\n198.18.0.6 -\nfd12:3456:789a::5 2001:db8::7\nfd12:3456:789b::5 2001:db8::7\n\n' >&7
 wait_in "$W/evk" '"type":"map"'
-check "a map command is acknowledged with its count" '{"type":"map","count":2}' "$(grep '"type":"map"' "$W/evk" | head -1)"
+check "a map command is acknowledged with its count, both pools apply" '{"type":"map","count":3}' "$(grep '"type":"map"' "$W/evk" | head -1)"
 printf 'close\n198.18.0.0/24\n\n' >&7
 wait_in "$W/evk" '"type":"close"'
 check "a close command is acknowledged by the loop" '{"type":"close","count":0}' "$(grep '"type":"close"' "$W/evk" | head -1)"
@@ -273,12 +284,51 @@ time.sleep(30)
 sleep 0.5
 ip netns exec $H "$BIN" --control -d tvk2 -A 1 -t 3 --tcp-port 3601 < "$W/nodes" > "$W/evb" 2> "$W/tunb.log" & TB=$!
 wait_in "$W/evb" '"ready"'
-check "a taken port: ready with tcpPort 0" '{"type":"ready","dev":"tvk2","tcpPort":0}' "$(grep '"ready"' "$W/evb" | head -1)"
+check "a taken port: ready with tcpPort 0" '{"type":"ready","dev":"tvk2","tcpPort":0,"tcpPort6":0}' "$(grep '"ready"' "$W/evb" | head -1)"
 check "a taken port: one warn line" 1 "$(grep -c 'tunvless\[warn\] tunnel: cannot listen on port 3601: .*, TCP stays on the TUN' "$W/tunb.log")"
 kill "$TB" "$HOLD" 2>/dev/null; wait "$TB" "$HOLD" 2>/dev/null; TB="" HOLD=""
 ip netns exec $H "$BIN" --control -d tvk3 -A 1 -t 3 --tcp-port 65535 < "$W/nodes" > "$W/evm" 2> /dev/null & TB=$!
 wait_in "$W/evm" '"ready"'
-check "--tcp-port 65535 is taken" '{"type":"ready","dev":"tvk3","tcpPort":65535}' "$(grep '"ready"' "$W/evm" | head -1)"
+check "--tcp-port 65535 is taken" '{"type":"ready","dev":"tvk3","tcpPort":65535,"tcpPort6":0}' "$(grep '"ready"' "$W/evm" | head -1)"
+kill "$TB" 2>/dev/null; wait "$TB" 2>/dev/null; TB=""
+ip netns exec $H "$BIN" --control -d tvk4 -A 1 -t 1 --interval 5 --tcp-port 3604 --tcp-pool6 fd12:3456:789a::/48 \
+    < "$W/nodes" > "$W/ev6" 2> "$W/tun6.log" & TB=$!
+check "the IPv6 port opens with the first node that carries IPv6" reset "$(direct_until ::1 3604 reset)"
+kill "$SRV_A" "$SRV_B"
+check "no node left: the IPv6 port is closed, the IPv4 one is not" "refused reset" "$(direct_until ::1 3604 refused) $(direct 127.0.0.1 3604)"
+HX python3 -c '
+import socket, time
+s = socket.socket(socket.AF_INET6)
+s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+s.bind(("::", 3604))
+s.listen(1)
+time.sleep(60)
+' & HOLD=$!
+sleep 0.5
+node_up A; node_up B
+BUSY='tunvless[warn] tunnel: cannot listen on IPv6 port 3604: '
+wait_in "$W/tun6.log" "$BUSY"
+sleep 11
+check "the IPv6 port taken when a node returns: one warn line" 1 "$(grep -cF "$BUSY" "$W/tun6.log")"
+check "  the device's address is added once for it" 2 "$(grep -c 'IPv6 address .* added' "$W/tun6.log")"
+kill "$HOLD"; wait "$HOLD" 2>/dev/null; HOLD=""
+check "  the port freed: a later pass opens it" reset "$(direct_until ::1 3604 reset)"
+kill "$SRV_A" "$SRV_B"
+direct_until ::1 3604 refused > /dev/null
+HX ip link set tvk4 mtu 1200
+node_up A; node_up B
+wait_in "$W/tun6.log" '/128 not added: '
+check "the device's IPv6 address cannot be added: the IPv6 port opens all the same" reset "$(direct_until ::1 3604 reset)"
+HX ip link set tvk4 mtu 1500
+i=0
+while [ $i -lt 100 ] && ! HX ip -6 -o addr show dev tvk4 scope global | grep -q '/128'; do sleep 0.2; i=$((i + 1)); done
+check "  a later pass adds the address" 1 "$(HX ip -6 -o addr show dev tvk4 scope global | grep -c '/128')"
+HX ip link set tvk4 mtu 1200
+kill "$SRV_A" "$SRV_B"
+wait_in "$W/tun6.log" '/128 not removed: '
+check "the address cannot be removed: the IPv6 port closes all the same" "refused reset" "$(direct_until ::1 3604 refused) $(direct 127.0.0.1 3604)"
+check "  one warn line for it" 1 "$(grep -c 'IPv6 address .*/128 not removed: ' "$W/tun6.log")"
+node_up A; node_up B
 kill "$TB" 2>/dev/null; wait "$TB" 2>/dev/null; TB=""
 bad_tcp() {
     HX timeout 15 "$BIN" --control -d tvk1 "$1" "$2" < "$W/nodes" > /dev/null 2> "$W/badk.log"
@@ -291,7 +341,13 @@ check "--tcp-pool without a length is a usage error" "2 1" "$(bad_tcp --tcp-pool
 check "--tcp-pool 198.18.0.0/+15 is a usage error" "2 1" "$(bad_tcp --tcp-pool 198.18.0.0/+15)"
 check "--tcp-pool 0.0.0.0/0 is a usage error" "2 1" "$(bad_tcp --tcp-pool 0.0.0.0/0)"
 check "--tcp-pool 198.18.0.0/33 is a usage error" "2 1" "$(bad_tcp --tcp-pool 198.18.0.0/33)"
+check "--tcp-pool 198.18.0.0/015 is a usage error" "2 1" "$(bad_tcp --tcp-pool 198.18.0.0/015)"
 check "--tcp-pool ::/0 is a usage error" "2 1" "$(bad_tcp --tcp-pool ::/0)"
+check "--tcp-pool fd00::/48 is a usage error" "2 1" "$(bad_tcp --tcp-pool fd00::/48)"
+check "--tcp-pool6 198.18.0.0/15 is a usage error" "2 1" "$(bad_tcp --tcp-pool6 198.18.0.0/15)"
+check "--tcp-pool6 without a length is a usage error" "2 1" "$(bad_tcp --tcp-pool6 fd00::)"
+check "--tcp-pool6 ::/0 is a usage error" "2 1" "$(bad_tcp --tcp-pool6 ::/0)"
+check "--tcp-pool6 fd00::/129 is a usage error" "2 1" "$(bad_tcp --tcp-pool6 fd00::/129)"
 P2=10801 C=10.75.0.3
 ip netns exec $N ip addr add $C/32 dev lo
 srv2() {

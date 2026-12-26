@@ -346,6 +346,9 @@ void __wrap_firc_dot_forget_mark(firc_dot_t *d, uint32_t mark) {
     __real_firc_dot_forget_mark(d, mark);
 }
 
+static const bool k_no_v6[FIRC_KTCP_DEVICES];
+static uint32_t g_app_max_names = 64;
+
 static bool locked_app_up_ex(locked_app_t *l, firc_loop_t *loop,
                              firc_nflog_t *(*nflog_open)(uint16_t, uint16_t), bool committer);
 static bool locked_app_up_full(locked_app_t *l, firc_loop_t *loop,
@@ -359,7 +362,6 @@ static bool locked_app_up(locked_app_t *l) {
     return locked_app_up_full(l, NULL, tap_fake_open);
 }
 
-/* The harness plus a DNS pipeline and a loop nothing runs, so a test can fill its queue. */
 static bool locked_app_up_ex(locked_app_t *l, firc_loop_t *loop,
                              firc_nflog_t *(*nflog_open)(uint16_t, uint16_t), bool committer) {
     memset(l, 0, sizeof(*l));
@@ -371,7 +373,7 @@ static bool locked_app_up_ex(locked_app_t *l, firc_loop_t *loop,
         pc.v4.pool_cidr = 15; pc.v4.chunk_cidr = 24;
         pc.v6.base.len = 16; pc.v6.base.b[0] = 0xfd; pc.v6.base.b[1] = 0x37;
         pc.v6.pool_cidr = 48; pc.v6.chunk_cidr = 64;
-        pc.max_names = 64; pc.idle_secs = 86400; pc.clamp_secs = 300;
+        pc.max_names = g_app_max_names; pc.idle_secs = 86400; pc.clamp_secs = 300;
         if (firc_fakeip_new(&pc, &l->pool) != FIRC_OK) { return false; }
     }
     l->pipeline = firc_dns_pipeline_create();
@@ -3261,7 +3263,7 @@ static void set_desync_dev(firc_app_t *app, int n, const char *name, bool desync
     bool flags[FIRC_KTCP_DEVICES] = {false};
     snprintf(names[n], sizeof names[n], "%s", name);
     flags[n] = desync;
-    firc_app_set_tunnels(app, none, (const char(*)[FIRC_KTCP_NAME_CAP])names, flags);
+    firc_app_set_tunnels(app, none, (const char(*)[FIRC_KTCP_NAME_CAP])names, flags, k_no_v6);
 }
 
 static bool v6_rig_up(locked_app_t *l) {
@@ -3326,7 +3328,7 @@ TEST a_checker_move_onto_a_desync_entry_drops_aaaa_and_back(void) {
     snprintf(names[2], sizeof names[2], "tunvless2");
     snprintf(names[3], sizeof names[3], "tunvless3");
     flags[3] = true;
-    firc_app_set_tunnels(l.app, none, (const char(*)[FIRC_KTCP_NAME_CAP])names, flags);
+    firc_app_set_tunnels(l.app, none, (const char(*)[FIRC_KTCP_NAME_CAP])names, flags, k_no_v6);
     firc_group_t *g = v6_group("dual", "tunvless2");
     static const char *const entries[] = {"tunvless2", "tunvless3"};
     firc_group_set_ifaces(g, entries, 2);
@@ -3353,7 +3355,7 @@ TEST a_checker_move_onto_a_desync_entry_takes_the_doh_default_and_back(void) {
     snprintf(names[2], sizeof names[2], "tunvless2");
     snprintf(names[3], sizeof names[3], "tunvless3");
     flags[3] = true;
-    firc_app_set_tunnels(l.app, none, (const char(*)[FIRC_KTCP_NAME_CAP])names, flags);
+    firc_app_set_tunnels(l.app, none, (const char(*)[FIRC_KTCP_NAME_CAP])names, flags, k_no_v6);
     firc_group_t *g = v6_group("dual", "tunvless2");
     static const char *const entries[] = {"tunvless2", "tunvless3"};
     firc_group_set_ifaces(g, entries, 2);
@@ -6348,7 +6350,7 @@ static bool pins_rig_up(locked_app_t *l, pin_rec_t *rec) {
     snprintf(names[1], sizeof names[1], "tunvless1");
     snprintf(names[2], sizeof names[2], "tunvless2");
     flags[1] = true;
-    firc_app_set_tunnels(l->app, none, (const char(*)[FIRC_KTCP_NAME_CAP])names, flags);
+    firc_app_set_tunnels(l->app, none, (const char(*)[FIRC_KTCP_NAME_CAP])names, flags, k_no_v6);
     return true;
 }
 
@@ -10756,14 +10758,14 @@ static void set_ports(firc_app_t *app, const uint16_t ports[FIRC_KTCP_DEVICES]) 
     static char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP];
     static const bool none[FIRC_KTCP_DEVICES] = {false};
     for (int d = 0; d < FIRC_KTCP_DEVICES; d++) { snprintf(names[d], sizeof names[d], "tunvless%d", d); }
-    firc_app_set_tunnels(app, ports, (const char(*)[FIRC_KTCP_NAME_CAP])names, none);
+    firc_app_set_tunnels(app, ports, (const char(*)[FIRC_KTCP_NAME_CAP])names, none, k_no_v6);
 }
 
 static void name_one(firc_app_t *app, const uint16_t ports[FIRC_KTCP_DEVICES], int n, const char *name) {
     char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP] = {{0}};
     static const bool none[FIRC_KTCP_DEVICES] = {false};
     snprintf(names[n], sizeof names[n], "%s", name);
-    firc_app_set_tunnels(app, ports, (const char(*)[FIRC_KTCP_NAME_CAP])names, none);
+    firc_app_set_tunnels(app, ports, (const char(*)[FIRC_KTCP_NAME_CAP])names, none, k_no_v6);
 }
 
 typedef struct {
@@ -10785,8 +10787,8 @@ static void rec_pushed(const firc_ktcp_image_t *prev, const firc_ktcp_image_t *n
         for (size_t i = 0; i < next->n && i < 4; i++) { r->next[c][i] = next->v[i]; }
     }
     for (size_t i = 0; i < next->n; i++) {
-        firc_ip_t a = {{0}, 4};
-        memcpy(a.b, next->v[i].fake, 4);
+        firc_ip_t a = {{0}, next->v[i].fake_len};
+        memcpy(a.b, next->v[i].fake, sizeof(a.b));
         r->pairs++;
         if (firc_fakeip_needs_commit(r->pool, &a)) { r->pending_at_push++; }
     }
@@ -10879,7 +10881,6 @@ TEST the_image_holds_only_redirect_groups_pairs(void) {
     PASS();
 }
 
-/* Catches: a v6 real of a v4 fake dropped from the image, or one of a group that is not redirected let in. */
 TEST the_image_pairs_a_v4_fake_with_its_v6_real(void) {
     locked_app_t l;
     ktcp_rec_t rec;
@@ -10909,7 +10910,7 @@ TEST the_image_pairs_a_v4_fake_with_its_v6_real(void) {
     ASSERT_EQ_FMT((size_t)1, plain, "%zu");
     ASSERT_EQ_FMT((size_t)1, cross, "%zu");
     firc_ip_t got = {{0}, 0};
-    ASSERT(firc_app_ktcp_real_of(l.app, 3, x4.b, &got));
+    ASSERT(firc_app_ktcp_real_of(l.app, 3, &x4, &got));
     ASSERT_EQ(16, got.len);
     ASSERT_EQ(0, memcmp(got.b, r6.b, 16));
     locked_app_down(&l);
@@ -11033,7 +11034,7 @@ static bool redirected_into(const char *configured, const char *iface, firc_ip_t
     *redir = nat != NULL && strstr(nat, "--to-ports 3610") != NULL;
     free(nat);
     firc_ip_t got = {{0}, 0};
-    *real = firc_app_ktcp_real_of(l.app, 10, fake->b, &got);
+    *real = firc_app_ktcp_real_of(l.app, 10, fake, &got);
     locked_app_down(&l);
     return ok;
 }
@@ -11137,7 +11138,6 @@ TEST ports_change_requests_a_pass(void) {
     PASS();
 }
 
-/* Catches: the cross flag not raised by a port, or left up after a refused redirect or a dropped port. */
 TEST a_refused_redirect_takes_the_cross_flag_down(void) {
     locked_app_t l;
     ASSERT(locked_app_up(&l));
@@ -11152,12 +11152,11 @@ TEST a_refused_redirect_takes_the_cross_flag_down(void) {
     set_ports(l.app, ports);
     ASSERT(firc_resolve_router_route(l.router, tag_id(1), &r));
     ASSERTm("tunvless3 has a port", r.ktcp);
-    firc_xt_acl_t acl;
-    memset(&acl, 0, sizeof(acl));
-    firc_app_set_ktcp_skipped_for_test(l.app, &acl, FIRC_KTCP_OFF_ACL);
+    static const firc_xt_acl_t acl[2];
+    firc_app_set_ktcp_skipped_for_test(l.app, acl, FIRC_KTCP_OFF_ACL);
     ASSERT(firc_resolve_router_route(l.router, tag_id(1), &r));
     ASSERT_FALSEm("the pass staged no redirect", r.ktcp);
-    firc_app_set_ktcp_skipped_for_test(l.app, &acl, FIRC_KTCP_OFF_NONE);
+    firc_app_set_ktcp_skipped_for_test(l.app, acl, FIRC_KTCP_OFF_NONE);
     ASSERT(firc_resolve_router_route(l.router, tag_id(1), &r));
     ASSERTm("the next pass staged it", r.ktcp);
     ports[3] = 0;
@@ -11836,6 +11835,15 @@ static bool closed(const close_rec_t *r, uint8_t a, uint8_t b, uint8_t c, uint8_
     return false;
 }
 
+static bool closed6(const close_rec_t *r, const char *addr, uint8_t cidr) {
+    uint8_t want[16];
+    if (inet_pton(AF_INET6, addr, want) != 1) { return false; }
+    for (size_t i = 0; i < r->n && i < 8; i++) {
+        if (r->p[i].family == 6 && r->p[i].cidr == cidr && memcmp(r->p[i].addr, want, 16) == 0) { return true; }
+    }
+    return false;
+}
+
 static close_rec_t close_seen(locked_app_t *l, const close_rec_t *rec) {
     firc_app_nf_enter(l->app);
     close_rec_t r = *rec;
@@ -11870,7 +11878,6 @@ static bool closing_up(locked_app_t *l, close_rec_t *rec, const char *iface, con
 
 static const char *const k_closed_subnet[] = {"10.81.0.0/24"};
 
-/* Catches: the prefixes read after the routing was let go (no subnets then), chunks lost before the pay, a v6 prefix sent, or a close before the pass. */
 TEST removing_a_tunnel_group_closes_its_chunks_and_subnets(void) {
     locked_app_t l;
     close_rec_t rec;
@@ -11890,14 +11897,15 @@ TEST removing_a_tunnel_group_closes_its_chunks_and_subnets(void) {
     close_rec_t r = close_seen(&l, &rec);
     ASSERT_EQ_FMT(1, r.calls, "%d");
     ASSERT_EQ(3, r.dev);
-    ASSERT_EQ_FMT((size_t)2, r.n, "%zu");
+    ASSERT_EQ_FMT((size_t)4, r.n, "%zu");
     ASSERTm("its chunk", closed(&r, 198, 18, 0, 0, 24));
     ASSERTm("its subnet rule's prefix", closed(&r, 10, 81, 0, 0, 24));
+    ASSERTm("its IPv6 chunk", closed6(&r, "fd37::", 64));
+    ASSERTm("its subnet6 rule's prefix", closed6(&r, "2001:db8:81::", 48));
     locked_app_down(&l);
     PASS();
 }
 
-/* Catches: a withdrawn device keeping its redirected subnet flow, or a narrowing that closes only the chunks. */
 TEST a_narrowed_selector_closes_chunks_and_subnets(void) {
     locked_app_t l;
     close_rec_t rec;
@@ -11928,15 +11936,15 @@ TEST a_narrowed_selector_closes_chunks_and_subnets(void) {
     close_rec_t r = close_seen(&l, &rec);
     ASSERT_EQ_FMT(1, r.calls, "%d");
     ASSERT_EQ(3, r.dev);
-    ASSERT_EQ_FMT((size_t)2, r.n, "%zu");
+    ASSERT_EQ_FMT((size_t)3, r.n, "%zu");
     ASSERTm("its chunk", closed(&r, 198, 18, 0, 0, 24));
+    ASSERTm("its IPv6 chunk", closed6(&r, "fd37::", 64));
     ASSERTm("the subnet flow's prefix", closed(&r, 10, 1, 0, 0, 16));
     g_kids_host = false;
     locked_app_down(&l);
     PASS();
 }
 
-/* Catches: a merge of a teardown and a narrowing that appends the same prefixes twice instead of joining them. */
 TEST a_narrowing_edit_closes_each_prefix_once(void) {
     locked_app_t l;
     close_rec_t rec;
@@ -11961,8 +11969,9 @@ TEST a_narrowing_edit_closes_each_prefix_once(void) {
     ASSERT(wait_written_after(&l, started));
     close_rec_t r = close_seen(&l, &rec);
     ASSERT_EQ_FMT(1, r.calls, "%d");
-    ASSERT_EQ_FMT((size_t)2, r.n, "%zu");
+    ASSERT_EQ_FMT((size_t)3, r.n, "%zu");
     ASSERT(closed(&r, 198, 18, 0, 0, 24));
+    ASSERT(closed6(&r, "fd37::", 64));
     ASSERT(closed(&r, 10, 1, 0, 0, 16));
     locked_app_down(&l);
     PASS();
@@ -12516,7 +12525,6 @@ TEST a_non_tunnel_group_sends_no_close(void) {
     PASS();
 }
 
-/* Catches: a miss answered for another device's group, a portless device, a withdrawn group, or a parked pair refused. */
 TEST a_miss_answers_real_only_for_a_group_routed_into_that_device(void) {
     locked_app_t l;
     ktcp_rec_t krec;
@@ -12528,21 +12536,21 @@ TEST a_miss_answers_real_only_for_a_group_routed_into_that_device(void) {
     ports[4] = 3604;
     set_ports(l.app, ports);
     firc_ip_t real = {{0}, 0};
-    ASSERTm("routed into tunvless3", firc_app_ktcp_real_of(l.app, 3, f1.b, &real));
+    ASSERTm("routed into tunvless3", firc_app_ktcp_real_of(l.app, 3, &f1, &real));
     ASSERT_EQ(4, real.len);
     ASSERT_EQ(0, memcmp(real.b, k_issued_real, 4));
-    ASSERT_FALSEm("asked by tunvless4", firc_app_ktcp_real_of(l.app, 4, f1.b, &real));
+    ASSERT_FALSEm("asked by tunvless4", firc_app_ktcp_real_of(l.app, 4, &f1, &real));
     ports[3] = 0;
     set_ports(l.app, ports);
-    ASSERT_FALSEm("tunvless3 has no port", firc_app_ktcp_real_of(l.app, 3, f1.b, &real));
+    ASSERT_FALSEm("tunvless3 has no port", firc_app_ktcp_real_of(l.app, 3, &f1, &real));
     ports[3] = 3603;
     set_ports(l.app, ports);
 
     ASSERT(issue_unwritten(&l, "a.example", 2, &moved));
     memset(&real, 0, sizeof(real));
-    ASSERTm("the parked pair", firc_app_ktcp_real_of(l.app, 3, f1.b, &real));
+    ASSERTm("the parked pair", firc_app_ktcp_real_of(l.app, 3, &f1, &real));
     ASSERT_EQ(0, memcmp(real.b, k_issued_real, 4));
-    ASSERTm("the name's new pair, in tunvless4's group", firc_app_ktcp_real_of(l.app, 4, moved.b, &real));
+    ASSERTm("the name's new pair, in tunvless4's group", firc_app_ktcp_real_of(l.app, 4, &moved, &real));
 
     firc_group_t *off = tunnel_group(1, "a.example", "tunvless3");
     off->enable = false;
@@ -12550,12 +12558,11 @@ TEST a_miss_answers_real_only_for_a_group_routed_into_that_device(void) {
     const char *gid = NULL;
     firc_ip_t still = {{0}, 0};
     ASSERTm("fixture: the pool still holds the pair", firc_fakeip_pair_of(l.pool, &f1, &gid, &still));
-    ASSERT_FALSEm("its group is not routed", firc_app_ktcp_real_of(l.app, 3, f1.b, &real));
+    ASSERT_FALSEm("its group is not routed", firc_app_ktcp_real_of(l.app, 3, &f1, &real));
     locked_app_down(&l);
     PASS();
 }
 
-/* Catches: a group left out of a pass flushed by mark while tunvless keeps its redirected sockets, or closed again every pass. */
 TEST a_left_out_tunnel_group_closes_its_chunks_and_subnets(void) {
     locked_app_t l;
     close_rec_t rec;
@@ -12578,8 +12585,9 @@ TEST a_left_out_tunnel_group_closes_its_chunks_and_subnets(void) {
     ASSERT_EQ_FMTm("fixture: left out", 0, group_in_kernel(&l, tag_id(2)), "%d");
     ASSERT_EQ_FMT(1, rec.calls, "%d");
     ASSERT_EQ(3, rec.dev);
-    ASSERT_EQ_FMT((size_t)2, rec.n, "%zu");
+    ASSERT_EQ_FMT((size_t)3, rec.n, "%zu");
     ASSERTm("its chunk", closed(&rec, 198, 18, 1, 0, 24));
+    ASSERTm("its IPv6 chunk", closed6(&rec, "fd37:0:0:1::", 64));
     ASSERTm("its subnet rule's prefix", closed(&rec, 10, 66, 0, 0, 16));
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
     ASSERT_EQ_FMTm("once, not every pass", 1, rec.calls, "%d");
@@ -12587,7 +12595,6 @@ TEST a_left_out_tunnel_group_closes_its_chunks_and_subnets(void) {
     PASS();
 }
 
-/* Catches: a paid flush that sends its close list but not the prefixes a sweep merged into it. */
 TEST a_narrowing_sync_that_also_drops_a_subnet_closes_that_subnet(void) {
     locked_app_t l;
     close_rec_t rec;
@@ -12629,11 +12636,595 @@ TEST a_narrowing_sync_that_also_drops_a_subnet_closes_that_subnet(void) {
     ASSERTm("fixture: the sync narrowed", mangle_has(&l, dchain, "-s 192.168.1.40/32 -j RETURN"));
     close_rec_t r = close_seen(&l, &rec);
     ASSERT_EQ_FMT(1, r.calls, "%d");
-    ASSERT_EQ_FMT((size_t)3, r.n, "%zu");
+    ASSERT_EQ_FMT((size_t)4, r.n, "%zu");
     ASSERTm("the chunk", closed(&r, 198, 18, 0, 0, 24));
+    ASSERTm("its IPv6 chunk", closed6(&r, "fd37::", 64));
     ASSERTm("the kept subnet", closed(&r, 10, 2, 0, 0, 16));
     ASSERTm("the dropped subnet", closed(&r, 10, 1, 0, 0, 16));
     g_kids_host = false;
+    locked_app_down(&l);
+    PASS();
+}
+
+typedef struct {
+    ktcp_rec_t map;
+    close_rec_t closes;
+} feed_t;
+
+static void feed_pushed(const firc_ktcp_image_t *prev, const firc_ktcp_image_t *next, void *ud) {
+    rec_pushed(prev, next, &((feed_t *)ud)->map);
+}
+
+static int feed_close(uint8_t dev, const firc_nf_prefix_t *p, size_t n, void *ud) {
+    return rec_close(dev, p, n, &((feed_t *)ud)->closes);
+}
+
+typedef struct {
+    firc_ip_t f4, f6;
+} fakes_t;
+
+static const firc_ip_t k_real6 = {{0x26, 0x06, 0x28, 0, 2, 0x20, 0, 1, 2, 0x48, 0x18, 0x93, 0x25, 0xc8, 0x19, 0x46}, 16};
+
+static bool issue_both(locked_app_t *l, const char *name, uint8_t tag, fakes_t *f) {
+    char gid[FIRC_ID_STR_LEN];
+    firc_id_format(tag_id(tag), gid);
+    const firc_ip_t reals[] = {{{93, 184, 216, 34}, 4}, k_real6};
+    firc_app_nf_enter(l->app);
+    bool ok = firc_fakeip_get(l->pool, name, gid, (int64_t)time(NULL), &f->f4, &f->f6) == FIRC_OK &&
+              firc_fakeip_set_reals(l->pool, name, gid, TNOW, reals, 2, NULL) == FIRC_OK &&
+              firc_app_refresh_pool_snapshot(l->app) == FIRC_OK;
+    firc_app_nf_leave(l->app);
+    return ok;
+}
+
+static void set_devs(firc_app_t *app, const uint16_t ports[FIRC_KTCP_DEVICES], const bool desync[FIRC_KTCP_DEVICES],
+                     const bool v6[FIRC_KTCP_DEVICES]) {
+    static char names[FIRC_KTCP_DEVICES][FIRC_KTCP_NAME_CAP];
+    for (int d = 0; d < FIRC_KTCP_DEVICES; d++) { snprintf(names[d], sizeof names[d], "tunvless%d", d); }
+    firc_app_set_tunnels(app, ports, (const char(*)[FIRC_KTCP_NAME_CAP])names, desync, v6);
+}
+
+static const uint16_t k_two_ports[FIRC_KTCP_DEVICES] = {[3] = 3603, [4] = 3604};
+static const bool k_third[FIRC_KTCP_DEVICES] = {[3] = true};
+
+static bool feed_up(locked_app_t *l, firc_loop_t *loop, feed_t *feed, fakes_t *a, fakes_t *b) {
+    if (!locked_app_up_ex(l, loop, tap_fake_open, false)) { return false; }
+    fake_rtnl_set_link_flags(l->kernel, 0x1 | 0x10);
+    firc_app_set_running(l->app, true);
+    memset(feed, 0, sizeof(*feed));
+    feed->map.pool = l->pool;
+    firc_app_ktcp_sink_t sink = {.pushed = feed_pushed, .close = feed_close, .ud = feed};
+    firc_app_set_ktcp_sink(l->app, &sink);
+    set_devs(l->app, k_two_ports, k_no_v6, k_third);
+    firc_group_t *one = tunnel_group(1, "a.example", "tunvless3");
+    firc_group_add_rule(one, edit_rule(FIRC_RULE_SUBNET6, "2001:db8:81::/48"));
+    return firc_app_add_group(l->app, one) == FIRC_OK &&
+           firc_app_add_group(l->app, tunnel_group(2, "b.example", "tunvless4")) == FIRC_OK &&
+           issue_both(l, "a.example", 1, a) && issue_both(l, "b.example", 2, b);
+}
+
+static size_t image_pairs(const locked_app_t *l, uint8_t dev, uint8_t len) {
+    const firc_ktcp_image_t *im = firc_app_ktcp_image(l->app);
+    size_t n = 0;
+    for (size_t i = 0; i < im->n; i++) { n += im->v[i].dev == dev && im->v[i].fake_len == len; }
+    return n;
+}
+
+static bool redir6_is(locked_app_t *l, bool there) {
+    return firc_fake_ipt_chain_exists(l->fake6, "nat", "FIRC_REDIR") == there &&
+           firc_fake_ipt_chain_exists(l->fake6, "filter", "FIRC_REDIRIN") == there &&
+           kernel_text_has(l, l->fake6, "--ctstate DNAT -m tcp --dport 3600:3699") == there &&
+           kernel_text_has(l, l->fake6, "--to-ports 3603") == there;
+}
+
+static bool redir4_is_whole(locked_app_t *l) {
+    return firc_fake_ipt_chain_exists(l->fake, "nat", "FIRC_REDIR") && kernel_text_has(l, l->fake, "--to-ports 3603") &&
+           kernel_text_has(l, l->fake, "--to-ports 3604") &&
+           !firc_fake_ipt_chain_exists(l->fake, "filter", "FIRC_REDIRIN") &&
+           strcmp(live_reason(l, 1), "live") == 0 && strcmp(live_reason(l, 2), "live") == 0 &&
+           firc_app_ktcp_off(l->app) == FIRC_KTCP_OFF_NONE;
+}
+
+TEST a_child_with_ipv6_gets_the_redirect_the_accept_and_the_pairs(void) {
+    locked_app_t l;
+    feed_t feed;
+    fakes_t a, b;
+    ASSERT(feed_up(&l, NULL, &feed, &a, &b));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT(redir4_is_whole(&l));
+    ASSERT(redir6_is(&l, true));
+    ASSERT_FALSEm("tunvless4 has no IPv6 port", kernel_text_has(&l, l.fake6, "--to-ports 3604"));
+    const firc_ktcp_image_t *im = firc_app_ktcp_image(l.app);
+    ASSERT_EQ_FMT((size_t)3, im->n, "%zu");
+    ASSERT(pair_is(&im->v[0], 3, &a.f4, k_issued_real));
+    ASSERT_EQ(3, im->v[1].dev);
+    ASSERT_EQ(16, im->v[1].fake_len);
+    ASSERT_EQ(0, memcmp(im->v[1].fake, a.f6.b, 16));
+    ASSERT_EQ(16, im->v[1].real_len);
+    ASSERT_EQ(0, memcmp(im->v[1].real, k_real6.b, 16));
+    ASSERT(pair_is(&im->v[2], 4, &b.f4, k_issued_real));
+    firc_ip_t got = {{0}, 0};
+    ASSERT(firc_app_ktcp_real_of(l.app, 3, &a.f6, &got));
+    ASSERT_EQ(16, got.len);
+    ASSERT_EQ(0, memcmp(got.b, k_real6.b, 16));
+    ASSERT_FALSE(firc_app_ktcp_real_of(l.app, 4, &a.f6, &got));
+    ASSERT_FALSE(firc_app_ktcp_real_of(l.app, 4, &b.f6, &got));
+    ASSERT(firc_app_ktcp_real_of(l.app, 4, &b.f4, &got));
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_tunnel_that_takes_no_ipv6_is_redirected_in_ipv4_alone(void) {
+    static const uint16_t no_ports[FIRC_KTCP_DEVICES] = {0};
+    for (int k = 0; k < 4; k++) {
+        locked_app_t l;
+        feed_t feed;
+        fakes_t a, b;
+        g_app_no_v6 = k == 3;
+        ASSERT(feed_up(&l, NULL, &feed, &a, &b));
+        set_devs(l.app, k == 2 ? no_ports : k_two_ports, k == 1 ? k_third : k_no_v6, k == 0 ? k_no_v6 : k_third);
+        uint64_t mark = journal_mark();
+        ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+        ASSERT(redir6_is(&l, false));
+        ASSERT_EQ_FMT((size_t)0, image_pairs(&l, 3, 16), "%zu");
+        ASSERT_EQ_FMT((size_t)(k != 2), image_pairs(&l, 3, 4), "%zu");
+        ASSERT_EQ(k != 2, redir4_is_whole(&l));
+        firc_ip_t got = {{0}, 0};
+        ASSERT_EQ(k == 3, firc_app_ktcp_real_of(l.app, 3, &a.f6, &got));
+        ASSERT_FALSE(journal_says(mark, "IPv6 TCP stays on the TUN"));
+        locked_app_down(&l);
+    }
+    PASS();
+}
+
+TEST the_ipv6_pairs_are_pushed_before_a_held_aaaa_is_released(void) {
+    for (int with_loop = 0; with_loop < 2; with_loop++) {
+        firc_loop_t *loop = NULL;
+        if (with_loop) { ASSERT_EQ(FIRC_OK, firc_loop_create(&loop)); }
+        locked_app_t l;
+        feed_t feed;
+        fakes_t a, b;
+        ASSERT(feed_up(&l, loop, &feed, &a, &b));
+        ASSERT(firc_fakeip_needs_commit(l.pool, &a.f6));
+        ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+        if (with_loop) {
+            ASSERT_EQ(FIRC_OK, firc_loop_post(loop, stop_the_loop, NULL));
+            ASSERT_EQ(FIRC_OK, firc_loop_run(loop));
+        }
+        ASSERT_EQ_FMT(1, feed.map.calls, "%d");
+        ASSERT_EQ_FMT((size_t)3, feed.map.pairs, "%zu");
+        ASSERT_EQ_FMT((size_t)3, feed.map.pending_at_push, "%zu");
+        ASSERT_FALSE(firc_fakeip_needs_commit(l.pool, &a.f6));
+        locked_app_down(&l);
+        firc_loop_destroy(loop);
+    }
+    PASS();
+}
+
+static const char *const k_acl_drop[] = {"-j", "DROP"};
+
+static bool seed_acl(firc_fake_ipt_t *f, const char *const *ifs, size_t n) {
+    static const char *words[40][4];
+    static const char *const *jumps[40];
+    static size_t lens[40];
+    for (size_t i = 0; i < n; i++) {
+        size_t k = 0;
+        if (ifs[i] != NULL) {
+            words[i][k++] = "-i";
+            words[i][k++] = ifs[i];
+        }
+        words[i][k++] = "-j";
+        words[i][k++] = "@Deny";
+        jumps[i] = words[i];
+        lens[i] = k;
+    }
+    const char *const *drop[] = {k_acl_drop};
+    const size_t dl[] = {2};
+    return firc_fake_ipt_set_initial_rules(f, "filter", "@Deny", drop, dl, 1) == FIRC_OK &&
+           firc_fake_ipt_set_initial_rules(f, "filter", "_NDM_ACL_IN", jumps, lens, n) == FIRC_OK;
+}
+
+static bool seed_unreadable_acl(firc_fake_ipt_t *f) {
+    static char names[33][16];
+    static const char *ifs[33];
+    for (int i = 0; i < 33; i++) {
+        snprintf(names[i], sizeof names[i], "nwg%d", i);
+        ifs[i] = names[i];
+    }
+    return seed_acl(f, ifs, 33);
+}
+
+TEST what_keeps_ipv6_on_the_tun_keeps_the_ipv4_redirect(void) {
+    static const char *const no_iface[] = {NULL};
+    static const char *const says[] = {
+        "kernel TCP needs the IPv6 REDIRECT target and the addrtype match; IPv6 TCP stays on the TUN",
+        "kernel TCP cannot tell which segments an IPv6 access list covers; IPv6 TCP stays on the TUN",
+        "kernel TCP cannot read the segments' IPv6 access lists (",
+    };
+    for (int k = 0; k < 3; k++) {
+        locked_app_t l;
+        feed_t feed;
+        fakes_t a, b;
+        g_app_lack_target = k == 0 ? "REDIRECT" : NULL;
+        g_app_lack_v6_only = true;
+        ASSERT(feed_up(&l, NULL, &feed, &a, &b));
+        if (k == 1) { ASSERT(seed_acl(l.fake6, no_iface, 1)); }
+        if (k == 2) { ASSERT(seed_unreadable_acl(l.fake6)); }
+        uint64_t mark = journal_mark();
+        for (int pass = 0; pass < 2; pass++) {
+            ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+            ASSERTm(says[k], redir4_is_whole(&l));
+            ASSERTm(says[k], redir6_is(&l, false));
+            ASSERT_EQ_FMT((size_t)1, image_pairs(&l, 3, 4), "%zu");
+            ASSERT_EQ_FMT((size_t)0, image_pairs(&l, 3, 16), "%zu");
+        }
+        ASSERT_EQ_FMTm(says[k], (size_t)1, journal_count_at(mark, FIRC_LOG_ERROR, says[k]), "%zu");
+        ASSERT_EQ_FMT((size_t)0, firc_app_ktcp_skipped(l.app, true)->n, "%zu");
+        if (k == 2) {
+            static const char *const one[] = {"br1"};
+            ASSERT(seed_acl(l.fake6, one, 1));
+            ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+            ASSERT(redir6_is(&l, true));
+            ASSERT_EQ_FMT((size_t)1, image_pairs(&l, 3, 16), "%zu");
+            ASSERT_EQ_FMT((size_t)1,
+                          journal_count_at(mark, FIRC_LOG_INFO, "kernel TCP reads the segments' IPv6 access lists again"),
+                          "%zu");
+        }
+        locked_app_down(&l);
+    }
+    PASS();
+}
+
+TEST each_family_skips_the_segments_its_own_lists_deny(void) {
+    static const char *const v4[] = {"br1"}, *const v6[] = {"ppp0", "br1"};
+    locked_app_t l;
+    feed_t feed;
+    fakes_t a, b;
+    ASSERT(feed_up(&l, NULL, &feed, &a, &b));
+    ASSERT(seed_acl(l.fake, v4, 1));
+    ASSERT(seed_acl(l.fake6, v6, 2));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT(redir4_is_whole(&l));
+    ASSERT(redir6_is(&l, true));
+    ASSERT(kernel_text_has(&l, l.fake, "-i br1 -j RETURN"));
+    ASSERT_FALSE(kernel_text_has(&l, l.fake, "-i ppp0 -j RETURN"));
+    ASSERT(kernel_text_has(&l, l.fake6, "-i br1 -j RETURN"));
+    ASSERT(kernel_text_has(&l, l.fake6, "-i ppp0 -j RETURN"));
+    const firc_xt_acl_t *sk = firc_app_ktcp_skipped(l.app, false);
+    ASSERT_EQ_FMT((size_t)1, sk->n, "%zu");
+    ASSERT_STR_EQ("br1", sk->iface[0]);
+    sk = firc_app_ktcp_skipped(l.app, true);
+    ASSERT_EQ_FMT((size_t)2, sk->n, "%zu");
+    ASSERT_STR_EQ("ppp0", sk->iface[0]);
+    ASSERT_STR_EQ("br1", sk->iface[1]);
+    set_devs(l.app, k_two_ports, k_no_v6, k_no_v6);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT_EQ_FMT((size_t)1, firc_app_ktcp_skipped(l.app, false)->n, "%zu");
+    ASSERT_EQ_FMT((size_t)0, firc_app_ktcp_skipped(l.app, true)->n, "%zu");
+    locked_app_down(&l);
+    PASS();
+}
+
+static firc_fake_ipt_t *g_moved_fake;
+
+static void move_filter6_once(void *ud, const char *table) {
+    (void)ud;
+    if (g_moved_fake == NULL || strcmp(table, "filter") != 0) { return; }
+    static const char *const one[] = {"br1"};
+    firc_fake_ipt_t *f = g_moved_fake;
+    g_moved_fake = NULL;
+    (void)seed_acl(f, one, 1);
+}
+
+TEST a_filter_table_moved_under_the_ipv6_read_restarts_the_pass(void) {
+    locked_app_t l;
+    feed_t feed;
+    fakes_t a, b;
+    ASSERT(feed_up(&l, NULL, &feed, &a, &b));
+    g_moved_fake = l.fake6;
+    uint64_t mark = journal_mark();
+    firc_fake_xt_on_read(firc_fake_ipt_xt(l.fake6), move_filter6_once, NULL);
+    ASSERT_EQ(FIRC_ERR_AGAIN, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    firc_fake_xt_on_read(firc_fake_ipt_xt(l.fake6), NULL, NULL);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT(redir6_is(&l, true));
+    ASSERT_FALSE(journal_says(mark, "kernel TCP cannot read"));
+    locked_app_down(&l);
+    PASS();
+}
+
+static bool spoil_redir6(locked_app_t *l) {
+    static const char *const ret[] = {"-j", "RETURN"};
+    const char *const *rules[] = {ret};
+    const size_t lens[] = {2};
+    return firc_fake_ipt_set_initial_rules(l->fake6, "nat", "FIRC_REDIR", rules, lens, 1) == FIRC_OK &&
+           firc_fake_ipt_set_initial_rules(l->fake6, "filter", "FIRC_REDIRIN", rules, lens, 1) == FIRC_OK;
+}
+
+TEST a_refused_ipv6_part_drops_both_and_comes_back(void) {
+    static const char *const parts[] = {"-j REDIRECT", "--dport 3600:3699"};
+    static const char line[] = "the kernel refused the IPv6 kernel TCP redirect; IPv6 TCP stays on the TUN";
+    for (int k = 0; k < 2; k++) {
+        for (int was_on = 0; was_on < 2; was_on++) {
+            locked_app_t l;
+            feed_t feed;
+            fakes_t a, b;
+            ASSERT(feed_up(&l, NULL, &feed, &a, &b));
+            if (was_on) {
+                ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+                ASSERT(redir6_is(&l, true));
+                ASSERT(spoil_redir6(&l));
+            }
+            firc_fake_ipt_refuse_rules_containing(l.fake6, parts[k]);
+            uint64_t mark = journal_mark();
+            for (int pass = 0; pass < 2; pass++) {
+                ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, pass == 0));
+                ASSERTm(parts[k], redir4_is_whole(&l));
+                ASSERTm(parts[k], redir6_is(&l, false));
+                ASSERT_EQ_FMT((size_t)1, image_pairs(&l, 3, 4), "%zu");
+                ASSERT_EQ_FMT((size_t)0, image_pairs(&l, 3, 16), "%zu");
+            }
+            ASSERT_EQ_FMT((size_t)1, journal_count_at(mark, FIRC_LOG_ERROR, line), "%zu");
+            ASSERT_FALSE(journal_says(mark, "is left out of netfilter"));
+            ASSERT_FALSE(journal_says(mark, "the kernel refused the kernel TCP redirect"));
+            ASSERT_EQ_FMT(was_on, feed.closes.calls, "%d");
+            firc_fake_ipt_refuse_rules_containing(l.fake6, NULL);
+            ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+            ASSERT(redir6_is(&l, true));
+            ASSERT_EQ_FMT((size_t)1, image_pairs(&l, 3, 16), "%zu");
+            ASSERT_EQ_FMT((size_t)1, image_pairs(&l, 3, 4), "%zu");
+            locked_app_down(&l);
+        }
+    }
+    PASS();
+}
+
+TEST a_refused_ipv6_redirect_and_clamp_cost_no_group(void) {
+    locked_app_t l;
+    feed_t feed;
+    fakes_t a, b;
+    ASSERT(feed_up(&l, NULL, &feed, &a, &b));
+    firc_fake_ipt_refuse_rules_containing(l.fake6, "-j TCPMSS");
+    firc_fake_ipt_refuse_also_containing(l.fake6, "--dport 3600:3699");
+    uint64_t mark = journal_mark();
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT(redir4_is_whole(&l));
+    ASSERT(redir6_is(&l, false));
+    ASSERT(no_clamp(&l, l.fake6));
+    ASSERT_FALSE(no_clamp(&l, l.fake));
+    ASSERT_FALSE(journal_says(mark, "is left out of netfilter"));
+    locked_app_down(&l);
+    PASS();
+}
+
+static bool bad_group_added(locked_app_t *l) {
+    return firc_app_add_group(l->app, tcp_group(3, "bad", "c.example", FIRC_RULE_SUBNET, "10.66.0.0/16")) == FIRC_OK;
+}
+
+TEST a_refused_piece_does_not_hide_the_group_the_kernel_refuses(void) {
+    static const struct {
+        bool v6;
+        const char *text, *said;
+    } k_piece[] = {
+        {true, "-j REDIRECT", "the kernel refused the IPv6 kernel TCP redirect"},
+        {true, "--dport 3600:3699", "the kernel refused the IPv6 kernel TCP redirect"},
+        {false, "-j REDIRECT", "the kernel refused the kernel TCP redirect"},
+        {false, "-j TCPMSS", "the kernel refused the TCP MSS clamp"},
+        {true, "-j TCPMSS", "the kernel refused the TCP MSS clamp"},
+        {false, "--restore-mark", "the kernel refused the local connection mark"},
+    };
+    for (size_t k = 0; k < sizeof k_piece / sizeof k_piece[0]; k++) {
+        locked_app_t l;
+        feed_t feed;
+        fakes_t a, b;
+        ASSERT(feed_up(&l, NULL, &feed, &a, &b));
+        ASSERT(bad_group_added(&l));
+        firc_fake_ipt_refuse_rules_containing(l.fake, "10.66.0.0/16");
+        firc_fake_ipt_refuse_also_containing(k_piece[k].v6 ? l.fake6 : l.fake, k_piece[k].text);
+        uint64_t mark = journal_mark();
+        ASSERT_EQ(FIRC_ERR_IO, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+        for (int pass = 0; pass < 3; pass++) {
+            ASSERT_EQ_FMTm(k_piece[k].text, FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false), "%d");
+            ASSERT_STR_EQ("live", live_reason(&l, 1));
+            ASSERT_STR_EQ("live", live_reason(&l, 2));
+            ASSERT_STR_EQ("not-written", live_reason(&l, 3));
+            ASSERT_EQ(k != 2, redir4_is_whole(&l));
+            ASSERT(redir6_is(&l, k > 2));
+            ASSERT_EQ(k == 3, no_clamp(&l, l.fake));
+            ASSERT_EQ(k == 4, no_clamp(&l, l.fake6));
+            ASSERT(local_keep_is(&l, l.fake, k != 5));
+            ASSERT(local_keep_is(&l, l.fake6, true));
+            ASSERT_FALSE(kernel_text_has(&l, l.fake, "10.66.0.0/16"));
+        }
+        ASSERT_EQ_FMTm(k_piece[k].text, (size_t)1, journal_count_at(mark, FIRC_LOG_ERROR, "the kernel refused the"), "%zu");
+        ASSERT_EQ_FMTm(k_piece[k].text, (size_t)1, journal_count_at(mark, FIRC_LOG_ERROR, k_piece[k].said), "%zu");
+        ASSERT_EQ_FMT((size_t)1, journal_count_at(mark, FIRC_LOG_WARN, "is left out of netfilter"), "%zu");
+        locked_app_down(&l);
+    }
+    PASS();
+}
+
+TEST a_piece_found_refused_is_not_tried_again_with_every_group(void) {
+    locked_app_t l;
+    feed_t feed;
+    fakes_t a, b;
+    ASSERT(feed_up(&l, NULL, &feed, &a, &b));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT(bad_group_added(&l));
+    firc_fake_ipt_refuse_rules_containing(l.fake, "10.66.");
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, tcp_group(4, "bad-too", "d.example", FIRC_RULE_SUBNET, "10.66.1.0/24")));
+    ASSERT_EQ(FIRC_ERR_IO, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    char *before = firc_fake_xt_write_order(firc_fake_ipt_xt(l.fake));
+    size_t tries = firc_fake_ipt_attempts(l.fake);
+    ASSERT_EQ(FIRC_ERR_IO, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    tries = firc_fake_ipt_attempts(l.fake) - tries;
+    char *after = firc_fake_xt_write_order(firc_fake_ipt_xt(l.fake));
+    size_t written = 0;
+    for (const char *c = after + strlen(before); *c != '\0'; c++) { written += *c == '\n'; }
+    free(before);
+    free(after);
+    ASSERT_EQ_FMTm("refused: as staged, without each of the two mangle pieces, once per group, the write-back",
+                   (size_t)(1 + 2 + 4 + 1), tries - written, "%zu");
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_group_refused_in_nat_takes_no_piece_with_it(void) {
+    for (int v6 = 0; v6 < 2; v6++) {
+        locked_app_t l;
+        feed_t feed;
+        fakes_t a, b;
+        ASSERT(feed_up(&l, NULL, &feed, &a, &b));
+        ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, tunnel_group(3, "c.example", "tunvless3")));
+        ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+        char chain[64], rule[256];
+        chain_of(&l, tag_id(3), chain, sizeof chain);
+        ASSERT(line_with(&l, "nat", chain, "MASQUERADE", rule, sizeof rule));
+        firc_fake_ipt_t *fake = v6 ? l.fake6 : l.fake;
+        ASSERT(kernel_text_has(&l, fake, rule));
+        fakes_t c;
+        ASSERT(issue_both(&l, "c.example", 3, &c));
+        firc_fake_ipt_refuse_rules_containing(fake, rule);
+        uint64_t mark = journal_mark();
+        ASSERT_EQ(FIRC_ERR_IO, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+        ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+        ASSERT_STR_EQ("not-written", live_reason(&l, 3));
+        ASSERT(redir4_is_whole(&l));
+        ASSERT(redir6_is(&l, true));
+        ASSERT_FALSE(kernel_text_has(&l, fake, rule));
+        ASSERT_FALSE(no_clamp(&l, l.fake));
+        ASSERT_FALSE(no_clamp(&l, l.fake6));
+        ASSERT(local_keep_is(&l, l.fake, true));
+        ASSERT(local_keep_is(&l, l.fake6, true));
+        ASSERT_EQ_FMT((size_t)1, image_pairs(&l, 3, 16), "%zu");
+        ASSERT_FALSE(journal_says(mark, "the kernel refused the kernel TCP"));
+        ASSERT_FALSE(journal_says(mark, "the kernel refused the IPv6"));
+        locked_app_down(&l);
+    }
+    PASS();
+}
+
+TEST a_list_not_read_by_a_full_pass_is_read_by_the_next_that_redirects(void) {
+    static const char *const before[] = {"br1"}, *const now[] = {"br1", "br7"};
+    static const uint16_t no_ports[FIRC_KTCP_DEVICES] = {0};
+    for (int v6 = 0; v6 < 2; v6++) {
+        locked_app_t l;
+        feed_t feed;
+        fakes_t a, b;
+        ASSERT(feed_up(&l, NULL, &feed, &a, &b));
+        firc_fake_ipt_t *fake = v6 ? l.fake6 : l.fake;
+        ASSERT(seed_acl(fake, before, 1));
+        ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+        ASSERT(kernel_text_has(&l, fake, "-i br1 -j RETURN"));
+        set_devs(l.app, v6 ? k_two_ports : no_ports, k_no_v6, k_no_v6);
+        ASSERT(seed_acl(fake, now, 2));
+        ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+        ASSERT_FALSE(kernel_text_has(&l, fake, "--to-ports 3603"));
+        set_devs(l.app, k_two_ports, k_no_v6, k_third);
+        ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+        ASSERT(kernel_text_has(&l, fake, "--to-ports 3603"));
+        ASSERT(kernel_text_has(&l, fake, "-i br1 -j RETURN"));
+        ASSERT(kernel_text_has(&l, fake, "-i br7 -j RETURN"));
+        ASSERT_EQ_FMT((size_t)2, firc_app_ktcp_skipped(l.app, v6)->n, "%zu");
+        locked_app_down(&l);
+    }
+    PASS();
+}
+
+TEST a_refused_ipv4_redirect_takes_ipv6_with_it(void) {
+    locked_app_t l;
+    feed_t feed;
+    fakes_t a, b;
+    ASSERT(feed_up(&l, NULL, &feed, &a, &b));
+    firc_fake_ipt_refuse_rules_containing(l.fake, "-j REDIRECT");
+    uint64_t mark = journal_mark();
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT(redir6_is(&l, false));
+    ASSERT_EQ_FMT((size_t)0, firc_app_ktcp_image(l.app)->n, "%zu");
+    ASSERT_EQ(FIRC_KTCP_OFF_REFUSED, firc_app_ktcp_off(l.app));
+    ASSERT_FALSE(journal_says(mark, "the kernel refused the IPv6 kernel TCP redirect"));
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST ipv6_going_off_closes_its_flows_and_nothing_else(void) {
+    static const uint8_t flow_dst[4] = {198, 18, 0, 1};
+    locked_app_t l;
+    feed_t feed;
+    fakes_t a, b;
+    ASSERT(feed_up(&l, NULL, &feed, &a, &b));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT_EQ_FMT(0, feed.closes.calls, "%d");
+    plant_flow(&l, 1, flow_dst, flow_dst);
+    feed.closes.sent = 1;
+    firc_fake_ipt_refuse_rules_containing(l.fake6, "-j REDIRECT");
+    ASSERT(spoil_redir6(&l));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT_EQ_FMT(1, feed.closes.calls, "%d");
+    ASSERT_EQ(3, feed.closes.dev);
+    ASSERT_EQ_FMT((size_t)2, feed.closes.n, "%zu");
+    ASSERT(closed6(&feed.closes, "fd37::", 64));
+    ASSERT(closed6(&feed.closes, "2001:db8:81::", 48));
+    ASSERT_FALSEm("the group's IPv4 flow lives", fake_ct_deleted(l.ctk, flow_dst, 4));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT_EQ_FMTm("once, not every pass", 1, feed.closes.calls, "%d");
+    ASSERT(firc_app_remove_group_by_id(l.app, tag_id(1)));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT_EQ_FMT(2, feed.closes.calls, "%d");
+    firc_app_ktcp_closed(l.app, 3);
+    ASSERT_FALSEm("the first ack is the IPv6 close's", fake_ct_deleted(l.ctk, flow_dst, 4));
+    firc_app_ktcp_closed(l.app, 3);
+    ASSERT(fake_ct_deleted(l.ctk, flow_dst, 4));
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_child_that_lost_ipv6_is_told_of_no_close(void) {
+    locked_app_t l;
+    feed_t feed;
+    fakes_t a, b;
+    ASSERT(feed_up(&l, NULL, &feed, &a, &b));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    set_devs(l.app, k_two_ports, k_no_v6, k_no_v6);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT(redir6_is(&l, false));
+    ASSERT(redir4_is_whole(&l));
+    ASSERT_EQ_FMT((size_t)0, image_pairs(&l, 3, 16), "%zu");
+    ASSERT_EQ_FMT(0, feed.closes.calls, "%d");
+    set_devs(l.app, k_two_ports, k_no_v6, k_third);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT(redir6_is(&l, true));
+    ASSERT_EQ_FMT((size_t)1, image_pairs(&l, 3, 16), "%zu");
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST the_map_is_full_per_tunnel_and_not_for_all(void) {
+    locked_app_t l;
+    feed_t feed;
+    fakes_t a, b;
+    g_app_max_names = 40000;
+    bool up = feed_up(&l, NULL, &feed, &a, &b);
+    g_app_max_names = 64;
+    ASSERT(up);
+    char gid[FIRC_ID_STR_LEN];
+    firc_id_format(tag_id(1), gid);
+    const firc_ip_t reals[] = {{{93, 184, 216, 34}, 4}, k_real6};
+    for (unsigned i = 0; i < FIRC_KTCP_MAP_MAX / 2; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "n%u.example", i);
+        firc_ip_t f4, f6;
+        ASSERT_EQ(FIRC_OK, firc_fakeip_get(l.pool, name, gid, (int64_t)time(NULL), &f4, &f6));
+        ASSERT_EQ(FIRC_OK, firc_fakeip_set_reals(l.pool, name, gid, TNOW, reals, 2, NULL));
+    }
+    ASSERT_EQ(FIRC_OK, firc_app_refresh_pool_snapshot(l.app));
+    uint64_t mark = journal_mark();
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT_EQ_FMT((size_t)FIRC_KTCP_MAP_MAX, image_pairs(&l, 3, 4) + image_pairs(&l, 3, 16), "%zu");
+    ASSERT_EQ_FMTm("the full map of tunvless3 costs tunvless4 nothing", (size_t)1, image_pairs(&l, 4, 4), "%zu");
+    ASSERT_EQ_FMT((size_t)1, journal_count_at(mark, FIRC_LOG_WARN, "kernel TCP map of tunvless3 is full at 65536 addresses"),
+                  "%zu");
+    ASSERT_EQ_FMT((size_t)0, journal_count_at(mark, FIRC_LOG_WARN, "kernel TCP map of tunvless4"), "%zu");
     locked_app_down(&l);
     PASS();
 }
@@ -12697,16 +13288,15 @@ TEST without_a_committer_a_lost_prefix_closes_at_once(void) {
     PASS();
 }
 
-/* Catches: a device number past the port table read as an index (UBSan's bounds check under make sanitize). */
 TEST a_miss_from_a_device_past_the_table_answers_nothing(void) {
     locked_app_t l;
     ktcp_rec_t krec;
     firc_ip_t f1 = {{0}, 0};
     ASSERT(ktcp_up(&l, NULL, &krec, &f1));
     firc_ip_t real = {{0}, 0};
-    ASSERT_FALSE(firc_app_ktcp_real_of(l.app, FIRC_KTCP_DEVICES, f1.b, &real));
-    ASSERT_FALSE(firc_app_ktcp_real_of(l.app, 255, f1.b, &real));
-    ASSERTm("fixture: the same fake answers for its own device", firc_app_ktcp_real_of(l.app, 3, f1.b, &real));
+    ASSERT_FALSE(firc_app_ktcp_real_of(l.app, FIRC_KTCP_DEVICES, &f1, &real));
+    ASSERT_FALSE(firc_app_ktcp_real_of(l.app, 255, &f1, &real));
+    ASSERTm("fixture: the same fake answers for its own device", firc_app_ktcp_real_of(l.app, 3, &f1, &real));
     locked_app_down(&l);
     PASS();
 }
@@ -13081,7 +13671,6 @@ TEST a_move_onto_a_redirected_tunnel_asks_for_a_pass_and_stages_its_redir(void) 
     PASS();
 }
 
-/* Catches: a move off a redirected tunnel flushing its flows by mark at once, before tunvless closes its sockets, or never closing them. */
 TEST a_move_off_a_redirected_tunnel_closes_before_it_flushes(void) {
     static const char *const names[] = {"tunvless0", "up0"};
     locked_app_t l;
@@ -13101,8 +13690,9 @@ TEST a_move_off_a_redirected_tunnel_closes_before_it_flushes(void) {
     close_rec_t r = close_seen(&l, &rec);
     ASSERT_EQ_FMT(1, r.calls, "%d");
     ASSERT_EQ(0, r.dev);
-    ASSERT_EQ_FMT((size_t)1, r.n, "%zu");
+    ASSERT_EQ_FMT((size_t)2, r.n, "%zu");
     ASSERTm("its chunk", closed(&r, 198, 18, 0, 0, 24));
+    ASSERTm("its IPv6 chunk", closed6(&r, "fd37::", 64));
     ASSERT_FALSEm("no flush before the ack", fake_ct_deleted(l.ctk, one, 4));
     firc_app_ktcp_closed(l.app, 0);
     ASSERTm("paid on the ack", fake_ct_deleted(l.ctk, one, 4));
@@ -14680,7 +15270,7 @@ TEST a_checker_move_onto_a_desync_entry_withdraws_the_cf_target(void) {
     snprintf(names[2], sizeof names[2], "tunvless2");
     snprintf(names[3], sizeof names[3], "tunvless3");
     flags[3] = true;
-    firc_app_set_tunnels(l.app, none, (const char(*)[FIRC_KTCP_NAME_CAP])names, flags);
+    firc_app_set_tunnels(l.app, none, (const char(*)[FIRC_KTCP_NAME_CAP])names, flags, k_no_v6);
     firc_group_t *g = cf_group(tunnel_group(1, "a.example", "tunvless2"));
     static const char *const entries[] = {"tunvless2", "tunvless3"};
     firc_group_set_ifaces(g, entries, 2);
@@ -14752,7 +15342,7 @@ TEST a_ktcp_group_gets_no_target(void) {
     snprintf(names[0], sizeof names[0], "lo");
     snprintf(names[3], sizeof names[3], "tunvless3");
     static const bool none[FIRC_KTCP_DEVICES] = {false};
-    firc_app_set_tunnels(l.app, lo_ports, (const char(*)[FIRC_KTCP_NAME_CAP])names, none);
+    firc_app_set_tunnels(l.app, lo_ports, (const char(*)[FIRC_KTCP_NAME_CAP])names, none, k_no_v6);
     bool b_has = cf_target(&l, 2, FIRC_FAM_V4, NULL);
     firc_app_cf_tick(l.app);
     bool b_again = cf_target(&l, 2, FIRC_FAM_V4, NULL);
@@ -15245,6 +15835,22 @@ int main(int argc, char **argv) {
     RUN_TEST(the_image_pairs_a_v4_fake_with_its_v6_real);
     RUN_TEST(a_miss_answers_real_only_for_a_group_routed_into_that_device);
     RUN_TEST(a_left_out_tunnel_group_closes_its_chunks_and_subnets);
+    RUN_TEST(a_child_with_ipv6_gets_the_redirect_the_accept_and_the_pairs);
+    RUN_TEST(a_tunnel_that_takes_no_ipv6_is_redirected_in_ipv4_alone);
+    RUN_TEST(the_ipv6_pairs_are_pushed_before_a_held_aaaa_is_released);
+    RUN_TEST(what_keeps_ipv6_on_the_tun_keeps_the_ipv4_redirect);
+    RUN_TEST(each_family_skips_the_segments_its_own_lists_deny);
+    RUN_TEST(a_filter_table_moved_under_the_ipv6_read_restarts_the_pass);
+    RUN_TEST(a_refused_ipv6_part_drops_both_and_comes_back);
+    RUN_TEST(a_refused_ipv6_redirect_and_clamp_cost_no_group);
+    RUN_TEST(a_refused_piece_does_not_hide_the_group_the_kernel_refuses);
+    RUN_TEST(a_piece_found_refused_is_not_tried_again_with_every_group);
+    RUN_TEST(a_group_refused_in_nat_takes_no_piece_with_it);
+    RUN_TEST(a_list_not_read_by_a_full_pass_is_read_by_the_next_that_redirects);
+    RUN_TEST(a_refused_ipv4_redirect_takes_ipv6_with_it);
+    RUN_TEST(ipv6_going_off_closes_its_flows_and_nothing_else);
+    RUN_TEST(a_child_that_lost_ipv6_is_told_of_no_close);
+    RUN_TEST(the_map_is_full_per_tunnel_and_not_for_all);
     RUN_TEST(a_narrowing_sync_that_also_drops_a_subnet_closes_that_subnet);
     RUN_TEST(without_a_committer_a_narrowing_closes_at_once);
     RUN_TEST(without_a_committer_a_lost_prefix_closes_at_once);

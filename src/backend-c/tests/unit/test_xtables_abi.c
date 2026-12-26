@@ -232,6 +232,7 @@ _Static_assert(XT_CONNTRACK_STATE_BIT(IP_CT_NEW) == XT_CT_STATE_NEW, "abi mismat
 _Static_assert(XT_CONNTRACK_STATE_BIT(IP_CT_ESTABLISHED) == XT_CT_STATE_ESTABLISHED, "abi mismatch");
 _Static_assert(XT_CONNTRACK_STATE_BIT(IP_CT_RELATED) == XT_CT_STATE_RELATED, "abi mismatch");
 _Static_assert(XT_CONNTRACK_STATE_INVALID == XT_CT_STATE_INVALID, "abi mismatch");
+_Static_assert(XT_CONNTRACK_STATE_DNAT == XT_CT_STATE_DNAT, "abi mismatch");
 _Static_assert(XT_MULTI_PORTS == 15, "abi mismatch");
 _Static_assert(KERNEL_MULTIPORT_DESTINATION == XT_MULTIPORT_DESTINATION, "abi mismatch");
 _Static_assert(sizeof(struct xt_multiport_v1) == sizeof(xt_multiport_v1_t), "abi mismatch");
