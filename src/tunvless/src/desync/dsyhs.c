@@ -43,6 +43,12 @@
 #define PROBES 3
 #define TICK_MS 12
 #define TICK_POLL_US 100
+#define WARM_MS (DSYHS_WARM_MS - DSYHS_MS)
+#define WARM_DIAL_MS (DSYHS_WARM_LEAST_MS - WARM_ANSWER_MS)
+#define WARM_ANSWER_MS 1000
+#define WARM_ANSWER 150
+#define WARM_GAP_MS 10
+#define SECOND_ANSWER_MS 30
 
 enum { KNOWN = 1 << 16, OPTIONS = 1 << 8 };
 
@@ -230,10 +236,16 @@ static int send_syns(int fd, const struct dsy_profile *p, const struct sockaddr_
     return rc;
 }
 
+static int left(uint64_t due, int ms) {
+    uint64_t now = dsyt_now_ms();
+    return now >= due ? 0 : due - now < (uint64_t)ms ? (int)(due - now) : ms;
+}
+
 static int open_up(int stop_fd, int fd, const struct dsy_profile *p, const uint8_t addr[4], uint16_t port,
                   int (*prepare)(int fd), int ms, struct dsy_dialed *at) {
     struct sockaddr_in dst = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = 0};
     int ttl = 64, hide, err = 0, fl = fcntl(fd, F_GETFL, 0), first = ms < RETRANSMIT_MS ? ms : RETRANSMIT_MS;
+    uint64_t due = dsyt_now_ms() + (uint64_t)ms;
     struct tcp_info ti = {0};
     socklen_t l = sizeof ttl, il = sizeof ti;
     memcpy(&dst.sin_addr, addr, 4);
@@ -256,6 +268,7 @@ static int open_up(int stop_fd, int fd, const struct dsy_profile *p, const uint8
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &l)) return errno;
         return err ? err : ECONNRESET;
     }
+    if (at->window && dsyt_wait(stop_fd, -1, 0, left(due, SECOND_ANSWER_MS)) < 0) return EINTR;
     return fcntl(fd, F_SETFL, fl) < 0 ? errno : 0;
 }
 
@@ -268,4 +281,83 @@ int dsyhs_connect(int stop_fd, int fd, const struct dsy_profile *p, const uint8_
     int rc = open_up(stop_fd, fd, p, addr, port, prepare, ms, at);
     dsyttl_read(raw, fd, at);
     return rc;
+}
+
+static int reusable(int (*prepare)(int fd), int type, int *fd) {
+    struct timeval tv = {.tv_sec = 1};
+    *fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | type, 0);
+    if (*fd < 0) return errno;
+    if (prepare(*fd)) return EPERM;
+    if (setsockopt(*fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) || set_int(*fd, SOL_SOCKET, SO_REUSEADDR, 1)) return errno;
+    return 0;
+}
+
+static int hear(int stop_fd, int fd, int ms) {
+    uint64_t due = dsyt_now_ms() + (uint64_t)ms;
+    size_t got = 0;
+    while (got < WARM_ANSWER) {
+        uint8_t b[256];
+        ssize_t r = recv(fd, b, sizeof b, MSG_DONTWAIT);
+        if (r > 0) {
+            got += (size_t)r;
+            continue;
+        }
+        if (r == 0 || (errno != EAGAIN && errno != EINTR)) return got ? 0 : ECONNRESET;
+        int up = dsyt_wait(stop_fd, fd, POLLIN, left(due, ms));
+        if (up < 0) return EINTR;
+        if (!up) return got ? 0 : ETIMEDOUT;
+    }
+    return 0;
+}
+
+static int warm_port(int stop_fd, int fd, const struct dsy_profile *p, uint32_t mark, const uint8_t addr[4], uint16_t port,
+                     const uint8_t *hello, size_t n, int (*prepare)(int fd), uint64_t due, uint8_t *alive, struct dsy_dialed *at) {
+    struct dsy_hello h;
+    if (dsy_hello_parse(hello, n, &h) == 1) n = h.end;
+    int err = dsyhs_connect(stop_fd, fd, p, addr, port, prepare, left(due, WARM_DIAL_MS), at);
+    if (err) return err;
+    *alive = 1;
+    at->connected = dsy_clock(fd);
+    int rc = dsy_play(fd, mark, at, hello, n, p);
+    if (rc) return rc == -1 ? ECONNRESET : rc;
+    return hear(stop_fd, fd, left(due, WARM_ANSWER_MS));
+}
+
+static int follow(int stop_fd, int *first, int fd, const struct dsy_profile *p, const uint8_t addr[4], uint16_t port,
+                  int (*prepare)(int fd), uint64_t end, struct dsy_dialed *at) {
+    struct sockaddr_in us;
+    socklen_t l = sizeof us;
+    if (getsockname(*first, (struct sockaddr *)&us, &l)) return errno;
+    if (bind(fd, (struct sockaddr *)&us, sizeof us)) return ECONNRESET;
+    close(*first);
+    *first = -1;
+    if (dsyt_wait(stop_fd, -1, 0, WARM_GAP_MS) < 0) return EINTR;
+    int err = dsyhs_connect(stop_fd, fd, p, addr, port, prepare, left(end, DSYHS_MS), at);
+    return err == EADDRNOTAVAIL ? ECONNRESET : err;
+}
+
+int dsyhs_warm(int stop_fd, const struct dsy_profile *p, uint32_t mark, const uint8_t addr[4], uint16_t port,
+               const uint8_t *hello, size_t n, int (*prepare)(int fd), int ms, struct dsy_dialed *at, int *fd) {
+    const struct linger reset = {1, 0};
+    uint64_t end = dsyt_now_ms() + (uint64_t)ms, due = end - (uint64_t)(ms > WARM_MS ? ms - WARM_MS : 0);
+    int err = ETIMEDOUT;
+    uint8_t alive = 0;
+    struct dsy_profile rest;
+    dsy_warmed(p, &rest);
+    *at = (struct dsy_dialed){0};
+    *fd = -1;
+    for (int i = 0; i < 2 && left(due, 1) && err > 0 && err != EINTR; i++) {
+        int first = -1;
+        err = reusable(prepare, 0, &first);
+        if (!err && setsockopt(first, SOL_SOCKET, SO_LINGER, &reset, sizeof reset)) err = errno;
+        if (!err) err = warm_port(stop_fd, first, p, mark, addr, port, hello, n, prepare, due, &alive, at);
+        if (!err) err = reusable(prepare, SOCK_NONBLOCK, fd);
+        if (!err) err = follow(stop_fd, &first, *fd, &rest, addr, port, prepare, end, at);
+        if (first >= 0) close(first);
+        if (!err) break;
+        if (*fd >= 0) close(*fd);
+        *fd = -1;
+    }
+    at->alive = alive;
+    return err;
 }

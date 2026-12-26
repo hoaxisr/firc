@@ -6,10 +6,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "firc/regdomain.h"
 #include "atomicfile.h"
 #include "dsyqgold.h"
+#include "dsyplan.h"
 #include "dsystrat.h"
 
 #define SNI_MAX 253
@@ -19,6 +21,7 @@
 #define REASON_MAX 20
 #define LEVELS 3
 #define OWN_FIRST (1 + DSY_BUILTIN_N)
+#define WARM_SLOT DSY_BUILTIN_N
 
 struct slot {
     uint32_t s, n;
@@ -184,16 +187,25 @@ struct keys {
     char k[LEVELS][KEY_MAX];
     int n;
     char hostkey[HOSTKEY_MAX];
+    bool video;
 };
 
 static const char *proto_prefix(enum dsy_proto p) {
     return p == DSY_QUIC ? "quic|" : "";
 }
 
+bool dsy_is_video(const char *host) {
+    static const char name[] = "googlevideo.com";
+    size_t n = host ? strlen(host) : 0, k = sizeof name - 1;
+    if (n < k || strcasecmp(host + n - k, name) != 0) return false;
+    return n == k || host[n - k - 1] == '.';
+}
+
 static void build_keys(struct dsy_mem *m, enum dsy_proto p, const char *host, struct keys *ks) {
     char par[SNI_MAX + 1];
     const char *pre = proto_prefix(p);
     ks->n = 0;
+    ks->video = p == DSY_TCP && dsy_is_video(host);
     snprintf(ks->k[ks->n++], KEY_MAX, "%shost:%s|route:%s", pre, host, m->token);
     if (firc_regdomain(host, par, sizeof par) && strcmp(par, host) != 0)
         snprintf(ks->k[ks->n++], KEY_MAX, "%sparent:%s|route:%s", pre, par, m->token);
@@ -518,6 +530,14 @@ enum { TIER_WON, TIER_PLAIN, TIER_UNTRIED_OWN, TIER_REST, TIER_FROZEN, TIER_LOST
 
 static int in_turn(int i, int last) { return i == 1 ? last : i > 1 && i <= last ? i - 1 : i; }
 
+static int warms_unproved(struct dsy_mem *m, const struct keys *ks, int id, uint64_t now_s) {
+    struct dsy_profile p;
+    int level = ks->n - 1;
+    if (ks->video || id < WARM_SLOT) return 0;
+    result(m, ks, id, now_s, &level);
+    return level == ks->n - 1 && dsystrat_tcp(id, &p) == 0 && dsy_warms(&p);
+}
+
 static int rank_locked(struct dsy_mem *m, enum dsy_proto p, const struct keys *ks, uint8_t *all, int top, uint64_t now_s) {
     double w[DSY_MEM_MAX];
     uint8_t tier[DSY_MEM_MAX];
@@ -525,7 +545,7 @@ static int rank_locked(struct dsy_mem *m, enum dsy_proto p, const struct keys *k
     if (ks) thaw(find(m, ks->k[0], fnv(ks->k[0])), now_s);
     const struct entry *he = ks ? host_entry(m, ks, now_s) : NULL;
     for (int id = 0; id <= top; id++) {
-        w[id] = ks ? weight(m, ks, id, now_s) : 0.5;
+        w[id] = !ks ? 0.5 : warms_unproved(m, ks, id, now_s) ? -1 : weight(m, ks, id, now_s);
         tier[id] = TIER_REST;
         int won = he && he->slot[id].s > 0;
         if (ks && !won && ((he && frozen(&he->slot[id], now_s)) || frozen_nearby(m, ks, id, now_s))) {
@@ -543,7 +563,7 @@ static int rank_locked(struct dsy_mem *m, enum dsy_proto p, const struct keys *k
     }
     int n = 0;
     for (int i = 0; i <= top; i++) {
-        int id = in_turn(i, p == DSY_QUIC ? DSY_QCAT_MAX : DSY_BUILTIN_N);
+        int id = in_turn(i, p == DSY_QUIC ? DSY_QCAT_MAX : WARM_SLOT - 1);
         if (!dsystrat_has(p, id)) continue;
         int j = n++;
         while (j > 0 && (tier[all[j - 1]] > tier[id] || (tier[all[j - 1]] == tier[id] && w[all[j - 1]] < w[id]))) {
@@ -551,6 +571,14 @@ static int rank_locked(struct dsy_mem *m, enum dsy_proto p, const struct keys *k
             j--;
         }
         all[j] = (uint8_t)id;
+    }
+    if (ks && ks->video && tier[WARM_SLOT] != TIER_FROZEN && !(he && he->slot[WARM_SLOT].n > 0)) {
+        int at = 0;
+        while (at < n && all[at] != WARM_SLOT) at++;
+        if (at > 1 && at < n) {
+            memmove(all + 2, all + 1, (size_t)(at - 1));
+            all[1] = WARM_SLOT;
+        }
     }
     return n;
 }

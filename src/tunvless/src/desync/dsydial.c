@@ -105,6 +105,7 @@ struct dsy_sess {
     uint8_t redialed;
     uint8_t opened;
     uint8_t hs_failed;
+    const char *hs_why;
     uint8_t hs_off;
     uint8_t udp;
     uint16_t port;
@@ -119,6 +120,7 @@ struct dsy_sess {
     uint64_t hold_due_ms;
     uint64_t trial_due_ms;
     uint64_t flow_due_ms;
+    uint64_t end_ms;
     uint64_t arm_ms;
     uint64_t dial_ms;
     uint8_t watch;
@@ -187,7 +189,14 @@ static void dsy_sni(const struct dsy_hello *h, const unsigned char *flight, char
     out[len] = 0;
 }
 
-static int dsy_dial(struct dsy_sess *s, int timeout_s, uint32_t fallback_mark, const struct dsy_profile *opens) {
+static void dsy_tune(int fd, int udp, int timeout_s) {
+    struct timeval tv = { .tv_sec = timeout_s };
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    if (!udp) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+}
+
+static int dsy_dial_once(struct dsy_sess *s, int timeout_s, uint32_t fallback_mark, const struct dsy_profile *opens, int *out) {
     int fam = s->v6 ? AF_INET6 : AF_INET;
     int fd = socket(fam, (s->udp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_CLOEXEC, 0);
     if (fd < 0) return errno;
@@ -204,10 +213,7 @@ static int dsy_dial(struct dsy_sess *s, int timeout_s, uint32_t fallback_mark, c
         close(fd);
         return EPERM;
     }
-    struct timeval tv = { .tv_sec = timeout_s };
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    int one = 1;
-    if (!s->udp) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    dsy_tune(fd, s->udp, timeout_s);
     int rc;
     if (s->v6) {
         struct sockaddr_in6 a;
@@ -236,6 +242,22 @@ static int dsy_dial(struct dsy_sess *s, int timeout_s, uint32_t fallback_mark, c
         close(fd);
         return err;
     }
+    *out = fd;
+    return 0;
+}
+
+static int dsy_warm_ms(const struct dsy_sess *s) {
+    uint64_t now = dsy_now_ms(), due = s->end_ms - DSY_TRIAL_MS;
+    if (!s->cat.tried || now + DSYHS_WARM_MS <= due) return DSYHS_WARM_MS;
+    return now < due ? (int)(due - now) : 0;
+}
+
+static int dsy_dial(struct dsy_sess *s, int timeout_s, uint32_t fallback_mark, const struct dsy_profile *opens) {
+    int fd = -1, warm = opens && dsy_warms(opens);
+    int rc = warm ? dsyhs_warm(-1, opens, g_mark, s->addr, s->port, s->flight, s->flight_n, tr_sock_prepare, dsy_warm_ms(s), &s->at, &fd)
+                  : dsy_dial_once(s, timeout_s, fallback_mark, opens, &fd);
+    if (rc) return rc;
+    if (warm) dsy_tune(fd, 0, timeout_s);
     dsy_set_nonblock(fd);
     s->fd = fd;
     s->answer_n = 0;
@@ -297,10 +319,10 @@ static void dsy_relearn(struct dsy_sess *s) {
         dsylearn_submit(s->cat.proto, s->cat.sni, s->addr, s->port, dsy_now_ms());
 }
 
-static void dsy_handshake_lost(struct dsy_sess *s) {
+static void dsy_handshake_lost(struct dsy_sess *s, uint64_t ms) {
     if (!s->hs_failed) return;
-    dsy_log_line(s->cat.sni, "", DSY_TCP, s->hs_failed, "loss", "connect", 0);
-    dsymem_record(g_mem, DSY_TCP, s->cat.sni, s->hs_failed, 0, 0, "connect", dsy_now_s());
+    dsy_log_line(s->cat.sni, "", DSY_TCP, s->hs_failed, "loss", s->hs_why, ms);
+    dsymem_record(g_mem, DSY_TCP, s->cat.sni, s->hs_failed, 0, 0, s->hs_why, dsy_now_s());
     s->hs_failed = 0;
     dsy_relearn(s);
 }
@@ -405,7 +427,7 @@ static void dsy_enter_race(struct dsy_sess *s) {
     dsycat_begin(&s->cat, g_mem, s->udp ? DSY_QUIC : DSY_TCP, sni, dsy_now_s());
     s->cat_active = 1;
     s->fsm.attempts_left = s->cat.attempts;
-    s->flow_due_ms = dsy_now_ms() + DSY_FLOW_DEADLINE_MS + DSY_TRIAL_MS;
+    s->flow_due_ms = s->end_ms = dsy_now_ms() + DSY_FLOW_DEADLINE_MS + DSY_TRIAL_MS;
     s->path = DP_RACE;
 }
 
@@ -571,7 +593,8 @@ static void dsy_keep_awake(int fd, const struct dsy_profile *p) {
 static void dsy_log_skip(const struct dsy_sess *s, uint8_t id, int rc) {
     char host[256], name[48] = "?", why[48] = "";
     dsystrat_id(DSY_TCP, id, name, sizeof name);
-    if (rc == DSY_ENOTTL) snprintf(why, sizeof why, ", the server answered with ttl %u", s->at.ttl);
+    if (rc == 0) snprintf(why, sizeof why, ", no time is left for its warm-up");
+    else if (rc == DSY_ENOTTL) snprintf(why, sizeof why, ", the server answered with ttl %u", s->at.ttl);
     else if (rc > 0) snprintf(why, sizeof why, ", its handshake failed: %.20s", dsycat_dial_reason(rc) ? dsycat_dial_reason(rc) : "local");
     fprintf(stderr, "tunvless[debug]: desync %s: strategy %s skipped%s\n", dsy_safe_host(s->cat.sni, host, sizeof host), name, why);
 }
@@ -679,18 +702,31 @@ static int dsy_connect(const void *ctx, void *sess, int timeout_s) {
         uint8_t how = s->replay;
         struct dsy_profile opens;
         s->opened = how == RP_PLAY ? dsy_opens(s, &opens) : 0;
+        while (s->opened && dsy_warms(&opens) && dsy_warm_ms(s) < DSYHS_WARM_LEAST_MS) {
+            dsy_log_skip(s, s->opened, 0);
+            s->cat.cur++;
+            s->opened = dsy_opens(s, &opens);
+        }
+        if (s->opened && dsy_warms(&opens)) s->flow_due_ms = s->end_ms - DSY_TRIAL_MS;
         int dr = how == RP_FALL ? dsy_dial(s, DSY_TRIAL_MS / 1000, g_fallback_mark, NULL)
                                 : dsy_dial(s, timeout_s, 0, s->opened ? &opens : NULL);
         if (dr != 0 && s->opened && s->path != DP_PINNED) {
-            dsy_log_skip(s, s->opened, dr);
-            if (dsycat_dial_reason(dr)) s->hs_failed = s->opened;
-            else dsymem_skipped(g_mem, s->opened, 1, dsy_now_s());
+            int lost = dsycat_dial_reason(dr) != NULL;
+            if (lost) {
+                s->hs_failed = s->opened;
+                s->hs_why = dsy_warms(&opens) ? "warm-up" : "connect";
+            } else {
+                dsymem_skipped(g_mem, s->opened, dr > 0 || dr == DSY_ENOTTL, dsy_now_s());
+            }
+            if (lost && s->at.alive) dsy_handshake_lost(s, dsy_now_ms() - t0);
+            else dsy_log_skip(s, s->opened, dr);
             s->hs_off = 1;
             if (s->path == DP_LEARNED && dsy_fallback_up()) dsy_to_fallback(s);
             else if (s->path == DP_LEARNED) s->path = DP_RACE;
+            if (lost && s->path == DP_RACE && s->cat.tried && dsy_now_ms() >= s->flow_due_ms) return dr;
             continue;
         }
-        if (dr == 0 && how != RP_FALL && !s->opened) dsy_handshake_lost(s);
+        if (dr == 0 && how != RP_FALL && !s->opened) dsy_handshake_lost(s, 0);
         if (dr != 0) {
             if (how == RP_FALL) {
                 s->arm_ms = t0;
@@ -698,13 +734,13 @@ static int dsy_connect(const void *ctx, void *sess, int timeout_s) {
                 continue;
             }
             if (s->path == DP_PINNED) {
-                const char *why = dsycat_dial_reason(dr);
-                dsy_log_attempt(s, "loss", why ? why : "local", dsy_now_ms() - t0);
+                const char *why = s->opened ? dsycat_open_reason(&opens, dr) : dsycat_dial_reason(dr);
+                dsy_log_attempt(s, "loss", why ? why : dr < 0 ? "play" : "local", dsy_now_ms() - t0);
                 if (dsy_fallback_up()) {
                     dsy_to_fallback(s);
                     continue;
                 }
-                if (!s->udp) return dr;
+                if (!s->udp) return dr < 0 ? ECONNRESET : dr;
                 dsy_qshut(s);
                 continue;
             }
@@ -872,6 +908,7 @@ static int dsy_flow_open(const void *ctx, void *sess, const struct flow_key *k, 
     s->fsm.attempts_left = 1;
     s->hold_due_ms = dsy_now_ms() + DSY_HELLO_TIMEOUT_MS;
     s->flow_due_ms = dsy_now_ms() + DSY_FLOW_DEADLINE_MS;
+    s->end_ms = s->flow_due_ms + DSY_TRIAL_MS;
     s->trial_due_ms = 0;
     s->arm_ms = 0;
     s->dial_ms = 0;

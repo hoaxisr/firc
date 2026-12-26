@@ -1,5 +1,7 @@
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -27,6 +29,50 @@ int __wrap_setsockopt(int fd, int level, int opt, const void *v, socklen_t n) {
         return -1;
     }
     return __real_setsockopt(fd, level, opt, v, n);
+}
+
+static int ports;
+int __real_bind(int fd, const struct sockaddr *a, socklen_t n);
+
+int __wrap_bind(int fd, const struct sockaddr *a, socklen_t n) {
+    const struct sockaddr_in *in = (const struct sockaddr_in *)(const void *)a;
+    const char *fail = getenv("DSY_BIND_FAILS");
+    if (in->sin_port && ports++ < (fail ? atoi(fail) : 0)) {
+        errno = EADDRINUSE;
+        return -1;
+    }
+    return __real_bind(fd, a, n);
+}
+
+int __real_connect(int fd, const struct sockaddr *a, socklen_t n);
+
+int __wrap_connect(int fd, const struct sockaddr *a, socklen_t n) {
+    const char *fail = getenv("DSY_SECOND_FAILS");
+    if (!fail || !ports) return __real_connect(fd, a, n);
+    ports = 0;
+    errno = atoi(fail);
+    return -1;
+}
+
+ssize_t __real_recv(int fd, void *b, size_t n, int flags);
+
+ssize_t __wrap_recv(int fd, void *b, size_t n, int flags) {
+    static int left = 1;
+    int type = 0;
+    socklen_t l = sizeof type;
+    getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &l);
+    if (type != SOCK_STREAM || !getenv("DSY_ONE_BYTE")) return __real_recv(fd, b, n, flags);
+    ssize_t r = left ? __real_recv(fd, b, 1, flags) : 0;
+    if (r > 0) left = 0;
+    return r;
+}
+
+static int open_files(void) {
+    DIR *d = opendir("/proc/self/fd");
+    int n = 0;
+    while (d && readdir(d)) n++;
+    if (d) closedir(d);
+    return n;
 }
 
 static size_t build_long(uint8_t *out, size_t cap, size_t pad, int name_last) {
@@ -59,6 +105,11 @@ static size_t build_long(uint8_t *out, size_t cap, size_t pad, int name_last) {
 static int as_it_is(int fd) {
     (void)fd;
     return 0;
+}
+
+static int with_ttl(int fd) {
+    int ttl = 57;
+    return setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl);
 }
 
 int main(int argc, char **argv) {
@@ -96,6 +147,17 @@ int main(int argc, char **argv) {
         flight = longbuf;
     }
 
+    const char *tail = getenv("DSY_TAIL");
+    if (tail) {
+        size_t extra = (size_t)atoi(tail);
+        if (extra < 5 || n + extra > sizeof longbuf) return 2;
+        memmove(longbuf, flight, n);
+        flight = longbuf;
+        memset(longbuf + n, 0xa5, extra);
+        memcpy(longbuf + n, (const uint8_t[]){0x17, 3, 3, 0, (uint8_t)(extra - 5)}, 5);
+        n += extra;
+    }
+
     static uint8_t more[131072];
     const char *upload = getenv("DSY_UPLOAD");
     size_t more_n = upload ? (size_t)atoi(upload) : 0;
@@ -124,7 +186,13 @@ int main(int argc, char **argv) {
     if (setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl) < 0) return 1;
     const char *dial = getenv("DSY_DIAL_MS");
     int err = 0;
-    if (dsy_own_handshake(&p)) err = dsyhs_connect(-1, fd, &p, (const uint8_t *)&sa.sin_addr, (uint16_t)port, as_it_is, dial ? atoi(dial) : 5000, &at);
+    if (dsy_warms(&p)) {
+        close(fd);
+        int was = open_files();
+        err = dsyhs_warm(-1, &p, mark, (const uint8_t *)&sa.sin_addr, (uint16_t)port, flight, n, with_ttl, dial ? atoi(dial) : DSYHS_WARM_MS, &at, &fd);
+        printf("files=%d alive=%d\n", open_files() - was, at.alive);
+        if (!err) fcntl(fd, F_SETFL, 0);
+    } else if (dsy_own_handshake(&p)) err = dsyhs_connect(-1, fd, &p, (const uint8_t *)&sa.sin_addr, (uint16_t)port, as_it_is, dial ? atoi(dial) : 5000, &at);
     else if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) err = errno;
     if (err) {
         printf("connect-fail %d\n", err);

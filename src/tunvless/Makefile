@@ -420,7 +420,7 @@ $(T)/dsyconfmatch: tests/dsyconfmatch.c tests/dsy-files.h src/desync/dsyframe.h 
 
 $(T)/dsyplay: tests/dsyplay.c tests/dsy-hello.h src/desync/dsyflow.h $(DESYNC_SRC) src/lib/osrand.c
 	@mkdir -p $(T)
-	$(CC) $(T_CFLAGS) -Wl,--wrap=setsockopt -o $@ tests/dsyplay.c $(DESYNC_SRC) src/lib/osrand.c
+	$(CC) $(T_CFLAGS) -Wl,--wrap=setsockopt,--wrap=bind,--wrap=recv,--wrap=connect -o $@ tests/dsyplay.c $(DESYNC_SRC) src/lib/osrand.c
 
 DSYPROBE_SRC := $(DESYNC_SRC) src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/reality.c src/proto/tls/roots.c $(FMLINK_SRC) $(SCRATCH_SRC)
 $(T)/dsyprobe: tests/dsyprobe.c tests/dsy-hello.h $(DSYPROBE_SRC) $(O)/scrypto.o $(O)/certzip.o $(HDR)
@@ -591,7 +591,7 @@ $(T)/dsycheckmatch $(T)/dsyfindmatch: $(T)/%: tests/%.c tests/unit.h src/desync/
 	$(CC) $(T_CFLAGS) -o $@ $< $(DSYC_SRC) $(T_CERTZIP) $(T_CRYPTO) -lm
 
 $(T)/dsylearnmatch: tests/dsylearnmatch.c tests/unit.h $(DSYL_SRC) src/desync/dsylearn.h src/desync/dsylprobe.h src/desync/dsyquic.h src/desync/dsymem.h src/proto/tls/reality.h tests/certgen.h $(T)/certgen.o $(T)/scrypto.o $(T)/certzip.o $(HDR)
-	$(CC) $(T_CFLAGS) $(TW_FLAGS) -o $@ tests/dsylearnmatch.c $(DSYL_SRC) $(T)/certgen.o $(T_CERTZIP) $(T_CRYPTO) -lm
+	$(CC) $(T_CFLAGS) $(TW_FLAGS) -Wl,--wrap=dsyl_tls_hello -o $@ tests/dsylearnmatch.c $(DSYL_SRC) $(T)/certgen.o $(T_CERTZIP) $(T_CRYPTO) -lm
 
 $(T)/hellofreeze: tests/hellofreeze.c tests/chello-frozen.h tests/chello-frozen-pq.h tests/chello-frozen-firefox.h src/proto/tls/reality.c src/proto/tls/reality.h src/lib/scrypto.h $(T)/scrypto.o
 	$(CC) $(T_CFLAGS) -o $@ tests/hellofreeze.c $(T_CRYPTO)

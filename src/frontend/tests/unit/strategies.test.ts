@@ -532,6 +532,12 @@ describe("a strategy in words", () => {
         "the packet that confirms the connection is hidden",
       ],
       ["window", "", "сайт отвечает мелкими кусками", "the site answers in small pieces"],
+      [
+        "warm",
+        "",
+        "сначала короткое пробное соединение, затем основное с того же порта",
+        "a short trial connection first, then the real one from the same port",
+      ],
       ["urgent", "", "лишний срочный байт в запросе", "an extra urgent byte in the hello"],
     ]) {
       assert.strictEqual(ru1(kind, arg), russian);

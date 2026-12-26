@@ -167,6 +167,14 @@ ctx.load_cert_chain(cert, key)
 
 segs = {}
 isn = {}
+asked = {}
+scales = {}
+told = {}
+server_isn = {}
+open_until = {}
+RECORD_HEADER = 5
+OPEN_AFTER = 150
+OPEN_FOR = 8
 pays = {}
 signed = set()
 urgent = set()
@@ -231,9 +239,9 @@ def is_probe(hs):
 
 
 def tcp_options(tcp):
-    kinds, p, end = set(), 20, (tcp[12] >> 4) * 4
+    kinds, p, end = {}, 20, (tcp[12] >> 4) * 4
     while p < end and tcp[p]:
-        kinds.add(tcp[p])
+        kinds[tcp[p]] = tcp[p + 2:p + tcp[p + 1]] if tcp[p] != 1 and p + 1 < end else b""
         if tcp[p] == 1:
             p += 1
         elif p + 1 < end and tcp[p + 1] >= 2:
@@ -260,6 +268,12 @@ def wire_verdict(name, rule, cport, need, data=b""):
     if rule == "md5-first":
         with seg_lock:
             return "answer" if cport in signed else "rst"
+    if rule.startswith("window-"):
+        late = rule == "window-ack"
+        time.sleep(0.03 if late else 0)
+        with seg_lock:
+            blind = (told[cport][1] if late else asked[cport]) < RECORD_HEADER or time.time() < open_until.get(cport, 0)
+        return "answer" if blind else "rst" if rule.startswith("window-rst") else "silent"
     fake = rule.split(":", 1)[1].encode()
     return "answer" if any(r > 100000 and fake in b for r, b in got) else "rst"
 
@@ -276,7 +290,12 @@ def verdict(name, src, hs=b"", cport=0, need=0, data=b""):
         return "answer"
     if rule == "probe-only":
         return "answer" if is_probe(hs) else "rst"
-    if rule in ("sni-dpi", "md5-first") or rule.startswith("fakeseq:") or rule.startswith("cut:"):
+    if rule.startswith("window-"):
+        with seg_lock:
+            n = seen[name] = seen.get(name, 0) + 1
+        if n <= int((rule.split(":", 1) + ["0"])[1]):
+            return "silent"
+    if rule in ("sni-dpi", "md5-first") or rule.startswith("window-") or rule.startswith("fakeseq:") or rule.startswith("cut:"):
         return wire_verdict(name, rule, cport, need, data)
     if rule.startswith("wan-delay:"):
         return "delay"
@@ -364,6 +383,17 @@ def peek_sni(c):
     return peek_hello(c)[0]
 
 
+def count_sent(tcp):
+    dport, seq = struct.unpack("!HI", tcp[2:8])
+    n = len(tcp) - (tcp[12] >> 4) * 4
+    with seg_lock:
+        if tcp[13] & 0x12 == 0x12:
+            server_isn[dport] = seq
+        elif n and dport in server_isn and ((seq + n - server_isn[dport] - 1) & 0xFFFFFFFF) >= OPEN_AFTER:
+            if time.time() >= open_until.get(dport, 0):
+                open_until[dport] = time.time() + OPEN_FOR
+
+
 def capture():
     s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
     s.bind((iface, 0))
@@ -378,6 +408,8 @@ def capture():
             continue
         pkt = data[14:]
         ihl = (pkt[0] & 0x0F) * 4
+        if pkt[9] == 6 and pkt[16:20] == cip:
+            count_sent(pkt[ihl:struct.unpack("!H", pkt[2:4])[0] or None])
         if pkt[9] != 6 or len(pkt) < ihl + 20 or pkt[12:16] != cip:
             continue
         tcp = pkt[ihl:]
@@ -388,10 +420,18 @@ def capture():
         seq = struct.unpack("!I", tcp[4:8])[0]
         if tcp[13] & 0x12 == 0x02:
             with seg_lock:
+                if isn.get(sport) != seq:
+                    scales[sport] = tcp_options(tcp).get(3, b"\0")[0]
+                    asked[sport] = struct.unpack("!H", tcp[14:16])[0] << scales[sport]
+                    told[sport] = (seq, asked[sport])
+                    pays.pop(sport, None)
+                    signed.discard(sport)
+                    urgent.discard(sport)
                 isn[sport] = seq
-                pays.pop(sport, None)
-                signed.discard(sport)
-                urgent.discard(sport)
+        elif tcp[13] & 0x14 == 0x10 and pkt[8] > 1 and sport in told:
+            with seg_lock:
+                if (seq - told[sport][0]) & 0xFFFFFFFF < 1 << 31:
+                    told[sport] = (seq, max(told[sport][1], struct.unpack("!H", tcp[14:16])[0] << scales[sport]))
         if len(tcp) - doff > 0:
             with seg_lock:
                 segs[sport] = segs.get(sport, 0) + 1
@@ -725,7 +765,7 @@ def handle(c, n):
 
 
 def main():
-    wire = any(r in ("sni-dpi", "md5-first") or r.startswith("fakeseq:") or r.startswith("cut:") for r in rules.values())
+    wire = any(r in ("sni-dpi", "md5-first") or r.startswith("window-") or r.startswith("fakeseq:") or r.startswith("cut:") for r in rules.values())
     if mode in ("dpi", "rstcap") or (mode == "srv" and wire):
         threading.Thread(target=capture, daemon=True).start()
         time.sleep(0.2)
@@ -742,6 +782,8 @@ def main():
     n = 0
     while True:
         c, _ = srv.accept()
+        if os.environ.get("DSY_TTL_THEN"):
+            srv.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, int(os.environ["DSY_TTL_THEN"]))
         n += 1
         threading.Thread(target=handle, args=(c, n), daemon=True).start()
 

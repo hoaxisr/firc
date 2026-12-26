@@ -71,7 +71,7 @@ struct dsy_stage {
     uint16_t frag, min, max, skip;
     int16_t grow;
     uint16_t wsize;
-    uint8_t scale, scaled, oob;
+    uint8_t scale, scaled, oob, warm;
     char urp[32];
     struct dsy_range out;
 };

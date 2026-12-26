@@ -69,6 +69,7 @@ enum key {
     K_FILL_OFFSET,
     K_WSIZE,
     K_SCALE,
+    K_WARM,
     K_URP,
     K_CHAR,
     K_BYTE,
@@ -121,6 +122,7 @@ static const struct known keys[] = {
     {"delay", BIT(DSY_SEND), K_REFUSED},
     {"wsize", BIT(DSY_WSSIZE), K_WSIZE},
     {"scale", BIT(DSY_WSSIZE), K_SCALE},
+    {"warm", BIT(DSY_WSSIZE), K_WARM},
     {"forced_cutoff", BIT(DSY_WSSIZE), K_REFUSED},
     {"urp", BIT(DSY_OOB), K_URP},
     {"char", BIT(DSY_OOB), K_CHAR},
@@ -831,6 +833,7 @@ static int set(const struct dsy_defs *d, struct dsy_stage *s, const struct known
     case K_TLS_MOD: l->mods = *a; break;
     case K_OPTIONAL: l->optional = 1; break;
     case K_NODROP: s->nodrop = 1; break;
+    case K_WARM: s->warm = 1; break;
     case K_TS_UP: s->ts_up = 1; break;
     case K_IP_ID: return set_ip_id(s, a, to);
     case K_IP_ID_CONN: l->conn = 1; break;
@@ -1224,6 +1227,7 @@ static void add_stage(struct sink *k, const struct dsy_stage *s) {
     if (s->skip) add_num(k, ":pattern_offset=", s->skip);
     if (s->wsize) add_num(k, ":wsize=", s->wsize);
     if (s->scaled) add_num(k, ":scale=", s->scale);
+    if (s->warm) add_text(k, ":warm", "");
     if (s->urp[0]) add_text(k, ":urp=", s->urp);
     if (s->oob) add_num(k, ":byte=", s->oob);
     if (s->out.from) {
