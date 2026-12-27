@@ -128,6 +128,11 @@ if ! sh "$DIR/run_disabled_flag_diff.sh"; then
     fail=1
 fi
 
+echo "== differential: the init script after a daemon that ended"
+if ! sh "$DIR/run_respawn_diff.sh"; then
+    fail=1
+fi
+
 echo "== differential: a real daemon with the disabled flag"
 if ! sh "$DIR/run_disabled_daemon_diff.sh"; then
     fail=1

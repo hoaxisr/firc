@@ -32,6 +32,9 @@ FIRSTRUN="$INITDIR/.first-run"
 # Seconds from launch to answering on the socket; a younger daemon without one is still starting.
 START_BUDGET=60
 DISABLED=/opt/etc/firc/disabled
+RAN="$INITDIR/.ran"
+DEATHS_MAX=3
+DEATHS_SPAN=600
 
 ACTION=$1
 
@@ -103,8 +106,8 @@ daemon_age() {
   expr `now_s` - $ST / 100
 }
 
-# The daemon reads SIGTERM on its event loop, so a stuck one needs KILL.
 kill_daemon() {
+  rm -f "$RAN" 2>/dev/null
   kill `pidof $PROC` 2>/dev/null
   COUNTER=0
   while [ -n "`pidof $PROC`" -a "$COUNTER" -lt "$1" ]; do
@@ -134,6 +137,7 @@ clear_wedged() {
 wait_ready() {
   wait_up "$1"
   R=$?
+  [ "$R" = 0 ] && ensure_initdir && echo "$RUN" > "$RAN" 2>/dev/null
   touch "$CHECKED" 2>/dev/null
   return $R
 }
@@ -175,13 +179,57 @@ start_lines() {
   exec logger -t $PROC
 }
 
-# Detached from the caller's descriptors, or `$(S99firc start)` would wait for the daemon to exit.
+release_rules() {
+  [ -z "`pidof $PROC`" ] && [ ! -e "$DISABLED" ] && [ ! -e "$STOPPED" ] || return 0
+  $PROC --release > /dev/null 2>&1 &&
+    logger "$DESC is down and its rules are removed: DNS works, every site opens past the tunnels."
+}
+
+ours() {
+  R=
+  read -r R 2>/dev/null < "$RAN"
+  [ -n "$R" ] && [ "$R" = "$RUN" ] && [ ! -e "$DISABLED" ]
+}
+
+died() {
+  while loop_pid > /dev/null; do
+    ours || return 1
+    sleep 5
+  done
+  ours && [ -z "`pidof $PROC`" ] || return 1
+  NOW=`now_s`
+  if [ -z "$SINCE" ] || [ "`expr $NOW - $SINCE`" -gt "$DEATHS_SPAN" ]; then
+    SINCE=$NOW
+    DEATHS=0
+  fi
+  DEATHS=`expr $DEATHS + 1`
+  if [ "$DEATHS" -gt "$DEATHS_MAX" ]; then
+    logger "$DESC ended by itself $DEATHS times in `expr $DEATHS_SPAN / 60` minutes; giving up until the next start."
+    rm -f "$RAN"
+    release_rules
+    return 1
+  fi
+  logger "$DESC ended by itself; starting it again."
+  sleep 1
+  ours
+}
+
+keep_running() {
+  trap '' HUP
+  SINCE=
+  while :; do
+    ( trap - HUP; exec $PREARGS $PROC $ARGS ) 2>&1 | start_lines "$KEEP"
+    KEEP=/dev/null
+    died || return 0
+  done
+}
+
 launch() {
   load_tun
   KEEP=/dev/null
-  ensure_initdir && rm -f "$LASTOUT" "$CHECKED" && KEEP="$LASTOUT"
-  # reset HUP: the boot loop ignores it, and an ignored disposition survives exec
-  ( trap - HUP; exec > /dev/null 2>&1 < /dev/null; $PREARGS $PROC $ARGS 2>&1 | start_lines "$KEEP" ) &
+  ensure_initdir && rm -f "$LASTOUT" "$CHECKED" "$RAN" && KEEP="$LASTOUT"
+  RUN="$$ `cut -d' ' -f1 /proc/uptime`"
+  ( exec > /dev/null 2>&1 < /dev/null; keep_running ) &
 }
 
 say_last() {
@@ -259,6 +307,7 @@ startup_loop() {
       logger "Started $DESC `version` (attempt #$ATTEMPT)."
     else
       logger "Failed to start $DESC (attempt #$ATTEMPT); next in $BACKOFF s."
+      release_rules
       SLEPT=0
       while [ "$SLEPT" -lt "$BACKOFF" ] && in_boot_window; do
         sleep $STEP
@@ -289,6 +338,7 @@ startup_loop() {
       1) logger "$DESC was left starting and is not watched any more; run `basename $0` check." ;;
       2) logger "$DESC does not answer and would not die; it still holds the instance lock." ;;
     esac
+    release_rules
   fi
   [ "`loop_pid`" = "$SELF" ] && rm -f "$LOOPPID"
   ready && return 0
@@ -333,6 +383,7 @@ start() {
     spawn_loop
   elif [ -z "$READY_NOW" ]; then
     kill_daemon 5
+    release_rules
   fi
 
   if [ -z "$READY_NOW" ]; then
@@ -348,19 +399,20 @@ start() {
 }
 
 mark_stopped() {
+  rm -f "$RAN" 2>/dev/null
   ensure_initdir && touch "$STOPPED" 2>/dev/null && return 0
   logger "$DESC: cannot write $STOPPED; a start already under way may bring the daemon back."
 }
 
 stop() {
   echo -e -n "$ansi_white Shutting down $DESC... $ansi_std"
+  LATE=
+  [ -n "`pidof $PROC`" ] || LATE=1
   mark_stopped
-  # Kill the boot loop first, or it brings the daemon back; trust its pid only if the dir is ours.
-  LOOP_KILLED=
   if ensure_initdir; then
     LP=`loop_pid` && {
       kill "$LP" 2>/dev/null
-      LOOP_KILLED=1
+      LATE=1
       COUNTER=0
       while [ "`loop_pid`" = "$LP" ] && [ "$COUNTER" -lt 5 ]; do
         sleep 1
@@ -373,8 +425,7 @@ stop() {
     logger "$DESC: $INITDIR is not usable; the boot loop is not looked for."
   fi
   kill_daemon 60
-  if [ -n "$LOOP_KILLED" ]; then
-    # A loop killed right after launching leaves a daemon the sweep above missed.
+  if [ -n "$LATE" ]; then
     sleep 1
     [ -n "`pidof $PROC`" ] && kill_daemon 5
   fi
@@ -415,7 +466,7 @@ for PROC in $PROCS; do
       start
       ;;
     stop)
-      if [ -n "`pidof $PROC`" ] || [ -f "$LOOPPID" ]; then
+      if [ -n "`pidof $PROC`" ] || [ -f "$LOOPPID" ] || [ -f "$RAN" ]; then
         stop
       else
         mark_stopped
@@ -423,7 +474,7 @@ for PROC in $PROCS; do
       fi
       ;;
     restart)
-      if [ -n "`pidof $PROC`" ] || [ -f "$LOOPPID" ]; then
+      if [ -n "`pidof $PROC`" ] || [ -f "$LOOPPID" ] || [ -f "$RAN" ]; then
         stop || exit 255
       fi
       start
