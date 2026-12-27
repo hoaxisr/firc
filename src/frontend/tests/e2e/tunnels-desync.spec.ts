@@ -3,7 +3,14 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 import { MockStrategies } from "../../dev/strategies";
 import { answerConfirm } from "./pages/confirm";
 import { setup } from "./pages/StrategiesPage";
-import { state, stubDaemon, tunnel, TunnelsPage, type Daemon } from "./pages/TunnelsPage";
+import {
+  state,
+  stubDaemon,
+  tunnel,
+  TunnelsPage,
+  unfoldStrategies,
+  type Daemon,
+} from "./pages/TunnelsPage";
 
 const AT = Math.floor(Date.parse("2026-06-01T12:00:00Z") / 1000);
 
@@ -227,6 +234,7 @@ test.describe("Desync tunnels", () => {
       await page.addInitScript(() =>
         localStorage.setItem("locale", JSON.stringify({ value: "ru" })),
       );
+      await unfoldStrategies(page);
       await page.setViewportSize({ width, height: 900 });
       const long = `${"a".repeat(52)}.example`;
       const mine = "x".repeat(32);

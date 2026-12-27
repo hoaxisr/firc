@@ -1272,6 +1272,7 @@
   "{n} names remembered (2-4)": "запомнено имён: {n}",
   "{n} names remembered": "запомнено имён: {n}",
   "Strategy memory": "Память стратегий",
+  "Yours: {n} · built-in: {m}": "Ваших: {n} · встроенных: {m}",
   "Clear the memory": "Очистить память",
   "Clear the memory of {device}?": "Очистить память {device}?",
   "The tunnel forgets the strategies it found and looks for them again.": "Туннель забудет найденные стратегии и будет искать их заново.",

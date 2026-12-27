@@ -87,6 +87,11 @@ export type Daemon = {
   speedAnswer: ((body: Json, route: Route) => Promise<void> | void) | null;
 };
 
+export const unfoldStrategies = (page: Page) =>
+  page.addInitScript(() => {
+    localStorage.setItem("strategies_open", JSON.stringify({ value: { open: true } }));
+  });
+
 export const SPEED_IDLE = {
   iperf3: true,
   running: null,

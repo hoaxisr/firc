@@ -133,41 +133,43 @@ test.describe("The dialog that finds strategies", () => {
     await expect(ui.name(1)).toBeFocused();
   });
 
-  test("closing leaves the search running, and the block tells of it, opens and stops it", async ({
-    page,
-  }) => {
-    const ui = await open(page);
-    await search(ui);
-    ui.advance(1 + 6);
-    await expect(ui.summary).toContainText("найдено 3");
-    await page.keyboard.press("Escape");
-    await expect(ui.dialog).toHaveCount(0);
-    await expect(ui.find).toBeFocused();
-    await expect(ui.line).toContainText("Идёт подбор для rutracker.org: 110 из 331, найдено 3");
-    ui.advance(2);
-    await expect(ui.line).toContainText("147 из 331, найдено 4");
-    expect(ui.asked("DELETE", "/strategy-check")).toEqual([]);
+  for (const folded of [false, true]) {
+    test(`closing leaves the search running, and the block tells of it, opens and stops it${folded ? ", folded" : ""}`, async ({
+      page,
+    }) => {
+      const ui = await open(page, { folded });
+      await search(ui);
+      ui.advance(1 + 6);
+      await expect(ui.summary).toContainText("найдено 3");
+      await page.keyboard.press("Escape");
+      await expect(ui.dialog).toHaveCount(0);
+      await expect(ui.find).toBeFocused();
+      await expect(ui.line).toContainText("Идёт подбор для rutracker.org: 110 из 331, найдено 3");
+      ui.advance(2);
+      await expect(ui.line).toContainText("147 из 331, найдено 4");
+      expect(ui.asked("DELETE", "/strategy-check")).toEqual([]);
 
-    await ui.enter();
-    await expect(ui.line).toContainText("Идёт подбор для rutracker.org: 147 из 331, найдено 4");
-    await ui.line.getByRole("button", { name: "Открыть" }).click();
-    await expect(ui.site).toHaveValue("rutracker.org");
-    expect(await ui.order()).toEqual([3, 2, 4]);
-    await expect(ui.main).toBeFocused();
-    await page.keyboard.press("Escape");
+      await ui.enter();
+      await expect(ui.line).toContainText("Идёт подбор для rutracker.org: 147 из 331, найдено 4");
+      await ui.line.getByRole("button", { name: "Открыть" }).click();
+      await expect(ui.site).toHaveValue("rutracker.org");
+      expect(await ui.order()).toEqual([3, 2, 4]);
+      await expect(ui.main).toBeFocused();
+      await page.keyboard.press("Escape");
 
-    await ui.line.getByRole("button", { name: "Остановить" }).click();
-    await expect(ui.line).toContainText("Подбор для rutracker.org закончен, найдено 4");
-    await expect(ui.line.getByRole("button")).toHaveText(["Открыть"]);
-    expect(ui.asked("DELETE", "/strategy-check").map((r) => r.path)).toEqual([
-      "/strategy-check?id=1",
-    ]);
-    await ui.line.getByRole("button", { name: "Открыть" }).click();
-    await expect(ui.summary).toHaveText("Подбор остановлен. Проверено 147 из 331, найдено 4");
-    await expect(ui.dialog.getByRole("button", { name: "Добавить 2" })).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(ui.line).toHaveCount(0);
-  });
+      await ui.line.getByRole("button", { name: "Остановить" }).click();
+      await expect(ui.line).toContainText("Подбор для rutracker.org закончен, найдено 4");
+      await expect(ui.line.getByRole("button")).toHaveText(["Открыть"]);
+      expect(ui.asked("DELETE", "/strategy-check").map((r) => r.path)).toEqual([
+        "/strategy-check?id=1",
+      ]);
+      await ui.line.getByRole("button", { name: "Открыть" }).click();
+      await expect(ui.summary).toHaveText("Подбор остановлен. Проверено 147 из 331, найдено 4");
+      await expect(ui.dialog.getByRole("button", { name: "Добавить 2" })).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(ui.line).toHaveCount(0);
+    });
+  }
 
   test("a second tab shows the search with its site and set and can stop it", async ({ page }) => {
     const ui = await open(page);
@@ -951,16 +953,20 @@ test.describe("The dialog that finds strategies", () => {
     await expect(ui.section.getByRole("alert")).toHaveCount(0);
   });
 
-  test("a stop the router refuses is told in the block", async ({ page }) => {
-    const ui = await open(page);
-    elsewhere(ui);
-    ui.advance(1 + 8);
-    ui.daemon.answer = (method) =>
-      method === "DELETE" ? { status: 500, body: { error: "it did not work" } } : null;
-    await ui.line.getByRole("button", { name: "Остановить" }).click();
-    await expect(ui.section.getByRole("alert")).toContainText("it did not work");
-    await expect(ui.line).toContainText("Идёт подбор");
-  });
+  for (const folded of [false, true]) {
+    test(`a stop the router refuses is told in the block${folded ? ", folded" : ""}`, async ({
+      page,
+    }) => {
+      const ui = await open(page, { folded });
+      elsewhere(ui);
+      ui.advance(1 + 8);
+      ui.daemon.answer = (method) =>
+        method === "DELETE" ? { status: 500, body: { error: "it did not work" } } : null;
+      await ui.line.getByRole("button", { name: "Остановить" }).click();
+      await expect(ui.section.getByRole("alert")).toContainText("it did not work");
+      await expect(ui.line).toContainText("Идёт подбор");
+    });
+  }
 
   test("a stop on its way greys the button, in the dialog and in the block", async ({ page }) => {
     const ui = await open(page);
@@ -1015,36 +1021,40 @@ test.describe("The dialog that finds strategies", () => {
     await expect(ui.line.getByRole("button", { name: "Открыть" })).toBeFocused();
   });
 
-  test("an add refused after the dialog was closed is told in the block", async ({ page }) => {
-    const ui = await open(page);
-    await search(ui);
-    ui.advance(30);
-    await expect(ui.summary).toHaveText("Прошли все 331, найдено 7");
-    let answer!: () => void;
-    ui.daemon.answer = (method, path, body) =>
-      method === "POST" && path === "/strategies"
-        ? new Promise((resolve) => {
-            answer = () => {
-              ui.daemon.mock.own.push({
-                name: "strategy-4",
-                text: "--lua-desync=multisplit:pos=77",
-              });
-              resolve(ui.daemon.mock.add(body.strategies));
-            };
-          })
-        : null;
-    await calm(page);
-    await ui.dialog.getByRole("button", { name: "Добавить 3" }).click();
-    await expect.poll(() => ui.asked("POST", "/strategies").length).toBe(1);
-    await page.keyboard.press("Escape");
-    await expect(ui.dialog).toHaveCount(0);
-    answer();
-    const alert = ui.section.locator("[data-add-refused]");
-    await expect(alert).toHaveText("Стратегии не добавлены. Имя strategy-4 уже занято");
-    await expect(ui.dialog).toHaveCount(0);
-    await ui.find.click();
-    await expect(alert).toHaveCount(0);
-  });
+  for (const folded of [false, true]) {
+    test(`an add refused after the dialog was closed is told in the block${folded ? ", folded" : ""}`, async ({
+      page,
+    }) => {
+      const ui = await open(page, { folded });
+      await search(ui);
+      ui.advance(30);
+      await expect(ui.summary).toHaveText("Прошли все 331, найдено 7");
+      let answer!: () => void;
+      ui.daemon.answer = (method, path, body) =>
+        method === "POST" && path === "/strategies"
+          ? new Promise((resolve) => {
+              answer = () => {
+                ui.daemon.mock.own.push({
+                  name: "strategy-4",
+                  text: "--lua-desync=multisplit:pos=77",
+                });
+                resolve(ui.daemon.mock.add(body.strategies));
+              };
+            })
+          : null;
+      await calm(page);
+      await ui.dialog.getByRole("button", { name: "Добавить 3" }).click();
+      await expect.poll(() => ui.asked("POST", "/strategies").length).toBe(1);
+      await page.keyboard.press("Escape");
+      await expect(ui.dialog).toHaveCount(0);
+      answer();
+      const alert = ui.section.locator("[data-add-refused]");
+      await expect(alert).toHaveText("Стратегии не добавлены. Имя strategy-4 уже занято");
+      await expect(ui.dialog).toHaveCount(0);
+      await ui.find.click();
+      await expect(alert).toHaveCount(0);
+    });
+  }
 
   test("an added find whose strategy is deleted elsewhere can be ticked again", async ({
     page,
@@ -1162,37 +1172,41 @@ test.describe("The dialog that finds strategies", () => {
     await expect(ui.summary).toContainText("Подбор остановлен");
   });
 
-  test("from the button to the added row by keyboard alone", async ({ page }) => {
-    const ui = await open(page);
-    await ui.find.focus();
-    await page.keyboard.press("Enter");
-    await expect(ui.site).toBeFocused();
-    const reach = async (target: ReturnType<Page["locator"]>) => {
-      for (let i = 0; i < 40; i++) {
-        if (await target.evaluate((el) => el === document.activeElement)) return;
-        await page.keyboard.press("Tab");
-      }
-      throw new Error("not reached with Tab");
-    };
-    await reach(ui.dialog.getByRole("radio", { name: "Быстро" }));
-    await page.keyboard.press("ArrowDown");
-    await expect(ui.dialog.getByRole("radio", { name: "Полностью" })).toBeChecked();
-    await reach(ui.main);
-    await page.keyboard.press("Enter");
-    await expect(ui.main).toHaveText("Остановить");
-    await expect(ui.main).toBeFocused();
-    ui.advance(30);
-    await expect(ui.main).toHaveText("Подобрать снова");
-    await reach(ui.candidate(4).getByRole("button", { name: "ещё 2 похожие" }));
-    await page.keyboard.press("Space");
-    await expect(ui.candidate(5)).toBeVisible();
-    await calm(page);
-    await reach(addButton(ui));
-    await page.keyboard.press("Enter");
-    await expect(ui.dialog).toHaveCount(0);
-    const { name } = ui.asked("POST", "/strategies")[0].body.strategies[0];
-    await expect(ui.section.getByRole("button", { name, exact: true })).toBeFocused();
-  });
+  for (const folded of [false, true]) {
+    test(`from the button to the added row by keyboard alone${folded ? ", from a folded block" : ""}`, async ({
+      page,
+    }) => {
+      const ui = await open(page, { folded });
+      await ui.find.focus();
+      await page.keyboard.press("Enter");
+      await expect(ui.site).toBeFocused();
+      const reach = async (target: ReturnType<Page["locator"]>) => {
+        for (let i = 0; i < 40; i++) {
+          if (await target.evaluate((el) => el === document.activeElement)) return;
+          await page.keyboard.press("Tab");
+        }
+        throw new Error("not reached with Tab");
+      };
+      await reach(ui.dialog.getByRole("radio", { name: "Быстро" }));
+      await page.keyboard.press("ArrowDown");
+      await expect(ui.dialog.getByRole("radio", { name: "Полностью" })).toBeChecked();
+      await reach(ui.main);
+      await page.keyboard.press("Enter");
+      await expect(ui.main).toHaveText("Остановить");
+      await expect(ui.main).toBeFocused();
+      ui.advance(30);
+      await expect(ui.main).toHaveText("Подобрать снова");
+      await reach(ui.candidate(4).getByRole("button", { name: "ещё 2 похожие" }));
+      await page.keyboard.press("Space");
+      await expect(ui.candidate(5)).toBeVisible();
+      await calm(page);
+      await reach(addButton(ui));
+      await page.keyboard.press("Enter");
+      await expect(ui.dialog).toHaveCount(0);
+      const { name } = ui.asked("POST", "/strategies")[0].body.strategies[0];
+      await expect(ui.section.getByRole("button", { name, exact: true })).toBeFocused();
+    });
+  }
 
   for (const locale of ["ru", "en"]) {
     test(`320 px hold the block and every state of the dialog, ${locale}`, async ({ page }) => {

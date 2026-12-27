@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { answerConfirm } from "./pages/confirm";
-import { state, stubDaemon, tunnel, TunnelsPage } from "./pages/TunnelsPage";
+import { state, stubDaemon, tunnel, TunnelsPage, unfoldStrategies } from "./pages/TunnelsPage";
 
 type Row = Record<string, any>;
 
@@ -181,7 +181,13 @@ async function strategyDaemon(page: Page, init: Partial<Seen>): Promise<Seen> {
   return seen;
 }
 
-type Options = { locale?: string; phone?: boolean; desync?: boolean; seen?: Partial<Seen> };
+type Options = {
+  locale?: string;
+  phone?: boolean;
+  desync?: boolean;
+  folded?: boolean;
+  seen?: Partial<Seen>;
+};
 
 async function setup(page: Page, options: Options = {}) {
   const seen = await strategyDaemon(page, options.seen ?? {});
@@ -190,6 +196,7 @@ async function setup(page: Page, options: Options = {}) {
       localStorage.setItem("locale", JSON.stringify({ value }));
     }, options.locale);
   }
+  if (!options.folded) await unfoldStrategies(page);
   await stubDaemon(page, {
     tunnels: [tunnel("dsy", "tunvless1", { desync: options.desync ?? true })],
     states: [],
@@ -1057,6 +1064,70 @@ test.describe("The strategies block", () => {
         .map((x) => x.className || x.tagName);
     });
     expect(spill).toEqual([]);
+  });
+
+  test("the block is folded at first, tells its counts and remembers being opened", async ({
+    page,
+  }) => {
+    const { tunnels, section, rows } = await setup(page, { folded: true });
+    const fold = section.getByRole("button", { name: "Bypass strategies", exact: true });
+    const about = section.locator("[data-strategies-about]");
+    await expect(about).toHaveText("Yours: 6 · built-in: 7");
+    await expect(fold).toHaveAttribute("aria-expanded", "false");
+    await expect(rows).toHaveCount(0);
+    await expect(section.getByRole("button", { name: /^Built-in/ })).toHaveCount(0);
+    await fold.focus();
+    await page.keyboard.press("Enter");
+    await expect(fold).toHaveAttribute("aria-expanded", "true");
+    await expect(rows).toHaveCount(6);
+    await expect(fold).toBeFocused();
+    await expect(about).toHaveText(
+      "The tunnel tries your new strategies first and remembers what worked",
+    );
+    const body = await fold.getAttribute("aria-controls");
+    await expect(page.locator(`#${body}`).locator("[data-strategies-own]")).toHaveCount(1);
+    await tunnels.open();
+    await expect(rows).toHaveCount(6);
+    await fold.click();
+    await expect(rows).toHaveCount(0);
+    await tunnels.open();
+    await expect(about).toHaveText("Yours: 6 · built-in: 7");
+    await expect(rows).toHaveCount(0);
+  });
+
+  test("the folded block counts in Russian", async ({ page }) => {
+    const { section } = await setup(page, { folded: true, locale: "ru" });
+    await expect(section.locator("[data-strategies-about]")).toHaveText("Ваших: 6 · встроенных: 7");
+  });
+
+  test("a folded block still says its list did not load and asks again", async ({ page }) => {
+    const { seen, section, rows } = await setup(page, { folded: true, seen: { failGets: 1000 } });
+    await expect(section.getByRole("alert")).toContainText("Could not load strategies");
+    seen.failGets = 0;
+    const retry = section.getByRole("button", { name: "Try again" });
+    await retry.focus();
+    await page.keyboard.press("Enter");
+    await expect(section.getByRole("alert")).toHaveCount(0);
+    await expect(section.locator("[data-strategies-about]")).toHaveText("Yours: 6 · built-in: 7");
+    await expect(section.locator("[data-strategies-add]")).toBeFocused();
+    await expect(rows).toHaveCount(0);
+  });
+
+  test("files are not asked for by the polls while the block is folded", async ({ page }) => {
+    const files = [spareFile("spare.bin")];
+    const { seen, section } = await setup(page, { seen: { files } });
+    await section.getByRole("button", { name: /^Files/ }).click();
+    await expect(section.locator("[data-strategies-files]")).toBeVisible();
+    let asked = 0;
+    page.on("request", (request) => {
+      if (/\/strategy-files$/.test(request.url())) asked++;
+    });
+    await expect.poll(() => asked, { timeout: 8000 }).toBeGreaterThan(0);
+    await section.locator("[data-strategies-fold]").click();
+    await twoPolls(seen);
+    const before = asked;
+    await twoPolls(seen);
+    expect(asked).toBe(before);
   });
 
   test("no block and no polling while no tunnel is a desync tunnel", async ({ page }) => {

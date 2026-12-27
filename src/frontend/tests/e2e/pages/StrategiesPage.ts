@@ -1,7 +1,7 @@
 import { expect, type Page, type Route } from "@playwright/test";
 
 import { MockStrategies, type MockOwn } from "../../../dev/strategies";
-import { state, stubDaemon, tunnel, TunnelsPage } from "./TunnelsPage";
+import { state, stubDaemon, tunnel, TunnelsPage, unfoldStrategies } from "./TunnelsPage";
 
 export type Json = Record<string, any>;
 
@@ -19,6 +19,7 @@ type Options = {
   unreadable?: string[];
   locale?: string;
   phone?: boolean;
+  folded?: boolean;
   steps?: number;
   running?: boolean;
   daemon?: Daemon;
@@ -91,6 +92,7 @@ export async function setup(page: Page, options: Options = {}) {
       localStorage.setItem("locale", JSON.stringify({ value }));
     }, options.locale);
   }
+  if (!options.folded) await unfoldStrategies(page);
   const states = tunnels.map(({ id, device }) => state(id, device));
   await stubDaemon(page, {
     tunnels: tunnels as any,
@@ -118,7 +120,9 @@ export async function setup(page: Page, options: Options = {}) {
   await enter();
   const section = page.locator("[data-strategies]");
   await expect(
-    section.getByRole("button", { name: /^(Built-in for sites|Встроенные для сайтов)/ }),
+    options.folded
+      ? section.locator("[data-strategies-about]").filter({ hasText: /\d/ })
+      : section.getByRole("button", { name: /^(Built-in for sites|Встроенные для сайтов)/ }),
   ).toBeVisible();
   const dialog = page.getByRole("dialog");
   const asked = (method: string, path: string) =>

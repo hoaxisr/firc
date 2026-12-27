@@ -3,6 +3,7 @@
 
   import Button from "../../../components/ui/Button.svelte";
   import { locale, t } from "../../../data/locale.svelte";
+  import { strategyPrefs } from "../../../data/strategy-prefs.svelte";
   import { ask } from "../../../utils/confirm.svelte";
   import {
     fileFailure,
@@ -39,6 +40,7 @@
   let refused = $state("");
   let unfolded = $state({ sites: false, quic: false });
   let showFiles = $state(false);
+  const open = $derived(strategyPrefs.current.open);
 
   $effect(() => {
     if (!active) {
@@ -97,7 +99,7 @@
   });
 
   $effect(() => {
-    strategyFiles.watched = active && showFiles;
+    strategyFiles.watched = active && open && showFiles;
     return () => {
       strategyFiles.watched = false;
     };
@@ -192,9 +194,10 @@
     return buttons[Math.min(index, buttons.length - 1)];
   }
 
-  async function added(names: string[], open: boolean) {
+  async function added(names: string[], focus: boolean) {
     said = t("Added: {names}").replace("{names}", () => names.join(", "));
-    if (!open) return;
+    strategyPrefs.current.open = true;
+    if (!focus) return;
     dialog = null;
     search.close();
     await tick();
@@ -333,8 +336,28 @@
 <section class="sec" bind:this={section} aria-labelledby="strategies-title" data-strategies>
   <div class="top">
     <div class="title">
-      <h3 id="strategies-title">{t("Bypass strategies")}</h3>
-      <p>{t("The tunnel tries your new strategies first and remembers what worked")}</p>
+      <h3 id="strategies-title">
+        <button
+          type="button"
+          class="title-fold"
+          aria-expanded={open}
+          aria-controls={open ? "strategies-body" : undefined}
+          onclick={() => (strategyPrefs.current.open = !open)}
+          data-strategies-fold
+        >
+          <span class="chev" class:open><ChevronRight size={16} /></span>
+          {t("Bypass strategies")}
+        </button>
+      </h3>
+      <p data-strategies-about>
+        {#if open || !strategies.loaded}
+          {t("The tunnel tries your new strategies first and remembers what worked")}
+        {:else}
+          {t("Yours: {n} · built-in: {m}")
+            .replace("{n}", String(groups.own.length))
+            .replace("{m}", String(groups.sites.length + groups.quic.length))}
+        {/if}
+      </p>
     </div>
     <div class="top-acts">
       <Button
@@ -392,77 +415,78 @@
     <div class="refusal" role="alert" data-add-refused>{refused}</div>
   {/if}
 
-  {#if strategies.loaded}
-    {#if groups.own.length > 0}
-      <ul data-strategies-own>
-        {#each own as { key, item: row } (key)}
-          <OwnStrategy
-            {row}
-            running={strategies.running}
-            {busy}
-            failure={failure.key === key ? failure.text : ""}
-            oncheck={() => (dialog = { saved: row })}
-            onremove={() => void remove(key, row)}
-            onupload={(wanted, file) => void upload(key, row, wanted, file)}
-          />
-        {/each}
-      </ul>
-    {:else}
-      <p class="empty" data-strategies-empty>
-        {t(
-          "Found a strategy in a chat, on a forum or in an old nfqws2 config? Add it here and the tunnel will try it first.",
+  {#if open}
+    <div id="strategies-body">
+      {#if strategies.loaded}
+        {#if groups.own.length > 0}
+          <ul data-strategies-own>
+            {#each own as { key, item: row } (key)}
+              <OwnStrategy
+                {row}
+                running={strategies.running}
+                {busy}
+                failure={failure.key === key ? failure.text : ""}
+                oncheck={() => (dialog = { saved: row })}
+                onremove={() => void remove(key, row)}
+                onupload={(wanted, file) => void upload(key, row, wanted, file)}
+              />
+            {/each}
+          </ul>
+        {:else}
+          <p class="empty" data-strategies-empty>
+            {t(
+              "Found a strategy in a chat, on a forum or in an old nfqws2 config? Add it here and the tunnel will try it first.",
+            )}
+          </p>
+        {/if}
+        {@render builtin("sites", t("Built-in for sites: {n}"))}
+        {@render builtin("quic", t("Built-in for QUIC: {n}"))}
+      {/if}
+
+      {#if strategyFiles.list.length > 0}
+        {@render fold(
+          t("Files: {n}").replace("{n}", String(strategyFiles.list.length)),
+          showFiles,
+          "strategies-files",
+          () => {
+            showFiles = !showFiles;
+            if (showFiles) void loadStrategies(true, true);
+          },
         )}
-      </p>
-    {/if}
+        {#if showFiles}
+          <ul class="files" id="strategies-files" data-strategies-files>
+            {#each files as { key, item: file } (key)}
+              <li data-strategy-file={file.name}>
+                <div class="file">
+                  <div class="file-name">{file.name}</div>
+                  <div class="file-about">{uploaded(file)}</div>
+                  <div class="file-about">
+                    {file.usedBy.length
+                      ? t("Needed by: {names}").replace("{names}", () => file.usedBy.join(", "))
+                      : t("Not used")}
+                  </div>
+                  {#if failure.key === key}
+                    <div class="failure" role="alert">{failure.text}</div>
+                  {/if}
+                </div>
+                <Button
+                  small
+                  class="quiet-btn"
+                  inactive={busy}
+                  aria-label={t("Delete the file {name}").replace("{name}", () => file.name)}
+                  onclick={() => void removeFile(key, file)}
+                  data-strategy-delete>{t("Delete")}</Button
+                >
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      {/if}
+    </div>
   {/if}
   {#if strategies.failed}
     {@render unloaded(t("Could not load strategies"))}
-  {/if}
-  {#if strategies.loaded}
-    {@render builtin("sites", t("Built-in for sites: {n}"))}
-    {@render builtin("quic", t("Built-in for QUIC: {n}"))}
-  {/if}
-
-  {#if strategyFiles.list.length > 0}
-    {@render fold(
-      t("Files: {n}").replace("{n}", String(strategyFiles.list.length)),
-      showFiles,
-      "strategies-files",
-      () => {
-        showFiles = !showFiles;
-        if (showFiles) void loadStrategies(true, true);
-      },
-    )}
-    {#if showFiles}
-      <ul class="files" id="strategies-files" data-strategies-files>
-        {#each files as { key, item: file } (key)}
-          <li data-strategy-file={file.name}>
-            <div class="file">
-              <div class="file-name">{file.name}</div>
-              <div class="file-about">{uploaded(file)}</div>
-              <div class="file-about">
-                {file.usedBy.length
-                  ? t("Needed by: {names}").replace("{names}", () => file.usedBy.join(", "))
-                  : t("Not used")}
-              </div>
-              {#if failure.key === key}
-                <div class="failure" role="alert">{failure.text}</div>
-              {/if}
-            </div>
-            <Button
-              small
-              class="quiet-btn"
-              inactive={busy}
-              aria-label={t("Delete the file {name}").replace("{name}", () => file.name)}
-              onclick={() => void removeFile(key, file)}
-              data-strategy-delete>{t("Delete")}</Button
-            >
-          </li>
-        {/each}
-      </ul>
-    {/if}
-  {/if}
-  {#if strategyFiles.failed && !strategies.failed}
+  {:else if strategyFiles.failed}
     {@render unloaded(t("Could not load files"))}
   {/if}
 </section>
@@ -471,7 +495,7 @@
   <AddStrategiesDialog
     saved={dialog.saved}
     onclose={() => (dialog = null)}
-    onadded={(names, open) => void added(names, open)}
+    onadded={(names, focus) => void added(names, focus)}
     onrefused={notAdded}
   />
 {/if}
@@ -480,7 +504,7 @@
   <FindStrategiesDialog
     {tunnels}
     onclose={() => void closeFind()}
-    onadded={(names, open) => void added(names, open)}
+    onadded={(names, focus) => void added(names, focus)}
     onrefused={notAdded}
   />
 {/if}
@@ -505,6 +529,7 @@
     padding: 12px 14px;
   }
   .title {
+    position: relative;
     flex: 1 1 12rem;
     min-width: 0;
   }
@@ -513,8 +538,33 @@
     font-size: 1.05rem;
     font-weight: 600;
   }
+  .title-fold {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .title-fold::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 6px;
+  }
+  .title-fold:focus-visible {
+    outline: none;
+  }
+  .title-fold:focus-visible::after {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
   .title p {
-    margin: 2px 0 0;
+    margin: 2px 0 0 28px;
     color: var(--text-2);
     font-size: 0.85rem;
     line-height: 1.35;
@@ -622,7 +672,7 @@
   details[open] .chev {
     transform: rotate(90deg);
   }
-  .fold .chev {
+  :is(.fold, .title-fold) .chev {
     justify-content: center;
     width: 20px;
   }
