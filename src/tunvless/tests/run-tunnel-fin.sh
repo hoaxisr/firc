@@ -1,24 +1,4 @@
 #!/bin/sh
-# The client closes its half (FIN) without waiting for the answer: nc -q0, HTTP/1.0, any
-# half-close after a request. The FIN often comes IN ONE SEGMENT with the tail of the request.
-#
-# The tunnel must pass the tail to the server, acknowledge it together with the FIN
-# (ack = seq + data + 1) and deliver to the client the answer that arrives after its FIN. The
-# test server (fake-vless.py, port 7) answers only a line read to the end, so a lost tail shows
-# as an empty answer.
-#
-# Four cases, each a different path through handle_packet:
-#   ready    — FIN with data in one segment, the stream to the node already open;
-#   early    — the same right after the handshake, while the stream to the node is opening;
-#   separate — data and FIN in separate segments;
-#   silent   — the server (port 9) neither answers nor closes: the connection must close by
-#              itself within CLOSE_DRAIN_MS, not hang until the idle cleanup.
-# An nft rule on output to vl counts that FIN and data really went in one segment. After each
-# case no client socket may be left in LAST-ACK.
-#
-# Usage: tests/run-tunnel-fin.sh   (needs root: its own network namespace)
-#   TUNVLESS=<binary>     default ./out/tunvless
-#   TRACE=1               the tunnel's packet trace (printed on failure)
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -65,19 +45,19 @@ done
 ip netns exec "$NS" ip route show "$TARGET/32" 2>/dev/null | grep -q 'dev vl' ||
     { echo "device vl or the route into it did not come up:"; sed 's/^/  /' "$WORK/tun.log"; exit 1; }
 
-# The client's segments with FIN and data: IP length above a bare header with options (20+32).
 ip netns exec "$NS" nft add table inet fin
 ip netns exec "$NS" nft add chain inet fin out '{ type filter hook output priority 0; policy accept; }'
 ip netns exec "$NS" nft add rule inet fin out oifname vl 'tcp flags & fin == fin' ip length gt 64 counter
 
 fail=0
-for mode in ready early separate silent; do
+for mode in ready early separate late silent; do
     before=$(ip netns exec "$NS" nft list chain inet fin out | sed -n 's/.*packets \([0-9]*\).*/\1/p')
     got=$(ip netns exec "$NS" python3 - "$TARGET" "$mode" <<'PY'
 import socket, sys, time
 host, mode = sys.argv[1], sys.argv[2]
 line = b"i319-" + mode.encode() + b"-" + b"x" * 3000 + b"\n"
-s = socket.create_connection((host, 9 if mode == "silent" else 7), timeout=10)
+s = socket.create_connection((host, {"silent": 9, "late": 12}.get(mode, 7)), timeout=45)
+t0 = time.time()
 if mode != "early":
     time.sleep(0.5)                      # the stream to the node has time to open
 if mode == "separate":
@@ -99,9 +79,10 @@ try:
 except OSError as e:
     print("error: %r" % e, file=sys.stderr)
     buf = None
-ok = buf == (b"" if mode == "silent" else b"ECHO " + line)
-print("ok" if ok else "no end of stream within 10 s" if buf is None else
-      "got %d bytes instead of %d" % (len(buf), len(line) + 5))
+took = time.time() - t0
+ok = buf == (b"" if mode == "silent" else b"ECHO " + line) and (mode != "silent" or 29 < took < 36)
+print("ok" if ok else "no end of stream within 45 s" if buf is None else
+      "got %d bytes of %d in %.1f s" % (len(buf), len(line) + 5, took))
 PY
 )
     after=$(ip netns exec "$NS" nft list chain inet fin out | sed -n 's/.*packets \([0-9]*\).*/\1/p')

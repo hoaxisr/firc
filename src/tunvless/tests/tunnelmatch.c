@@ -808,6 +808,50 @@ static void t_drain_waits_for_the_dialers_fin(void) {
     g_fin_rc = SEND_OK;
 }
 
+static int t_send_take(const void *ctx, void *sess, const struct flow_key *k, int udp, const unsigned char *d, size_t n) {
+    (void)ctx, (void)sess, (void)k, (void)udp, (void)d, (void)n;
+    return SEND_OK;
+}
+
+static int half_closed_after(const char *req, const char *resp, const char *more, int silent_s, int full) {
+    static struct dialer_ops fo;
+    fo = vless_dialer;
+    fo.finish = t_fin_count;
+    fo.send = t_send_take;
+    static struct dialer fd = { .ops = &fo, .ctx = &g_node };
+    stack_setup(&fd);
+    g_fin_rc = SEND_OK;
+    struct conn *c = open_conn(65535);
+    if (!c) { check(0, "half-close: test connection did not open"); stack_setup(&g_dial); return -1; }
+    int ok = !req || upstream_send(c, (const unsigned char *)req, strlen(req)) == SEND_OK;
+    if (resp) ok &= emit_to_client(c, &g_tun, (const unsigned char *)resp, strlen(resp)) == 0;
+    c->client_ack = c->our_seq;
+    rtx_drop(&c->rtx, c->rtx.len);
+    if (more) ok &= upstream_send(c, (const unsigned char *)more, strlen(more)) == SEND_OK;
+    cli_send(1001, 2, TCP_ACK | TCP_FIN, 65535, NULL, 0);
+    conn_deadlines(c, &g_tun, g_now_ns);
+    ok &= c->client_fin && c->fin_up;
+    if (full) g_free_n = g_slot_count - conn_cap() + conn_cap() / 2;
+    c->last = g_now_s - silent_s;
+    int closed = conn_deadlines(c, &g_tun, g_now_ns);
+    if (!closed) conn_drop(c);
+    dev_drain(NULL);
+    stack_setup(&g_dial);
+    return ok ? closed : -1;
+}
+
+static void t_a_half_closed_client_waits_for_its_answer(void) {
+    check(half_closed_after("GET / HTTP/1.0\r\n\r\n", NULL, NULL, 30, 0) == 0 &&
+              half_closed_after("GET / HTTP/1.0\r\n\r\n", NULL, NULL, 31, 0) == 1,
+          "half-close with a request unanswered: 30 s of silence, not 5");
+    check(half_closed_after("a", "b", NULL, 5, 0) == 0 && half_closed_after("a", "b", NULL, 6, 0) == 1,
+          "  answered: 5 s as before");
+    check(half_closed_after("a", "b", "c", 30, 0) == 0, "  answered and asked again: 30 s");
+    check(half_closed_after(NULL, NULL, NULL, 6, 0) == 1, "  nothing asked: 5 s");
+    check(half_closed_after("\x16\x03\x01", "b", "\x17\x03\x03", 6, 0) == 1, "  TLS, its closing alert last: 5 s");
+    check(half_closed_after("a", NULL, NULL, 6, 1) == 1, "  half of the slots taken: 5 s");
+}
+
 /* Consecutive data segments of one flow in one TUN batch go to the node as ONE send (g_up in
  * stack.c): one TLS record and one write instead of one per 1.4 KB segment, which cost uploads
  * 80% of the loop. Acknowledged only once the node took them, as before. */
@@ -22476,6 +22520,7 @@ int main(int argc, char **argv) {
     t_gather();
     t_client_fin_reaches_the_dialer();
     t_drain_waits_for_the_dialers_fin();
+    t_a_half_closed_client_waits_for_its_answer();
     t_up_cut();
     t_up_cut_partial();
     t_up_cut_resend_whole();

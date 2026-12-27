@@ -133,12 +133,7 @@ class Handler(socketserver.BaseRequestHandler):
                 pass
             return
 
-        # Port 7 (echo): the answer comes ONLY after the request is read up to a newline.
-        #
-        # For tests/run-tunnel-fin.sh: the client sends a line and FIN at once, often in one
-        # segment, and the answer must reach the half the client has already closed. The
-        # default mode below answers without looking at the request and would miss a lost tail.
-        if port == 7:
+        if port in (7, 12):
             sock.sendall(b"\x00\x00")
             buf = b""
             try:
@@ -147,6 +142,8 @@ class Handler(socketserver.BaseRequestHandler):
                     if not chunk:
                         break
                     buf += chunk
+                if port == 12:
+                    time.sleep(12)
                 if buf.endswith(b"\n"):
                     sock.sendall(b"ECHO " + buf)
                 sock.shutdown(socket.SHUT_WR)

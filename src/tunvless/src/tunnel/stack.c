@@ -241,6 +241,7 @@ struct conn {
     uint8_t no_due;
     uint8_t fin_up;
     uint8_t raw;
+    uint8_t ask;
     struct oooq *ooo;
     char *host;
 };
@@ -262,6 +263,9 @@ typedef char conn_hot_size_check[sizeof(struct conn) <= 256 ? 1 : -1];
 /* How long to wait for ACKs after the server closed. A fixed limit, not "as long as it takes":
  * the client may be gone, and then the ring never empties. */
 #define CLOSE_DRAIN_MS 5000
+#define ANSWER_WAIT_S 30
+
+enum { ASK_NONE, ASK_TLS, ASK_WAITS, ASK_ANSWERED };
 
 /* Early data limit per connection, and the window a waiting flow offers. */
 #define EARLY_CAP 8192
@@ -1631,7 +1635,12 @@ static int conn_due(struct conn *c, uint64_t now_ms, int *next_ms) {
     return 0;
 }
 
+static void ask_answered(struct conn *c) {
+    if (c->ask == ASK_WAITS) c->ask = ASK_ANSWERED;
+}
+
 static int upstream_send(struct conn *c, const unsigned char *data, size_t n) {
+    if (n && c->ask != ASK_TLS) c->ask = c->ask == ASK_NONE && data[0] == 0x16 ? ASK_TLS : ASK_WAITS;
     int sr = g_dl->ops->send(g_dl->ctx, SESS(c), &c->key, c->is_udp, data, n);
     if (sr == SEND_REDIAL) return conn_redial(c) == 0 ? SEND_REDIAL : SEND_FATAL;
     if (sr == SEND_REDIAL_TAKEN) return conn_redial(c) == 0 ? SEND_REDIAL_TAKEN : SEND_FATAL;
@@ -1950,14 +1959,7 @@ static int flush_client_tail(struct conn *c, const struct tun_dev *tun) {
 
 static int emit_to_client(struct conn *c, const struct tun_dev *tun,
                           const unsigned char *p, size_t n) {
-    /* Copy for retransmission BEFORE sending. Room was checked in advance
-     * (client_can_take_record); if there is none, do not send: what is sent without a copy can
-     * never be retransmitted.
-     *
-     * The ring appears here, on the first data rather than on SYN, and grows on demand. A failed
-     * allocation is safe: we do not send, so we do not read further from the server and lose
-     * nothing. A failed growth is not an error either: the old ring works, the window is just
-     * smaller. */
+    ask_answered(c);
     if (!c->rtx.cap && rtx_init(&c->rtx, RTX_START) != 0) {
         TR("no memory for the retransmission ring — not sending %zu bytes\n", n);
         return -1;
@@ -2037,6 +2039,7 @@ static int sock_queue(struct conn *c, const unsigned char *p, size_t n) {
 static int emit_sock(void *arg, const unsigned char *p, size_t n) {
     struct emit_ctx *e = arg;
     struct conn *c = e->c;
+    ask_answered(c);
     e->total += n;
     if (!c->rtx.len) {
         ssize_t w = send(c->cfd, p, n, MSG_DONTWAIT | MSG_NOSIGNAL);
@@ -2083,6 +2086,7 @@ static int pair_flush(struct conn *c, struct sock_pair *b) {
         return emit_sock(&e, b->v[0].iov_base, b->v[0].iov_len);
     }
     struct msghdr msg = { .msg_iov = b->v, .msg_iovlen = 2 };
+    ask_answered(c);
     ssize_t w = sendmsg(c->cfd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
     if (w < 0 && !sock_again()) { sock_cut(c); return -1; }
     if (w > 0) {
@@ -3198,11 +3202,10 @@ static void udp_silent_say(const struct conn *c) {
                 d->peer_of ? d->peer_of(g_dl->ctx, SESS(c)) : d->peer(g_dl->ctx), ratelog_more(more, sizeof more, held));
 }
 
-/* Deadlines of one connection: retransmission, the early data tail, close after the server or a
- * cut, idle cleanup. The loop's single pass calls it for each live connection (worker_loop); a
- * separate function so tests/tunnelmatch.c can drive it, since deadlines show from outside only
- * as packets into the device. 1 — the connection is closed (another took its place in g_live),
- * 0 — alive. */
+static int half_closed_wait(const struct conn *c) {
+    return c->ask == ASK_WAITS && conn_free_n() > conn_cap() / 2 ? ANSWER_WAIT_S : CLOSE_DRAIN_MS / 1000;
+}
+
 static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t now) {
     /* The early data tail that did not fit the HTTP/2 window when the flow became ready: send it.
      * There may be no new client data to push it out. */
@@ -3284,11 +3287,8 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
         }
     }
 
-    /* The client closed its half and went silent, and the server does not close its own (it
-     * cannot know about the client's FIN): nothing more to wait for, close the same way as after
-     * the server. */
     if (!(c->raw & RAW_ACTIVE) && c->client_fin && !c->srv_closed &&
-        (c->fin_up || !g_dl->ops->finish) && g_now_s - c->last > CLOSE_DRAIN_MS / 1000) {
+        (c->fin_up || !g_dl->ops->finish) && g_now_s - c->last > half_closed_wait(c)) {
         c->srv_closed = 1;
         c->closed_at = now;
     }
