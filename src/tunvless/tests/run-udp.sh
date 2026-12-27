@@ -12,14 +12,8 @@
 #      echo_in_pieces), so these records come every time, not by chance;
 #   2. sizes at the edges: 1 byte, exactly the MTU, and above the MTU (that one reaches the
 #      client in fragments, and its stack must reassemble them);
-#   3. one stream per address-port pair: two targets at once must not get mixed up. Every answer
-#      must come from the address and port it was sent to, and the server must have been asked
-#      for exactly one stream to each pair;
-#   4. no ICMP refusal. If the tunnel answered UDP with "port unreachable", the client would
+#   3. no ICMP refusal. If the tunnel answered UDP with "port unreachable", the client would
 #      decide the port is closed, and QUIC would fail even with datagrams carried correctly.
-#
-# Setup: a network namespace, a fake VLESS server (tests/fake-vless.py) that echoes command 2,
-# the tunnel brought up by tunvless, and Python as the UDP client.
 #
 # Usage: tests/run-udp.sh
 set -eu
@@ -35,49 +29,52 @@ PORT=10800
 NODE=10.66.0.1
 WORK="$(mktemp -d)"
 
-cleanup() {
+down() {
     [ -n "${SRV_PID:-}" ] && kill "$SRV_PID" 2>/dev/null || true
     [ -n "${TUN_PID:-}" ] && kill "$TUN_PID" 2>/dev/null || true
+    SRV_PID= TUN_PID=
     ip netns pids "$NS" 2>/dev/null | xargs -r kill 2>/dev/null || true
     ip netns delete "$NS" 2>/dev/null || true
+}
+cleanup() {
+    down
     rm -rf "$WORK"
 }
 trap cleanup EXIT INT TERM
 
 LINK="vless://$UUID@$NODE:$PORT?security=none&type=tcp#local"
 
-ip netns delete "$NS" 2>/dev/null || true
-ip netns add "$NS"
-ip netns exec "$NS" ip link set lo up
-ip netns exec "$NS" ip addr add "$NODE/32" dev lo
+up() {
+    SUB=$1; shift
+    mkdir -p "$WORK/$SUB"
+    ip netns delete "$NS" 2>/dev/null || true
+    ip netns add "$NS"
+    ip netns exec "$NS" ip link set lo up
+    ip netns exec "$NS" ip addr add "$NODE/32" dev lo
 
-ip netns exec "$NS" python3 tests/fake-vless.py --port "$PORT" --uuid "$UUID" --mb 1 --bind "$NODE" \
-    > "$WORK/srv.log" 2>&1 &
-SRV_PID=$!
-sleep 1
+    ip netns exec "$NS" python3 tests/fake-vless.py --port "$PORT" --uuid "$UUID" --mb 1 --bind "$NODE" "$@" \
+        > "$WORK/$SUB/srv.log" 2>&1 &
+    SRV_PID=$!
+    sleep 1
 
-# Any address but localhost: the fake server ignores it, it only has to go into the tunnel.
-ip netns exec "$NS" env STEER_TUN_STATS=1 "$BIN" "$LINK" -d vl -r 203.0.113.0/24 \
-    > "$WORK/tun.log" 2>&1 &
-TUN_PID=$!
+    ip netns exec "$NS" env STEER_TUN_STATS=1 "$BIN" "$LINK" -d vl -r 203.0.113.0/24 \
+        > "$WORK/$SUB/tun.log" 2>&1 &
+    TUN_PID=$!
 
-for _ in $(seq 50); do
-    ip netns exec "$NS" ip route show 203.0.113.0/24 2>/dev/null | grep -q 'dev vl' && break
-    sleep 0.2
-done
-if ! ip netns exec "$NS" ip route show 203.0.113.0/24 2>/dev/null | grep -q 'dev vl'; then
-    echo "device vl or the route into it did not come up:"; sed 's/^/  /' "$WORK/tun.log"; exit 1
-fi
+    for _ in $(seq 50); do
+        ip netns exec "$NS" ip route show 203.0.113.0/24 2>/dev/null | grep -q 'dev vl' && break
+        sleep 0.2
+    done
+    if ! ip netns exec "$NS" ip route show 203.0.113.0/24 2>/dev/null | grep -q 'dev vl'; then
+        echo "device vl or the route into it did not come up:"; sed 's/^/  /' "$WORK/$SUB/tun.log"; exit 1
+    fi
+}
 
-# The client is a plain UDP socket: no ready-made tool can tell whether the answer came back
-# WHOLE and the same. ICMP is read on a raw socket: "port unreachable" would mean UDP is not
-# supported, and that must be SEEN, not show up as a timeout.
-rc=0
-ip netns exec "$NS" python3 - "$WORK/srv.log" > "$WORK/out.txt" 2>&1 <<'PY' || rc=$?
+cat > "$WORK/client.py" <<'PY'
 import re, socket, sys, time
 
+MODE, SRV_LOG, TUN_LOG = sys.argv[1:4]
 TARGET_A, TARGET_B = "203.0.113.7", "203.0.113.9"
-SRV_LOG = sys.argv[1]
 fails = []
 
 def check(name, ok, detail=""):
@@ -89,11 +86,6 @@ icmp = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
 icmp.setblocking(False)
 
 def drain(sock):
-    """Drain everything that has already arrived.
-
-    Needed between checks: a late echo of the previous check would otherwise reach the next
-    one, which would then compare the wrong data and fail on a working tunnel.
-    """
     n = 0
     while True:
         try:
@@ -104,7 +96,6 @@ def drain(sock):
 
 
 def recv(sock, timeout):
-    """One datagram and where it came from, (None, None) on timeout."""
     end = time.time() + timeout
     while time.time() < end:
         try:
@@ -115,12 +106,6 @@ def recv(sock, timeout):
 
 
 def echo(sock, host, port, payload, timeout=6.0):
-    """Send a datagram and return the answer and its source.
-
-    The source matters as much as the bytes: the echo server answers on whatever stream the
-    datagram came by, so a datagram carried by another flow's stream comes back unchanged, but
-    from that flow's address or port.
-    """
     drain(sock)
     sock.sendto(payload, (host, port))
     return recv(sock, timeout)
@@ -131,92 +116,145 @@ def verdict(r, src, p, host, port):
         return True, ""
     return False, "got %s from %s" % (None if r is None else len(r), src)
 
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.setblocking(False)
-s.bind(("", 0))
 
-# 1. A plain datagram. Being the first, it also tests setup: the handshake with the node
-#    happens after the datagram is already in the early-data buffer.
-p = b"quic-ish-initial-" + bytes(range(200))
-check("217-byte datagram echoed unchanged", *verdict(*echo(s, TARGET_A, 443, p), p, TARGET_A, 443))
+def client():
+    c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    c.setblocking(False)
+    c.bind(("", 0))
+    return c
 
-# 2. Sizes at the edges. One byte is the minimum; 1472 is exactly the MTU (1500 - 20 - 8);
-#    3000 is above the MTU IN BOTH DIRECTIONS: upstream it arrives in fragments the tunnel
-#    reassembles, back it leaves in fragments the client's stack reassembles. If either is
-#    broken the echo does not match.
-for n in (1, 1472, 3000):
-    p = bytes((i * 37 + n) % 251 for i in range(n))
-    check("%d-byte datagram echoed unchanged" % n,
-          *verdict(*echo(s, TARGET_A, 443, p), p, TARGET_A, 443))
 
-# 3. A burst: boundaries must not merge. UDP promises no order, so the answers are compared
-#    as a set.
-drain(s)
-sent = [bytes([i]) * (100 + i) for i in range(8)]
-for p in sent:
-    s.sendto(p, (TARGET_A, 443))
-got = []
-while len(got) < len(sent):
-    r, src = recv(s, 8)
-    if r is None:
-        break
-    got.append((r, src))
-check("burst of 8: all echoed unchanged",
-      sorted(got) == sorted((p, (TARGET_A, 443)) for p in sent),
-      "got %d of %d" % (len(got), len(sent)))
+def pair(sock, port_a, port_b, name):
+    drain(sock)
+    pa, pb = b"aaaa-to-A" * 10, b"bbbb-to-B" * 10
+    sock.sendto(pa, (TARGET_A, port_a))
+    sock.sendto(pb, (TARGET_B, port_b))
+    got = {}
+    for _ in range(2):
+        r, src = recv(sock, 6)
+        if r is None:
+            break
+        got[r] = src
+    check(name, got == {pa: (TARGET_A, port_a), pb: (TARGET_B, port_b)},
+          "" if len(got) == 2 else "got %d of 2" % len(got))
 
-# 4. Two targets at once, from one socket: each has its own stream to the node, and they must
-#    not mix. Only the source of each answer can show it: a datagram sent into the other
-#    target's stream comes back unchanged, but from that target.
-drain(s)
-pa, pb = b"aaaa-to-A" * 10, b"bbbb-to-B" * 10
-s.sendto(pa, (TARGET_A, 443))
-s.sendto(pb, (TARGET_B, 443))
-got = {}
-for _ in range(2):
-    r, src = recv(s, 6)
-    if r is None:
-        break
-    got[r] = src
-check("two targets did not mix", got == {pa: (TARGET_A, 443), pb: (TARGET_B, 443)},
-      "" if len(got) == 2 else "got %d of 2" % len(got))
 
-# 5. Another port of the same address is a separate stream too.
-p = b"wireguard-keepalive"
-check("another port gets its own stream",
-      *verdict(*echo(s, TARGET_A, 51820, p), p, TARGET_A, 51820))
+def streams():
+    log = open(SRV_LOG).read()
+    plain = sorted(re.findall(r"UDP stream to (\S+):(\d+)$", log, re.M))
+    mux = len(re.findall(r"UDP mux stream$", log, re.M))
+    dests = sorted(set(re.findall(r"UDP mux datagram to (\S+):(\d+)$", log, re.M)))
+    return plain, mux, dests
 
-# 6. No ICMP destination unreachable (type 3) may arrive.
-unreach = 0
-try:
-    while True:
-        data = icmp.recv(2048)
-        if len(data) >= 21 and data[20] == 3:
-            unreach += 1
-except BlockingIOError:
-    pass
-check("vless_udp_unchanged: a UDP flow opens and gets no ICMP unreachable", unreach == 0, "got %d" % unreach)
 
-# 7. What the node saw: one stream per address-port pair, each asking for that address and
-#    port. The server logs a stream as it opens it, before the first echo.
-seen = sorted(re.findall(r"UDP stream to (\S+):(\d+)$", open(SRV_LOG).read(), re.M))
-want = sorted([(TARGET_A, "443"), (TARGET_B, "443"), (TARGET_A, "51820")])
-check("the node got one stream per address and port", seen == want,
-      "" if seen == want else "streams: %s" % seen)
+def no_unreachable():
+    unreach = 0
+    try:
+        while True:
+            data = icmp.recv(2048)
+            if len(data) >= 21 and data[20] == 3:
+                unreach += 1
+    except BlockingIOError:
+        pass
+    check("vless_udp_unchanged: a UDP flow opens and gets no ICMP unreachable", unreach == 0, "got %d" % unreach)
+
+
+if MODE == "named":
+    s = client()
+    p = b"quic-ish-initial-" + bytes(range(200))
+    check("217-byte datagram echoed unchanged", *verdict(*echo(s, TARGET_A, 5004, p), p, TARGET_A, 5004))
+
+    for n in (1, 1472, 3000):
+        p = bytes((i * 37 + n) % 251 for i in range(n))
+        check("%d-byte datagram echoed unchanged" % n,
+              *verdict(*echo(s, TARGET_A, 5004, p), p, TARGET_A, 5004))
+
+    drain(s)
+    sent = [bytes([i]) * (100 + i) for i in range(8)]
+    for p in sent:
+        s.sendto(p, (TARGET_A, 5004))
+    got = []
+    while len(got) < len(sent):
+        r, src = recv(s, 8)
+        if r is None:
+            break
+        got.append((r, src))
+    check("burst of 8: all echoed unchanged",
+          sorted(got) == sorted((p, (TARGET_A, 5004)) for p in sent),
+          "got %d of %d" % (len(got), len(sent)))
+
+    pair(s, 5004, 5004, "two targets of one port did not mix")
+
+    p = b"wireguard-keepalive"
+    check("another port of one address is answered by it",
+          *verdict(*echo(s, TARGET_A, 51820, p), p, TARGET_A, 51820))
+
+    s2 = client()
+    p = b"second-client-port"
+    check("a second client port is answered by its target",
+          *verdict(*echo(s2, TARGET_B, 5004, p), p, TARGET_B, 5004))
+
+    s3 = client()
+    pair(s3, 443, 443, "port 443 targets did not mix")
+    p = b"dns-ish"
+    check("port 53 echoed unchanged", *verdict(*echo(s3, TARGET_A, 53, p), p, TARGET_A, 53))
+
+    no_unreachable()
+
+    plain, mux, dests = streams()
+    want = sorted([(TARGET_A, "443"), (TARGET_B, "443"), (TARGET_A, "53")])
+    check("ports 53 and 443 got a stream per address and port", plain == want,
+          "" if plain == want else "streams: %s" % plain)
+    check("each client port got one stream for the rest", mux == 2, "mux streams: %d" % mux)
+    want = sorted([(TARGET_A, "5004"), (TARGET_B, "5004"), (TARGET_A, "51820")])
+    check("the node was asked every shared destination", dests == want,
+          "" if dests == want else "destinations: %s" % dests)
+else:
+    s = client()
+    for host in (TARGET_A, TARGET_B):
+        p = b"first-" + host.encode()
+        check("%s answered while the sender is unnamed" % host,
+              *verdict(*echo(s, host, 5004, p), p, host, 5004))
+    for i in range(3):
+        for host in (TARGET_A, TARGET_B):
+            p = b"later-%d-" % i + host.encode()
+            check("%s answered under its own address (%d)" % (host, i),
+                  *verdict(*echo(s, host, 5004, p), p, host, 5004))
+    pair(s, 5004, 5004, "two targets of one port did not mix")
+
+    no_unreachable()
+
+    said = len(re.findall(r"a node does not name the senders of UDP answers", open(TUN_LOG).read()))
+    check("the client said the node does not name senders, once", said == 1, "said %d" % said)
+    plain, mux, dests = streams()
+    want = sorted([(TARGET_A, "5004"), (TARGET_B, "5004")])
+    check("after the change-over a stream per address", plain == want,
+          "" if plain == want else "streams: %s" % plain)
+    check("one shared stream before it", mux == 1, "mux streams: %d" % mux)
 
 print("\nfailures: %d" % len(fails))
 sys.exit(1 if fails else 0)
 PY
-# `|| rc=$?` keeps set -e from stopping the script before out.txt is printed, which is the only
-# record of which check failed. The verdict has two halves: the exit code catches a failure
-# anywhere, the grep catches a report that was never printed (Python died before it).
 
-sed 's/^/  /' "$WORK/out.txt"
-if [ "$rc" -ne 0 ] || ! grep -q "^failures: 0" "$WORK/out.txt"; then
-    echo "  --- tunnel log:"
-    grep -iE "warn|datagram|udp" "$WORK/tun.log" | tail -10 | sed 's/^/    /' || true
-    echo "  --- server log:"
-    tail -5 "$WORK/srv.log" | sed 's/^/    /' || true
-    exit 1
-fi
-exit 0
+rc=0
+run() {
+    SUB=$1; shift
+    up "$SUB" "$@"
+    echo "  [$SUB]"
+    r=0
+    ip netns exec "$NS" python3 "$WORK/client.py" "$SUB" "$WORK/$SUB/srv.log" "$WORK/$SUB/tun.log" \
+        > "$WORK/$SUB/out.txt" 2>&1 || r=$?
+    sed 's/^/  /' "$WORK/$SUB/out.txt"
+    if [ "$r" -ne 0 ] || ! grep -q "^failures: 0" "$WORK/$SUB/out.txt"; then
+        echo "  --- tunnel log:"
+        grep -iE "warn|datagram|udp" "$WORK/$SUB/tun.log" | tail -10 | sed 's/^/    /' || true
+        echo "  --- server log:"
+        tail -8 "$WORK/$SUB/srv.log" | sed 's/^/    /' || true
+        rc=1
+    fi
+    down
+}
+
+run named
+run unnamed --mux-unnamed
+exit "$rc"

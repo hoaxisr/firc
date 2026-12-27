@@ -247,6 +247,8 @@ struct sink {
     unsigned dgrams;
     size_t last;
     int end, auto_rd;
+    struct hy2_sess *s;
+    struct { int has; uint8_t v6; uint16_t port; union fk_addr a; } sn[24];
 };
 
 static struct hy2_sess g_s[NS];
@@ -266,6 +268,11 @@ static int emit(void *arg, const unsigned char *p, size_t n) {
     }
     memcpy(k->b + k->n, p, n);
     k->n += n;
+    if (k->s && hy2_dialer.sender && k->dgrams < 24) {
+        unsigned i = k->dgrams;
+        memset(&k->sn[i].a, 0xee, sizeof k->sn[i].a);
+        k->sn[i].has = hy2_dialer.sender(k->s, &k->sn[i].a, &k->sn[i].v6, &k->sn[i].port);
+    }
     k->dgrams++;
     k->last = n;
     return 0;
@@ -283,6 +290,7 @@ static size_t rd(int i, size_t max) {
             break;
         }
         if (!got) break;
+        g_sk[i].s = &g_s[i];
         if (hy2_dialer.deliver(g_fnode[i], &g_s[i], g_s[i].udp, d, got, emit, &g_sk[i]) != 0) {
             g_sk[i].end = -1000;
             break;
@@ -351,6 +359,8 @@ static void node_make(struct vless_node *n, const char *host, uint16_t port) {
     n->auth = "secret";
 }
 
+static int g_open_shared;
+
 static int fl_open(int i, const struct vless_node *n, const char *ip, uint16_t port, int udp) {
     struct flow_key *k = &g_k[i];
     memset(k, 0, sizeof *k);
@@ -359,6 +369,7 @@ static int fl_open(int i, const struct vless_node *n, const char *ip, uint16_t p
     k->dport = port;
     k->sport = (uint16_t)(40000 + i);
     k->proto = udp ? 17 : 6;
+    k->shared = (uint8_t)g_open_shared;
     free(g_sk[i].b);
     memset(&g_sk[i], 0, sizeof g_sk[i]);
     hy2_dialer.clear(&g_s[i]);
@@ -2159,6 +2170,213 @@ static int peer_udp(uint32_t sid, uint16_t pkt, const uint8_t *d, size_t n, size
     return 0;
 }
 
+static void key_to(int i, const char *ip, uint16_t port) {
+    struct flow_key *k = &g_k[i];
+    memset(&k->dst, 0, sizeof k->dst);
+    k->v6 = 0;
+    if (inet_pton(AF_INET6, ip, k->dst.b) == 1) k->v6 = 1;
+    else inet_pton(AF_INET, ip, k->dst.b);
+    k->dport = port;
+}
+
+static int peer_udp_raw(uint32_t sid, const char *addr, size_t an, const uint8_t *d, size_t n) {
+    uint8_t dg[2048];
+    size_t o = 0;
+    dg[o++] = (uint8_t)(sid >> 24);
+    dg[o++] = (uint8_t)(sid >> 16);
+    dg[o++] = (uint8_t)(sid >> 8);
+    dg[o++] = (uint8_t)sid;
+    dg[o++] = 0;
+    dg[o++] = 0;
+    dg[o++] = 0;
+    dg[o++] = 1;
+    o += hy2_varint_put(dg + o, sizeof dg - o, an);
+    memcpy(dg + o, addr, an);
+    o += an;
+    if (o + n > sizeof dg) return -1;
+    memcpy(dg + o, d, n);
+    if (qc_datagram_send(g_p[0].q, dg, o + n) != 0) return -1;
+    qc_flush(g_p[0].q);
+    return 0;
+}
+
+static int peer_udp_from(uint32_t sid, const char *addr, const uint8_t *d, size_t n) {
+    return peer_udp_raw(sid, addr, strlen(addr), d, n);
+}
+
+static int sender_of(const struct hy2_sess *s) {
+    union fk_addr a;
+    uint8_t v6;
+    uint16_t p;
+    return hy2_dialer.sender ? hy2_dialer.sender(s, &a, &v6, &p) : 0;
+}
+
+static int is_v4(int sn_has, uint8_t v6, uint16_t port, const union fk_addr *a, const char *ip, uint16_t want) {
+    union fk_addr w;
+    memset(&w, 0, sizeof w);
+    inet_pton(AF_INET, ip, w.b);
+    return sn_has && !v6 && port == want && !memcmp(a->b, w.b, 16);
+}
+
+static void each_datagram_goes_to_its_own_address(void) {
+    begin();
+    uint16_t port = peer_start(0, 0);
+    struct vless_node n;
+    node_make(&n, "127.0.0.1", port);
+    g_open_shared = 1;
+    check("own addr: shared flow ready", 0, ready_flow(1, &n, "1.2.3.4", 53, 1));
+    g_open_shared = 0;
+    check("own addr: first datagram", SEND_OK, fl_dgram(1, g_pat, 10));
+    key_to(1, "5.6.7.8", 443);
+    check("own addr: second datagram", SEND_OK, fl_dgram(1, g_pat, 20));
+    key_to(1, "2001:db8::2", 5353);
+    check("own addr: third datagram", SEND_OK, fl_dgram(1, g_pat, 30));
+    check("own addr: the peer has three", 1, PUMP_UNTIL(g_p[0].dg_n >= 3));
+    check_str("own addr: first to 1.2.3.4:53", "1.2.3.4:53", g_p[0].dg[0].addr);
+    check_str("own addr: second to 5.6.7.8:443", "5.6.7.8:443", g_p[0].dg[1].addr);
+    check_str("own addr: third to [2001:db8::2]:5353", "[2001:db8::2]:5353", g_p[0].dg[2].addr);
+    check("own addr: one session", 1, g_p[0].dg[0].sid == 1 && g_p[0].dg[1].sid == 1 && g_p[0].dg[2].sid == 1);
+    check("own addr: sizes kept", 1, g_p[0].dg[0].data_n == 10 && g_p[0].dg[1].data_n == 20 && g_p[0].dg[2].data_n == 30);
+    check("own addr: a second flow ready, unshared", 0, ready_flow(2, &n, "1.2.3.4", 53, 1));
+    key_to(2, "9.9.9.9", 99);
+    check("own addr: unshared send", SEND_OK, fl_dgram(2, g_pat, 5));
+    check("own addr: the peer has four", 1, PUMP_UNTIL(g_p[0].dg_n >= 4));
+    check_str("own addr: unshared keeps its opening address", "1.2.3.4:53", g_p[0].dg[3].addr);
+    end();
+}
+
+static void each_queued_answer_keeps_its_sender(void) {
+    begin();
+    uint16_t port = peer_start(0, 0);
+    struct vless_node n;
+    node_make(&n, "127.0.0.1", port);
+    g_open_shared = 1;
+    check("sender: shared flow ready", 0, ready_flow(1, &n, "1.2.3.4", 53, 1));
+    g_open_shared = 0;
+    uint32_t sid = g_s[1].usid;
+    unsigned long in = hy2d_udp_in();
+    check("sender: first answer", 0, peer_udp_from(sid, "5.6.7.8:443", g_pat, 10));
+    check("sender: second answer", 0, peer_udp_from(sid, "[2001:db8::9]:5353", g_pat + 10, 20));
+    check("sender: third answer", 0, peer_udp_from(sid, "[::ffff:9.8.7.6]:80", g_pat + 30, 5));
+    check("sender: all three reach the dialer", 1, PUMP_UNTIL(hy2d_udp_in() == in + 3));
+    check("sender: none before a delivery", 0, sender_of(&g_s[1]));
+    rd(1, (size_t)-1);
+    check("sender: three emitted", 3, (long)g_sk[1].dgrams);
+    check("sender: data intact", 1, g_sk[1].n == 35 && !memcmp(g_sk[1].b, g_pat, 35));
+    check("sender: first is 5.6.7.8:443", 1, is_v4(g_sk[1].sn[0].has, g_sk[1].sn[0].v6, g_sk[1].sn[0].port, &g_sk[1].sn[0].a, "5.6.7.8", 443));
+    union fk_addr w6;
+    memset(&w6, 0, sizeof w6);
+    inet_pton(AF_INET6, "2001:db8::9", w6.b);
+    check("sender: second is [2001:db8::9]:5353", 1,
+          g_sk[1].sn[1].has && g_sk[1].sn[1].v6 && g_sk[1].sn[1].port == 5353 && !memcmp(g_sk[1].sn[1].a.b, w6.b, 16));
+    check("sender: a mapped address is IPv4 9.8.7.6:80", 1, is_v4(g_sk[1].sn[2].has, g_sk[1].sn[2].v6, g_sk[1].sn[2].port, &g_sk[1].sn[2].a, "9.8.7.6", 80));
+    check("sender: none after the delivery", 0, sender_of(&g_s[1]));
+    check("sender: an unshared flow ready", 0, ready_flow(2, &n, "1.2.3.4", 53, 1));
+    check("sender: its answer", 0, peer_udp_from(g_s[2].usid, "5.6.7.8:443", g_pat, 10));
+    check("sender: it reaches the dialer", 1, PUMP_UNTIL(hy2d_udp_in() == in + 4));
+    check("sender: its bytes are 2 + 10", 12, (long)hy2d_rx_held(&g_s[2]));
+    rd(2, (size_t)-1);
+    check("sender: delivered, no sender", 1, g_sk[2].dgrams == 1 && !g_sk[2].sn[0].has && g_sk[2].n == 10);
+    end();
+}
+
+static void an_unreadable_sender_counts_as_none(void) {
+    begin();
+    uint16_t port = peer_start(0, 0);
+    struct vless_node n;
+    node_make(&n, "127.0.0.1", port);
+    g_open_shared = 1;
+    check("unreadable: shared flow ready", 0, ready_flow(1, &n, "1.2.3.4", 53, 1));
+    g_open_shared = 0;
+    uint32_t sid = g_s[1].usid;
+    char big[300];
+    memset(big, '1', sizeof big);
+    big[0] = '[';
+    big[299] = ']';
+    const char *bad[] = { "example.com:53", "1.2.3.4", "1.2.3.4:0", "1.2.3.4:65536", "1.2.3.4:", "2001:db8::1:53", "[2001:db8::1]", "[2001:db8::1]:", "1.2.3.4:5x", "300.1.1.1:53", "[2001:db8::1]53", "1.2.3.4:18446744073709551617" };
+    unsigned nb = sizeof bad / sizeof bad[0];
+    for (unsigned i = 0; i < nb; i++) check("unreadable: sent", 0, peer_udp_from(sid, bad[i], g_pat + i, 4));
+    check("unreadable: long sent", 0, peer_udp_raw(sid, big, sizeof big, g_pat + nb, 4));
+    check("unreadable: an address with a NUL in it sent", 0, peer_udp_raw(sid, "1.2.3.4:53\0x", 12, g_pat + nb + 1, 4));
+    check("unreadable: a good one after them", 0, peer_udp_from(sid, "5.6.7.8:443", g_pat + nb + 2, 4));
+    unsigned long in = hy2d_udp_in();
+    check("unreadable: all reach the dialer", 1, PUMP_UNTIL(hy2d_udp_in() == in + nb + 3));
+    rd(1, (size_t)-1);
+    check("unreadable: every datagram is delivered", (long)nb + 3, (long)g_sk[1].dgrams);
+    int none = 1;
+    for (unsigned i = 0; i < nb + 2; i++) none &= !g_sk[1].sn[i].has;
+    check("unreadable: none of them carries a sender", 1, none);
+    check("unreadable: the good one does", 1, is_v4(g_sk[1].sn[nb + 2].has, g_sk[1].sn[nb + 2].v6, g_sk[1].sn[nb + 2].port, &g_sk[1].sn[nb + 2].a, "5.6.7.8", 443));
+    check("unreadable: bytes in order", 1, g_sk[1].n == (nb + 3) * 4 && !memcmp(g_sk[1].b, g_pat, 4) && !memcmp(g_sk[1].b + 4 * 7, g_pat + 7, 4) && !memcmp(g_sk[1].b + 4 * (nb + 2), g_pat + nb + 2, 4));
+    end();
+}
+
+struct rxc_view { struct rxc_view *next; uint32_t n, off; uint8_t d[]; };
+
+static int chunks_fit(const struct hy2_sess *s) {
+    for (const struct rxc_view *c = (const struct rxc_view *)s->head; c; c = c->next)
+        if (c->n > 16384 - sizeof(struct rxc_view)) return 0;
+    return 1;
+}
+
+static void shared_answers_crossing_a_chunk_boundary_stay_whole(void) {
+    begin();
+    uint16_t port = peer_start(0, 0);
+    struct vless_node n;
+    node_make(&n, "127.0.0.1", port);
+    g_open_shared = 1;
+    check("chunks: shared flow ready", 0, ready_flow(1, &n, "1.2.3.4", 53, 1));
+    g_open_shared = 0;
+    uint32_t sid = g_s[1].usid;
+    unsigned long in = hy2d_udp_in();
+    int sent = 0;
+    for (int i = 0; i < 20; i++) {
+        char from[32];
+        snprintf(from, sizeof from, "5.6.7.%d:%d", i + 1, 1000 + i);
+        sent += peer_udp_from(sid, from, g_pat + i * 1002, 1002) == 0;
+        if (i % 4 == 3) pump_for(20);
+    }
+    check("chunks: twenty answers sent", 20, sent);
+    check("chunks: all reach the dialer", 1, PUMP_UNTIL(hy2d_udp_in() == in + 20));
+    check("chunks: none overfills a chunk", 1, chunks_fit(&g_s[1]));
+    rd(1, (size_t)-1);
+    check("chunks: twenty emitted", 20, (long)g_sk[1].dgrams);
+    check("chunks: data intact", 1, g_sk[1].n == 20 * 1002 && !memcmp(g_sk[1].b, g_pat, 20 * 1002));
+    int ok = 1;
+    for (int i = 0; i < 20; i++) {
+        char ip[32];
+        snprintf(ip, sizeof ip, "5.6.7.%d", i + 1);
+        ok &= is_v4(g_sk[1].sn[i].has, g_sk[1].sn[i].v6, g_sk[1].sn[i].port, &g_sk[1].sn[i].a, ip, (uint16_t)(1000 + i));
+    }
+    check("chunks: every sender kept", 1, ok);
+    end();
+}
+
+static void a_shared_read_too_small_drops_one_and_keeps_the_next(void) {
+    begin();
+    uint16_t port = peer_start(0, 0);
+    struct vless_node n;
+    node_make(&n, "127.0.0.1", port);
+    g_open_shared = 1;
+    check("small cap: shared flow ready", 0, ready_flow(1, &n, "1.2.3.4", 53, 1));
+    g_open_shared = 0;
+    uint32_t sid = g_s[1].usid;
+    unsigned long in = hy2d_udp_in();
+    check("small cap: a 100-byte answer", 0, peer_udp_from(sid, "5.6.7.8:443", g_pat, 100));
+    check("small cap: then a 50-byte one", 0, peer_udp_from(sid, "9.8.7.6:80", g_pat + 300, 50));
+    check("small cap: both reach the dialer", 1, PUMP_UNTIL(hy2d_udp_in() == in + 2));
+    unsigned char buf[TUNNEL_BUF];
+    const unsigned char *d = buf;
+    size_t got = 7;
+    check("small cap: a 60-byte read of the 100 does not end", 0, hy2_dialer.read(&g_s[1], buf, 60, &d, &got));
+    check("small cap: and gives nothing", 0, (long)got);
+    check("small cap: one datagram is left", 1, g_s[1].dg_n == 1);
+    rd(1, (size_t)-1);
+    check("small cap: the 50 is emitted whole", 1, g_sk[1].dgrams == 1 && g_sk[1].n == 50 && !memcmp(g_sk[1].b, g_pat + 300, 50));
+    check("small cap: with its own sender", 1, is_v4(g_sk[1].sn[0].has, g_sk[1].sn[0].v6, g_sk[1].sn[0].port, &g_sk[1].sn[0].a, "9.8.7.6", 80));
+    end();
+}
+
 static void server_datagrams_are_bounded(void) {
     begin();
     uint16_t port = peer_start(0, 0);
@@ -2484,6 +2702,11 @@ int main(void) {
     a_clean_close_then_link_death_in_one_batch_ends_the_flow();
     an_inbound_name_goes_in_the_request();
     a_udp_flow_is_one_session();
+    each_datagram_goes_to_its_own_address();
+    each_queued_answer_keeps_its_sender();
+    an_unreadable_sender_counts_as_none();
+    shared_answers_crossing_a_chunk_boundary_stay_whole();
+    a_shared_read_too_small_drops_one_and_keeps_the_next();
     server_datagrams_are_bounded();
     udp_limits_are_named();
     a_closed_tail_returns_credit_as_it_is_read();

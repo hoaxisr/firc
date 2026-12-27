@@ -8,6 +8,7 @@
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <time.h>
 #include <unistd.h>
@@ -5190,6 +5191,7 @@ static int ttd_dial(struct ttd *t) {
     if (!g_ttsub_n) return -1;
     int rc = tt_mux.dial(&t->n, g_ttsub[g_ttsub_n - 1], 3);
     t->pfd = accept(t->lfd, NULL, NULL);
+    if (t->pfd >= 0) setsockopt(t->pfd, IPPROTO_TCP, TCP_NODELAY, &(int){ 1 }, sizeof(int));
     t->pre_n = t->pfd >= 0 ? peer_drain(t->pfd, t->pre, sizeof t->pre, 30) : 0;
     __atomic_store_n(g_ttdone[g_ttsub_n - 1], 1, __ATOMIC_RELEASE);
     g_ttdialed[g_ttsub_n - 1] = 1;
@@ -5886,6 +5888,8 @@ static void t_ttd_probe_codes(void) {
     check_str("ttd code goaway after 200: closed", "closed", ck_name(k.code));
 }
 
+static int g_tt_shared;
+
 static int ttd_uflow(struct ttd *t, int i, uint16_t sport, int v6, uint16_t dport) {
     struct flow_key k;
     memset(&k, 0, sizeof k);
@@ -5902,6 +5906,7 @@ static int ttd_uflow(struct ttd *t, int i, uint16_t sport, int v6, uint16_t dpor
     k.sport = sport;
     k.dport = dport;
     k.proto = 17;
+    k.shared = (uint8_t)g_tt_shared;
     tt_dialer.clear(&g_tts[i]);
     if (tt_dialer.flow_open(&t->n, &g_tts[i], &k, 1, 0)) return -1;
     struct xc_ref r = { &t->n, 0, 0 };
@@ -5933,9 +5938,16 @@ static size_t ttd_sframe(unsigned char *o, uint16_t sport, uint16_t dport, const
 
 static char g_ttgot[8192];
 static size_t g_ttgot_n;
+static const void *g_ttsess;
+static struct { int has; uint8_t v6; uint16_t port; union fk_addr a; } g_ttsnd;
 
 static int ttd_emit(void *arg, const unsigned char *p, size_t n) {
     (void)arg;
+    memset(&g_ttsnd, 0, sizeof g_ttsnd);
+    if (g_ttsess && tt_dialer.sender) {
+        memset(&g_ttsnd.a, 0xee, sizeof g_ttsnd.a);
+        g_ttsnd.has = tt_dialer.sender(g_ttsess, &g_ttsnd.a, &g_ttsnd.v6, &g_ttsnd.port);
+    }
     if (n > sizeof g_ttgot) return -1;
     memcpy(g_ttgot, p, n);
     g_ttgot_n = n;
@@ -5950,6 +5962,7 @@ static int ttd_uread(int i, char *out, size_t cap) {
     if (rc) return -1;
     if (!got && !g_tts[i].qh) return 0;
     g_ttgot_n = 0;
+    g_ttsess = &g_tts[i];
     tt_dialer.deliver(NULL, &g_tts[i], 1, at, got, ttd_emit, NULL);
     snprintf(out, cap, "%.*s", (int)g_ttgot_n, g_ttgot);
     return 1;
@@ -6015,6 +6028,307 @@ static void t_ttdu_frames(void) {
     ttd_turn(&t);
     check("ttdu: a short length, an unknown pair and a datagram over 4096 are dropped", 1,
           ttd_uread(1, got, sizeof got) == 1 && !strcmp(got, "after") && !g_tts[1].qh);
+    ttd_done(&t);
+}
+
+static int tt_sender_of(const void *s) {
+    union fk_addr a;
+    uint8_t v6;
+    uint16_t p;
+    return tt_dialer.sender ? tt_dialer.sender(s, &a, &v6, &p) : 0;
+}
+
+static size_t ttd_from4(unsigned char *o, const unsigned char ip[4], uint16_t rport, uint16_t wport, const void *pay, size_t n) {
+    size_t k = ttd_sframe(o, rport, wport, pay, n, 0);
+    memset(o + 4, 0, 16);
+    memcpy(o + 16, ip, 4);
+    return k;
+}
+
+static size_t ttd_from6(unsigned char *o, const unsigned char ip[16], uint16_t rport, uint16_t wport, const void *pay, size_t n) {
+    static const unsigned char me6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 203, 0, 113, 9 };
+    size_t k = ttd_sframe(o, rport, wport, pay, n, 0);
+    memcpy(o + 4, ip, 16);
+    memcpy(o + 22, me6, 16);
+    return k;
+}
+
+static struct flow_key ttd_key(const char *ip, uint16_t dport) {
+    struct flow_key k;
+    memset(&k, 0, sizeof k);
+    if (inet_pton(AF_INET6, ip, k.dst.b) == 1) k.v6 = 1;
+    else inet_pton(AF_INET, ip, k.dst.b);
+    k.dport = dport;
+    k.proto = 17;
+    return k;
+}
+
+static int ttd_sent_matches(struct ttd *t, const unsigned char *want, size_t wn) {
+    tt_mux.pass(t->now, MUXP_LATE);
+    size_t n = peer_drain(t->pfd, g_pb, sizeof g_pb, 50);
+    struct fr_at d = frame_in(g_pb, n, FR_DATA, 1, 0);
+    return d.found && d.len == wn && !memcmp(g_pb + d.body, want, wn);
+}
+
+static void each_datagram_goes_to_its_own_address(void) {
+    struct ttd t;
+    ttd_node(&t);
+    g_tt_shared = 1;
+    ttd_uflow(&t, 1, 5000, 0, 53);
+    g_tt_shared = 0;
+    ttd_dial(&t);
+    tt_mux.pass(t.now, MUXP_LATE);
+    peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
+    unsigned char fb[256], w[256];
+    size_t fn = tt_dialer.dgram_frame(&t.n, &g_tts[1], (const unsigned char *)"hey", 3, fb, sizeof fb);
+    struct flow_key k1 = ttd_key("1.2.3.4", 53);
+    check("own addr: the opening address", SEND_OK, tt_dialer.send(&t.n, &g_tts[1], &k1, 1, fb, fn));
+    check("own addr: the frame as built", 1, ttd_sent_matches(&t, fb, fn));
+    struct flow_key k2 = ttd_key("5.6.7.8", 443);
+    check("own addr: another address", SEND_OK, tt_dialer.send(&t.n, &g_tts[1], &k2, 1, fb, fn));
+    memcpy(w, fb, fn);
+    memset(w + 22, 0, 12);
+    w[34] = 5;
+    w[35] = 6;
+    w[36] = 7;
+    w[37] = 8;
+    w[38] = 0x01;
+    w[39] = 0xbb;
+    check("own addr: the destination of its key, the rest as built", 1, ttd_sent_matches(&t, w, fn));
+    check("own addr: the caller's frame is untouched", 1, fb[22 + 15] == 4 && fb[39] == 53);
+    check("own addr: an unshared flow ready", XA_READY, ttd_uflow(&t, 2, 5001, 0, 53));
+    unsigned char fu[256];
+    size_t un = tt_dialer.dgram_frame(&t.n, &g_tts[2], (const unsigned char *)"u", 1, fu, sizeof fu);
+    check("own addr: an unshared send with another key", SEND_OK, tt_dialer.send(&t.n, &g_tts[2], &k2, 1, fu, un));
+    check("own addr: goes as framed", 1, ttd_sent_matches(&t, fu, un));
+    g_tt_shared = 1;
+    ttd_uflow(&t, 3, 5002, 1, 53);
+    g_tt_shared = 0;
+    unsigned char f6[256], w6[256];
+    size_t n6 = tt_dialer.dgram_frame(&t.n, &g_tts[3], (const unsigned char *)"v6", 2, f6, sizeof f6);
+    struct flow_key k6 = ttd_key("2001:db8::5", 8443);
+    check("own addr: a v6 destination", SEND_OK, tt_dialer.send(&t.n, &g_tts[3], &k6, 1, f6, n6));
+    memcpy(w6, f6, n6);
+    inet_pton(AF_INET6, "2001:db8::5", w6 + 22);
+    w6[38] = 0x20;
+    w6[39] = 0xfb;
+    check("own addr: all sixteen bytes and the port", 1, ttd_sent_matches(&t, w6, n6));
+    ttd_done(&t);
+}
+
+static void each_queued_answer_keeps_its_sender(void) {
+    struct ttd t;
+    ttd_node(&t);
+    g_tt_shared = 1;
+    ttd_uflow(&t, 1, 5000, 0, 53);
+    ttd_uflow(&t, 2, 5002, 1, 53);
+    g_tt_shared = 0;
+    ttd_dial(&t);
+    tt_mux.pass(t.now, MUXP_LATE);
+    peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
+    pw(t.pfd, FR_HEADERS, FLAG_END_HEADERS, 1, ST200, 1);
+    static const unsigned char a1[4] = { 1, 2, 3, 4 }, a2[4] = { 5, 6, 7, 8 };
+    static const unsigned char b1[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7 };
+    static const unsigned char b2[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8 };
+    unsigned char sf[512];
+    size_t c = ttd_from4(sf, a1, 53, 5000, "one", 3);
+    c += ttd_from4(sf + c, a2, 443, 5000, "two", 3);
+    c += ttd_from6(sf + c, b1, 5353, 5002, "six", 3);
+    c += ttd_from6(sf + c, b2, 99, 5002, "eig", 3);
+    pw(t.pfd, FR_DATA, 0, 1, sf, (uint32_t)c);
+    ttd_turn(&t);
+    char got[16] = "";
+    check("sender: none before a delivery", 0, tt_sender_of(&g_tts[1]));
+    union fk_addr w;
+    memset(&w, 0, sizeof w);
+    memcpy(w.b, a1, 4);
+    check("sender: first read", 1, ttd_uread(1, got, sizeof got));
+    check_str("sender: first data", "one", got);
+    check("sender: first is 1.2.3.4:53", 1, g_ttsnd.has && !g_ttsnd.v6 && g_ttsnd.port == 53 && !memcmp(g_ttsnd.a.b, w.b, 16));
+    memcpy(w.b, a2, 4);
+    check("sender: second read", 1, ttd_uread(1, got, sizeof got));
+    check_str("sender: second data", "two", got);
+    check("sender: second is 5.6.7.8:443", 1, g_ttsnd.has && !g_ttsnd.v6 && g_ttsnd.port == 443 && !memcmp(g_ttsnd.a.b, w.b, 16));
+    check("sender: v6 first read", 1, ttd_uread(2, got, sizeof got));
+    check("sender: v6 first is [2001:db8::7]:5353", 1, g_ttsnd.has && g_ttsnd.v6 && g_ttsnd.port == 5353 && !memcmp(g_ttsnd.a.b, b1, 16));
+    check("sender: v6 second read", 1, ttd_uread(2, got, sizeof got));
+    check_str("sender: v6 second data", "eig", got);
+    check("sender: v6 second is [2001:db8::8]:99", 1, g_ttsnd.has && g_ttsnd.v6 && g_ttsnd.port == 99 && !memcmp(g_ttsnd.a.b, b2, 16));
+    check("sender: none after the delivery", 0, tt_sender_of(&g_tts[2]));
+    ttd_done(&t);
+}
+
+static void a_shared_flow_takes_answers_from_any_address(void) {
+    struct ttd t;
+    ttd_node(&t);
+    g_tt_shared = 1;
+    ttd_uflow(&t, 1, 5000, 0, 53);
+    g_tt_shared = 0;
+    ttd_uflow(&t, 2, 5001, 0, 53);
+    ttd_dial(&t);
+    tt_mux.pass(t.now, MUXP_LATE);
+    peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
+    pw(t.pfd, FR_HEADERS, FLAG_END_HEADERS, 1, ST200, 1);
+    static const unsigned char other[4] = { 9, 9, 9, 9 };
+    unsigned char sf[512];
+    size_t c = ttd_from4(sf, other, 1234, 5000, "any", 3);
+    c += ttd_from4(sf + c, other, 1234, 5001, "no", 2);
+    c += ttd_from4(sf + c, other, 1234, 5999, "lost", 4);
+    pw(t.pfd, FR_DATA, 0, 1, sf, (uint32_t)c);
+    ttd_turn(&t);
+    char got[16] = "";
+    check("any addr: the shared flow reads an answer from a stranger", 1, ttd_uread(1, got, sizeof got));
+    check_str("any addr: whole", "any", got);
+    check("any addr: the unshared flow still needs its own sender", 0, ttd_uread(2, got, sizeof got));
+    static const unsigned char own[4] = { 1, 2, 3, 4 };
+    c = ttd_from4(sf, own, 53, 5001, "yes", 3);
+    pw(t.pfd, FR_DATA, 0, 1, sf, (uint32_t)c);
+    ttd_turn(&t);
+    check("any addr: the unshared flow reads its own", 1, ttd_uread(2, got, sizeof got));
+
+    g_tt_shared = 1;
+    ttd_uflow(&t, 3, 5100, 0, 53);
+    g_tt_shared = 0;
+    ttd_uflow(&t, 4, 5101, 0, 53);
+    g_tts[4].wport = 5100;
+    c = ttd_from4(sf, own, 53, 5100, "exact", 5);
+    pw(t.pfd, FR_DATA, 0, 1, sf, (uint32_t)c);
+    ttd_turn(&t);
+    check("any addr: the exact flow wins over the shared one", 1, g_tts[4].qn == 1 && g_tts[3].qn == 0);
+    c = ttd_from4(sf, other, 7, 5100, "rest", 4);
+    pw(t.pfd, FR_DATA, 0, 1, sf, (uint32_t)c);
+    ttd_turn(&t);
+    check("any addr: another sender goes to the shared one", 1, g_tts[4].qn == 1 && g_tts[3].qn == 1);
+
+    g_tt_shared = 1;
+    ttd_uflow(&t, 5, 5200, 0, 53);
+    g_tt_shared = 0;
+    g_tts[5].wport = 5300;
+    ttd_uflow(&t, 6, 5201, 0, 53);
+    g_tts[6].wport = 5300;
+    g_tt_shared = 1;
+    ttd_uflow(&t, 7, 5202, 0, 53);
+    g_tt_shared = 0;
+    g_tts[7].wport = 5300;
+    c = ttd_from4(sf, own, 53, 5300, "exact2", 6);
+    pw(t.pfd, FR_DATA, 0, 1, sf, (uint32_t)c);
+    ttd_turn(&t);
+    check("any addr: the exact flow wins whatever the list order", 1, g_tts[6].qn == 1 && g_tts[5].qn == 0 && g_tts[7].qn == 0);
+    static const unsigned char b6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7 };
+    c = ttd_from6(sf, b6, 53, 5000, "v6", 2);
+    pw(t.pfd, FR_DATA, 0, 1, sf, (uint32_t)c);
+    ttd_turn(&t);
+    check("any addr: an IPv6 answer does not reach an IPv4 shared flow", 0, ttd_uread(1, got, sizeof got));
+    check("any addr: nothing queued", 0, g_tts[1].qn);
+    ttd_done(&t);
+}
+
+static void a_mapped_sender_is_ipv4_to_a_shared_flow(void) {
+    struct ttd t;
+    ttd_node(&t);
+    g_tt_shared = 1;
+    ttd_uflow(&t, 1, 5000, 0, 53);
+    ttd_uflow(&t, 2, 5002, 1, 53);
+    g_tt_shared = 0;
+    ttd_uflow(&t, 3, 5003, 0, 53);
+    ttd_dial(&t);
+    tt_mux.pass(t.now, MUXP_LATE);
+    peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
+    pw(t.pfd, FR_HEADERS, FLAG_END_HEADERS, 1, ST200, 1);
+    static const unsigned char m4[4] = { 9, 8, 7, 6 }, own[4] = { 1, 2, 3, 4 };
+    unsigned char sf[512];
+    size_t c = ttd_from4(sf, m4, 443, 5000, "m4", 2);
+    memset(sf + 4, 0, 10);
+    sf[14] = 0xff;
+    sf[15] = 0xff;
+    pw(t.pfd, FR_DATA, 0, 1, sf, (uint32_t)c);
+    static const unsigned char mp[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 9, 8, 7, 6 };
+    c = ttd_from6(sf, mp, 80, 5002, "m6", 2);
+    pw(t.pfd, FR_DATA, 0, 1, sf, (uint32_t)c);
+    c = ttd_from4(sf, own, 53, 5003, "u4", 2);
+    sf[14] = 0xff;
+    sf[15] = 0xff;
+    pw(t.pfd, FR_DATA, 0, 1, sf, (uint32_t)c);
+    ttd_turn(&t);
+    char got[16] = "";
+    union fk_addr w;
+    memset(&w, 0, sizeof w);
+    memcpy(w.b, m4, 4);
+    check("mapped: a v4 shared flow reads it", 1, ttd_uread(1, got, sizeof got));
+    check_str("mapped: v4 data", "m4", got);
+    check("mapped: v4 sender is 9.8.7.6:443", 1, g_ttsnd.has && !g_ttsnd.v6 && g_ttsnd.port == 443 && !memcmp(g_ttsnd.a.b, w.b, 16));
+    check("mapped: a v6 shared flow reads it", 1, ttd_uread(2, got, sizeof got));
+    check_str("mapped: v6 data", "m6", got);
+    check("mapped: v6 sender is 9.8.7.6:80 as IPv4", 1, g_ttsnd.has && !g_ttsnd.v6 && g_ttsnd.port == 80 && !memcmp(g_ttsnd.a.b, w.b, 16));
+    check("mapped: an unshared flow does not take it", 0, ttd_uread(3, got, sizeof got));
+    c = ttd_from4(sf, m4, 0, 5000, "p0", 2);
+    pw(t.pfd, FR_DATA, 0, 1, sf, (uint32_t)c);
+    ttd_turn(&t);
+    check("mapped: port 0 still delivers", 1, ttd_uread(1, got, sizeof got));
+    check_str("mapped: port 0 data", "p0", got);
+    check("mapped: port 0 is no sender", 0, g_ttsnd.has);
+    ttd_done(&t);
+}
+
+static void a_shared_send_keeps_big_datagrams_and_its_family(void) {
+    struct ttd t;
+    ttd_node(&t);
+    g_tt_shared = 1;
+    ttd_uflow(&t, 1, 5000, 0, 53);
+    ttd_uflow(&t, 2, 5002, 1, 53);
+    g_tt_shared = 0;
+    ttd_dial(&t);
+    tt_mux.pass(t.now, MUXP_LATE);
+    peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
+    static unsigned char big[4096], fb[4096 + 128], w[4096 + 128];
+    memset(big, 'z', sizeof big);
+    size_t fn = tt_dialer.dgram_frame(&t.n, &g_tts[1], big, sizeof big, fb, sizeof fb);
+    struct flow_key k = ttd_key("5.6.7.8", 443);
+    check("big: a 4096-byte shared send", SEND_OK, tt_dialer.send(&t.n, &g_tts[1], &k, 1, fb, fn));
+    memcpy(w, fb, fn);
+    memset(w + 22, 0, 12);
+    w[34] = 5;
+    w[35] = 6;
+    w[36] = 7;
+    w[37] = 8;
+    w[38] = 0x01;
+    w[39] = 0xbb;
+    check("big: it goes whole to its address", 1, fn > 4096 && ttd_sent_matches(&t, w, fn));
+    struct flow_key k6 = ttd_key("2001:db8::5", 8443);
+    check("big: a v6 key on a v4 shared flow", SEND_FATAL, tt_dialer.send(&t.n, &g_tts[1], &k6, 1, fb, fn));
+    size_t n6 = tt_dialer.dgram_frame(&t.n, &g_tts[2], big, 10, fb, sizeof fb);
+    check("big: a v4 key on a v6 shared flow", SEND_FATAL, tt_dialer.send(&t.n, &g_tts[2], &k, 1, fb, n6));
+    check("big: a v6 key on it is fine", SEND_OK, tt_dialer.send(&t.n, &g_tts[2], &k6, 1, fb, n6));
+    ttd_done(&t);
+}
+
+static void a_shared_and_another_flow_never_share_a_source_port(void) {
+    struct ttd t;
+    ttd_node(&t);
+    unsigned char fb[128];
+    g_tt_shared = 1;
+    ttd_uflow(&t, 1, 6000, 0, 53);
+    g_tt_shared = 0;
+    ttd_dial(&t);
+    ttd_uflow(&t, 2, 6000, 0, 54);
+    tt_dialer.dgram_frame(&t.n, &g_tts[2], (const unsigned char *)"x", 1, fb, sizeof fb);
+    check("ports: an unshared flow beside a shared one takes the next", 6001, fb[20] << 8 | fb[21]);
+    ttd_uflow(&t, 3, 6100, 0, 53);
+    g_tt_shared = 1;
+    ttd_uflow(&t, 4, 6100, 0, 54);
+    g_tt_shared = 0;
+    tt_dialer.dgram_frame(&t.n, &g_tts[4], (const unsigned char *)"x", 1, fb, sizeof fb);
+    check("ports: a shared flow beside an unshared one takes the next", 6101, fb[20] << 8 | fb[21]);
+    ttd_uflow(&t, 5, 6200, 0, 53);
+    ttd_uflow(&t, 6, 6200, 0, 54);
+    tt_dialer.dgram_frame(&t.n, &g_tts[6], (const unsigned char *)"x", 1, fb, sizeof fb);
+    check("ports: two unshared flows to different ports keep one source port", 6200, fb[20] << 8 | fb[21]);
+    g_tt_shared = 1;
+    ttd_uflow(&t, 7, 6300, 0, 53);
+    ttd_uflow(&t, 8, 6300, 0, 54);
+    g_tt_shared = 0;
+    tt_dialer.dgram_frame(&t.n, &g_tts[8], (const unsigned char *)"x", 1, fb, sizeof fb);
+    check("ports: two shared flows never share one", 6301, fb[20] << 8 | fb[21]);
     ttd_done(&t);
 }
 
@@ -6279,6 +6593,12 @@ int main(void) {
     t_ttd_probe_codes();
     t_ttdu_frames();
     t_ttdu_ports_and_queue();
+    each_datagram_goes_to_its_own_address();
+    each_queued_answer_keeps_its_sender();
+    a_shared_flow_takes_answers_from_any_address();
+    a_mapped_sender_is_ipv4_to_a_shared_flow();
+    a_shared_send_keeps_big_datagrams_and_its_family();
+    a_shared_and_another_flow_never_share_a_source_port();
     t_ttdu_refused_and_death();
     t_ttd_fatal_all();
     t_ttd_backoff();

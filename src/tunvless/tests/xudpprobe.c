@@ -4,8 +4,8 @@
  * The dialer is driven directly (connect, flow_open, dgram_frame, send, read, deliver), without TUN
  * or the stack: on the wire this is what the stack does, with no device to bring up (impossible
  * without root anyway). It checks exactly what the client sends and parses: a node with
- * flow=xtls-rprx-vision carries UDP as the Mux command with XUDP frames (vldial.c, the XUDP
- * part), a node without flow as command 2.
+ * flow=xtls-rprx-vision, and any node with TWO=<port2>, carries UDP as the Mux command with XUDP
+ * frames (vldial.c), a node without flow and with one destination as command 2.
  *
  * N datagrams one at a time, each waiting for its echo. BURST=1 instead sends three datagrams in
  * ONE send call (as the stack's early_hold joins them during the handshake) and then a 1400-byte
@@ -48,7 +48,7 @@ static int emit(void *arg, const unsigned char *p, size_t n) {
 
 /* Read and parse whatever arrives within ~100 ms. -11 from read means "no data yet", not a
  * failure. */
-static int pump(const struct dialer_ops *ops, const struct vless_node *n, void *sess) {
+static int pump_emit(const struct dialer_ops *ops, const struct vless_node *n, void *sess, dialer_emit_fn fn) {
     static unsigned char rx[65536];
     struct pollfd p = { .fd = ops->fd(sess), .events = POLLIN };
     if (poll(&p, 1, 100) <= 0 && !ops->has_data(sess)) return 0;
@@ -56,8 +56,76 @@ static int pump(const struct dialer_ops *ops, const struct vless_node *n, void *
     size_t got = 0;
     int rr = ops->read(sess, rx, sizeof rx, &data, &got);
     if (rr != 0 && rr != -11) { printf("read: rc=%d\n", rr); return -1; }
-    if (got && ops->deliver(n, sess, 1, data, got, emit, NULL) != 0) { printf("deliver: end of stream\n"); return -1; }
+    if (got && ops->deliver(n, sess, 1, data, got, fn, NULL) != 0) { printf("deliver: end of stream\n"); return -1; }
     return 0;
+}
+
+static int pump(const struct dialer_ops *ops, const struct vless_node *n, void *sess) {
+    return pump_emit(ops, n, sess, emit);
+}
+
+static void *g_sess;
+static const struct dialer_ops *g_ops;
+static union fk_addr g_from;
+static uint8_t g_from_v6;
+static uint16_t g_from_port;
+static int g_named;
+static int g_ports[2];
+static int g_nports;
+
+static int emit_two(void *arg, const unsigned char *p, size_t n) {
+    (void)arg;
+    g_got++;
+    g_named = g_ops->sender(g_sess, &g_from, &g_from_v6, &g_from_port);
+    int port = 0;
+    if (n > 20 && !memcmp(p, "seen from port ", 15)) port = atoi((const char *)p + 15);
+    for (int i = 0; i < g_nports; i++)
+        if (g_ports[i] == port) return 0;
+    if (g_nports < 2) g_ports[g_nports++] = port;
+    return 0;
+}
+
+static int two(const struct vless_node *n, struct flow_key *k, const char *addr, int port_a, int port_b) {
+    const struct dialer_ops *ops = &vless_dialer;
+    g_ops = ops;
+    g_sess = calloc(1, ops->sess_size);
+    ops->clear(g_sess);
+    k->shared = 1;
+    if (ops->connect(n, g_sess, 10) != 0 || ops->flow_open(n, g_sess, k, 1, 0) != 0) {
+        printf("open failed\n");
+        return 3;
+    }
+    int ans = 0, right = 0, closed = 0;
+    for (int r = 0; r < 12; r++) {
+        int port = r % 2 ? port_b : port_a;
+        k->dport = (uint16_t)port;
+        char m[32];
+        int ml = snprintf(m, sizeof m, "r%d", r);
+        unsigned char fr[200];
+        size_t fn = ops->dgram_frame(n, g_sess, (unsigned char *)m, (size_t)ml, fr, sizeof fr);
+        int rc = ops->send(n, g_sess, k, 1, fr, fn), b = g_got;
+        for (int t = 0; t < 30 && g_got == b; t++)
+            if (pump_emit(ops, n, g_sess, emit_two)) { closed = 1; break; }
+        if (closed) { printf("  round %d: closed by the node\n", r); break; }
+        int ok = 0;
+        if (g_got > b) {
+            ans++;
+            ok = g_named && g_from_port == port && g_from_v6 == k->v6 &&
+                 !memcmp(g_from.b, k->dst.b, k->v6 ? 16 : 4);
+            right += ok;
+        }
+        printf("  round %d dst %s:%d: send %d, %s", r, addr, port, rc,
+               g_got == b ? "NO ANSWER" : ok ? "right sender" : "WRONG SENDER");
+        if (g_got > b && !ok) {
+            if (g_named) printf(" (named port %d)", g_from_port);
+            else printf(" (sender not named)");
+        }
+        printf("\n");
+    }
+    printf("answers %d of 12, right sender %d, closed by the node %d, outside ports seen %d\n",
+           ans, right, closed, g_nports);
+    ops->close(g_sess);
+    return ans == 12 && right == 12 && !closed && g_nports == 1 ? 0 : 6;
 }
 
 int main(int argc, char **argv) {
@@ -67,10 +135,17 @@ int main(int argc, char **argv) {
     if (rc) { printf("node unusable: rc=%d %s\n", rc, n.skip_reason); return 2; }
     struct flow_key k;
     memset(&k, 0, sizeof k);
-    inet_pton(AF_INET, "10.99.1.9", &k.src.v4);
-    inet_pton(AF_INET, argv[2], &k.dst.v4);
+    if (strchr(argv[2], ':')) {
+        k.v6 = 1;
+        inet_pton(AF_INET6, "fd00::9", k.src.b);
+        inet_pton(AF_INET6, argv[2], k.dst.b);
+    } else {
+        inet_pton(AF_INET, "10.99.1.9", &k.src.v4);
+        inet_pton(AF_INET, argv[2], &k.dst.v4);
+    }
     k.sport = 40000;
     k.dport = (uint16_t)atoi(argv[3]);
+    if (getenv("TWO")) return two(&n, &k, argv[2], atoi(argv[3]), atoi(getenv("TWO")));
     int cnt = argc > 4 ? atoi(argv[4]) : 3;
     const struct dialer_ops *ops = &vless_dialer;
     void *sess = calloc(1, ops->sess_size);

@@ -2639,13 +2639,13 @@ static void t_udp_refuse_answers_icmp(void) {
     c = rf_conn(0);
     g_rf_n = 0;
     g_rf_at = 1;
-    int sent = udp_out(c, &g_tun, d, 300);
+    int sent = udp_out(c, &g_tun, &c->key, d, 300);
     ul = rf_icmp_udp_len(&pkts);
     check(sent == 0 && pkts == 1 && ul == 308 && !conn_find(&k), "refused fresh datagram: one ICMP, the flow closed");
     c = rf_conn(0);
     g_rf_n = 0;
     g_rf_at = 1;
-    udp_out(c, NULL, d, 300);
+    udp_out(c, NULL, &c->key, d, 300);
     rf_icmp_udp_len(&pkts);
     check(pkts == 0 && !conn_find(&k), "refused datagram of a flow with no device: closed, nothing written");
     g_dl = save;
@@ -2839,9 +2839,7 @@ static void t_udp_early_bounds(void) {
     dev_drain(NULL);
 }
 
-/* Fill the whole table with fresh TCP connections plus one UDP flow with the given port and idle
- * time, then ask conn_new for a slot. Returns whether it gave that flow's slot. */
-static int full_table_gives_udp(uint16_t dport, int idle_s) {
+static int full_table_gives_udp(uint16_t dport, int idle_s, uint8_t shared) {
     struct conn *u = NULL;
     int n = 0;
     while (g_free_n) {
@@ -2857,6 +2855,7 @@ static int full_table_gives_udp(uint16_t dport, int idle_s) {
             c->is_udp = 1;
             c->key.proto = 17;
             c->key.dport = dport;
+            c->key.shared = shared;
             c->last = g_now_s - idle_s;
         }
         conn_link(c);
@@ -2881,17 +2880,14 @@ static int full_table_gives_udp(uint16_t dport, int idle_s) {
     return gave;
 }
 
-/* The table is full. A DNS flow (UDP to port 53) silent for DNS_IDLE_S (10 s) is done, query and
- * answer, and must give up its slot: by the general 120 s threshold it would look active, and
- * conn_new would refuse new connections, plain TCP included. A live QUIC flow with a longer idle
- * time is left alone, and so is a DNS flow whose answer may still come (a second less). */
 static void t_dns_evict(void) {
-    /* The fixture itself: a flow idle longer than IDLE_EVICT_S is evicted whatever its port. */
-    check(full_table_gives_udp(443, IDLE_EVICT_S + 10), "full table: flow idle over 120 s evicted");
-    check(full_table_gives_udp(53, DNS_IDLE_S),
+    check(full_table_gives_udp(443, IDLE_EVICT_S + 10, 0), "full table: flow idle over 120 s evicted");
+    check(full_table_gives_udp(53, DNS_IDLE_S, 0),
           "full table: DNS flow idle DNS_IDLE_S gives up its slot");
-    check(!full_table_gives_udp(443, 15), "full table: non-DNS UDP flow idle 15 s is kept");
-    check(!full_table_gives_udp(53, DNS_IDLE_S - 1), "full table: DNS flow idle 1 s less is kept");
+    check(!full_table_gives_udp(443, 15, 0), "full table: non-DNS UDP flow idle 15 s is kept");
+    check(!full_table_gives_udp(53, DNS_IDLE_S - 1, 0), "full table: DNS flow idle 1 s less is kept");
+    check(!full_table_gives_udp(53, DNS_IDLE_S, 1),
+          "full table: a shared source whose last datagram went to port 53 is kept");
 }
 
 /* Spare pool: a ready session is handed to a connection, and its slot is empty afterwards. The
@@ -3261,6 +3257,39 @@ static void pool_new_keep(int active, int by, int ncand) { pool_build(active, by
 static void pool_new(int active, int by, int ncand) { pool_new_ex(active, by, ncand, 1); }
 
 static void all_alive(void) { for (int i = 0; i < 5; i++) g_fn[i].alive = 1; }
+
+static const void *g_sender_of;
+static int f_sender(const void *sess, union fk_addr *a, uint8_t *v6, uint16_t *port) {
+    g_sender_of = sess;
+    a->v4 = 0x01020304u;
+    *v6 = 0;
+    *port = 77;
+    return 1;
+}
+
+static void t_pool_names_the_sender(void) {
+    static struct dialer_ops ops;
+    static struct pool_proto proto;
+    ops = f_ops;
+    ops.sender = f_sender;
+    proto = f_proto;
+    proto.ops = &ops;
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 1);
+    check(g_dl->ops->sender == NULL, "a pool of dialers without a sender has none");
+    g_pproto = &proto;
+    pool_new(1, POOL_BY_CONNECTION, 1);
+    struct conn *c = pm_open(51950, 0x0b0b0b0bu);
+    union fk_addr a = { 0 };
+    uint8_t v6 = 9;
+    uint16_t port = 0;
+    int rc = c && g_dl->ops->sender ? g_dl->ops->sender(SESS(c), &a, &v6, &port) : -1;
+    check(rc == 1 && a.v4 == 0x01020304u && !v6 && port == 77 &&
+          g_sender_of == CINNER((const struct pl_sess *)SESS(c)),
+          "the pool asks the node's own dialer, with its own session, for the sender");
+    g_pproto = &f_proto;
+    pool_new(1, POOL_BY_CONNECTION, 1);
+}
 
 static void t_pool_setup(void) {
     check(pool_by_parse("connection") == POOL_BY_CONNECTION && pool_by_parse("site") == POOL_BY_SITE &&
@@ -12123,6 +12152,7 @@ static void pool_lat_part(void) {
 
 static void pool_part(void) {
     t_pool_setup();
+    t_pool_names_the_sender();
     t_pool_cand_backoff();
     t_pool_cand_order_clean_is_fircd_order();
     t_pool_cand_order_extra_waits();
@@ -15275,6 +15305,477 @@ static void t_a_deferred_session_takes_bytes_before_its_socket(void) {
     dev_drain(NULL);
 }
 
+#define US_A 0x216433c6u
+#define US_B 0x226433c6u
+#define US_C 0x237100cbu
+#define US_D 0x247100cbu
+#define US_CALLS 32
+struct us_call {
+    struct flow_key k;
+    char d[16];
+};
+static struct us_call g_us_calls[US_CALLS];
+static int g_us_n, g_us_sends, g_us_at, g_us_rc, g_us_named, g_us_asked;
+static union fk_addr g_us_from;
+static uint8_t g_us_from6;
+static uint16_t g_us_port;
+
+static int us_send(const void *ctx, void *sess, const struct flow_key *k, int udp, const unsigned char *d, size_t n) {
+    int rc = ++g_us_sends == g_us_at ? g_us_rc : SEND_OK;
+    if (rc == SEND_AGAIN || rc == SEND_REDIAL) return rc;
+    if (udp && n >= 2 && g_us_n < US_CALLS) {
+        struct us_call *u = &g_us_calls[g_us_n++];
+        memset(u, 0, sizeof *u);
+        u->k = *k;
+        memcpy(u->d, d + 2, n - 2 < sizeof u->d ? n - 2 : sizeof u->d - 1);
+    }
+    return rc == SEND_OK ? f_send(ctx, sess, k, udp, d, n) : rc;
+}
+
+static int us_sender(const void *sess, union fk_addr *a, uint8_t *v6, uint16_t *port) {
+    (void)sess;
+    g_us_asked++;
+    if (!g_us_named) return 0;
+    *a = g_us_from;
+    *v6 = g_us_from6;
+    *port = g_us_port;
+    return 1;
+}
+
+static const struct dialer_ops us_ops = {
+    .name = "senders", .caps = DC_PRECONNECT, .sess_size = sizeof(struct fsess),
+    .peer = f_peer, .describe = f_describe, .strerror = f_strerror, .connect = rd_connect,
+    .take = f_take, .close = f_close, .clear = f_clear, .fd = f_fd, .has_data = f_has_data,
+    .flow_open = f_flow_open, .send = us_send, .dgram_frame = f_dgram_frame, .read = f_read,
+    .deliver = f_deliver, .lost = f_lost, .set_host = f_set_host, .sender = us_sender,
+};
+
+static const struct pool_proto us_proto = { .ops = &us_ops, .probe = f_probe, .svc = f_svc, .name = f_name };
+
+static void us_reset(void) {
+    __atomic_store_n(&g_share_over, 0, __ATOMIC_RELAXED);
+    g_us_n = g_us_sends = g_us_at = g_us_named = g_us_asked = 0;
+}
+
+static void us_new(void) {
+    static struct dialer d = { .ops = &us_ops, .ctx = &g_fn[0], .silence_s = 20 };
+    while (g_conns && g_live_n) conn_drop(&g_conns[g_live[0]]);
+    g_spare_want = 0;
+    srv_reset();
+    us_reset();
+    stack_setup(&d);
+    dev_take();
+}
+
+static void us_end(void) {
+    while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+    us_reset();
+    stack_setup(&g_dial);
+    dev_take();
+}
+
+static void us_say(uint32_t a, int v6, uint16_t port) {
+    memset(&g_us_from, 0, sizeof g_us_from);
+    g_us_from.v4 = a;
+    g_us_from6 = (uint8_t)v6;
+    g_us_port = port;
+    g_us_named = 1;
+}
+
+static void u4_send(uint16_t sport, uint32_t dst, uint16_t dport, const char *d) {
+    unsigned char p[128] = { 0x45 };
+    uint32_t src = CLI_IP;
+    size_t n = strlen(d);
+    p[3] = (unsigned char)(28 + n);
+    p[8] = 64;
+    p[9] = 17;
+    memcpy(p + 12, &src, 4);
+    memcpy(p + 16, &dst, 4);
+    p[20] = (unsigned char)(sport >> 8); p[21] = (unsigned char)sport;
+    p[22] = (unsigned char)(dport >> 8); p[23] = (unsigned char)dport;
+    p[25] = (unsigned char)(8 + n);
+    memcpy(p + 28, d, n);
+    handle_packet(&g_tun, p, 28 + n);
+}
+
+static int us_links(uint16_t sport) {
+    int n = 0;
+    for (int li = 0; li < g_live_n; li++) {
+        const struct conn *c = &g_conns[g_live[li]];
+        n += c->is_udp && c->key.sport == sport;
+    }
+    return n;
+}
+
+static struct conn *us_newest(void) { return g_live_n ? &g_conns[g_live[g_live_n - 1]] : NULL; }
+
+static struct conn *us_open(uint16_t sport, uint32_t dst, uint16_t dport, const char *d) {
+    int n0 = g_live_n;
+    u4_send(sport, dst, dport, d);
+    struct conn *c = us_newest();
+    return g_live_n == n0 + 1 && c->pending && tk_ready(c) ? c : NULL;
+}
+
+static int us_sent(int i, uint32_t dst, uint16_t dport, const char *d) {
+    const struct us_call *u = &g_us_calls[i];
+    return i < g_us_n && u->k.dst.v4 == dst && u->k.dport == dport && !strcmp(u->d, d);
+}
+
+static int us_answer(struct conn *c, const char *d) {
+    int s = pm_srv_of(c);
+    if (s < 0 || send(s, d, strlen(d), MSG_NOSIGNAL) != (ssize_t)strlen(d)) check(0, "fixture: the node's answer");
+    settle();
+    drain_conn(c, &g_tun);
+    return dev_take();
+}
+
+static int us_heard(uint32_t src, uint16_t sport, uint16_t cport, const char *d) {
+    const struct flow_key *k = &g_pk_k[0];
+    return !k->v6 && k->proto == 17 && k->src.v4 == src && k->sport == sport && k->dst.v4 == CLI_IP &&
+           k->dport == cport && g_pk_n[0] == 28 + strlen(d) && !memcmp(g_pk[0] + 28, d, strlen(d));
+}
+
+static void t_a_second_destination_opens_no_link(void) {
+    us_new();
+    struct conn *c = us_open(40100, US_A, 5000, "one");
+    u4_send(40100, US_B, 6000, "two");
+    u4_send(40100, US_A, 5001, "three");
+    check(c && us_links(40100) == 1 && us_sent(0, US_A, 5000, "one") && us_sent(1, US_B, 6000, "two") &&
+              us_sent(2, US_A, 5001, "three") && g_us_n == 3 && g_us_calls[0].k.shared == 1 && g_fopen_key.shared == 1,
+          "another address, then another port, from one UDP source: the same link, each datagram for its own");
+    u4_send(40100, US_A, 5002, "port");
+    check(c && us_links(40100) == 1 && us_sent(3, US_A, 5002, "port"), "  only the port changes: it goes to the new one");
+    struct conn *o = us_open(40101, US_A, 5000, "four");
+    check(o && o != c && us_links(40101) == 1 && us_links(40100) == 1, "  another source port has a link of its own");
+    us_end();
+}
+
+static void t_an_answer_comes_from_its_sender(void) {
+    us_new();
+    struct conn *c = us_open(40110, US_A, 5000, "one");
+    if (!c) { check(0, "fixture: a shared source"); us_end(); return; }
+    u4_send(40110, US_B, 6000, "two");
+    us_say(US_A, 0, 5000);
+    int n = us_answer(c, "from-a");
+    check(n == 1 && us_heard(US_A, 5000, 40110, "from-a"), "the answer of the earlier address comes from that address");
+    us_say(US_B, 0, 6000);
+    n = us_answer(c, "from-b");
+    check(n == 1 && us_heard(US_B, 6000, 40110, "from-b"), "  the next one from the other");
+    us_say(US_C, 0, 7000);
+    n = us_answer(c, "from-c");
+    check(n == 1 && us_heard(US_C, 7000, 40110, "from-c"), "  and one of an address never asked is written as well");
+    us_end();
+}
+
+static void t_held_datagrams_keep_their_destinations(void) {
+    us_new();
+    u4_send(40120, US_A, 5000, "one");
+    u4_send(40120, US_B, 6000, "two");
+    u4_send(40120, US_C, 7000, "three");
+    struct conn *c = us_newest();
+    int held = us_links(40120) == 1 && c->pending && g_us_n == 0;
+    check(held && tk_ready(c) && g_us_n == 3 && us_sent(0, US_A, 5000, "one") && us_sent(1, US_B, 6000, "two") &&
+              us_sent(2, US_C, 7000, "three"),
+          "three addresses while the link opens: each held datagram leaves for its own, in order");
+
+    static const struct { int rc; const char *what; } rows[2] = {
+        { SEND_REDIAL, "a redial at the second held datagram: it and the rest go to their addresses over the new link" },
+        { SEND_REDIAL_TAKEN, "a redial after the second was taken: the third goes to its address over the new link" },
+    };
+    for (int r = 0; r < 2; r++) {
+        us_new();
+        g_us_at = 2;
+        g_us_rc = rows[r].rc;
+        u4_send(40121, US_A, 5000, "one");
+        u4_send(40121, US_B, 6000, "two");
+        u4_send(40121, US_C, 7000, "three");
+        c = us_newest();
+        int first = c && tk_ready(c) && c->pending && g_us_n == 1 + r;
+        u4_send(40121, US_D, 8000, "four");
+        check(first && us_links(40121) == 1 && tk_ready(c) && g_us_n == 4 && us_sent(0, US_A, 5000, "one") &&
+                  us_sent(1, US_B, 6000, "two") && us_sent(2, US_C, 7000, "three") && us_sent(3, US_D, 8000, "four"),
+              rows[r].what);
+    }
+
+    us_new();
+    g_us_at = 2;
+    g_us_rc = SEND_AGAIN;
+    u4_send(40122, US_A, 5000, "one");
+    u4_send(40122, US_B, 6000, "two");
+    c = us_newest();
+    int tail = c && tk_ready(c) && !c->pending && g_us_n == 1;
+    u4_send(40122, US_C, 7000, "three");
+    check(tail && g_us_n == 3 && us_sent(1, US_B, 6000, "two") && us_sent(2, US_C, 7000, "three"),
+          "a fresh datagram behind a held one: both leave for their own addresses");
+    us_end();
+}
+
+static void t_dns_and_quic_have_records_of_their_own(void) {
+    us_new();
+    static const struct { uint32_t dst; uint16_t port; } rows[5] = {
+        { US_A, 5000 }, { US_A, 53 }, { US_A, 443 }, { US_B, 53 }, { US_B, 443 },
+    };
+    struct conn *c[5];
+    int ok = 1;
+    for (int i = 0; i < 5; i++) {
+        c[i] = us_open(40130, rows[i].dst, rows[i].port, "x");
+        ok &= c[i] && us_sent(i, rows[i].dst, rows[i].port, "x") && g_us_calls[i].k.shared == (i == 0);
+    }
+    u4_send(40130, US_B, 5000, "y");
+    u4_send(40130, US_A, 443, "z");
+    check(ok && us_links(40130) == 5 && us_sent(5, US_B, 5000, "y") && us_sent(6, US_A, 443, "z"),
+          "ports 53 and 443 of one source: a record per address, beside the one the rest share");
+    us_say(US_C, 0, 7000);
+    int n = ok ? us_answer(c[2], "quic") : 0;
+    check(n == 1 && us_heard(US_A, 443, 40130, "quic") && g_us_asked == 0,
+          "  their answers come from their address, the dialer is not asked for a sender");
+    us_end();
+}
+
+static void t_a_private_address_has_a_link_of_its_own(void) {
+    static const struct { const char *a; int shares; } rows[] = {
+        { "9.255.255.255", 1 }, { "10.0.0.0", 0 }, { "10.255.255.255", 0 }, { "11.0.0.0", 1 },
+        { "100.63.255.255", 1 }, { "100.64.0.0", 0 }, { "100.127.255.255", 0 }, { "100.128.0.0", 1 },
+        { "126.255.255.255", 1 }, { "127.0.0.0", 0 }, { "127.255.255.255", 0 }, { "128.0.0.0", 1 },
+        { "169.253.255.255", 1 }, { "169.254.0.0", 0 }, { "169.254.255.255", 0 }, { "169.255.0.0", 1 },
+        { "172.15.255.255", 1 }, { "172.16.0.0", 0 }, { "172.31.255.255", 0 }, { "172.32.0.0", 1 },
+        { "192.167.255.255", 1 }, { "192.168.0.0", 0 }, { "192.168.255.255", 0 }, { "192.169.0.0", 1 },
+        { "101.64.0.1", 1 }, { "170.254.0.1", 1 }, { "173.16.0.1", 1 }, { "193.168.0.1", 1 },
+        { "fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 1 }, { "fc00::", 0 },
+        { "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 0 }, { "fe00::", 1 },
+        { "fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 1 }, { "fe80::", 0 },
+        { "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 0 }, { "fec0::", 1 },
+        { "0a00::1", 1 }, { "7f00::1", 1 }, { "ac10::1", 1 }, { "c0a8::1", 1 }, { "6440::1", 1 }, { "a9fe::1", 1 },
+        { "252.0.0.1", 1 }, { "254.128.0.1", 1 },
+    };
+    us_new();
+    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        struct flow_key k;
+        char what[128];
+        memset(&k, 0, sizeof k);
+        k.v6 = strchr(rows[i].a, ':') != NULL;
+        k.proto = 17;
+        k.sport = k.dport = 5000;
+        inet_pton(k.v6 ? AF_INET6 : AF_INET, rows[i].a, k.dst.b);
+        snprintf(what, sizeof what, "%s: %s", rows[i].a, rows[i].shares ? "shares its source's link" : "a link of its own");
+        check(udp_shares(&k) == rows[i].shares, what);
+    }
+    const uint32_t lan = htonl(0xc0a80105u), lan2 = htonl(0xc0a80106u);
+    struct conn *p = us_open(40135, lan, 5000, "lan"), *c = us_open(40135, US_A, 5000, "one"), *q = us_open(40135, lan2, 5000, "lan2");
+    u4_send(40135, US_B, 6000, "two");
+    u4_send(40135, lan, 5000, "again");
+    check(p && c && q && us_links(40135) == 3 && g_us_n == 5 && !g_us_calls[0].k.shared && g_us_calls[1].k.shared &&
+              !g_us_calls[2].k.shared && us_sent(3, US_B, 6000, "two") && g_us_calls[3].k.shared &&
+              us_sent(4, lan, 5000, "again") && !g_us_calls[4].k.shared,
+          "one source to two LAN addresses and two public ones: a link per LAN address, one for the public two");
+    us_end();
+}
+
+static void t_an_answer_of_the_other_family_is_dropped(void) {
+    us_new();
+    struct conn *c = us_open(40140, US_A, 5000, "one");
+    if (!c) { check(0, "fixture: a shared source"); us_end(); return; }
+    int keep = g_stats;
+    g_stats = 1;
+    uint64_t d0 = g_st.udp_drops;
+    us_say(US_B, 1, 6000);
+    int n = us_answer(c, "six");
+    check(n == 0 && g_st.udp_drops == d0 + 1, "an IPv6 sender's answer to an IPv4 client: dropped and counted");
+    us_say(US_B, 0, 6000);
+    n = us_answer(c, "four");
+    check(n == 1 && us_heard(US_B, 6000, 40140, "four"), "  the link lives on, the next IPv4 one is written");
+
+    u6_send(CLI6, 40141, 5000, "ping");
+    struct conn *s = us_newest();
+    if (s == c || !tk_ready(s)) { check(0, "fixture: a shared IPv6 source"); g_stats = keep; us_end(); return; }
+    n = us_answer(s, "four");
+    check(n == 0 && g_st.udp_drops == d0 + 2, "an IPv4 sender's answer to an IPv6 client: dropped and counted");
+    g_stats = keep;
+    memcpy(g_us_from.b, CLI6, 16);
+    g_us_from.b[15] = 0x77;
+    g_us_from6 = 1;
+    n = us_answer(s, "six");
+    check(n == 1 && g_pk_k[0].v6 && !memcmp(g_pk_k[0].src.b, g_us_from.b, 16) && g_pk_k[0].sport == 6000 &&
+              !memcmp(g_pk_k[0].dst.b, CLI6, 16) && g_pk_k[0].dport == 40141 && !memcmp(g_pk[0] + 48, "six", 3),
+          "  an IPv6 one comes from its sender");
+    us_end();
+}
+
+struct us_reply { struct conn *c; const char *d; int n; };
+static void us_answer_to(void *arg) {
+    struct us_reply *r = arg;
+    r->n = us_answer(r->c, r->d);
+}
+
+static uint32_t us_same_bucket(uint16_t sport, uint16_t dport) {
+    struct flow_key s, k;
+    memset(&s, 0, sizeof s);
+    s.src.v4 = CLI_IP;
+    s.sport = sport;
+    s.dport = dport;
+    s.proto = 17;
+    k = s;
+    s.shared = 1;
+    for (uint32_t i = 1; i < 1000000; i++) {
+        k.dst.v4 = htonl(0xcb000000u | i);
+        if (flow_hash(&k) == flow_hash(&s)) return k.dst.v4;
+    }
+    return 0;
+}
+
+static void t_a_sender_that_is_no_host(void) {
+    static const struct { const char *a; int v6, heard; const char *what; } rows[] = {
+        { "0.0.0.0", 0, 1, "a sender 0.0.0.0 is no name: the last address answers" },
+        { "127.0.0.1", 0, 0, "a loopback sender: dropped" },
+        { "239.1.2.3", 0, 0, "a multicast sender: dropped" },
+        { "255.255.255.255", 0, 0, "a broadcast sender: dropped" },
+        { "223.255.255.1", 0, 2, "the last unicast range is written" },
+        { "::", 1, 1, "a sender :: is no name: the last address answers" },
+        { "::1", 1, 0, "an IPv6 loopback sender: dropped" },
+        { "ff02::1", 1, 0, "an IPv6 multicast sender: dropped" },
+        { "fd00::1", 1, 2, "an IPv6 unicast sender is written" },
+    };
+    int keep = g_stats;
+    g_stats = 1;
+    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        us_new();
+        int v6 = rows[i].v6;
+        if (v6) u6_send(CLI6, 40145, 5000, "one");
+        else u4_send(40145, US_A, 5000, "one");
+        struct conn *c = us_newest();
+        if (!c || !tk_ready(c)) { check(0, "fixture: a shared source"); break; }
+        union fk_addr asked = c->key.dst, from = { 0 };
+        inet_pton(v6 ? AF_INET6 : AF_INET, rows[i].a, from.b);
+        us_say(0, v6, 6000);
+        g_us_from = from;
+        uint64_t d0 = g_st.udp_drops;
+        int n = us_answer(c, "ans");
+        const struct flow_key *k = &g_pk_k[0];
+        check(rows[i].heard ? n == 1 && g_st.udp_drops == d0 && fk_same_addr(&k->src, rows[i].heard == 1 ? &asked : &from) &&
+                                  k->sport == (rows[i].heard == 1 ? 5000 : 6000)
+                            : n == 0 && g_st.udp_drops == d0 + 1,
+              rows[i].what);
+    }
+    us_new();
+    struct conn *c = us_open(40146, US_A, 5000, "one");
+    us_say(US_B, 0, 0);
+    int n = c ? us_answer(c, "ans") : 0;
+    check(n == 1 && us_heard(US_A, 5000, 40146, "ans"), "a sender with port 0 is no name");
+    g_stats = keep;
+    us_end();
+}
+
+static void t_the_hold_keeps_whole_datagrams(void) {
+    us_new();
+    char d[75];
+    memset(d, 'h', 74);
+    d[74] = 0;
+    for (int i = 0; i < 200; i++) u4_send(40125, US_A, (uint16_t)(5000 + i), d);
+    struct conn *c = us_newest();
+    check(c && c->pending && sizeof(struct held_dgram) == 24 && c->early_n == 81 * (24 + 2 + 74),
+          "datagrams past the hold are dropped whole, no header is left without its body");
+    g_us_n = 0;
+    check(c && tk_ready(c) && c->used && us_links(40125) == 1, "  the held ones leave and the link lives");
+    us_end();
+}
+
+static void t_a_nameless_answer_ends_sharing(void) {
+    static const char said[] = "tunnel: a node does not name the senders of UDP answers — a link per address from now on\n";
+    char err[4096];
+    us_new();
+    uint32_t a = us_same_bucket(40150, 5000);
+    struct conn *c = us_open(40150, a, 5000, "one");
+    if (!a || !c) { check(0, "fixture: a shared source"); us_end(); return; }
+    struct us_reply r = { c, "alone", 0 };
+    stderr_of(us_answer_to, &r, err, sizeof err);
+    int alone = r.n == 1 && us_heard(a, 5000, 40150, "alone") && !strstr(err, "senders of UDP");
+    u4_send(40150, US_B, 6000, "two");
+    check(alone && us_links(40150) == 1, "a nameless answer with one address asked: from that address, sharing goes on");
+    u4_send(40150, a, 5000, "three");
+    r.d = "which";
+    stderr_of(us_answer_to, &r, err, sizeof err);
+    const char *at = strstr(err, said);
+    check(r.n == 1 && us_heard(a, 5000, 40150, "which") && at && !strstr(at + 1, said),
+          "with two asked: from the last address, and the log says once that sharing ends");
+    struct conn *n1 = us_open(40150, a, 5000, "four"), *n2 = us_open(40150, US_C, 7000, "five");
+    check(n1 && n2 && n1 != c && n2 != c && us_links(40150) == 3 && g_us_n == 5 && !g_us_calls[3].k.shared &&
+              us_sent(3, a, 5000, "four") && us_sent(4, US_C, 7000, "five"),
+          "after it each address opens a link of its own, the last one asked too");
+    stderr_of(us_answer_to, &r, err, sizeof err);
+    check(r.n == 1 && us_heard(a, 5000, 40150, "which") && !strstr(err, "senders of UDP"),
+          "  the old link still delivers and nothing is said again");
+    if (!n1 || !n2) { us_end(); return; }
+    conn_drop(c);
+    int left = 0;
+    for (int b = 0; b < CONN_BUCKETS; b++)
+        for (int i = g_bucket[b]; i >= 0 && left < 100; i = g_conns[i].hnext) left++;
+    u4_send(40150, a, 5000, "six");
+    u4_send(40150, US_C, 7000, "seven");
+    check(left == 2 && us_links(40150) == 2 && us_sent(5, a, 5000, "six") && us_sent(6, US_C, 7000, "seven"),
+          "the old link freed: the hash holds the two others and finds them");
+    us_end();
+}
+
+#define US_NO_ANSWER "tunnel: node h0 closed a UDP link without one answer, it may refuse UDP"
+
+static void us_hang_up(void *arg) {
+    struct conn *c = arg;
+    int s = pm_srv_of(c);
+    if (s >= 0) shutdown(s, SHUT_RDWR);
+    settle();
+    drain_conn(c, &g_tun);
+    conn_deadlines(c, &g_tun, g_now_ns);
+}
+
+static void t_a_link_closed_without_an_answer_is_said(void) {
+    static const struct { uint16_t dport; int answer, wait, said; const char *more, *what; } rows[] = {
+        { 5000, 0, 0, 1, "\n", "a node closes a shared UDP link that brought no answer: one line names it" },
+        { 5000, 0, 59, 0, "", "  a second within the minute is held" },
+        { 5000, 0, 61, 1, " (1 more since the last)\n", "  the next minute's line tells of the held one" },
+        { 5000, 1, 61, 0, "", "  a link that brought an answer: not a word" },
+        { 5000, 2, 61, 0, "", "  nor one whose only answer was not for this client's family" },
+        { 443, 0, 61, 0, "", "  nor a link of one address" },
+    };
+    char err[4096];
+    memset(&g_silent_said, 0, sizeof g_silent_said);
+    us_new();
+    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        uint16_t sport = (uint16_t)(40170 + i);
+        struct conn *c = us_open(sport, US_A, rows[i].dport, "one");
+        if (!c) { check(0, "fixture: a UDP link"); break; }
+        if (rows[i].answer) {
+            us_say(US_A, rows[i].answer == 2, 5000);
+            int n = us_answer(c, "ans");
+            check(n == (rows[i].answer == 1), "fixture: the answer");
+        }
+        unsigned nx = atomic_load(&g_silent_said.next);
+        if (nx) atomic_store(&g_silent_said.next, nx - (unsigned)rows[i].wait);
+        stderr_of(us_hang_up, c, err, sizeof err);
+        const char *at = strstr(err, US_NO_ANSWER);
+        check(us_links(sport) == 0 && (rows[i].said ? at && !strncmp(at + strlen(US_NO_ANSWER), rows[i].more, strlen(rows[i].more))
+                                                    : !strstr(err, "without one answer")),
+              rows[i].what);
+    }
+    memset(&g_silent_said, 0, sizeof g_silent_said);
+    us_end();
+}
+
+static void t_a_desync_tunnel_has_a_record_per_flow(void) {
+    static struct dialer_ops ops;
+    static struct dialer d = { .ops = &ops, .ctx = &g_fn[0], .silence_s = 20 };
+    ops = us_ops;
+    ops.sender = NULL;
+    us_new();
+    stack_setup(&d);
+    struct conn *a = us_open(40160, US_A, 5000, "one"), *b = us_open(40160, US_B, 5000, "two");
+    u4_send(40160, US_A, 5000, "three");
+    check(a && b && us_links(40160) == 2 && g_us_n == 3 && !g_us_calls[0].k.shared && us_sent(2, US_A, 5000, "three"),
+          "a dialer that cannot name senders, as the desync one: a record per address");
+    int n = b ? us_answer(a, "from-a") : 0;
+    check(n == 1 && us_heard(US_A, 5000, 40160, "from-a"), "  and each answers from its own");
+    us_end();
+}
+
 static int fake_listener_open(void) {
     for (int i = 0; i < FN_N; i++) {
         snprintf(g_fn[i].name, sizeof g_fn[i].name, "n%d", i);
@@ -15319,6 +15820,17 @@ static int stack_part(void) {
     t_a_taken_redial_stops_the_gathered_pieces();
     t_taken_datagrams_go_once_and_a_fresh_one_keeps_the_flow();
     t_a_deferred_session_takes_bytes_before_its_socket();
+    t_a_second_destination_opens_no_link();
+    t_an_answer_comes_from_its_sender();
+    t_held_datagrams_keep_their_destinations();
+    t_dns_and_quic_have_records_of_their_own();
+    t_a_private_address_has_a_link_of_its_own();
+    t_an_answer_of_the_other_family_is_dropped();
+    t_a_sender_that_is_no_host();
+    t_the_hold_keeps_whole_datagrams();
+    t_a_nameless_answer_ends_sharing();
+    t_a_link_closed_without_an_answer_is_said();
+    t_a_desync_tunnel_has_a_record_per_flow();
     mss_part();
     pool_part();
     return 0;
@@ -18169,8 +18681,7 @@ static int ib_ucount(void) {
 
 static int ib_slots_used(void) {
     int n = 0;
-    for (int a = 0; a < IB_ASSOC_MAX; a++)
-        for (int k = 0; g_assoc[a].ib && k < IB_UDP_DST; k++) n += g_assoc[a].dst_conn[k] >= 0;
+    for (int a = 0; a < IB_ASSOC_MAX; a++) n += g_assoc[a].ib && g_assoc[a].conn >= 0;
     return n;
 }
 
@@ -18209,6 +18720,7 @@ static int ib_cli_got(int u, uint16_t relay, const void *want, size_t n) {
 
 static uint16_t ib_udp_fixture(char *cmd, size_t cap, int *tcp, uint16_t *relay, int *u) {
     ib_fixture();
+    us_reset();
     uint16_t p = free_port(LO);
     ib_line(cmd, cap, LO, p, "- -", IB_L1);
     ib_cmd_spin(cmd);
@@ -18249,26 +18761,65 @@ static void t_ib_udp_relay(void) {
     ib_udp_done(tcp, u);
 }
 
-/* Catches one session shared by two destinations, a session per datagram, or an answer framed with another session's address. */
-static void t_ib_udp_two_destinations(void) {
+static int ib_us_wait(int n) {
+    for (int i = 0; i < 300 && g_us_n < n; i++) loop_turn(&g_L, 10);
+    return g_us_n == n;
+}
+
+static void t_a_socks_client_follows_the_tun_rule(void) {
     char cmd[512];
-    int tcp, u;
+    int tcp, u, n0;
     uint16_t relay;
     ib_udp_fixture(cmd, sizeof cmd, &tcp, &relay, &u);
-    int n0 = srv_count();
-    ib_to(u, relay, ip4(10, 9, 8, 7), 443, "a1");
-    ib_to(u, relay, ip4(10, 9, 8, 6), 53, "b1");
-    struct conn *a = ib_uready(ip4(10, 9, 8, 7), 443), *b = ib_uready(ip4(10, 9, 8, 6), 53);
-    int sa = a ? pm_srv_of(a) : -1, sb = b ? pm_srv_of(b) : -1;
-    ib_to(u, relay, ip4(10, 9, 8, 7), 443, "a2");
-    static const unsigned char wa[8] = { 0, 2, 'a', '1', 0, 2, 'a', '2' }, wb[4] = { 0, 2, 'b', '1' };
-    int got = ib_srv_got(sa, wa, sizeof wa) && ib_srv_got(sb, wb, sizeof wb);
-    check(a && b && a != b && ib_ucount() == 2 && srv_count() == n0 + 2 && g_srv_node[n0] == &g_fn[1] &&
-              g_srv_node[n0 + 1] == &g_fn[1] && got,
-          "two destinations: two UDP sessions on node 1, each gets its own datagrams");
-    static const unsigned char back[12] = { 0, 0, 0, 1, 10, 9, 8, 6, 0, 53, 'o', 'k' };
-    ib_send_all(sb, "ok", 2);
-    check(ib_cli_got(u, relay, back, sizeof back), "  the answer of the second carries 10.9.8.6:53");
+    n0 = srv_count();
+    const uint32_t a = ip4(203, 0, 113, 7), b = ip4(203, 0, 113, 6);
+    static const uint16_t port[4] = { 5000, 443, 53, 443 };
+    struct conn *c[4];
+    int ok = 1;
+    for (int i = 0; i < 4; i++) {
+        ib_to(u, relay, i == 3 ? b : a, port[i], "x");
+        c[i] = ib_uready(i == 3 ? b : a, port[i]);
+        ok &= c[i] && ib_us_wait(i + 1) && us_sent(i, i == 3 ? b : a, port[i], "x") &&
+              g_us_calls[i].k.shared == (i == 0) && g_srv_node[n0 + i] == &g_fn[1];
+    }
+    check(ok && ib_ucount() == 4 && srv_count() == n0 + 4,
+          "ports 443 and 53 of one SOCKS client: a session per address on node 1, beside the one of another port");
+    if (!ok) { ib_udp_done(tcp, u); return; }
+    static const unsigned char w0[9] = { 0, 1, 'x', 0, 1, 'y', 0, 1, 'w' }, w1[6] = { 0, 1, 'x', 0, 1, 'z' };
+    ib_to(u, relay, b, 6000, "y");
+    ib_to(u, relay, a, 443, "z");
+    ib_to(u, relay, a, 5000, "w");
+    int s = pm_srv_of(c[0]);
+    check(ib_us_wait(7) && us_sent(4, b, 6000, "y") && us_sent(5, a, 443, "z") && us_sent(6, a, 5000, "w") &&
+              ib_srv_got(s, w0, sizeof w0) && ib_srv_got(pm_srv_of(c[1]), w1, sizeof w1) && ib_ucount() == 4 &&
+              srv_count() == n0 + 4,
+          "  two other ports share one session, a datagram to a known address opens none");
+    static const struct { uint16_t port; unsigned char back[12]; } rows[2] = {
+        { 6000, { 0, 0, 0, 1, 203, 0, 113, 6, 0x17, 0x70, 'o', 'k' } },
+        { 7000, { 0, 0, 0, 1, 203, 0, 113, 77, 0x1b, 0x58, 'o', 'k' } },
+    };
+    int heard[2];
+    for (int i = 0; i < 2; i++) {
+        us_say(ip4(203, 0, 113, i ? 77 : 6), 0, rows[i].port);
+        ib_send_all(s, "ok", 2);
+        heard[i] = ib_cli_got(u, relay, rows[i].back, sizeof rows[i].back);
+    }
+    check(heard[0], "  the answer of the earlier address carries 203.0.113.6:6000");
+    check(heard[1], "  and one of an address never asked carries 203.0.113.77:7000");
+    static const unsigned char quic[12] = { 0, 0, 0, 1, 203, 0, 113, 6, 1, 187, 'q', 'b' };
+    int asked = g_us_asked;
+    ib_send_all(pm_srv_of(c[3]), "qb", 2);
+    check(ib_cli_got(u, relay, quic, sizeof quic) && g_us_asked == asked,
+          "  an answer of a 443 session carries its own address, the dialer is not asked");
+    int keep = g_stats;
+    g_stats = 1;
+    uint64_t d0 = g_st.udp_drops;
+    us_say(b, 1, 6000);
+    ib_send_all(s, "six", 3);
+    for (int i = 0; i < 100 && g_st.udp_drops == d0; i++) loop_turn(&g_L, 10);
+    unsigned char r;
+    check(g_st.udp_drops == d0 + 1 && recv(u, &r, 1, MSG_DONTWAIT) < 0, "  an IPv6 sender's answer is dropped");
+    g_stats = keep;
     ib_udp_done(tcp, u);
 }
 
@@ -18283,7 +18834,7 @@ static void t_ib_udp_foreign_source_dropped(void) {
     ib_to(u, relay, ip4(10, 9, 8, 6), 443, "y");
     struct conn *b = ib_uready(ip4(10, 9, 8, 6), 443);
     spin(5);
-    check(f >= 0 && b && ib_ucount() == 1 && !ib_ucon(ip4(10, 9, 8, 7), 443),
+    check(f >= 0 && b && ib_ucount() == 1 && !ib_ucon(ip4(10, 9, 8, 7), 443) && g_us_n == 1,
           "a datagram from 127.0.0.2: no flow; the client's own opens one");
     if (f >= 0) close(f);
     ib_udp_done(tcp, u);
@@ -18300,7 +18851,7 @@ static void t_ib_udp_frag_dropped(void) {
     ib_to(u, relay, ip4(10, 9, 8, 6), 443, "y");
     struct conn *b = ib_uready(ip4(10, 9, 8, 6), 443);
     spin(5);
-    check(b && ib_ucount() == 1 && !ib_ucon(ip4(10, 9, 8, 7), 443), "FRAG 1: dropped; a whole datagram opens a flow");
+    check(b && ib_ucount() == 1 && !ib_ucon(ip4(10, 9, 8, 7), 443) && g_us_n == 1, "FRAG 1: dropped; a whole datagram opens a flow");
     ib_udp_done(tcp, u);
 }
 
@@ -18316,7 +18867,7 @@ static void t_ib_udp_domain_dropped(void) {
     ib_to(u, relay, ip4(10, 9, 8, 6), 443, "y");
     struct conn *b = ib_uready(ip4(10, 9, 8, 6), 443);
     spin(5);
-    check(b && ib_ucount() == 1 && srv_count() == n0 + 1, "ATYP 3: dropped, no session; an IPv4 datagram opens one");
+    check(b && ib_ucount() == 1 && srv_count() == n0 + 1 && g_us_n == 1, "ATYP 3: dropped, no session; an IPv4 datagram opens one");
     ib_udp_done(tcp, u);
 }
 
@@ -18355,7 +18906,7 @@ static void t_ib_udp_client_port_pinned(void) {
     struct conn *b = ib_uready(ip4(10, 9, 8, 6), 443);
     ib_to(v, relay, ip4(10, 9, 8, 7), 443, "x");
     spin(5);
-    check(v >= 0 && b && ib_ucount() == 1 && !ib_ucon(ip4(10, 9, 8, 7), 443),
+    check(v >= 0 && b && ib_ucount() == 1 && !ib_ucon(ip4(10, 9, 8, 7), 443) && g_us_n == 1,
           "a second port of the client's address after the first: dropped, no flow");
     if (v >= 0) close(v);
     ib_udp_done(tcp, u);
@@ -18406,70 +18957,212 @@ static void t_ib_udp_ends_with_tcp(void) {
     ib_udp_done(-1, u);
 }
 
-static uint64_t *ib_last_of(uint32_t dst) {
-    for (int a = 0; a < IB_ASSOC_MAX; a++)
-        for (int k = 0; g_assoc[a].ib && k < IB_UDP_DST; k++) {
-            int i = g_assoc[a].dst_conn[k];
-            if (i >= 0 && g_conns[i].used && g_conns[i].key.dst.v4 == dst) return &g_assoc[a].last_ms[k];
-        }
-    return NULL;
-}
-
-/* Catches a 17th destination that grows the association, evicts a busy session, or evicts not the oldest idle one. */
-static void t_ib_udp_17th_destination(void) {
+static void t_a_socks_client_shares_without_a_limit(void) {
     char cmd[512];
     int tcp, u;
     uint16_t relay;
     ib_udp_fixture(cmd, sizeof cmd, &tcp, &relay, &u);
     int n0 = srv_count();
-    for (int i = 1; i <= 16; i++) ib_to(u, relay, ip4(10, 9, 8, i), 443, "x");
-    int ready = 1;
-    for (int i = 1; i <= 16; i++) ready &= ib_uready(ip4(10, 9, 8, i), 443) != NULL;
-    uint64_t *l3 = ib_last_of(ip4(10, 9, 8, 3)), *l7 = ib_last_of(ip4(10, 9, 8, 7));
-    if (!ready || !l3 || !l7 || srv_count() != n0 + 16) {
-        check(0, "fixture: sixteen ready destinations");
-        ib_udp_done(tcp, u);
-        return;
+    ib_to(u, relay, ip4(203, 0, 113, 1), 5000, "x");
+    struct conn *c = ib_uready(ip4(203, 0, 113, 1), 5000);
+    for (int i = 2; i <= 20; i++) {
+        ib_to(u, relay, ip4(203, 0, 113, i), (uint16_t)(5000 + i), "x");
+        spin(1);
     }
-    *l3 = g_now_ns / 1000000 - 59500;
-    ib_to(u, relay, ip4(10, 9, 8, 17), 443, "x");
-    spin(10);
-    int dropped = ib_ucount() == 16 && !ib_ucon(ip4(10, 9, 8, 17), 443) && srv_count() == n0 + 16;
-    l3 = ib_last_of(ip4(10, 9, 8, 3));
-    l7 = ib_last_of(ip4(10, 9, 8, 7));
-    if (l3) *l3 = g_now_ns / 1000000 - 60300;
-    if (l7) *l7 = g_now_ns / 1000000 - 60600;
-    ib_to(u, relay, ip4(10, 9, 8, 17), 443, "x");
-    struct conn *n = ib_uready(ip4(10, 9, 8, 17), 443);
-    check(dropped && n && ib_ucount() == 16 && !ib_ucon(ip4(10, 9, 8, 7), 443) && ib_ucon(ip4(10, 9, 8, 3), 443),
-          "a 17th destination: dropped while none is idle 60 s, else the oldest idle one makes room");
+    int each = ib_us_wait(20);
+    for (int i = 1; each && i <= 20; i++) each = us_sent(i - 1, ip4(203, 0, 113, i), (uint16_t)(i == 1 ? 5000 : 5000 + i), "x");
+    check(c && each && ib_ucount() == 1 && ib_slots_used() == 1 && srv_count() == n0 + 1,
+          "twenty destinations of one SOCKS client on other ports: one session, every datagram for its own");
+
+    static const unsigned char back[12] = { 0, 0, 0, 1, 203, 0, 113, 20, 0x13, 0x9c, 'o', 'k' };
+    if (c) ib_send_all(pm_srv_of(c), "ok", 2);
+    int last = ib_cli_got(u, relay, back, sizeof back);
+    check(last && __atomic_load_n(&g_share_over, __ATOMIC_RELAXED), "a nameless answer: from the last address, and sharing ends");
+    static const struct { int host; const char *d; } rows[3] = { { 21, "y" }, { 22, "z" }, { 21, "w" } };
+    int own = 1;
+    for (int i = 0; i < 3; i++) {
+        ib_to(u, relay, ip4(203, 0, 113, rows[i].host), 5000, rows[i].d);
+        own &= ib_uready(ip4(203, 0, 113, rows[i].host), 5000) && ib_us_wait(21 + i) &&
+               us_sent(20 + i, ip4(203, 0, 113, rows[i].host), 5000, rows[i].d) && !g_us_calls[20 + i].k.shared;
+    }
+    check(own && ib_ucount() == 3 && srv_count() == n0 + 3, "  after it each address of the SOCKS client has a session of its own");
     ib_udp_done(tcp, u);
 }
 
-/* Catches UDP destination sessions left out of the inbound cap and the reserve. */
+static void ib_uhold(struct conn *c) {
+    c->done = 0;
+    c->pending = 1;
+}
+
+static struct conn *ib_uaged(uint32_t dst, int s) {
+    struct conn *c = ib_ucon(dst, 443);
+    if (c) c->last = g_now_s - s;
+    return c;
+}
+
+static void ib_hang_up(void *arg) {
+    int s = pm_srv_of(arg);
+    if (s >= 0) shutdown(s, SHUT_RDWR);
+    for (int i = 0; i < 300 && ib_ucount(); i++) loop_turn(&g_L, 10);
+}
+
+static void t_a_socks_link_closed_without_an_answer_is_said(void) {
+    char cmd[512], err[4096];
+    int tcp, u, ok = 1;
+    uint16_t relay;
+    static const unsigned char back[12] = { 0, 0, 0, 1, 203, 0, 113, 1, 0x13, 0x88, 'o', 'k' };
+    ib_udp_fixture(cmd, sizeof cmd, &tcp, &relay, &u);
+    for (int answered = 0; answered < 2; answered++) {
+        ib_to(u, relay, ip4(203, 0, 113, 1), 5000, "x");
+        struct conn *c = ib_uready(ip4(203, 0, 113, 1), 5000);
+        if (!c) { ok = 0; break; }
+        if (answered) {
+            us_say(ip4(203, 0, 113, 1), 0, 5000);
+            ib_send_all(pm_srv_of(c), "ok", 2);
+            ok &= ib_cli_got(u, relay, back, sizeof back);
+        }
+        memset(&g_silent_said, 0, sizeof g_silent_said);
+        stderr_of(ib_hang_up, c, err, sizeof err);
+        ok &= ib_ucount() == 0 && (strstr(err, "h1 closed a UDP link without one answer") == NULL) == answered;
+    }
+    check(ok, "a SOCKS client's link closed by node 1: said when it brought no answer, not when it did");
+    memset(&g_silent_said, 0, sizeof g_silent_said);
+    ib_udp_done(tcp, u);
+}
+
+static void t_the_17th_address_evicts_the_longest_silent(void) {
+    char cmd[512];
+    int tcp, u, tcp2, u2;
+    uint16_t relay, relay2;
+    uint16_t p = ib_udp_fixture(cmd, sizeof cmd, &tcp, &relay, &u);
+    tcp2 = ib_assoc_open(p, &relay2);
+    u2 = ib_ucli(LO);
+    const uint32_t other = ip4(10, 9, 8, 40);
+    ib_to(u2, relay2, other, 443, "x");
+    int ready = ib_uready(other, 443) != NULL;
+    for (int i = 1; i <= 16; i++) {
+        ib_to(u, relay, ip4(10, 9, 8, i), 443, "x");
+        ready &= ib_uready(ip4(10, 9, 8, i), 443) != NULL;
+    }
+    int n0 = srv_count();
+    for (int i = 1; i <= 16; i++) ready &= ib_uaged(ip4(10, 9, 8, i), 10) != NULL;
+    ready &= ib_uaged(other, 60) != NULL && ib_uaged(ip4(10, 9, 8, 7), 30) != NULL;
+    struct conn *busy = ib_uaged(ip4(10, 9, 8, 3), 50);
+    if (!ready || !busy || ib_ucount() != 17) {
+        check(0, "fixture: sixteen ready addresses and one of another client");
+        ib_udp_done(tcp, u);
+        ib_udp_done(tcp2, u2);
+        return;
+    }
+    ib_uhold(busy);
+    ib_to(u, relay, ip4(10, 9, 8, 17), 443, "x");
+    struct conn *n = ib_uready(ip4(10, 9, 8, 17), 443);
+    int left = 1;
+    for (int i = 1; i <= 16; i++) left &= (ib_ucon(ip4(10, 9, 8, i), 443) == NULL) == (i == 7);
+    check(n && left && ib_ucon(other, 443) && ib_ucount() == 17 && srv_count() == n0 + 1,
+          "the 17th address of a SOCKS client on 443: the longest silent makes room, not a pending one or another client's");
+    struct conn *mine[16];
+    int m = 0;
+    for (int li = 0; li < g_live_n; li++) {
+        struct conn *c = &g_conns[g_live[li]];
+        if (c->ib_udp == busy->ib_udp && m < 16) mine[m++] = c;
+    }
+    for (int i = 0; i < m; i++) ib_uhold(mine[i]);
+    ib_to(u, relay, ip4(10, 9, 8, 18), 443, "x");
+    spin(5);
+    int kept = m == 16 && !ib_ucon(ip4(10, 9, 8, 18), 443) && ib_ucount() == 17 && srv_count() == n0 + 1;
+    for (int i = 0; i < m; i++) mine[i]->pending = 0;
+    check(kept, "  with all sixteen pending the datagram is dropped");
+    ib_to(u2, relay2, ip4(10, 9, 8, 1), 443, "y");
+    for (int i = 0; i < 300 && srv_count() < n0 + 2; i++) loop_turn(&g_L, 10);
+    check(ib_ucount() == 18 && srv_count() == n0 + 2, "  another client's datagram to an address of the first opens its own session");
+    ib_udp_done(tcp, u);
+    ib_udp_done(tcp2, u2);
+}
+
+static void t_an_ended_association_leaves_no_record(void) {
+    char cmd[512];
+    int tcp, u;
+    uint16_t relay;
+    uint16_t p = ib_udp_fixture(cmd, sizeof cmd, &tcp, &relay, &u);
+    int ready = 1;
+    for (int i = 1; i <= 5; i++) {
+        ib_to(u, relay, ip4(203, 0, 113, i), i == 5 ? 5000 : 443, "x");
+        ready &= ib_uready(ip4(203, 0, 113, i), i == 5 ? 5000 : 443) != NULL;
+    }
+    struct conn *late = ib_ucon(ip4(203, 0, 113, 2), 443);
+    if (!ready || !late || ib_ucount() != 5) { check(0, "fixture: five sessions"); ib_udp_done(tcp, u); return; }
+    int slot = late->ib_udp;
+    ib_uhold(late);
+    ib_udp_done(tcp, u);
+    spin(3);
+    check(ib_ucount() == 0 && g_live_n == 1 && late->used && late->client_gone && !g_assoc[slot - 1].ib,
+          "an ended association: its sessions close, the pending one is left for its connector");
+    tcp = ib_assoc_open(p, &relay);
+    u = ib_ucli(LO);
+    ib_to(u, relay, ip4(203, 0, 113, 2), 443, "y");
+    struct conn *now = ib_uready(ip4(203, 0, 113, 2), 443);
+    int at = now ? g_assoc[slot - 1].conn : -1;
+    late->pending = 0;
+    conn_drop(late);
+    check(now && now != late && now->ib_udp == slot && at == now - g_conns && g_assoc[slot - 1].conn == at && ib_ucount() == 1,
+          "  the pending one, freed late, does not touch the association that took the place");
+    ib_udp_done(tcp, u);
+}
+
+static void t_a_socks_client_without_senders_has_a_session_per_address(void) {
+    char cmd[512];
+    int tcp, u;
+    uint16_t relay;
+    g_pproto = &f_proto;
+    ib_udp_fixture(cmd, sizeof cmd, &tcp, &relay, &u);
+    ib_to(u, relay, ip4(203, 0, 113, 1), 5000, "a");
+    struct conn *a = ib_uready(ip4(203, 0, 113, 1), 5000);
+    ib_to(u, relay, ip4(203, 0, 113, 2), 5000, "b");
+    struct conn *b = ib_uready(ip4(203, 0, 113, 2), 5000);
+    static const unsigned char back[12] = { 0, 0, 0, 1, 203, 0, 113, 1, 0x13, 0x88, 'o', 'k' };
+    if (a) ib_send_all(pm_srv_of(a), "ok", 2);
+    check(relay && a && b && a != b && ib_ucount() == 2 && !a->key.shared && ib_cli_got(u, relay, back, sizeof back),
+          "UDP ASSOCIATE over a dialer that names no senders: a session per address, each answers from its own");
+    ib_udp_done(tcp, u);
+    g_pproto = &us_proto;
+    ib_fixture();
+}
+
+static void t_a_late_session_does_not_detach_a_new_one(void) {
+    ib_fixture();
+    struct ib_assoc *a = &g_assoc[IB_ASSOC_MAX - 1];
+    struct conn *old = ib_fake(1), *now = ib_fake(1);
+    old->pending = now->pending = 0;
+    old->ib_udp = now->ib_udp = IB_ASSOC_MAX;
+    a->conn = (int)(now - g_conns);
+    conn_drop(old);
+    int kept = a->conn == now - g_conns;
+    conn_drop(now);
+    check(kept && a->conn == -1, "a session of an ended association dropped late: the new one keeps its own");
+}
+
 static void t_ib_udp_counts_in_cap(void) {
     char cmd[512];
     int tcp, u;
     uint16_t relay;
     ib_udp_fixture(cmd, sizeof cmd, &tcp, &relay, &u);
     static struct conn *fk[IB_CONNS_MAX];
-    for (int i = 0; i < IB_CONNS_MAX - 1; i++) fk[i] = ib_fake(1);
-    ib_to(u, relay, ip4(10, 9, 8, 1), 443, "x");
-    struct conn *a = ib_uready(ip4(10, 9, 8, 1), 443);
+    for (int i = 0; i < IB_CONNS_MAX; i++) fk[i] = ib_fake(1);
     ib_to(u, relay, ip4(10, 9, 8, 2), 443, "x");
     spin(5);
-    int capped = a && !ib_ucon(ip4(10, 9, 8, 2), 443);
+    int capped = ib_ucount() == 0;
     fk[0]->pending = 0;
     conn_drop(fk[0]);
     int free0 = g_free_n;
     g_free_n = ib_reserve_for(MAX_CONNS) - 1;
     ib_to(u, relay, ip4(10, 9, 8, 3), 443, "x");
     spin(5);
-    int reserved = !ib_ucon(ip4(10, 9, 8, 3), 443) && g_free_n == ib_reserve_for(MAX_CONNS) - 1;
+    int reserved = ib_ucount() == 0 && g_free_n == ib_reserve_for(MAX_CONNS) - 1;
     g_free_n = free0;
     ib_to(u, relay, ip4(10, 9, 8, 4), 443, "x");
     struct conn *d = ib_uready(ip4(10, 9, 8, 4), 443);
-    check(capped && reserved && d, "UDP sessions count: the 129th inbound conn and a short reserve drop the datagram; 127 opens");
+    check(capped && reserved && d, "UDP sessions count: the 129th inbound conn and a short reserve drop the datagram; the 128th opens");
     if (d) conn_drop(d);
     int free1 = g_free_n, low = MAX_CONNS - 200 + 49;
     if (low >= free1) {
@@ -18481,7 +19174,7 @@ static void t_ib_udp_counts_in_cap(void) {
     g_free_n = low;
     ib_to(u, relay, ip4(10, 9, 8, 5), 443, "x");
     spin(5);
-    int short_cap = !ib_ucon(ip4(10, 9, 8, 5), 443) && g_free_n == low;
+    int short_cap = ib_ucount() == 0 && g_free_n == low;
     g_free_n = low + 1;
     ib_to(u, relay, ip4(10, 9, 8, 6), 443, "x");
     struct conn *e = ib_uready(ip4(10, 9, 8, 6), 443);
@@ -18490,7 +19183,7 @@ static void t_ib_udp_counts_in_cap(void) {
     g_free_n = free1 - 1;
     g_conn_cap = MAX_CONNS;
     check(short_cap && at_cap, "  at a cap of 200 the UDP reserve is 50: 49 free drops the datagram, 50 opens");
-    for (int i = 1; i < IB_CONNS_MAX - 1; i++) {
+    for (int i = 1; i < IB_CONNS_MAX; i++) {
         fk[i]->pending = 0;
         conn_drop(fk[i]);
     }
@@ -18552,6 +19245,7 @@ static void t_ib_udp_removed_and_stop(void) {
 }
 
 static void ib_part(void) {
+    g_pproto = &us_proto;
     ib_nodes();
     t_ib_listens_on_its_address();
     t_ib_gone_replies_03();
@@ -18573,7 +19267,7 @@ static void ib_part(void) {
     t_ib_handshake_deadline();
     t_ib_stop_resets();
     t_ib_udp_relay();
-    t_ib_udp_two_destinations();
+    t_a_socks_client_follows_the_tun_rule();
     t_ib_udp_foreign_source_dropped();
     t_ib_udp_frag_dropped();
     t_ib_udp_domain_dropped();
@@ -18581,10 +19275,17 @@ static void ib_part(void) {
     t_ib_udp_client_port_pinned();
     t_ib_udp_ends_on_address_change();
     t_ib_udp_ends_with_tcp();
-    t_ib_udp_17th_destination();
+    t_a_socks_client_shares_without_a_limit();
+    t_a_socks_link_closed_without_an_answer_is_said();
+    t_the_17th_address_evicts_the_longest_silent();
+    t_an_ended_association_leaves_no_record();
+    t_a_late_session_does_not_detach_a_new_one();
     t_ib_udp_counts_in_cap();
     t_ib_udp_assoc_limits();
     t_ib_udp_removed_and_stop();
+    t_a_socks_client_without_senders_has_a_session_per_address();
+    us_reset();
+    g_pproto = &f_proto;
     ib_fixture();
 }
 
@@ -18667,6 +19368,11 @@ static int m_read(void *sess, unsigned char *buf, size_t cap, const unsigned cha
 }
 static void m_lost(const void *ctx, const void *sess) { (void)ctx; (void)sess; g_m_lost++; }
 
+static int m_sender(const void *sess, union fk_addr *a, uint8_t *v6, uint16_t *port) {
+    (void)sess; (void)a; (void)v6; (void)port;
+    return 0;
+}
+
 static void m_host(const struct mux_host *h) { g_mh = h; }
 static int m_attach(const void *ctx, void *sess, uint16_t owner, const struct xc_ref *ref) {
     (void)ctx; (void)sess;
@@ -18730,7 +19436,7 @@ static const struct dialer_ops m_ops = {
     .strerror = tr_dial_strerror, .connect = m_connect, .take = m_take, .close = m_close, .clear = m_clear,
     .fd = m_fd, .has_data = m_has_data, .flow_open = m_flow_open, .send = m_send, .room = m_room,
     .dgram_frame = f_dgram_frame, .read = m_read, .deliver = f_deliver, .lost = m_lost, .set_host = m_set_host,
-    .mux = &m_mux,
+    .sender = m_sender, .mux = &m_mux,
 };
 static const struct pool_proto m_proto = { .ops = &m_ops, .probe = f_probe, .name = f_name };
 
@@ -19532,6 +20238,23 @@ static void t_mux_cut_rst(void) {
           "  a shared link closed under the stream: RST to the client, lost told");
 }
 
+static void t_a_cut_mux_link_says_nothing_of_udp(void) {
+    char err[4096];
+    for (int cut = 0; cut < 2; cut++) {
+        m_new();
+        u4_send(41155, US_A, 5000, "x");
+        int open = us_links(41155) == 1;
+        g_m_read_rc = READ_CLOSED;
+        g_m_cut = cut;
+        g_m_wake_what = XW_READ;
+        memset(&g_silent_said, 0, sizeof g_silent_said);
+        stderr_of(m_turn, NULL, err, sizeof err);
+        check(open && us_links(41155) == 0 && (strstr(err, US_NO_ANSWER) == NULL) == cut,
+              cut ? "  the whole shared link lost: it says nothing" : "a UDP stream of a shared link ended without an answer: said");
+    }
+    memset(&g_silent_said, 0, sizeof g_silent_said);
+}
+
 /* catches: poll(-1, 5 ms) per refused send */
 static void t_mux_send_does_not_poll(void) {
     m_new();
@@ -19653,13 +20376,13 @@ static void t_ib_udp_quic_flag(void) {
     char cmd[512];
     ib_line(cmd, sizeof cmd, LO, p, "- -", IB_L1);
     ib_cmd_spin(cmd);
-    uint16_t relay;
-    int tcp = ib_assoc_open(p, &relay);
-    int uc = ib_ucli(LO);
+    uint16_t relay, relay2;
+    int tcp = ib_assoc_open(p, &relay), tcp2 = ib_assoc_open(p, &relay2);
+    int uc = ib_ucli(LO), uc2 = ib_ucli(LO);
     unsigned char b[64];
     size_t n = q_long(b, 0xc3, 0xff00001du, 20);
     ib_raw(uc, relay, ip4(10, 9, 8, 20), 443, b, n);
-    ib_raw(uc, relay, ip4(10, 9, 8, 21), 443, (const unsigned char *)"ping", 4);
+    ib_raw(uc2, relay2, ip4(10, 9, 8, 21), 443, (const unsigned char *)"ping", 4);
     struct conn *q = NULL, *u = NULL;
     for (int i = 0; i < 200 && !(q && u); i++) {
         spin(1);
@@ -19671,6 +20394,8 @@ static void t_ib_udp_quic_flag(void) {
     check(u && ((const struct pl_sess *)SESS(u))->quic == 0, "inbound: a flow opened by a plain datagram is not");
     if (tcp >= 0) close(tcp);
     if (uc >= 0) close(uc);
+    if (tcp2 >= 0) close(tcp2);
+    if (uc2 >= 0) close(uc2);
     spin(2);
     ib_cmd_spin("\n");
     k_reset();
@@ -19899,6 +20624,7 @@ static void mux_part(void) {
     t_late_direct_closed_window();
     t_mux_room_wake();
     t_mux_cut_rst();
+    t_a_cut_mux_link_says_nothing_of_udp();
     t_mux_send_does_not_poll();
     t_mux_five_sites();
     t_pool_cut_mux_link();

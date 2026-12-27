@@ -1679,9 +1679,57 @@ vpeer any 443
 check "other_udp_to_443_is_not_held: one datagram, one echo" "ECHO 1" "$(vcall stun say=game recv=0.5 | cut -d' ' -f1) $(grep -c '^GOT' "$tmp/voice.out")"
 VP=""
 
+SRCPORT='
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("", int(sys.argv[1])))
+s.settimeout(3)
+for p in (50001, 50002):
+    s.sendto(b"x", ("198.18.0.5", p))
+    try:
+        s.recvfrom(100)
+        print("ECHO")
+    except socket.timeout:
+        print("TIMEOUT")
+'
 kill "$PP" 2>/dev/null
 wait "$PP" 2>/dev/null
 PP=""
+rm -f "$tmp/ka.out" "$tmp/kb.out"
+ip netns exec dsd-s python3 -I "$HERE/desync-voice-peer.py" serve 10.78.0.2 50001 any >"$tmp/ka.out" 2>&1 &
+KA=$!
+ip netns exec dsd-s python3 -I "$HERE/desync-voice-peer.py" serve 10.78.0.2 50002 any >"$tmp/kb.out" 2>&1 &
+KB=$!
+wait_in "$tmp/ka.out" READY
+wait_in "$tmp/kb.out" READY
+seen_port() { sed -n 's/^GOT [0-9.]* \([0-9]*\) .*/\1/p' "$1" | sort -u | tr '\n' ' '; }
+check "one_source_keeps_one_port_to_two_addresses: both answer" "ECHO|ECHO|" \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$SRCPORT" 41000 2>&1 | tr '\n' '|')"
+check "one_source_keeps_one_port_to_two_addresses: both servers saw the client's own port" "41000 41000 " \
+    "$(seen_port "$tmp/ka.out")$(seen_port "$tmp/kb.out")"
+ip netns exec dsd-r python3 -I -c 'import socket,time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("", 41001))
+print("HELD", flush=True)
+time.sleep(60)' >"$tmp/held.out" 2>&1 &
+KH=$!
+wait_in "$tmp/held.out" HELD
+kill "$KA" "$KB" 2>/dev/null
+wait "$KA" "$KB" 2>/dev/null
+rm -f "$tmp/ka.out" "$tmp/kb.out"
+ip netns exec dsd-s python3 -I "$HERE/desync-voice-peer.py" serve 10.78.0.2 50001 any >"$tmp/ka.out" 2>&1 &
+KA2=$!
+ip netns exec dsd-s python3 -I "$HERE/desync-voice-peer.py" serve 10.78.0.2 50002 any >"$tmp/kb.out" 2>&1 &
+KB2=$!
+wait_in "$tmp/ka.out" READY
+wait_in "$tmp/kb.out" READY
+check "a_taken_port_falls_back: the datagram still arrives and is answered" "ECHO|ECHO|" \
+    "$(ip netns exec dsd-c timeout 20 python3 -I -c "$SRCPORT" 41001 2>&1 | tr '\n' '|')"
+check "a_taken_port_falls_back: it came from another port" "yes" \
+    "$(p="$(seen_port "$tmp/ka.out")"; [ -n "$p" ] && [ "$p" != "41001 " ] && echo yes || echo no)"
+kill "$KH" "$KA2" "$KB2" 2>/dev/null
+wait "$KH" "$KA2" "$KB2" 2>/dev/null
+
 : >"$tmp/tun.log"
 vcall stun ask=1 recv=0.5 >/dev/null
 check "a_closed_port_ends_an_attempt_early" yes "$(vlog stun | grep -qE '^stun:6 loss [(](icmp|play)[)]' && echo yes || echo no)"

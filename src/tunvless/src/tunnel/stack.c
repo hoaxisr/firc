@@ -234,6 +234,8 @@ struct conn {
     uint8_t ib;
     uint8_t ib_reply;
     uint8_t ib_udp;
+    uint8_t multi;
+    uint8_t answered;
     uint8_t mux;
     uint8_t fm_wait;
     uint8_t no_due;
@@ -547,6 +549,8 @@ static __thread int16_t *g_bucket;
  * read-only after; not __thread because the connectors need the same one as the loop. */
 static const struct dialer *g_dl;
 
+static int g_share_over;
+
 /* How many times the set of active nodes has changed (stack_nodes_changed). A loop thread
  * compares it with its own count and, when they differ, asks the dialer about every connection
  * (stale). A counter, not a flag: each of several loop threads must notice the change itself. */
@@ -653,18 +657,12 @@ _Static_assert(MAX_CONNS <= INT16_MAX && CONN_BUCKETS <= INT16_MAX, "slot indexe
 static __thread size_t g_tables_len;
 static __thread struct loop_scratch *g_ls;
 
-static inline unsigned flow_hash(const struct flow_key *k) {
-    /* Ports along with addresses: connections to one server differ only by source port, and a
-     * hash without it would put all of a browser's connections into one bucket.
-     *
-     * The protocol is part of the key for correctness, not spreading: a TCP connection and a UDP
-     * flow may have the same addresses and ports (a client may use one source port for both),
-     * and a datagram must never land in a TCP connection or the other way round. */
-    uint32_t h = ((uint32_t)k->sport << 16) ^ (uint32_t)k->dport ^ ((uint32_t)k->proto << 8) ^ k->v6;
+static inline unsigned flow_hash_of(const struct flow_key *k, int shared) {
+    uint32_t h = ((uint32_t)k->sport << 16) ^ (shared ? 0 : (uint32_t)k->dport) ^ ((uint32_t)k->proto << 8) ^ k->v6;
     for (int i = 0; i < 4; i++) {
-        uint32_t s, d;
+        uint32_t s, d = 0;
         memcpy(&s, k->src.b + 4 * i, 4);
-        memcpy(&d, k->dst.b + 4 * i, 4);
+        if (!shared) memcpy(&d, k->dst.b + 4 * i, 4);
         h = (h ^ s) * 0x9E3779B1u ^ d;
     }
     h ^= h >> 15;
@@ -672,6 +670,8 @@ static inline unsigned flow_hash(const struct flow_key *k) {
     h ^= h >> 13;
     return h & (CONN_BUCKETS - 1);
 }
+
+static inline unsigned flow_hash(const struct flow_key *k) { return flow_hash_of(k, k->shared); }
 
 /* Thread number, for diagnostics only: it shows whether the kernel spreads the load or
  * everything sits in one queue. */
@@ -704,16 +704,14 @@ static struct ib_lst {
 } g_ib[IB_MAX];
 
 #define IB_ASSOC_MAX 32
-#define IB_UDP_DST 16
-#define IB_UDP_IDLE_MS 60000
+#define IB_UDP_MAX 16
 
 static struct ib_assoc {
     int tcp_fd, ufd;
     uint8_t ib;
     uint32_t client_ip;
     struct sockaddr_in client;
-    int dst_conn[IB_UDP_DST];
-    uint64_t last_ms[IB_UDP_DST];
+    int conn;
 } g_assoc[IB_ASSOC_MAX];
 
 static void kb_add(const struct conn *c, uint64_t rx, uint64_t tx) {
@@ -1388,17 +1386,19 @@ static void conn_table_free(void) {
     g_tables_len = 0;
 }
 
-static struct conn *conn_find(const struct flow_key *k) {
-    for (int16_t i = g_bucket[flow_hash(k)]; i >= 0; i = g_conns[i].hnext) {
+static inline struct conn *conn_lookup(const struct flow_key *k, int shared) {
+    for (int16_t i = g_bucket[flow_hash_of(k, shared)]; i >= 0; i = g_conns[i].hnext) {
         struct conn *c = &g_conns[i];
-        if (fk_same_addr(&c->key.src, &k->src) && fk_same_addr(&c->key.dst, &k->dst) &&
-            c->key.v6 == k->v6 &&
-            c->key.sport == k->sport && c->key.dport == k->dport &&
-            c->key.proto == k->proto)
+        if (fk_same_addr(&c->key.src, &k->src) &&
+            (shared || (fk_same_addr(&c->key.dst, &k->dst) && c->key.dport == k->dport)) &&
+            c->key.v6 == k->v6 && c->key.sport == k->sport && c->key.proto == k->proto &&
+            c->key.shared == shared)
             return c;
     }
     return NULL;
 }
+
+static struct conn *conn_find(const struct flow_key *k) { return conn_lookup(k, k->shared); }
 
 /* Add the slot to the live list and the hash; its key must already be set. */
 static void conn_link(struct conn *c) {
@@ -1490,6 +1490,7 @@ static int seg_write(const struct tun_dev *tun, const struct conn *c, uint32_t s
  *
  * Returns NULL only when there is nothing to evict: all connections are fresh. */
 static struct ratelog g_full_said;
+static struct ratelog g_silent_said;
 
 static struct conn *conn_take(void) {
     struct conn *c = &g_conns[g_freelist[--g_free_n]];
@@ -1512,15 +1513,8 @@ static struct conn *conn_new(const struct tun_dev *tun) {
          * refusing: every SYN costs a handshake (100-400 ms), and taking it at the price of a
          * working connection turns one core into a thrasher — the loop busy with handshakes,
          * existing connections unserved, clients retrying, more SYNs. If none is idle, refuse:
-         * the client retries the SYN in a second, when a slot has likely freed up.
-         *
-         * A DNS flow (UDP to port 53) is an exception to the threshold. A resolver takes a new
-         * source port per query, so such a flow is one query and one answer, and after
-         * DNS_IDLE_S of silence it is done: the answer came, or the client asked again from
-         * another port. By the general threshold a table full of them would refuse new
-         * connections, plain TCP included, for 120 s. The idle timeout itself does NOT change:
-         * the exception applies only here, when no slot is free and the choice is to refuse. */
-        int dns_done = c->is_udp && c->key.dport == 53 && now - c->last >= DNS_IDLE_S;
+         * the client retries the SYN in a second, when a slot has likely freed up. */
+        int dns_done = c->is_udp && !c->key.shared && c->key.dport == 53 && now - c->last >= DNS_IDLE_S;
         if (!cheap && !dns_done && now - c->last < IDLE_EVICT_S) continue;
         if (!old || cheap > (old->srv_closed != 0) ||
             (cheap == (old->srv_closed != 0) && c->last < old->last))
@@ -1577,12 +1571,6 @@ static void sock_soft_close(int fd) {
     close(fd);
 }
 
-static void ib_udp_forget(const struct conn *c) {
-    struct ib_assoc *a = &g_assoc[c->ib_udp - 1];
-    for (int k = 0; k < IB_UDP_DST; k++)
-        if (a->dst_conn[k] == c - g_conns) a->dst_conn[k] = -1;
-}
-
 static struct raw_leg *conn_raw_leg(const struct conn *c, unsigned dir) {
     return &g_ls->raw_legs[c - g_conns][dir == DIAL_RAW_RX];
 }
@@ -1600,7 +1588,7 @@ static void conn_drop(struct conn *c) {
             sock_linger(c->fd, 1);
         conn_raw_close(c);
     }
-    if (c->ib_udp) ib_udp_forget(c);
+    if (c->ib_udp && g_assoc[c->ib_udp - 1].conn == c - g_conns) g_assoc[c->ib_udp - 1].conn = -1;
     if (g_ls->up.c == c) g_ls->up.c = NULL;
     if (c->sock && c->cfd >= 0) sock_rst(c->cfd);
     if (c->used) {
@@ -1748,6 +1736,19 @@ static void udp_refuse(const struct tun_dev *tun, const struct flow_key *k, size
     if (ul) tun_write_ctl(tun, un, ul);
 }
 
+static void udp_aim(struct conn *c, const union fk_addr *dst, uint16_t port) {
+    if (fk_same_addr(&c->key.dst, dst) && c->key.dport == port) return;
+    c->key.dst = *dst;
+    c->key.dport = port;
+    c->multi = 1;
+}
+
+struct held_dgram {
+    union fk_addr dst;
+    uint32_t n;
+    uint16_t port;
+};
+
 /* Send the early data to the server. 0 — the buffer is empty and freed; 1 — a tail is left (the
  * HTTP/2 window is closed, it goes later); -1 — the flow is broken, the connection is over. Until
  * the tail is sent no fresh client data goes to the server: the bytes would swap places, and a
@@ -1755,25 +1756,23 @@ static void udp_refuse(const struct tun_dev *tun, const struct flow_key *k, size
 static int early_flush(struct conn *c, const struct tun_dev *tun) {
     while (c->early_off < c->early_n) {
         if (c->is_udp) {
-            /* Datagrams one at a time, a call each (each has its length in front, see
-             * udp_send_dgram): the dialer may send each datagram as its own message, and joining
-             * them would merge them into one. The tail starts at a datagram boundary. */
-            uint32_t dl;
-            memcpy(&dl, c->early + c->early_off, sizeof(dl));
-            if (dl > c->early_n - c->early_off - sizeof(dl)) return -1;
-            int sr = upstream_send(c, c->early + c->early_off + sizeof(dl), dl);
+            struct held_dgram h;
+            memcpy(&h, c->early + c->early_off, sizeof h);
+            if (h.n > c->early_n - c->early_off - sizeof h) return -1;
+            udp_aim(c, &h.dst, h.port);
+            int sr = upstream_send(c, c->early + c->early_off + sizeof h, h.n);
             if (sr == SEND_REDIAL_TAKEN) {
-                c->early_off += (uint32_t)sizeof(dl) + dl;
+                c->early_off += (uint32_t)sizeof h + h.n;
                 return SEND_REDIAL;
             }
             if (sr == SEND_REDIAL) return SEND_REDIAL;
             if (sr == SEND_REFUSE) {
-                udp_refuse(c->ib_udp ? NULL : tun, &c->key, 8 + dl);
+                udp_refuse(c->ib_udp ? NULL : tun, &c->key, 8 + h.n);
                 return -1;
             }
             if (sr == SEND_AGAIN) return 1;
             if (sr != SEND_OK) return -1;
-            c->early_off += (uint32_t)sizeof(dl) + dl;
+            c->early_off += (uint32_t)sizeof h + h.n;
             continue;
         }
         size_t chunk = c->early_n - c->early_off;
@@ -1796,11 +1795,6 @@ static int early_flush(struct conn *c, const struct tun_dev *tun) {
     return 0;
 }
 
-/* Hold data until the flow is ready. 0 — taken, -1 — does not fit or no memory.
- *
- * One function for TCP and UDP, because both hold EXACTLY what will go to the server: for TCP the
- * byte stream as is, for UDP datagrams already framed by the dialer (dgram_frame), each with its
- * own length in front (udp_send_dgram), since not every framing keeps datagram boundaries. */
 static int early_hold(struct conn *c, const unsigned char *d, size_t n) {
     if (n > EARLY_CAP - c->early_n) return -1;
     if (!c->early) {
@@ -1826,14 +1820,10 @@ static int udp_send_dgram(struct conn *c, const unsigned char *p, size_t n) {
     if (n > UDP_DGRAM_MAX) return SEND_FATAL;
     size_t fn = g_dl->ops->dgram_frame(g_dl->ctx, SESS(c), p, n, fr, sizeof g_ls->dgram);
     if (!fn) return SEND_FATAL;
-    /* The session is still being set up: it must not be written to — a connector is working in
-     * it — but the datagram can be held. The check is HERE, in the only place that knows the
-     * framing; spread over the callers it would be a second rule of who may touch the session,
-     * and the two would one day diverge. */
     if (c->pending) {
-        uint32_t dl = (uint32_t)fn;
-        if (sizeof(dl) + fn > EARLY_CAP - c->early_n) return SEND_AGAIN;
-        if (early_hold(c, (const unsigned char *)&dl, sizeof(dl)) != 0) return SEND_AGAIN;
+        struct held_dgram h = { .dst = c->key.dst, .n = (uint32_t)fn, .port = c->key.dport };
+        if (sizeof h + fn > EARLY_CAP - c->early_n) return SEND_AGAIN;
+        if (early_hold(c, (const unsigned char *)&h, sizeof h) != 0) return SEND_AGAIN;
         return early_hold(c, fr, fn) == 0 ? SEND_OK : SEND_AGAIN;
     }
     return upstream_send(c, fr, fn);
@@ -1847,30 +1837,49 @@ struct emit_ctx {
     size_t total;
 };
 
-/* A whole datagram from the node to the client. */
+static int udp_src_no_host(const union fk_addr *a, int v6) {
+    static const unsigned char lo6[16] = { [15] = 1 };
+    if (v6) return a->b[0] == 0xFF || !memcmp(a->b, lo6, 16);
+    return a->b[0] == 127 || a->b[0] >= 224;
+}
+
+static int udp_answer_src(const struct conn *c, union fk_addr *a, uint16_t *port) {
+    static const union fk_addr none;
+    uint8_t v6 = c->key.v6;
+    *a = c->key.dst;
+    *port = c->key.dport;
+    if (!c->key.shared) return 0;
+    union fk_addr from;
+    uint16_t fport;
+    if (g_dl->ops->sender(SESS(c), &from, &v6, &fport) && fport && !fk_same_addr(&from, &none)) {
+        *a = from;
+        *port = fport;
+        if (v6 == c->key.v6 && !udp_src_no_host(a, v6)) return 0;
+        if (g_stats) g_st.udp_drops++;
+        return -1;
+    }
+    if (c->multi && !__atomic_exchange_n(&g_share_over, 1, __ATOMIC_RELAXED))
+        fprintf(stderr, LOG_W "a node does not name the senders of UDP answers — a link per address from now on\n");
+    return 0;
+}
+
 static int emit_dgram(void *arg, const unsigned char *p, size_t n) {
     struct emit_ctx *e = arg;
     struct conn *c = e->c;
+    union fk_addr src;
+    uint16_t sport;
+    c->answered = 1;
     if (c->key.v6 && n > TUN_MTU - 48) {
         if (g_stats) g_st.udp_drops++;
         return 0;
     }
-    if (c->key.v6 ? udp6_write_to_client(e->tun, c->key.dst.b, c->key.src.b, c->key.dport,
-                                         c->key.sport, p, n)
-                  : udp_write_to_client(e->tun, c->key.dst.v4, c->key.src.v4, c->key.dport,
-                                        c->key.sport, p, n, ++g_ip_id))
+    if (udp_answer_src(c, &src, &sport) != 0) return 0;
+    if (c->key.v6 ? udp6_write_to_client(e->tun, src.b, c->key.src.b, sport, c->key.sport, p, n)
+                  : udp_write_to_client(e->tun, src.v4, c->key.src.v4, sport, c->key.sport, p, n, ++g_ip_id))
         return -1;
     TR("datagram to client, %zu bytes\n", n);
-    /* The timestamp moves on EVERY datagram, not only on client packets: a receive-only flow
-     * (common for UDP, e.g. updates from a game server) would otherwise be removed as idle while
-     * working. */
     c->last = g_now_s;
     return 0;
-}
-
-static void ib_udp_touch(struct ib_assoc *a, const struct conn *c) {
-    for (int k = 0; k < IB_UDP_DST; k++)
-        if (a->dst_conn[k] == c - g_conns) a->last_ms[k] = g_now_ns / 1000000;
 }
 
 static int emit_ib_dgram(void *arg, const unsigned char *p, size_t n) {
@@ -1878,14 +1887,16 @@ static int emit_ib_dgram(void *arg, const unsigned char *p, size_t n) {
     struct emit_ctx *e = arg;
     struct conn *c = e->c;
     struct ib_assoc *a = &g_assoc[c->ib_udp - 1];
+    union fk_addr src;
+    uint16_t sport;
+    c->answered = 1;
+    if (n > sizeof b - 10 || !a->client.sin_family || udp_answer_src(c, &src, &sport) != 0) return 0;
     c->last = g_now_s;
-    ib_udp_touch(a, c);
-    if (n > sizeof b - 10 || !a->client.sin_family) return 0;
     b[0] = b[1] = b[2] = 0;
     b[3] = 1;
-    memcpy(b + 4, &c->key.dst.v4, 4);
-    b[8] = (unsigned char)(c->key.dport >> 8);
-    b[9] = (unsigned char)c->key.dport;
+    memcpy(b + 4, &src.v4, 4);
+    b[8] = (unsigned char)(sport >> 8);
+    b[9] = (unsigned char)sport;
     memcpy(b + 10, p, n);
     if (sendto(a->ufd, b, 10 + n, MSG_DONTWAIT, (const struct sockaddr *)&a->client, sizeof a->client) ==
         (ssize_t)(10 + n))
@@ -2313,21 +2324,20 @@ static size_t udp_defrag(const unsigned char *pkt, size_t n, unsigned char *out,
     return asm_total;
 }
 
-/* A datagram from TUN: a separate session for each "address:port -> address:port" flow.
- *
- * Why a session per flow and not one for all: VLESS carries the destination in the request
- * header, ONCE for the whole flow. Several destinations in one flow need XUDP (Mux.Cool over
- * VLESS, with its own framing and IDs), which wins where there are many destinations with one
- * datagram each, i.e. DNS. For what UDP is carried for here — QUIC, WireGuard, games — there is
- * one destination and the flow lives for minutes, and XUDP adds nothing but a format to get
- * wrong.
- *
- * A handshake per flow is cheap: the first datagram waits for it in the early data buffer, and
- * the spare pool hands out a ready link at once, as for a SYN.
- *
- * "A session per flow" is the stack's rule, not only VLESS's: the dialer gets one whole flow; a
- * dialer with mux may put that flow on a stream of a shared link (see dialer.h). */
-static int udp_out(struct conn *c, const struct tun_dev *tun, const unsigned char *p, size_t dn);
+static int udp_out(struct conn *c, const struct tun_dev *tun, const struct flow_key *k, const unsigned char *p,
+                   size_t dn);
+
+static int udp_dst_private(const struct flow_key *k) {
+    const unsigned char *d = k->dst.b;
+    if (k->v6) return (d[0] & 0xFE) == 0xFC || (d[0] == 0xFE && (d[1] & 0xC0) == 0x80);
+    return d[0] == 10 || d[0] == 127 || (d[0] == 100 && (d[1] & 0xC0) == 64) || (d[0] == 169 && d[1] == 254) ||
+           (d[0] == 172 && (d[1] & 0xF0) == 16) || (d[0] == 192 && d[1] == 168);
+}
+
+static int udp_shares(const struct flow_key *k) {
+    return k->dport != 53 && k->dport != 443 && g_dl->ops->sender && !udp_dst_private(k) &&
+           !__atomic_load_n(&g_share_over, __ATOMIC_RELAXED);
+}
 
 static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct flow_key *k,
                        const unsigned char *pkt, size_t n, size_t off) {
@@ -2379,10 +2389,11 @@ static void udp_packet(const struct tun_dev *tun, struct conn *c, const struct f
     }
 
     c->last = g_now_s;
-    udp_out(c, tun, pkt + off, dn);
+    udp_out(c, tun, k, pkt + off, dn);
 }
 
-static int udp_out(struct conn *c, const struct tun_dev *tun, const unsigned char *p, size_t dn) {
+static int udp_out(struct conn *c, const struct tun_dev *tun, const struct flow_key *k, const unsigned char *p,
+                   size_t dn) {
     /* The tail of early datagrams that did not fit the HTTP/2 window when the flow became ready
      * must go FIRST. A fresh datagram ahead of it is not "reordered datagrams", which QUIC
      * survives, but a frame cut in half: towards the node the datagrams travel as one byte
@@ -2400,6 +2411,7 @@ static int udp_out(struct conn *c, const struct tun_dev *tun, const unsigned cha
         }
     }
 
+    udp_aim(c, &k->dst, k->dport);
     int sr = udp_send_dgram(c, p, dn);
     if (sr == SEND_REDIAL_TAKEN) return 1;
     if (sr == SEND_REDIAL) return 0;
@@ -2709,9 +2721,13 @@ static void handle_packet(const struct tun_dev *tun, const unsigned char *pkt, s
         return;
     }
 
-    struct conn *c = conn_find(&k);
+    if (k.proto == 17) {
+        k.shared = (uint8_t)udp_shares(&k);
+        udp_packet(tun, conn_find(&k), &k, pkt, n, off);
+        return;
+    }
 
-    if (k.proto == 17) { udp_packet(tun, c, &k, pkt, n, off); return; }
+    struct conn *c = conn_lookup(&k, 0);
 
     if (k.tcp_flags & TCP_SYN) {
         if (c) {
@@ -3173,6 +3189,16 @@ static int64_t first_wait_left(const struct conn *c, uint64_t now) {
     return now >= due ? 0 : (int64_t)((due - now + 999999) / 1000000);
 }
 
+static void udp_silent_say(const struct conn *c) {
+    const struct dialer_ops *d = g_dl->ops;
+    unsigned held;
+    char more[48];
+    if (c->mux && d->mux->cut(SESS(c)) == 1) return;
+    if (ratelog_take(&g_silent_said, ratelog_now(), 60, &held))
+        fprintf(stderr, LOG_W "node %s closed a UDP link without one answer, it may refuse UDP%s\n",
+                d->peer_of ? d->peer_of(g_dl->ctx, SESS(c)) : d->peer(g_dl->ctx), ratelog_more(more, sizeof more, held));
+}
+
 /* Deadlines of one connection: retransmission, the early data tail, close after the server or a
  * cut, idle cleanup. The loop's single pass calls it for each live connection (worker_loop); a
  * separate function so tests/tunnelmatch.c can drive it, since deadlines show from outside only
@@ -3233,11 +3259,9 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
         return 1;
     }
 
-    /* A UDP flow closed by the node: nothing to wait for and no way to say goodbye, since
-     * datagrams have no ring and no FIN. Free it now; another datagram from the client opens a
-     * new flow. */
     if (c->srv_closed && c->is_udp) {
         TR("node closed UDP flow conn#%ld\n", (long)(c - g_conns));
+        if (c->key.shared && !c->answered) udp_silent_say(c);
         conn_drop(c);
         return 1;
     }
@@ -3592,18 +3616,16 @@ static void ib_associate(struct loop *L, struct ib_hs *s) {
     a->tcp_fd = s->fd;
     a->ufd = u;
     a->client_ip = s->peer;
-    for (int k = 0; k < IB_UDP_DST; k++) a->dst_conn[k] = -1;
+    a->conn = -1;
     s->fd = -1;
     s->ib = 0;
 }
 
 static void ib_assoc_end(struct ib_assoc *a, int rst) {
     if (!a->ib) return;
-    for (int k = 0; k < IB_UDP_DST; k++) {
-        int idx = a->dst_conn[k];
-        if (idx < 0) continue;
-        struct conn *c = &g_conns[idx];
-        a->dst_conn[k] = -1;
+    for (int li = g_live_n - 1; li >= 0; li--) {
+        struct conn *c = &g_conns[g_live[li]];
+        if (c->ib_udp != a - g_assoc + 1) continue;
         c->ib_udp = 0;
         if (c->pending) c->client_gone = 1;
         else conn_drop(c);
@@ -3622,61 +3644,63 @@ static void ib_ctl_event(struct ib_assoc *a) {
     ib_assoc_end(a, n < 0);
 }
 
-static int ib_udp_slot(struct ib_assoc *a, uint32_t dst, uint16_t port, struct conn **found) {
-    int free_k = -1, idle_k = -1;
-    uint64_t now = g_now_ns / 1000000;
-    *found = NULL;
-    for (int k = 0; k < IB_UDP_DST; k++) {
-        int idx = a->dst_conn[k];
-        if (idx < 0) {
-            if (free_k < 0) free_k = k;
-            continue;
-        }
-        struct conn *c = &g_conns[idx];
-        if (c->key.dst.v4 == dst && c->key.dport == port) {
-            *found = c;
-            return k;
-        }
-        if (!c->pending && now - a->last_ms[k] >= IB_UDP_IDLE_MS &&
-            (idle_k < 0 || a->last_ms[k] < a->last_ms[idle_k]))
-            idle_k = k;
+static int ib_udp_is(const struct conn *c, const struct flow_key *k) {
+    return c->key.shared == k->shared &&
+           (k->shared || (c->key.dst.v4 == k->dst.v4 && c->key.dport == k->dport));
+}
+
+static struct conn *ib_udp_find(const struct ib_assoc *a, const struct flow_key *k, int *n, struct conn **silent) {
+    *n = 0;
+    *silent = NULL;
+    if (a->conn >= 0 && ib_udp_is(&g_conns[a->conn], k)) return &g_conns[a->conn];
+    for (int li = 0; li < g_live_n; li++) {
+        struct conn *c = &g_conns[g_live[li]];
+        if (c->ib_udp != a - g_assoc + 1) continue;
+        if (ib_udp_is(c, k)) return c;
+        ++*n;
+        if (!c->pending && (!*silent || c->last < (*silent)->last)) *silent = c;
     }
-    if (free_k >= 0 || idle_k < 0) return free_k;
-    conn_drop(&g_conns[a->dst_conn[idle_k]]);
-    return idle_k;
+    return NULL;
 }
 
 static void ib_udp_out(struct loop *L, struct ib_assoc *a, uint32_t dst, uint16_t port, const unsigned char *p,
                        size_t n) {
-    struct conn *c;
-    int k = ib_udp_slot(a, dst, port, &c);
-    if (k < 0) return;
+    struct flow_key k;
+    memset(&k, 0, sizeof k);
+    k.src.v4 = a->client_ip;
+    k.dst.v4 = dst;
+    k.sport = ntohs(a->client.sin_port);
+    k.dport = port;
+    k.proto = 17;
+    k.shared = (uint8_t)udp_shares(&k);
+    int n_of;
+    struct conn *silent, *c = ib_udp_find(a, &k, &n_of, &silent);
     if (!c) {
         int node = ib_node_of(a->ib);
-        if (node == -1 || ib_live() >= IB_CONNS_MAX || conn_free_n() < ib_reserve_for(g_conn_cap) || !(c = conn_new(&L->tun))) return;
+        if (node == -1) return;
+        if (n_of >= IB_UDP_MAX) {
+            if (!silent) return;
+            conn_drop(silent);
+        }
+        if (ib_live() >= IB_CONNS_MAX || conn_free_n() < ib_reserve_for(g_conn_cap) || !(c = conn_new(&L->tun))) return;
         memset(c, 0, sizeof(*c));
         c->used = 1;
         c->is_udp = 1;
         c->fd = c->cfd = -1;
         c->hnext = -1;
         c->born_turn = g_turn;
-        c->key.src.v4 = a->client_ip;
-        c->key.dst.v4 = dst;
-        c->key.sport = ntohs(a->client.sin_port);
-        c->key.dport = port;
-        c->key.proto = 17;
+        c->key = k;
         c->ib = a->ib;
         c->ib_udp = (uint8_t)(a - g_assoc + 1);
         live_put(c);
-        a->dst_conn[k] = (int)(c - g_conns);
-        if (g_dl->ops->flow_open_on(SESS(c), node, &c->key, 1, dsyq_is_initial(p, n), NULL) != 0 || flow_link(c, 0) < 0) {
+        if (g_dl->ops->flow_open_on(SESS(c), node, &k, 1, dsyq_is_initial(p, n), NULL) != 0 || flow_link(c, 0) < 0) {
             conn_drop(c);
             return;
         }
     }
-    a->last_ms[k] = g_now_ns / 1000000;
+    a->conn = (int)(c - g_conns);
     c->last = g_now_s;
-    if (udp_out(c, NULL, p, n)) kb_add(c, 0, n);
+    if (udp_out(c, NULL, &k, p, n)) kb_add(c, 0, n);
 }
 
 static void ib_udp_event(struct loop *L, struct ib_assoc *a) {

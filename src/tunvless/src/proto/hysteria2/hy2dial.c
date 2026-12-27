@@ -250,10 +250,53 @@ static int q_put(struct hy2_sess *s, const uint8_t *d, size_t n) {
     return 0;
 }
 
-static int q_put_dg(struct hy2_sess *s, const uint8_t *d, size_t n) {
-    if (2 + n > RXC_CAP) return -1;
+#define DG_HDR(s) ((s)->shared ? 2u + (unsigned)sizeof(struct udp_snd) : 2u)
+
+static void snd_parse(const char *addr, size_t an, struct udp_snd *o) {
+    char b[64];
+    memset(o, 0, sizeof *o);
+    if (!addr || an == 0 || an >= sizeof b || memchr(addr, 0, an)) return;
+    memcpy(b, addr, an);
+    b[an] = 0;
+    char *host = b, *colon;
+    int br = b[0] == '[';
+    if (br) {
+        char *e = strchr(b, ']');
+        if (!e || e[1] != ':') return;
+        *e = 0;
+        host = b + 1;
+        colon = e + 1;
+    } else {
+        colon = strrchr(b, ':');
+        if (!colon) return;
+        *colon = 0;
+        if (strchr(b, ':')) return;
+    }
+    const char *ps = colon + 1;
+    size_t pl = strlen(ps);
+    if (pl == 0 || pl > 5) return;
+    unsigned long port = 0;
+    for (size_t i = 0; i < pl; i++) {
+        if (ps[i] < '0' || ps[i] > '9') return;
+        port = port * 10 + (unsigned long)(ps[i] - '0');
+    }
+    if (port == 0 || port > 65535) return;
+    if (br) {
+        unsigned char t[16];
+        if (inet_pton(AF_INET6, host, t) != 1) return;
+        o->v6 = (uint8_t)fk_from_v6(&o->a, t);
+    } else if (inet_pton(AF_INET, host, o->a.b) != 1) {
+        return;
+    }
+    o->port = (uint16_t)port;
+    o->has = 1;
+}
+
+static int q_put_dg(struct hy2_sess *s, const uint8_t *d, size_t n, const struct udp_snd *sn) {
+    unsigned hdr = DG_HDR(s);
+    if (hdr + n > RXC_CAP) return -1;
     struct hy2_rxc *t = s->tail;
-    if (!t || RXC_CAP - t->n < 2 + n) {
+    if (!t || RXC_CAP - t->n < hdr + n) {
         struct hy2_rxc *c = rxc_get();
         if (!c) return -1;
         if (t) t->next = c;
@@ -262,9 +305,10 @@ static int q_put_dg(struct hy2_sess *s, const uint8_t *d, size_t n) {
     }
     uint16_t len = (uint16_t)n;
     memcpy(t->d + t->n, &len, 2);
-    memcpy(t->d + t->n + 2, d, n);
-    t->n += (uint32_t)(2 + n);
-    s->bytes += (uint32_t)(2 + n);
+    if (s->shared) memcpy(t->d + t->n + 2, sn, sizeof *sn);
+    memcpy(t->d + t->n + hdr, d, n);
+    t->n += (uint32_t)(hdr + n);
+    s->bytes += (uint32_t)(hdr + n);
     s->dg_n++;
     return 0;
 }
@@ -580,15 +624,15 @@ static void c_sclose(void *u, int64_t sid, int how) {
 }
 
 static void c_udp(void *u, uint32_t id, const char *addr, size_t an, const uint8_t *d, size_t n) {
-    (void)addr;
-    (void)an;
     struct hy2_sess *s = t_get(u, ukey(id));
 #ifdef QC_WITH_SERVER
     g_t->udp_in++;
 #endif
     if (!s || s->how || !n || n > UDP_DGRAM_MAX || s->dg_n >= UDP_QMAX) return;
     int was = s->bytes != 0;
-    if (q_put_dg(s, d, n) != 0) return;
+    struct udp_snd sn = { 0 };
+    if (s->shared) snd_parse(addr, an, &sn);
+    if (q_put_dg(s, d, n, &sn) != 0) return;
     if (!was) wake(s, XW_READ, 0);
 }
 
@@ -1023,6 +1067,7 @@ static int d_flow_open(const void *ctx, void *sess, const struct flow_key *k, in
     s->st = S_OPEN;
     s->udp = (uint8_t)(udp != 0);
     s->port = k->dport;
+    s->shared = k->shared;
     if (!inet_ntop(k->v6 ? AF_INET6 : AF_INET, k->dst.b, s->host, sizeof s->host)) return -1;
     return 0;
 }
@@ -1055,21 +1100,32 @@ static int tcp_send(struct link *l, struct hy2_sess *s, const unsigned char *d, 
     return w == (ssize_t)n ? SEND_OK : SEND_FATAL;
 }
 
-static int udp_send(struct link *l, struct hy2_sess *s, const unsigned char *d, size_t n) {
+static int udp_send(struct link *l, struct hy2_sess *s, const struct flow_key *k, const unsigned char *d, size_t n) {
     if (!s->usid || !n) return SEND_FATAL;
-    int rc = hy2c_udp_send(l->c, s->usid, s->host, s->port, d + 1, n - 1);
+    char host[INET6_ADDRSTRLEN];
+    const char *h = s->host;
+    uint16_t port = s->port;
+    if (s->shared) {
+        if (!inet_ntop(k->v6 ? AF_INET6 : AF_INET, k->dst.b, host, sizeof host)) return SEND_FATAL;
+        h = host;
+        port = k->dport;
+    }
+    int rc = hy2c_udp_send(l->c, s->usid, h, port, d + 1, n - 1);
     if (rc == 0 || rc == QC_ETOOBIG) return SEND_OK;
     return rc == QC_EAGAIN ? SEND_AGAIN : SEND_FATAL;
 }
 
 static int d_send(const void *ctx, void *sess, const struct flow_key *k, int udp, const unsigned char *d, size_t n) {
     (void)ctx;
-    (void)k;
     struct hy2_sess *s = sess;
     struct link *l = live_of(s);
     if (!udp && s->up_stopped && s->st == S_LIVE) return SEND_OK;
     if (!l || s->st != S_LIVE || s->gone || (s->how && s->how != E_FIN)) return SEND_FATAL;
-    return udp ? udp_send(l, s, d, n) : tcp_send(l, s, d, n);
+    return udp ? udp_send(l, s, k, d, n) : tcp_send(l, s, d, n);
+}
+
+static int d_sender(const void *sess, union fk_addr *a, uint8_t *v6, uint16_t *port) {
+    return udp_snd_get(&((const struct hy2_sess *)sess)->snd, a, v6, port);
 }
 
 static int d_finish(const void *ctx, void *sess) {
@@ -1124,11 +1180,11 @@ static int d_read(void *sess, unsigned char *buf, size_t cap, const unsigned cha
         uint16_t len;
         memcpy(&len, h->d + h->off, 2);
         if (len > cap) {
-            q_take(s, 2u + len);
+            q_take(s, DG_HDR(s) + len);
             s->dg_n--;
             return 0;
         }
-        *data = h->d + h->off + 2;
+        *data = h->d + h->off + DG_HDR(s);
         *got = len;
         return 0;
     }
@@ -1143,12 +1199,17 @@ static int d_deliver(const void *ctx, void *sess, int udp, const unsigned char *
     (void)ctx;
     struct hy2_sess *s = sess;
     if (!n || !s->head) return 0;
-    if (emit(arg, d, n) != 0) return -1;
     if (udp) {
-        q_take(s, n + 2);
+        s->snd.has = 0;
+        if (s->shared) memcpy(&s->snd, s->head->d + s->head->off + 2, sizeof s->snd);
+        int rc = emit(arg, d, n);
+        s->snd.has = 0;
+        if (rc != 0) return -1;
+        q_take(s, n + DG_HDR(s));
         s->dg_n--;
         return 0;
     }
+    if (emit(arg, d, n) != 0) return -1;
     q_take(s, n);
     struct link *l = live_of(s);
     if (!l || s->sid < 0) return 0;
@@ -1207,5 +1268,6 @@ const struct dialer_ops hy2_dialer = {
     .read = d_read,
     .deliver = d_deliver,
     .set_host = d_set_host,
+    .sender = d_sender,
     .mux = &hy2_mux,
 };

@@ -100,6 +100,9 @@ static void vl_clear(void *sess) {
     struct vl_sess *s = sess;
     s->header_sent = 0;
     s->established = 0;
+    s->xudp = 0;
+    s->snd.has = 0;
+    s->new_has = 0;
     if (!(s->t.fr && s->t.fr->dial)) s->t.link.fd = -1;
     memset(&s->vis, 0, sizeof(s->vis));
     s->dg_want = s->dg_have = 0;
@@ -181,43 +184,15 @@ static int vl_flow_open(const void *ctx, void *sess, const struct flow_key *k, i
         node_id_refused(node, udp ? "UDP connection" : "TCP connection");
         return -1;
     }
-    /* For UDP, Vision is set up only for a node with flow: there UDP goes as a Mux command with
-     * XUDP frames over the Vision stream (vl_send). Without flow the UDP request declares none,
-     * and there are no Vision frames in either direction. */
+    s->xudp = udp && (node->flow[0] || k->shared);
+    s->snd.has = 0;
+    s->new_has = 0;
     if (!udp || node->flow[0]) vision_init(&s->vis, s->uuid);
     return 0;
 }
 
-/* ---- XUDP: UDP over Vision (Mux.Cool, as the Xray client does) ----------------------------
- *
- * A UDP request (command 2) to an account with flow=xtls-rprx-vision does not work everywhere:
- * Xray-core refuses it with the vision flow ("doesn't support UDP") and accepts it only with an
- * empty flow, while sing-box checks the flow against the account for any command and rejects
- * both an empty flow and vision. Xray's own client does it differently
- * (proxy/vless/outbound/outbound.go: with vision the UDP command becomes Mux with the
- * v1.mux.cool:666 service): a Mux.Cool stream of XUDP frames (common/xudp), the whole stream
- * wrapped in Vision as for TCP. So does this code, for nodes with flow. Nodes without flow stay
- * on command 2: it is simpler, shorter on the wire and accepted by every server.
- *
- * Frame (the general Mux.Cool layout, common/mux/frame.go):
- *   [metadata length u16][session id u16 = 0][status u8][options u8][...]
- *   [data length u16][data]
- *   status: 1 New, 2 Keep, 3 End, 4 KeepAlive. Options: bit 0 has data, bit 1 error.
- * The first datagram of a flow is New: after the options come the network (2 = UDP), port,
- * address type and destination address, then the GlobalID (8 bytes; by it an Xray server
- * returns the same UDP socket for a new stream, "full cone"). Then Keep without an address: the
- * destination does not change, and for Keep without an address the server uses New's
- * destination (sing-box: metadata length 4, no address). One flow, one destination, as with
- * command 2: a single mux session, no multiplexing of destinations.
- *
- * Not implemented: several sessions in one stream, and Mux for TCP (concurrency). For TCP they
- * only save handshakes, and the stack has spare links for that. */
 enum { XS_LEN = 0, XS_META, XS_DLEN, XS_DATA, XS_SKIP };
 
-/* GlobalID: an opaque 8-byte key for "this source", by which the server picks the socket. Made
- * from the client's source and a random per-process key: the same for all flows of one source,
- * different between sources, unpredictable from outside. It needs no cryptographic strength:
- * it is not a secret, only a key in the server's table. */
 static unsigned char g_xudp_key[16];
 static pthread_once_t g_xudp_once = PTHREAD_ONCE_INIT;
 static void xudp_key_init(void) {
@@ -230,21 +205,36 @@ static void xudp_key_init(void) {
 
 static void xudp_gid(const struct flow_key *k, unsigned char gid[8]) {
     pthread_once(&g_xudp_once, xudp_key_init);
-    uint64_t h = 1469598103934665603ULL;               /* FNV-1a, 64 bits */
-    unsigned char in[16 + 16 + 2];
-    size_t al = k->v6 ? 16 : 4, n = 16 + al + 2;
+    uint64_t h = 1469598103934665603ULL;
+    unsigned char in[16 + 16 + 2 + 16 + 2];
+    size_t al = k->v6 ? 16 : 4, n = 0;
     memcpy(in, g_xudp_key, 16);
-    memcpy(in + 16, k->src.b, al);
-    in[16 + al] = (unsigned char)(k->sport >> 8);
-    in[17 + al] = (unsigned char)k->sport;
+    n = 16;
+    memcpy(in + n, k->src.b, al);
+    n += al;
+    in[n++] = (unsigned char)(k->sport >> 8);
+    in[n++] = (unsigned char)k->sport;
+    if (!k->shared) {
+        memcpy(in + n, k->dst.b, al);
+        n += al;
+        in[n++] = (unsigned char)(k->dport >> 8);
+        in[n++] = (unsigned char)k->dport;
+    }
     for (size_t i = 0; i < n; i++) { h ^= in[i]; h *= 1099511628211ULL; }
     h ^= h >> 32;
     for (int i = 0; i < 8; i++) gid[i] = (unsigned char)(h >> (56 - 8 * i));
 }
 
-/* Datagrams [length u16][data] (as dgram_frame frames them) to XUDP frames. first: the flow's
- * first frame (New with the address); the rest are Keep. Returns the result length, 0 if it does
- * not fit or the input is malformed. */
+static size_t xudp_dest(const struct flow_key *k, unsigned char *meta) {
+    size_t m = 0;
+    meta[m++] = 2;
+    meta[m++] = (unsigned char)(k->dport >> 8);
+    meta[m++] = (unsigned char)k->dport;
+    meta[m++] = k->v6 ? VLESS_ADDR_IPV6 : VLESS_ADDR_IPV4;
+    memcpy(meta + m, k->dst.b, k->v6 ? 16 : 4);
+    return m + (k->v6 ? 16 : 4);
+}
+
 static size_t xudp_frames(const struct flow_key *k, int first, const unsigned char *in, size_t n,
                           unsigned char *out, size_t cap) {
     size_t o = 0;
@@ -256,22 +246,18 @@ static size_t xudp_frames(const struct flow_key *k, int first, const unsigned ch
         if (dl > n) return 0;
         unsigned char meta[40];
         size_t m = 0;
-        meta[m++] = 0; meta[m++] = 0;                  /* session id: a single one, 0 */
+        meta[m++] = 0; meta[m++] = 0;
         if (first) {
-            meta[m++] = 1;                             /* New */
-            meta[m++] = 1;                             /* options: has data */
-            meta[m++] = 2;                             /* network: UDP */
-            meta[m++] = (unsigned char)(k->dport >> 8);
-            meta[m++] = (unsigned char)k->dport;       /* port, then address type and address */
-            meta[m++] = k->v6 ? VLESS_ADDR_IPV6 : VLESS_ADDR_IPV4;
-            memcpy(meta + m, k->dst.b, k->v6 ? 16 : 4);
-            m += k->v6 ? 16 : 4;
+            meta[m++] = 1;
+            meta[m++] = 1;
+            m += xudp_dest(k, meta + m);
             xudp_gid(k, meta + m);
             m += 8;
             first = 0;
         } else {
-            meta[m++] = 2;                             /* Keep */
+            meta[m++] = 2;
             meta[m++] = 1;
+            if (k->shared) m += xudp_dest(k, meta + m);
         }
         if (o + 2 + m + 2 + dl > cap) return 0;
         out[o++] = (unsigned char)(m >> 8);
@@ -288,14 +274,32 @@ static size_t xudp_frames(const struct flow_key *k, int first, const unsigned ch
     return o;
 }
 
-/* Parses the stream of XUDP frames from the node (Vision already removed) and passes the
- * datagrams to the client. Streaming, like udp_downstream: XUDP frame, Vision frame and TLS
- * record boundaries do not coincide. Returns 0 or -1.
- *
- * Rules follow PacketReader in common/xudp: Keep with data is a datagram; KeepAlive is control,
- * its data (if any) is discarded; End, New and anything else end the stream. The sender address
- * in Keep is skipped: the flow's destination is fixed, and the answer reaches the client from
- * it, as with command 2. */
+static void xudp_sender_read(struct vl_sess *s) {
+    const unsigned char *m = s->dg;
+    size_t len = s->xneed;
+    s->snd.has = 0;
+    if (len < 8 || m[4] != 2) return;
+    unsigned type = m[7];
+    if (type == VLESS_ADDR_IPV4 && len >= 8 + 4) {
+        memset(&s->snd.a, 0, sizeof s->snd.a);
+        memcpy(s->snd.a.b, m + 8, 4);
+        s->snd.v6 = 0;
+    } else if (type == VLESS_ADDR_IPV6 && len >= 8 + 16) {
+        s->snd.v6 = (uint8_t)fk_from_v6(&s->snd.a, m + 8);
+    } else if (type == VLESS_ADDR_DOMAIN && len >= 9 && len >= 9u + m[8] && s->new_has) {
+        s->snd.a = s->new_a;
+        s->snd.v6 = s->v6;
+    } else {
+        return;
+    }
+    s->snd.port = (uint16_t)(m[5] << 8 | m[6]);
+    s->snd.has = 1;
+}
+
+static int vl_sender(const void *sess, union fk_addr *a, uint8_t *v6, uint16_t *port) {
+    return udp_snd_get(&((const struct vl_sess *)sess)->snd, a, v6, port);
+}
+
 static int xudp_downstream(struct vl_sess *s, const unsigned char *d, size_t n,
                            dialer_emit_fn emit, void *arg) {
     while (n) {
@@ -307,7 +311,7 @@ static int xudp_downstream(struct vl_sess *s, const unsigned char *d, size_t n,
             else if (!s->lenb_n) { s->lenb = d[0]; s->lenb_n = 1; return 0; }
             else { v = (unsigned)(s->lenb << 8 | d[0]); s->lenb_n = 0; d++; n--; }
             if (s->xs == XS_LEN) {
-                if (v < 4 || v > 512) return -1;        /* Xray: < 4 ends, > 512 is malformed */
+                if (v < 4 || v > 512) return -1;
                 s->xneed = (uint16_t)v;
                 s->dg_have = 0;
                 s->xs = XS_META;
@@ -333,8 +337,9 @@ static int xudp_downstream(struct vl_sess *s, const unsigned char *d, size_t n,
             n -= take;
             if (s->dg_have < s->xneed) return 0;
             unsigned status = s->dg[2], opt = s->dg[3];
-            if (status != 2 && status != 4) return -1;   /* End, New, unknown: end of stream */
-            if (opt & 2) return -1;                      /* the "error" option */
+            if (status != 2 && status != 4) return -1;
+            if (opt & 2) return -1;
+            xudp_sender_read(s);
             s->xdiscard = status == 4;
             s->xs = (opt & 1) ? XS_DLEN : XS_LEN;
             break;
@@ -379,10 +384,7 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     const unsigned char *body = data;
     size_t len = 0;
 
-    /* UDP to a node with flow: XUDP frames instead of length-prefixed datagrams (see XUDP above).
-     * The data framed by dgram_frame is repacked into xb; from there the path is shared with
-     * TCP: Vision, then the write. */
-    const int xudp = udp && node->flow[0];
+    const int xudp = s->xudp;
     unsigned char xb[TUNNEL_BUF];
     if (xudp) {
         size_t xn = xudp_frames(k, !s->header_sent, data, n, xb, sizeof xb);
@@ -391,20 +393,11 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
         n = xn;
         body = xb;
         if (!s->header_sent) {
-            /* Mux has no port and address in the header (vless_build_request): the
-             * v1.mux.cool:666 service is implied by the command. */
             len = vless_build_request(s->uuid, VLESS_CMD_MUX, NULL, NULL, 0, 0, node->flow,
                                       out, sizeof(out));
             if (!len) return SEND_FATAL;
         }
     } else if (!s->header_sent) {
-        /* The destination comes from the packet: there is no name, the client has already
-         * resolved it. */
-        /* UDP gets here only for a node without flow (see XUDP above) and is declared with
-         * command 2 and no flow: Vision (xtls-rprx-vision) is about TCP, it replaces the copying
-         * of the stream after the handshake, and datagrams have no such stream.
-         *
-         * dport is already in host order (struct flow_key in tun.h). */
         len = vless_build_request(s->uuid, udp ? VLESS_CMD_UDP : VLESS_CMD_TCP,
                                   s->host[0] ? s->host : NULL, k->dst.b, k->v6 ? 16 : 4, k->dport,
                                   udp ? NULL : node->flow, out, sizeof(out));
@@ -488,8 +481,10 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
         s->vis.tx_switch = 0;
         TR("client switched to direct copy\n");
     }
-    /* Mark the header sent only now: marked earlier, a retry would go without it, and the
-     * server would not know where to connect. */
+    if (xudp && !s->header_sent) {
+        s->new_a = k->dst;
+        s->new_has = 1;
+    }
     s->header_sent = 1;
     return SEND_OK;
 }
@@ -664,9 +659,6 @@ static int vl_deliver(const void *ctx, void *sess, int udp, const unsigned char 
         TR("response header stripped (%zu bytes), %zu left\n", skip, left);
     }
 
-    /* Here the paths split: TCP is a stream in Vision frames, UDP without flow is datagrams with
-     * a two-byte length and no Vision (the UDP request did not declare it). UDP to a node with
-     * flow: Vision frames carrying XUDP frames. */
     if (node->flow[0]) {
         unsigned char gb[VISION_BUF];
         while (left) {
@@ -681,7 +673,9 @@ static int vl_deliver(const void *ctx, void *sess, int udp, const unsigned char 
         }
         if (udp) return 0;
     } else if (udp) {
-        return left ? udp_downstream(s, cur, left, emit, arg) : 0;
+        if (!left) return 0;
+        return s->xudp ? xudp_downstream(s, cur, left, emit, arg)
+                       : udp_downstream(s, cur, left, emit, arg);
     } else if (left && emit(arg, cur, left) != 0) {
         return -1;
     }
@@ -806,5 +800,6 @@ const struct dialer_ops vless_dialer = {
     .read = vl_read,
     .deliver = vl_deliver,
     .set_host = vl_set_host,
+    .sender = vl_sender,
     .mux = &vless_mux,
 };

@@ -108,7 +108,7 @@ struct dsy_sess {
     const char *hs_why;
     uint8_t hs_off;
     uint8_t udp;
-    uint16_t port;
+    uint16_t port, sport;
     int sock_ttl;
     struct dsy_dialed at;
     struct dsy_quic *q;
@@ -196,6 +196,24 @@ static void dsy_tune(int fd, int udp, int timeout_s) {
     if (!udp) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 }
 
+static void dsy_keep_port(int fd, int v6, uint16_t port) {
+    int one = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) != 0) return;
+    if (v6) {
+        struct sockaddr_in6 a;
+        memset(&a, 0, sizeof a);
+        a.sin6_family = AF_INET6;
+        a.sin6_port = htons(port);
+        (void)bind(fd, (struct sockaddr *)&a, sizeof a);
+    } else {
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_family = AF_INET;
+        a.sin_port = htons(port);
+        (void)bind(fd, (struct sockaddr *)&a, sizeof a);
+    }
+}
+
 static int dsy_dial_once(struct dsy_sess *s, int timeout_s, uint32_t fallback_mark, const struct dsy_profile *opens, int *out) {
     int fam = s->v6 ? AF_INET6 : AF_INET;
     int fd = socket(fam, (s->udp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_CLOEXEC, 0);
@@ -214,6 +232,7 @@ static int dsy_dial_once(struct dsy_sess *s, int timeout_s, uint32_t fallback_ma
         return EPERM;
     }
     dsy_tune(fd, s->udp, timeout_s);
+    if (s->udp && !s->voice && s->port != 53 && s->port != 443 && s->sport >= 1024) dsy_keep_port(fd, s->v6, s->sport);
     int rc;
     if (s->v6) {
         struct sockaddr_in6 a;
@@ -894,6 +913,7 @@ static int dsy_flow_open(const void *ctx, void *sess, const struct flow_key *k, 
     s->post_off = 0;
     s->v6 = k->v6;
     s->port = k->dport;
+    s->sport = k->sport;
     s->phase = (udp ? s->q != NULL : !k->v6) ? PH_HOLD : PH_PASS;
     s->cat_active = 0;
     memset(&s->cat, 0, sizeof s->cat);

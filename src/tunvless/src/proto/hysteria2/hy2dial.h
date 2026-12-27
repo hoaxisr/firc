@@ -18,7 +18,8 @@ struct hy2_sess {
     uint32_t bytes, lgen, usid;
     int32_t why_rc;
     uint16_t owner, port, dg_n;
-    uint8_t st, li, how, said, fin_seen, up_stopped, want_stream, udp, gone;
+    uint8_t st, li, how, said, fin_seen, up_stopped, want_stream, udp, gone, shared;
+    struct udp_snd snd;
     char host[256];
     char why[160];
 };

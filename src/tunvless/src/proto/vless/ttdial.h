@@ -22,7 +22,8 @@ struct tt_sess {
     uint32_t lgen, qbytes;
     int32_t why_rc;
     uint16_t owner, port, sport, wport, qn;
-    uint8_t st, li, udp, fin, v6, uend;
+    uint8_t st, li, udp, fin, v6, uend, shared;
+    struct udp_snd snd;
     uint8_t dst[16];
     char host[256];
 };

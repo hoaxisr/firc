@@ -40,7 +40,7 @@ static const uint16_t TT_ID[5] = { 0x1, 0x2, 0x3, 0x4, 0x5 };
 static const uint32_t TT_VAL[5] = { 65536, 0, 1000, 131072, 16384 };
 static const struct h2m_conf TT_H2 = { TT_ID, TT_VAL, 5, 8388608 - 65535, 131072, 65536, 1, 1, 4194304 };
 
-struct tt_dg { struct tt_dg *next; uint16_t n; unsigned char d[]; };
+struct tt_dg { struct tt_dg *next; uint16_t n; struct udp_snd from; unsigned char d[]; };
 
 struct tl {
     struct xconn *x;
@@ -259,12 +259,27 @@ static void q_drop(struct tt_sess *s) {
     s->qbytes = 0;
 }
 
-static void q_put(struct tt_sess *s, const unsigned char *d, size_t n) {
+static int sender_v4(const unsigned char *a) {
+    for (int i = 0; i < 12; i++)
+        if (a[i]) return 0;
+    return 1;
+}
+
+static void q_put(struct tt_sess *s, const unsigned char *h, const unsigned char *d, size_t n) {
     if (s->qn >= TT_QN || s->qbytes + n > TT_QBYTES) return;
     struct tt_dg *g = malloc(sizeof *g + n);
     if (!g) return;
     g->next = NULL;
     g->n = (uint16_t)n;
+    if (sender_v4(h + 4)) {
+        memset(&g->from.a, 0, sizeof g->from.a);
+        memcpy(g->from.a.b, h + 16, 4);
+        g->from.v6 = 0;
+    } else {
+        g->from.v6 = (uint8_t)fk_from_v6(&g->from.a, h + 4);
+    }
+    g->from.port = (uint16_t)(h[20] << 8 | h[21]);
+    g->from.has = g->from.port != 0;
     memcpy(g->d, d, n);
     if (s->qt) s->qt->next = g;
     else s->qh = g;
@@ -303,20 +318,24 @@ static void put_addr(unsigned char *o, const unsigned char *a, int v6) {
 }
 
 static struct tt_sess *udp_flow(struct tl *l, const unsigned char *h) {
-    int v4 = 1;
-    for (int i = 0; i < 12; i++) v4 &= h[4 + i] == 0;
+    union fk_addr from;
+    int v4 = sender_v4(h + 4), map4 = !v4 && !fk_from_v6(&from, h + 4);
     uint16_t sp = (uint16_t)(h[20] << 8 | h[21]), dp = (uint16_t)(h[38] << 8 | h[39]);
-    unsigned char me[16];
-    put_addr(me, v4 ? g_src4 : g_src6, !v4);
-    if (memcmp(h + 22, me, 16)) return NULL;
+    unsigned char me[2][16];
+    put_addr(me[0], g_src4, 0);
+    put_addr(me[1], g_src6, 1);
+    struct tt_sess *shared = NULL;
     for (struct tt_sess *s = l->head; s; s = s->next) {
         unsigned char a[16];
         put_addr(a, s->dst, s->v6);
-        if (s->udp && s->st == S_STREAM && !s->uend && s->v6 == !v4 && s->port == sp && s->wport == dp &&
-            !memcmp(a, h + 4, 16))
+        if (!s->udp || s->st != S_STREAM || s->uend || s->wport != dp || memcmp(h + 22, me[s->v6], 16)) continue;
+        if (s->shared) {
+            if (!shared && (s->v6 == !v4 || map4)) shared = s;
+        } else if (s->v6 == !v4 && s->port == sp && !memcmp(a, h + 4, 16)) {
             return s;
+        }
     }
-    return NULL;
+    return shared;
 }
 
 static void udp_feed(struct tl *l, const unsigned char *p, size_t n) {
@@ -334,7 +353,7 @@ static void udp_feed(struct tl *l, const unsigned char *p, size_t n) {
             l->ukeep = l->uto && l->uleft <= UDP_DGRAM_MAX;
             l->upay_n = 0;
             if (l->uleft) continue;
-            if (l->uto && l->ukeep && len == TT_UHDR - 4) q_put(l->uto, l->upay, 0);
+            if (l->uto && l->ukeep && len == TT_UHDR - 4) q_put(l->uto, l->uh, l->upay, 0);
             l->uh_n = 0;
             continue;
         }
@@ -345,7 +364,7 @@ static void udp_feed(struct tl *l, const unsigned char *p, size_t n) {
         p += k;
         n -= k;
         if (l->uleft) continue;
-        if (l->ukeep && l->uto) q_put(l->uto, l->upay, l->upay_n);
+        if (l->ukeep && l->uto) q_put(l->uto, l->uh, l->upay, l->upay_n);
         l->uh_n = 0;
     }
 }
@@ -549,8 +568,8 @@ static void wport_pick(struct tl *l, struct tt_sess *s) {
     for (unsigned tries = 0; tries < 65536; tries++) {
         int clash = 0;
         for (struct tt_sess *o = l->head; o && !clash; o = o->next)
-            clash = o != s && o->udp && o->v6 == s->v6 && o->port == s->port && o->wport == s->wport &&
-                    !memcmp(o->dst, s->dst, 16);
+            clash = o != s && o->udp && o->v6 == s->v6 && o->wport == s->wport &&
+                    (o->shared || s->shared || (o->port == s->port && !memcmp(o->dst, s->dst, 16)));
         if (!clash) return;
         s->wport = (uint16_t)(s->wport + 1 ? s->wport + 1 : 1);
     }
@@ -828,6 +847,7 @@ static int d_flow_open(const void *ctx, void *sess, const struct flow_key *k, in
     struct tt_sess *s = sess;
     d_clear(s);
     s->udp = (uint8_t)(udp != 0);
+    s->shared = k->shared;
     s->v6 = k->v6;
     memcpy(s->dst, k->dst.b, 16);
     s->sport = k->sport;
@@ -846,13 +866,21 @@ static int d_set_host(void *sess, const char *host) {
 
 static int d_send(const void *ctx, void *sess, const struct flow_key *k, int udp, const unsigned char *d, size_t n) {
     (void)ctx;
-    (void)k;
     struct tt_sess *s = sess;
     struct tl *al = link_of(s);
     if (al) al->active = 1;
     if (udp) {
         struct tl *l = link_of(s);
         if (!l || s->st != S_STREAM || s->uend || !l->u.x) return SEND_FATAL;
+        static __thread unsigned char fb[TT_UHDR + 1 + sizeof TT_APP + UDP_DGRAM_MAX];
+        if (s->shared) {
+            if (n < TT_UHDR || n > sizeof fb || k->v6 != s->v6) return SEND_FATAL;
+            memcpy(fb, d, n);
+            put_addr(fb + 22, k->dst.b, k->v6);
+            fb[38] = (unsigned char)(k->dport >> 8);
+            fb[39] = (unsigned char)k->dport;
+            d = fb;
+        }
         int rc = xs_send(&l->u, d, n, 0);
         return rc == 0 ? SEND_OK : rc == H2_EWINDOW ? SEND_AGAIN : SEND_FATAL;
     }
@@ -923,14 +951,20 @@ static int d_deliver(const void *ctx, void *sess, int udp, const unsigned char *
     if (al && n) al->active = 1;
     if (!udp) return n && emit(arg, d, n) ? -1 : 0;
     if (!s->qh) return 0;
-    int rc = emit(arg, d, n) ? -1 : 0;
     struct tt_dg *g = s->qh;
+    s->snd = g->from;
+    int rc = emit(arg, d, n) ? -1 : 0;
+    s->snd.has = 0;
     s->qh = g->next;
     if (!s->qh) s->qt = NULL;
     s->qn--;
     s->qbytes -= g->n;
     free(g);
     return rc;
+}
+
+static int d_sender(const void *sess, union fk_addr *a, uint8_t *v6, uint16_t *port) {
+    return udp_snd_get(&((const struct tt_sess *)sess)->snd, a, v6, port);
 }
 
 const struct dialer_mux tt_mux = {
@@ -960,6 +994,7 @@ const struct dialer_ops tt_dialer = {
     .read = d_read,
     .deliver = d_deliver,
     .set_host = d_set_host,
+    .sender = d_sender,
     .mux = &tt_mux,
 };
 

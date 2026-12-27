@@ -43,6 +43,7 @@ struct flow_key {
      * parsing). */
     uint8_t frag;
     uint8_t sack_ok;
+    uint8_t shared;
 };
 
 #define TCP_FIN 0x01
@@ -142,6 +143,30 @@ struct tun_dev {
 int tun_open(struct tun_dev *d, int max_queues, const char *name);
 static inline int fk_same_addr(const union fk_addr *a, const union fk_addr *b) {
     return memcmp(a->b, b->b, 16) == 0;
+}
+static inline int fk_from_v6(union fk_addr *a, const unsigned char b[16]) {
+    static const unsigned char mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+    memset(a, 0, sizeof *a);
+    if (!memcmp(b, mapped, sizeof mapped)) {
+        memcpy(a->b, b + 12, 4);
+        return 0;
+    }
+    memcpy(a->b, b, 16);
+    return 1;
+}
+
+struct udp_snd {
+    uint8_t has, v6;
+    uint16_t port;
+    union fk_addr a;
+};
+
+static inline int udp_snd_get(const struct udp_snd *s, union fk_addr *a, uint8_t *v6, uint16_t *port) {
+    if (!s->has) return 0;
+    *a = s->a;
+    *v6 = s->v6;
+    *port = s->port;
+    return 1;
 }
 
 int ip_parse(const unsigned char *p, size_t n, struct flow_key *k, size_t *payload_off);

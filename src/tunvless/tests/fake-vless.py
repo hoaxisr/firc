@@ -26,7 +26,7 @@ import threading
 import time
 
 ADDR_IPV4, ADDR_DOMAIN, ADDR_IPV6 = 1, 2, 3
-CMD_TCP, CMD_UDP = 1, 2
+CMD_TCP, CMD_UDP, CMD_MUX = 1, 2, 3
 ATYPE_NAME = {ADDR_IPV4: "ipv4", ADDR_DOMAIN: "domain", ADDR_IPV6: "ipv6"}
 
 # The body of every answer: this filler over and over (with --kbps, its first chunk bytes over
@@ -57,10 +57,15 @@ def read_request(sock):
     uuid, addon_n = head[1:17], head[17]
     if addon_n and recv_exactly(sock, addon_n) is None:
         return None
-    tail = recv_exactly(sock, 4)            # command + port + addr_type
+    first = recv_exactly(sock, 1)
+    if not first:
+        return None
+    if first[0] == CMD_MUX:
+        return uuid, CMD_MUX, 0, "", 0
+    tail = recv_exactly(sock, 3)
     if not tail:
         return None
-    cmd, port, atype = tail[0], (tail[1] << 8) | tail[2], tail[3]
+    cmd, port, atype = first[0], (tail[0] << 8) | tail[1], tail[2]
     if atype == ADDR_IPV4:
         need = 4
     elif atype == ADDR_IPV6:
@@ -101,7 +106,11 @@ class Handler(socketserver.BaseRequestHandler):
                 f.write("%s:%d\n" % (addr, port))
         if self.server.log_req:
             with open(self.server.log_req, "a") as f:
-                f.write("%s %s:%d\n" % (ATYPE_NAME[atype], addr, port))
+                f.write("%s %s:%d\n" % (ATYPE_NAME.get(atype, "mux"), addr, port))
+
+        if cmd == CMD_MUX:
+            self.serve_mux(sock)
+            return
 
         if cmd == CMD_UDP:
             if self.server.udp_relay:
@@ -258,6 +267,101 @@ class Handler(socketserver.BaseRequestHandler):
             pass
         print("fake-vless: UDP stream closed, %d datagrams" % n_dg, file=sys.stderr, flush=True)
 
+    def serve_mux(self, sock):
+        print("fake-vless: UDP mux stream", file=sys.stderr, flush=True)
+        sock.sendall(b"\x00\x00")
+        buf = b""
+        last = None
+        n_dg = 0
+        relays = {}
+        wlock = threading.Lock()
+
+        def named(dest, d):
+            out = b"\x00\x00\x02\x01"
+            if not self.server.mux_unnamed:
+                out += b"\x02" + dest[0] + dest[1]
+            with wlock:
+                sock.sendall(bytes([len(out) >> 8, len(out) & 255]) + out +
+                             bytes([len(d) >> 8, len(d) & 255]) + d)
+
+        def relay(dest, d):
+            u = relays.get(dest)
+            if u is None:
+                fam = socket.AF_INET if dest[0][2] == ADDR_IPV4 else socket.AF_INET6
+                host = socket.inet_ntop(fam, dest[1])
+                port = (dest[0][0] << 8) | dest[0][1]
+                if self.server.log_req:
+                    with open(self.server.log_req, "a") as f:
+                        f.write("%s %s:%d\n" % (ATYPE_NAME[dest[0][2]], host, port))
+                u = relays[dest] = socket.socket(fam, socket.SOCK_DGRAM)
+                u.connect((host, port))
+
+                def back():
+                    try:
+                        while True:
+                            u.settimeout(1.0)
+                            try:
+                                named(dest, u.recv(65535))
+                            except socket.timeout:
+                                continue
+                    except OSError:
+                        pass
+                threading.Thread(target=back, daemon=True).start()
+            u.send(d)
+
+        try:
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                while select.select([sock], [], [], 0.02)[0]:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                frames = []
+                while len(buf) >= 2 and len(buf) >= 2 + ((buf[0] << 8) | buf[1]):
+                    ml = (buf[0] << 8) | buf[1]
+                    meta, rest = buf[2:2 + ml], buf[2 + ml:]
+                    if len(meta) < 4:
+                        return
+                    status, opt = meta[2], meta[3]
+                    if status in (1, 2) and len(meta) >= 9 and meta[4] == 2:
+                        alen = {ADDR_IPV4: 4, ADDR_IPV6: 16}.get(meta[7])
+                        if alen is None or len(meta) < 8 + alen:
+                            return
+                        last = (meta[5:8], meta[8:8 + alen])
+                    if not opt & 1:
+                        buf = rest
+                        continue
+                    if len(rest) < 2 or len(rest) < 2 + ((rest[0] << 8) | rest[1]):
+                        break
+                    dl = (rest[0] << 8) | rest[1]
+                    data = rest[2:2 + dl]
+                    buf = rest[2 + dl:]
+                    if status not in (1, 2) or last is None:
+                        continue
+                    n_dg += 1
+                    if self.server.udp_relay:
+                        relay(last, data)
+                        continue
+                    atype = last[0][2]
+                    print("fake-vless: UDP mux datagram to %s:%d" % (
+                        socket.inet_ntop(socket.AF_INET if atype == ADDR_IPV4 else socket.AF_INET6, last[1]),
+                        (last[0][0] << 8) | last[0][1]), file=sys.stderr, flush=True)
+                    out = meta[0:2] + b"\x02\x01"
+                    if not self.server.mux_unnamed:
+                        out += b"\x02" + last[0] + last[1]
+                    frames.append(bytes([len(out) >> 8, len(out) & 255]) + out +
+                                  bytes([dl >> 8, dl & 255]) + data)
+                self.echo_in_pieces(sock, frames)
+        except OSError:
+            pass
+        for u in relays.values():
+            u.close()
+        print("fake-vless: UDP mux closed, %d datagrams" % n_dg, file=sys.stderr, flush=True)
+
     @staticmethod
     def echo_in_pieces(sock, frames):
         """Send framed datagrams back in writes cut where a TLS node may cut its records, with a
@@ -348,6 +452,8 @@ def main():
     ap.add_argument("--kbps", type=int, default=0, help="send rate limit, KB/s (0 — none)")
     ap.add_argument("--udp-relay", action="store_true",
                     help="forward UDP (command 2) to the address in the request instead of echoing")
+    ap.add_argument("--mux-unnamed", action="store_true",
+                    help="answer Mux UDP frames without the sender's address")
     ap.add_argument("--log-dst", help="append each requested address:port to this file")
     ap.add_argument("--no-v6", action="store_true", help="close a request for an IPv6 address unanswered")
     ap.add_argument("--log-req", help="append each request as \"<ipv4|domain|ipv6> address:port\" to this file")
@@ -358,6 +464,7 @@ def main():
     srv.body_n = a.mb * 1024 * 1024
     srv.udp_relay = a.udp_relay
     srv.kbps = a.kbps
+    srv.mux_unnamed = a.mux_unnamed
     srv.log_dst = a.log_dst
     srv.log_req = a.log_req
     srv.no_v6 = a.no_v6

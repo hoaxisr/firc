@@ -20,6 +20,10 @@ struct vl_sess {
     uint8_t header_sent;       /* the VLESS request header has been sent */
     uint8_t established;       /* the VLESS response header has been stripped */
     uint8_t v6;
+    uint8_t xudp;
+    struct udp_snd snd;
+    uint8_t new_has;
+    union fk_addr new_a;
     /* ---- UDP datagram assembly (UDP flows only) ----
      *
      * VLESS carries datagrams as a stream: [length(2)][data], repeated. TLS records know
@@ -38,10 +42,6 @@ struct vl_sess {
      * set up Vision. */
     unsigned char uuid[16];
     struct vision vis;
-    /* ---- XUDP frame parsing (UDP with vision only, see xudp_downstream in vldial.c) ----
-     * xs: what is being read now (XS_*); xneed: the frame's metadata length; xdiscard: the
-     * data of a KeepAlive frame is read and discarded. Two-byte lengths use lenb/lenb_n, the
-     * buffer is dg. */
     uint8_t xs, xdiscard;
     uint16_t xneed;
     char host[256];

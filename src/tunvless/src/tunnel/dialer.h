@@ -18,10 +18,8 @@
  * their own UDP sockets or a bounded send queue, and no dialer here sets them. The node questions
  * (peer_of, match, stale, lost) are answered by the node pool (pool.c), which wraps the dialer.
  *
- * The stack keeps one session per flow (see udp_packet in stack.c). A dialer with mux may carry
- * several of them as streams on one shared link the loop thread owns (struct dialer_mux); without
- * it every flow has a link of its own. For a node with Vision the VLESS dialer does frame UDP as
- * Mux.Cool/XUDP, but still with one flow per link.
+ * A dialer with mux may carry several sessions as streams on one shared link the loop thread owns
+ * (struct dialer_mux); without it every session has a link of its own.
  */
 #ifndef STEER_DIALER_H
 #define STEER_DIALER_H
@@ -245,6 +243,7 @@ struct dialer_ops {
     void (*activity)(const void *ctx);
     int (*set_host)(void *sess, const char *host);
     int (*flow_open_on)(void *sess, int node, const struct flow_key *k, int udp, int quic, const char *host);
+    int (*sender)(const void *sess, union fk_addr *a, uint8_t *v6, uint16_t *port);
     const struct dialer_mux *mux;
 };
 

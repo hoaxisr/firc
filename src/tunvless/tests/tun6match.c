@@ -117,6 +117,7 @@ static void test_v4_still(void) {
     memset(&k, 0xAA, sizeof k);
     check("v4 udp parses", 0, ip_parse(p, 40, &k, &off));
     check("udp leaves no sack flag", 0, k.sack_ok);
+    check("a parsed packet is not shared", 0, k.shared);
 }
 
 static void test_tcp6_build(void) {

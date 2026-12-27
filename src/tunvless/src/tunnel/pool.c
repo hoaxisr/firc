@@ -2816,6 +2816,12 @@ static int pl_finish(const void *ctx, void *sess) {
     return o->finish && s->node ? o->finish(s->node, INNER(s)) : SEND_OK;
 }
 
+static int pl_sender(const void *sess, union fk_addr *a, uint8_t *v6, uint16_t *port) {
+    const struct pl_sess *s = sess;
+    const struct dialer_ops *o = g_pl.in[PL_K(s)];
+    return o->sender ? o->sender(CINNER(s), a, v6, port) : 0;
+}
+
 static size_t pl_up_write(const void *ctx, void *sess) {
     (void)ctx;
     struct pl_sess *s = sess;
@@ -3128,7 +3134,7 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     const struct dialer_ops *in[POOL_KINDS] = { in0 };
     for (unsigned k = 1; k < POOL_KINDS; k++) in[k] = pc->proto->alt[k - 1];
     size_t sz = 0;
-    unsigned any_why = 0, any_finish = 0, any_due = 0, any_up = 0, any_host = 0;
+    unsigned any_why = 0, any_finish = 0, any_due = 0, any_up = 0, any_host = 0, any_sender = 0;
     unsigned alt_mux = 0, any_dial = 0, any_drop = 0;
     for (unsigned k = 0; k < POOL_KINDS; k++) {
         const struct dialer_ops *o = in[k];
@@ -3143,6 +3149,7 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
         any_due |= !!o->due;
         any_up |= !!o->up_write;
         any_host |= !!o->set_host;
+        any_sender |= !!o->sender;
         if (o->mux) {
             alt_mux |= k > 0;
             any_dial |= !!o->mux->dial;
@@ -3301,6 +3308,7 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     g_pl_ops.lost = pl_lost;
     g_pl_ops.activity = g_pl.cf.idle_timeout_s > 0 ? pl_activity_cb : NULL;
     g_pl_ops.set_host = any_host ? pl_set_host : NULL;
+    g_pl_ops.sender = any_sender ? pl_sender : NULL;
     g_pl_ops.flow_open_on = pool_flow_open_on;
     if (alt_mux) {
         g_pl_mux = (struct dialer_mux){

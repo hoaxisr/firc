@@ -2,10 +2,11 @@
  * and building the packets sent to the client.
  *
  * The kernel hands us whole IP packets, not connections; stack.c rebuilds the connections and
- * carries each over its own VLESS flow. What is carried:
- *   TCP  — a VLESS flow per connection, with its state tracked;
- *   UDP  — a VLESS flow per address-port pair, datagrams with a 2-byte length (VLESS command 2),
- *          or XUDP frames for a node with Vision (vldial.c); QUIC and WireGuard go this way;
+ * carries them to the node. What is carried:
+ *   TCP  — a flow per connection, with its state tracked;
+ *   UDP  — one flow per client port for all its destinations, each datagram named (XUDP frames
+ *          for VLESS, vldial.c); a flow per destination for ports 53 and 443, private addresses
+ *          and nodes that name no senders;
  *   ICMP — not carried: ping through a proxy needs emulation, which only helps diagnostics and
  *          misleads (a ping that answers does not mean the path works).
  */
@@ -369,6 +370,7 @@ int ip_parse(const unsigned char *p, size_t n, struct flow_key *k, size_t *paylo
     memset(k->src.b, 0, sizeof k->src.b);
     memset(k->dst.b, 0, sizeof k->dst.b);
     k->sack_ok = 0;
+    k->shared = 0;
     if (ver == 6) {
         if (n < 40) return -1;
         size_t plen = ((size_t)p[4] << 8) | p[5];
