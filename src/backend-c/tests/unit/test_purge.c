@@ -66,6 +66,7 @@ static bool up(fx_t *f) {
     if (f->kernel == NULL) { return false; }
     fake_rtnl_add_rule(f->kernel, AF_INET, 0x10000, FIRC_MARK_GROUP_MASK, 100, FIRC_RULE_PRIORITY);
     fake_rtnl_add_rule(f->kernel, AF_INET6, 0x10000, FIRC_MARK_GROUP_MASK, 100, FIRC_RULE_PRIORITY);
+    fake_rtnl_add_rule(f->kernel, AF_INET, 0x40010000, 0x40ff0000, 0, 51);
     fake_rtnl_add_route(f->kernel, AF_INET, RT_TABLE_MAIN, RTN_UNREACHABLE, FIRC_RTPROT, k_pool4, 15, 4096);
     fake_rtnl_add_route(f->kernel, AF_INET6, RT_TABLE_MAIN, RTN_UNREACHABLE, FIRC_RTPROT, k_pool6, 48, 4096);
     fake_rtnl_add_route(f->kernel, AF_INET, 1000, RTN_UNREACHABLE, FIRC_RTPROT, k_pool4, 15, 5);
@@ -163,7 +164,7 @@ TEST nothing_of_ours_is_left_and_nothing_of_anyone_elses_is_touched(void) {
         }
     }
     ASSERT_EQ_FMT((size_t)6, del_routes, "%zu");
-    ASSERT_EQ_FMT((size_t)2, del_rules, "%zu");
+    ASSERT_EQ_FMTm("the guard of a stopped group went with the rules", (size_t)3, del_rules, "%zu");
     ASSERT_EQ_FMTm("the group table's four routes too", (size_t)4, group_table, "%zu");
     ASSERT_EQ_FMTm("the link-scoped route was deleted as such", (size_t)1, scoped, "%zu");
     ASSERT_EQ_FMT((size_t)2, fake_rtnl_count(f.kernel, RTM_DELROUTE, RTN_UNICAST), "%zu");

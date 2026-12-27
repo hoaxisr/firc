@@ -142,6 +142,11 @@ firc_err_t firc_purge(firc_ipt_t *ipt4, firc_ipt_t *ipt6, firc_rtnl_t *rtnl, fir
             FIRC_WARN("%s: ip rules not swept: %s", what, firc_err_str(err));
             if (first == FIRC_OK) { first = err; }
         }
+        err = firc_rtnl_drop_guards(rtnl);
+        if (err != FIRC_OK) {
+            FIRC_WARN("%s: the rules that hold a stopped group's flows were not removed: %s", what, firc_err_str(err));
+            if (first == FIRC_OK) { first = err; }
+        }
         FIRC_INFO("%s: %zu ip rule(s) and %zu route(s) of ours removed", what, rep.rules_removed, rep.routes_removed);
     } else {
         FIRC_WARN("%s: no netlink: ip rules and the pool's routes were left in place", what);

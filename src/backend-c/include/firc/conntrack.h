@@ -35,6 +35,17 @@ firc_err_t firc_ct_flush_handled_with_field(firc_ct_t *ct, uint32_t field_mask, 
 firc_err_t firc_ct_flush_pool_replies(firc_ct_t *ct, const uint8_t v4[4], uint8_t v4_len,
                                       const uint8_t v6[16], uint8_t v6_len, size_t *deleted);
 
+typedef struct {
+    uint8_t family;
+    uint8_t proto;
+    uint16_t dport;
+    uint32_t mark;
+    uint8_t src[16], dst[16], reply_src[16], reply_dst[16];
+} firc_ct_flow_t;
+
+typedef bool (*firc_ct_want_fn)(void *ud, const firc_ct_flow_t *flow);
+firc_err_t firc_ct_flush_wanted(firc_ct_t *ct, firc_ct_want_fn want, void *ud, size_t *deleted);
+
 /* A prefix a group reaches and the mark field it holds now. */
 typedef struct {
     uint8_t family;

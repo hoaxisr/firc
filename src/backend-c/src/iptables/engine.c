@@ -580,6 +580,10 @@ void firc_ipt_take_report(firc_ipt_t *ipt, char *out, size_t cap) {
     ipt->report[0] = '\0';
 }
 
+uint64_t firc_ipt_mark_writes(const firc_ipt_t *ipt) {
+    return ipt != NULL ? firc_xt_writes(ipt->xt, k_tables[T_MANGLE]) : 0;
+}
+
 bool firc_ipt_tables_moved(firc_ipt_t *ipt) {
     if (ipt == NULL) { return false; }
     for (int t = 0; t < N_TABLES; t++) {

@@ -58,6 +58,8 @@ static inline uint32_t firc_mark_group_value(uint32_t field) {
 /* A tunnel's own sockets, ahead of every group rule. */
 #define FIRC_RULE_PRIORITY_TUNNEL 48u
 
+#define FIRC_RULE_PRIORITY_GUARD 51u
+
 static inline uint32_t firc_rule_priority_for_field(uint32_t field) {
     (void)field;
     return FIRC_RULE_PRIORITY;

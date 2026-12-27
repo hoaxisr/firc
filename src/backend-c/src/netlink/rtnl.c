@@ -934,6 +934,7 @@ typedef struct stale_ctx {
     stale_rule_t *v;
     size_t n, cap, base;
     int family;
+    bool guards;
     bool oom, base_oom;
 } stale_ctx_t;
 
@@ -965,13 +966,12 @@ static void stale_scan_cb(const struct nlmsghdr *h, void *ud) {
         }
     }
 
-    /* Mask and priority together: either alone could claim a foreign rule. */
     if (!have_mask || !have_priority) { return; }
-    if (mask != FIRC_MARK_GROUP_MASK) { return; }
-    if (priority != FIRC_RULE_PRIORITY && priority != FIRC_RULE_PRIORITY_REPLY &&
-        priority != FIRC_RULE_PRIORITY_TUNNEL) {
-        return;
-    }
+    bool guard = mask == FIRC_MARK_WRITE_MASK && priority == FIRC_RULE_PRIORITY_GUARD;
+    bool route = mask == FIRC_MARK_GROUP_MASK &&
+                 (priority == FIRC_RULE_PRIORITY || priority == FIRC_RULE_PRIORITY_REPLY ||
+                  priority == FIRC_RULE_PRIORITY_TUNNEL);
+    if (ctx->guards ? !guard : !route) { return; }
 
     if (ctx->n == ctx->cap) {
         size_t cap = ctx->cap ? ctx->cap * 2 : 8;
@@ -1037,6 +1037,20 @@ firc_err_t firc_rtnl_clean_stale_rules(firc_rtnl_t *r, size_t *removed) {
         }
     }
     free(gone);
+    free(ctx.v);
+    return err;
+}
+
+firc_err_t firc_rtnl_drop_guards(firc_rtnl_t *r) {
+    if (r == NULL) { return FIRC_ERR_INVAL; }
+    stale_ctx_t ctx = {.family = AF_INET, .guards = true};
+    firc_err_t err = dump_family(r, RTM_GETRULE, AF_INET, stale_scan_cb, &ctx, stale_begin);
+    if (err == FIRC_OK && ctx.oom) { err = FIRC_ERR_NOMEM; }
+    for (size_t i = 0; i < ctx.n; i++) {
+        const stale_rule_t *g = &ctx.v[i];
+        firc_err_t e = firc_rtnl_rule_del(r, AF_INET, g->mark, g->mask, g->table, g->priority);
+        if (e != FIRC_OK) { err = e; }
+    }
     free(ctx.v);
     return err;
 }
@@ -1122,6 +1136,42 @@ static firc_err_t dump_routes(firc_rtnl_t *r, routes_ctx_t *ctx) {
     firc_err_t err = dump_family(r, RTM_GETROUTE, AF_INET, routes_scan_cb, ctx, routes_begin);
     if (err == FIRC_OK) { err = dump_family(r, RTM_GETROUTE, AF_INET6, routes_scan_cb, ctx, routes_begin); }
     if (err == FIRC_OK && ctx->oom) { err = FIRC_ERR_NOMEM; }
+    return err;
+}
+
+static bool leaves_as_main_does(const routes_ctx_t *routes, uint32_t table) {
+    for (size_t i = 0; i < routes->n; i++) {
+        const seen_route_t *g = &routes->v[i];
+        if (g->table != table || g->dst_len != 0 || g->oif == 0) { continue; }
+        for (size_t j = 0; j < routes->n; j++) {
+            const seen_route_t *m = &routes->v[j];
+            if (m->table == RT_TABLE_MAIN && m->dst_len == 0 && m->oif == g->oif) { return true; }
+        }
+    }
+    return false;
+}
+
+firc_err_t firc_rtnl_guard_groups(firc_rtnl_t *r) {
+    if (r == NULL) { return FIRC_ERR_INVAL; }
+    stale_ctx_t ctx = {.family = AF_INET};
+    firc_err_t err = dump_family(r, RTM_GETRULE, AF_INET, stale_scan_cb, &ctx, stale_begin);
+    routes_ctx_t routes = {0};
+    if (err == FIRC_OK) { err = dump_family(r, RTM_GETROUTE, AF_INET, routes_scan_cb, &routes, routes_begin); }
+    if (err == FIRC_OK && (ctx.oom || routes.oom)) { err = FIRC_ERR_NOMEM; }
+    for (size_t i = 0; i < ctx.n; i++) {
+        if (ctx.v[i].priority != FIRC_RULE_PRIORITY || leaves_as_main_does(&routes, ctx.v[i].table)) { continue; }
+        uint8_t buf[FIRC_RTNL_REQBUF];
+        memset(buf, 0, sizeof(buf));
+        struct nlmsghdr *nlh = firc_rtnl_build_rule(buf, true, ++r->seq, AF_INET, ctx.v[i].mark | FIRC_MARK_HANDLED,
+                                                    FIRC_MARK_WRITE_MASK, RT_TABLE_UNSPEC, FIRC_RULE_PRIORITY_GUARD);
+        ((struct fib_rule_hdr *)mnl_nlmsg_get_payload(nlh))->action = FR_ACT_BLACKHOLE;
+        int code = 0;
+        firc_err_t e = nl_execute(r, nlh, &code, NULL, NULL);
+        if (e == FIRC_OK && code != 0 && code != EEXIST) { e = firc_err_from_errno(code); }
+        if (e != FIRC_OK) { err = e; }
+    }
+    free(ctx.v);
+    free(routes.v);
     return err;
 }
 

@@ -128,6 +128,8 @@ firc_err_t firc_nf_prefixes_of(const firc_ipv4_subnet_t *v4, size_t n4, const fi
                                firc_nf_prefixes_t *out);
 /* firc_nf_prefixes_of the subnets set_subnets last took. */
 firc_err_t firc_ipset_to_link_prefixes(const firc_ipset_to_link_t *l, firc_nf_prefixes_t *out);
+void firc_ipset_to_link_subnets(const firc_ipset_to_link_t *l, const firc_ipv4_subnet_t **v4, size_t *n4,
+                                const firc_ipv6_subnet_t **v6, size_t *n6);
 /* True for a rule with no protocol and a length of at least 1: what a hash:net member can say. */
 bool firc_subnet4_is_bare(const firc_ipv4_subnet_t *s);
 bool firc_subnet6_is_bare(const firc_ipv6_subnet_t *s);
@@ -143,6 +145,10 @@ firc_nf_print_t firc_nf_prefixes_print(const firc_nf_prefixes_t *p);
 firc_err_t firc_ipset_to_link_set_name_of(const char *chain, uint8_t family, bool scratch, char *out, size_t cap);
 /* The chain name the link was made with. */
 const char *firc_ipset_to_link_chain(const firc_ipset_to_link_t *l);
+firc_err_t firc_nf_prefixes_bare(const firc_ipv4_subnet_t *v4, size_t n4, const firc_ipv6_subnet_t *v6, size_t n6,
+                                 uint8_t family, firc_nf_prefixes_t *out);
+void firc_nf_prefixes_lengths(const firc_nf_prefixes_t *now, bool present[2][129]);
+bool firc_nf_prefixes_cover(const firc_nf_prefixes_t *now, bool present[2][129], const firc_nf_prefix_t *w);
 /* Whether a prefix of `was` is covered by no prefix of `now` in its family. */
 bool firc_nf_prefixes_narrow(const firc_nf_prefixes_t *was, const firc_nf_prefixes_t *now);
 /* Prefixes of was not covered by now (same family rules as firc_nf_prefixes_narrow); out overwritten. */

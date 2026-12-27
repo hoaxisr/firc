@@ -25,6 +25,7 @@
 typedef struct {
     int family;
     uint32_t mark, mask, table, priority;
+    uint8_t action;
 } fake_rule_t;
 
 typedef struct {
@@ -105,6 +106,7 @@ static void record(fake_rtnl_t *f, const struct nlmsghdr *h) {
     } else {
         const struct fib_rule_hdr *frh = (const struct fib_rule_hdr *)hdr;
         m.table = frh->table;
+        m.action = frh->action;
     }
     firc_nlattr_iter_t it;
     const struct nlattr *attr;
@@ -374,7 +376,7 @@ static void put_error(uint8_t *buf, const struct nlmsghdr *req, int err) {
 /* An added rule is reported in later dumps, as the kernel does, so mark fields stay distinct. */
 static void store_rule(fake_rtnl_t *f, const struct nlmsghdr *h) {
     const struct fib_rule_hdr *frh = mnl_nlmsg_get_payload(h);
-    fake_rule_t r = {.family = frh->family, .table = frh->table};
+    fake_rule_t r = {.family = frh->family, .table = frh->table, .action = frh->action};
     firc_nlattr_iter_t it;
     const struct nlattr *a;
     if (firc_nlattr_iter_init_nlmsg(&it, h, sizeof(struct fib_rule_hdr))) {
@@ -502,7 +504,7 @@ static void answer(fake_rtnl_t *f, const struct nlmsghdr *req) {
                 nlh->nlmsg_seq = req->nlmsg_seq;
                 struct fib_rule_hdr *frh = mnl_nlmsg_put_extra_header(nlh, sizeof(*frh));
                 frh->family = (uint8_t)f->rules[i].family;
-                frh->action = FR_ACT_TO_TBL;
+                frh->action = f->rules[i].action;
                 frh->table = f->rules[i].table < 256 ? (uint8_t)f->rules[i].table : RT_TABLE_UNSPEC;
                 mnl_attr_put_u32(nlh, FRA_TABLE, f->rules[i].table);
                 mnl_attr_put_u32(nlh, FRA_PRIORITY, f->rules[i].priority);
@@ -719,7 +721,7 @@ void fake_rtnl_add_rule(fake_rtnl_t *f, int family, uint32_t mark, uint32_t mask
                         uint32_t priority) {
     pthread_mutex_lock(&f->mu);
     if (f->n_rules < FAKE_RTNL_MAX_RULES) {
-        f->rules[f->n_rules++] = (fake_rule_t){family, mark, mask, table, priority};
+        f->rules[f->n_rules++] = (fake_rule_t){family, mark, mask, table, priority, FR_ACT_TO_TBL};
     }
     pthread_mutex_unlock(&f->mu);
 }

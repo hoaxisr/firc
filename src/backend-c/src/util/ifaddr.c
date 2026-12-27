@@ -1,9 +1,11 @@
 #include "firc/ifaddr.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <linux/if.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
 #include <string.h>
@@ -24,6 +26,59 @@ int firc_iface_ipv4(const char *name, char *out, size_t cap) {
     }
     freeifaddrs(list);
     return rc;
+}
+
+static const uint8_t *sockaddr_bytes(const struct sockaddr *sa, size_t *len) {
+    if (sa == NULL) { return NULL; }
+    if (sa->sa_family == AF_INET) {
+        *len = 4;
+        return (const uint8_t *)&((const struct sockaddr_in *)(const void *)sa)->sin_addr;
+    }
+    if (sa->sa_family == AF_INET6) {
+        *len = 16;
+        return (const uint8_t *)&((const struct sockaddr_in6 *)(const void *)sa)->sin6_addr;
+    }
+    return NULL;
+}
+
+firc_err_t firc_ifaddr_list(firc_ifaddr_t **out, size_t *n) {
+    *out = NULL;
+    *n = 0;
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) != 0) { return firc_err_from_errno(errno); }
+    size_t cap = 0;
+    for (const struct ifaddrs *a = list; a != NULL; a = a->ifa_next) { cap++; }
+    firc_ifaddr_t *v = calloc(cap != 0 ? 2 * cap : 1, sizeof(*v));
+    if (v == NULL) {
+        freeifaddrs(list);
+        return FIRC_ERR_NOMEM;
+    }
+    size_t k = 0;
+    for (const struct ifaddrs *a = list; a != NULL; a = a->ifa_next) {
+        size_t len = 0, mlen = 0;
+        const uint8_t *addr = sockaddr_bytes(a->ifa_addr, &len), *mask = sockaddr_bytes(a->ifa_netmask, &mlen);
+        if (addr == NULL || (a->ifa_flags & IFF_LOOPBACK) != 0) { continue; }
+        snprintf(v[k].iface, sizeof(v[k].iface), "%.*s", (int)strcspn(a->ifa_name, ":"), a->ifa_name);
+        v[k].family = (uint8_t)a->ifa_addr->sa_family;
+        memcpy(v[k].addr, addr, len);
+        v[k].prefix = (uint8_t)(len * 8);
+        if (mask != NULL && mlen == len) {
+            v[k].prefix = 0;
+            for (size_t i = 0; i < len; i++) { v[k].prefix = (uint8_t)(v[k].prefix + __builtin_popcount(mask[i])); }
+        }
+        k++;
+        size_t plen = 0;
+        const uint8_t *far = (a->ifa_flags & IFF_POINTOPOINT) != 0 ? sockaddr_bytes(a->ifa_dstaddr, &plen) : NULL;
+        if (far == NULL || plen != len || memcmp(far, addr, len) == 0) { continue; }
+        v[k] = v[k - 1];
+        v[k].peer = true;
+        memcpy(v[k].addr, far, len);
+        k++;
+    }
+    freeifaddrs(list);
+    *out = v;
+    *n = k;
+    return FIRC_OK;
 }
 
 size_t firc_ifnet4_list(firc_ifnet4_t *out, size_t cap) {

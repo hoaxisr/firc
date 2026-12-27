@@ -107,7 +107,8 @@ chains() {
     for t in filter mangle nat; do iptables-legacy-save -t $t; ip6tables-legacy-save -t $t; done 2>/dev/null |
         grep -cE "FIRC_|OTHER_"
 }
-rules() { { ip rule; ip -6 rule; } | grep -cE '^(48|49|50):'; }
+rules() { { ip rule; ip -6 rule; } | grep -cE '^(48|49|50|51):'; }
+guards() { ip rule | grep -c '^51:.*fwmark 0x400.0000/0x40ff0000 blackhole'; }
 routes() { { ip route show table all; ip -6 route show table all; } | grep -cE 'proto 102( |$)'; }
 flows() { python3 "$W/ct.py"; }
 state() { echo "$([ "$(chains)" -gt 0 ] && echo chains) $([ "$(rules)" -gt 0 ] && echo rules) $([ "$(routes)" -gt 0 ] && echo routes) $([ "$(flows)" -gt 0 ] && echo flows)"; }
@@ -136,6 +137,7 @@ release() { "$FIRCD" --config /etc/firc/firc.conf --release >> "$W/fircd.log" 2>
 check "--release does not mix with --purge" 2 $?
 start
 check "the daemon steers a flow" "chains rules routes flows" "$(state)"
+check "and guards nothing while it runs" 0 "$(guards)"
 BEFORE=$(full)
 check "a release under a running fircd is refused" 1 "$(release)"
 check "and touches nothing" "$BEFORE" "$(full)"
@@ -162,7 +164,8 @@ check "the daemon starts again after a release" "$BEFORE" "$(full)"
 kill "$FP"
 wait "$FP" 2>/dev/null
 FP=
-check "a stopped daemon leaves its barrier and its flows" "chains  routes flows" "$(state)"
+check "a stopped daemon leaves its barrier, its guard and its flows" "chains rules routes flows" "$(state)"
+check "the guard is its one rule" "1 1" "$(guards) $(rules)"
 check "a release after a stop succeeds" 0 "$(release)"
 check "and leaves nothing in the kernel after a stop" "0 0 0 0" "$(full)"
 
@@ -179,6 +182,11 @@ kill "$FP"
 wait "$FP" 2>/dev/null
 prefix FIRC_
 start
+kill "$FP"
+wait "$FP" 2>/dev/null
+FP=
+start
+check "a start after a stop takes the guard away" "0 $BEFORE" "$(guards) $(full)"
 kill "$FP"
 wait "$FP" 2>/dev/null
 FP=
@@ -240,7 +248,14 @@ prefix FIRC_
 start
 kill -9 "$FP"
 wait "$FP" 2>/dev/null
+stdbuf -oL ip monitor rule > "$W/rules" &
+MON=$!
+sleep 0.5
 start
+kill "$MON"
+wait "$MON" 2>/dev/null
+check "a start after a kill puts the guard before it takes the group's rule" "guard rule" \
+    "$(awk '/^51:.*blackhole/ && !g { g = 1; printf "guard " } /^Deleted 50:/ && !r { r = 1; printf "rule" }' "$W/rules")"
 check "a start after a kill leaves nothing of the killed daemon" "$BEFORE" "$(full)"
 kill -9 "$FP"
 wait "$FP" 2>/dev/null

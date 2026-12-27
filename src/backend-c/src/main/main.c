@@ -444,6 +444,13 @@ static void svc_groups_changed(void *ud) {
     if (!d->svc_posted) { d->svc_posted = firc_loop_post(d->loop, svc_refresh, d) == FIRC_OK; }
 }
 
+static void guard_groups(firc_rtnl_t *r) {
+    firc_err_t err = firc_rtnl_guard_groups(r);
+    if (err != FIRC_OK) {
+        FIRC_WARN("a group's running flows may leave by the main route until its rules are back: %s", firc_err_str(err));
+    }
+}
+
 static void daemon_teardown(struct daemon *d)
 {
     if (d->ready != NULL) {
@@ -528,6 +535,7 @@ static void daemon_teardown(struct daemon *d)
     d->http_unix = NULL;
     firc_strat_end();
 
+    if (d->app != NULL) { guard_groups(d->rtnl); }
     firc_app_destroy(d->app);
     d->app = NULL;
     firc_setnl_free(d->sets);
@@ -1699,7 +1707,7 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* Stale ip rules of a killed instance would exhaust the 8-bit mark group field: swept at every start. */
+    guard_groups(d.rtnl);
     size_t stale = 0;
     err = firc_rtnl_clean_stale_rules(d.rtnl, &stale);
     if (err != FIRC_OK) {
@@ -2009,8 +2017,11 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* After start_groups and the pool load: both halves of "which marks are stale" are in hand. */
     flush_stale_group_marks(&d);
+    err = firc_rtnl_drop_guards(d.rtnl);
+    if (err != FIRC_OK) {
+        FIRC_WARN("the rules that held the groups' flows over the restart were not all removed: %s", firc_err_str(err));
+    }
 
     const char *tunvless_bin = getenv("FIRC_TUNVLESS_BIN");
     if (tunvless_bin == NULL || tunvless_bin[0] == 0) { tunvless_bin = FIRC_TUNVLESS_BIN; }

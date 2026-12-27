@@ -226,6 +226,7 @@ firc_err_t firc_app_move_group(firc_app_t *app, firc_id_t id, size_t to, bool bl
 /* retries every group whose enable failed and is due, spaced 1s to 60s; true if one came up; no-op if not running */
 bool firc_app_retry_groups(firc_app_t *app, const char *iface);
 bool firc_app_retry_timer_for_test(const firc_app_t *app, uint64_t *delay_ms); /* test seam */
+void firc_app_set_misrouted_wait_for_test(firc_app_t *app, uint32_t ms);
 bool firc_app_set_retry_armed_for_test(const firc_app_t *app); /* test seam */
 uint32_t firc_app_set_retry_backoff_for_test(const firc_app_t *app);
 #define FIRC_APP_RETRY_MIN_MS 1000u

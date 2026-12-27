@@ -21,7 +21,9 @@
 
 typedef struct {
     int family;
-    uint8_t orig_src[16], orig_dst[16], reply_src[16];
+    uint8_t orig_src[16], orig_dst[16], reply_src[16], reply_dst[16];
+    uint8_t proto;
+    uint16_t dport;
     uint32_t mark;
     bool icmp;
     bool no_mark;
@@ -82,9 +84,9 @@ static void put_entry(struct nlmsghdr *nlh, const fake_entry_t *e) {
         mnl_attr_put_u8(nlh, CTA_PROTO_ICMP_TYPE, 8);
         mnl_attr_put_u8(nlh, CTA_PROTO_ICMP_CODE, 0);
     } else {
-        mnl_attr_put_u8(nlh, CTA_PROTO_NUM, IPPROTO_TCP);
+        mnl_attr_put_u8(nlh, CTA_PROTO_NUM, e->proto);
         mnl_attr_put_u16(nlh, CTA_PROTO_SRC_PORT, htons((uint16_t)12345));
-        mnl_attr_put_u16(nlh, CTA_PROTO_DST_PORT, htons((uint16_t)443));
+        mnl_attr_put_u16(nlh, CTA_PROTO_DST_PORT, htons(e->dport));
     }
     mnl_attr_nest_end(nlh, op);
     mnl_attr_nest_end(nlh, orig);
@@ -92,7 +94,7 @@ static void put_entry(struct nlmsghdr *nlh, const fake_entry_t *e) {
     struct nlattr *rep = mnl_attr_nest_start(nlh, CTA_TUPLE_REPLY);
     struct nlattr *rip = mnl_attr_nest_start(nlh, CTA_TUPLE_IP);
     mnl_attr_put(nlh, ipa, (uint16_t)alen, e->reply_src);
-    mnl_attr_put(nlh, ipb, (uint16_t)alen, e->orig_src);
+    mnl_attr_put(nlh, ipb, (uint16_t)alen, e->reply_dst);
     mnl_attr_nest_end(nlh, rip);
     struct nlattr *rp = mnl_attr_nest_start(nlh, CTA_TUPLE_PROTO);
     mnl_attr_put_u8(nlh, CTA_PROTO_NUM, IPPROTO_TCP);
@@ -390,8 +392,25 @@ void fake_ct_add(fake_ct_t *f, int family, const uint8_t *orig_src, const uint8_
     memcpy(e->orig_src, orig_src, alen);
     memcpy(e->orig_dst, orig_dst, alen);
     memcpy(e->reply_src, reply_src, alen);
+    memcpy(e->reply_dst, orig_src, alen);
+    e->proto = IPPROTO_TCP;
+    e->dport = 443;
     e->mark = mark;
     e->id = ++f->next_id;
+    pthread_mutex_unlock(&f->mu);
+}
+
+void fake_ct_last_left_as(fake_ct_t *f, const uint8_t *addr) {
+    pthread_mutex_lock(&f->mu);
+    fake_entry_t *e = &f->v[f->n - 1];
+    memcpy(e->reply_dst, addr, addr_len(e->family));
+    pthread_mutex_unlock(&f->mu);
+}
+
+void fake_ct_last_goes_to(fake_ct_t *f, uint8_t proto, uint16_t dport) {
+    pthread_mutex_lock(&f->mu);
+    f->v[f->n - 1].proto = proto;
+    f->v[f->n - 1].dport = dport;
     pthread_mutex_unlock(&f->mu);
 }
 

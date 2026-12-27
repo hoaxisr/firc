@@ -375,9 +375,6 @@ static firc_err_t build_iptables_rules(firc_ipset_to_link_t *l, firc_ipt_t *ipt)
                                                      l->sub6, l->n_sub6, &l->dev, l->wans);
 }
 
-static firc_err_t bare_of(const firc_ipv4_subnet_t *sub4, size_t n_sub4, const firc_ipv6_subnet_t *sub6,
-                          size_t n_sub6, uint8_t family, firc_nf_prefixes_t *out);
-
 static firc_err_t bare_print4(const firc_ipv4_subnet_t *v4, size_t n4, firc_nf_print_t *out);
 
 static bool subnets_equal(const firc_ipset_to_link_t *l, const firc_ipv4_subnet_t *v4, size_t n4,
@@ -393,7 +390,7 @@ static firc_err_t replace_subnets(firc_ipset_to_link_t *l, firc_ipv4_subnet_t *v
     firc_err_t err = bare_print4(v4, n4, &print4);
     if (err != FIRC_OK) { return err; }
     firc_nf_prefixes_t bare6 = {0};
-    err = bare_of(NULL, 0, v6, n6, 6, &bare6);
+    err = firc_nf_prefixes_bare(NULL, 0, v6, n6, 6, &bare6);
     if (err != FIRC_OK) { return err; }
     l->bare_print[0] = print4;
     l->bare_print[1] = firc_nf_prefixes_print(&bare6);
@@ -494,6 +491,14 @@ firc_err_t firc_ipset_to_link_prefixes(const firc_ipset_to_link_t *l, firc_nf_pr
     return firc_nf_prefixes_of(l->sub4, l->n_sub4, l->sub6, l->n_sub6, out);
 }
 
+void firc_ipset_to_link_subnets(const firc_ipset_to_link_t *l, const firc_ipv4_subnet_t **v4, size_t *n4,
+                                const firc_ipv6_subnet_t **v6, size_t *n6) {
+    *v4 = l->sub4;
+    *n4 = l->n_sub4;
+    *v6 = l->sub6;
+    *n6 = l->n_sub6;
+}
+
 bool firc_subnet4_is_bare(const firc_ipv4_subnet_t *s) {
     return s->proto == 0 && s->cidr != 0;
 }
@@ -510,8 +515,8 @@ firc_nf_print_t firc_ipset_to_link_bare_print(const firc_ipset_to_link_t *l, uin
     return family == 4 ? l->bare_print[0] : family == 6 ? l->bare_print[1] : (firc_nf_print_t){0, 0};
 }
 
-static firc_err_t bare_of(const firc_ipv4_subnet_t *sub4, size_t n_sub4, const firc_ipv6_subnet_t *sub6,
-                          size_t n_sub6, uint8_t family, firc_nf_prefixes_t *out) {
+firc_err_t firc_nf_prefixes_bare(const firc_ipv4_subnet_t *sub4, size_t n_sub4, const firc_ipv6_subnet_t *sub6,
+                                 size_t n_sub6, uint8_t family, firc_nf_prefixes_t *out) {
     out->v = NULL;
     out->n = 0;
     if (family != 4 && family != 6) { return FIRC_ERR_INVAL; }
@@ -547,7 +552,7 @@ static firc_err_t bare_of(const firc_ipv4_subnet_t *sub4, size_t n_sub4, const f
 
 firc_err_t firc_ipset_to_link_bare(const firc_ipset_to_link_t *l, uint8_t family, firc_nf_prefixes_t *out) {
     g_bare_builds++;
-    return bare_of(l->sub4, l->n_sub4, l->sub6, l->n_sub6, family, out);
+    return firc_nf_prefixes_bare(l->sub4, l->n_sub4, l->sub6, l->n_sub6, family, out);
 }
 
 static const uint64_t prefix_hash_init = UINT64_C(0xcbf29ce484222325);
@@ -612,10 +617,15 @@ const char *firc_ipset_to_link_chain(const firc_ipset_to_link_t *l) {
     return l->chain_name;
 }
 
-static bool prefix_covered(const firc_nf_prefix_t *w, const firc_nf_prefixes_t *now, const bool *present) {
+void firc_nf_prefixes_lengths(const firc_nf_prefixes_t *now, bool present[2][129]) {
+    memset(present, 0, 2 * sizeof(present[0]));
+    for (size_t i = 0; i < now->n; i++) { present[now->v[i].family == 6][now->v[i].cidr] = true; }
+}
+
+bool firc_nf_prefixes_cover(const firc_nf_prefixes_t *now, bool present[2][129], const firc_nf_prefix_t *w) {
     size_t len = w->family == 6 ? 16 : 4;
     for (unsigned c = 0; c <= w->cidr; c++) {
-        if (!present[c]) { continue; }
+        if (!present[w->family == 6][c]) { continue; }
         firc_nf_prefix_t key = {.family = w->family, .cidr = (uint8_t)c};
         memcpy(key.addr, w->addr, len);
         mask_prefix(key.addr, c, len);
@@ -624,15 +634,11 @@ static bool prefix_covered(const firc_nf_prefix_t *w, const firc_nf_prefixes_t *
     return false;
 }
 
-static void mark_present(const firc_nf_prefixes_t *now, bool present[2][129]) {
-    for (size_t i = 0; i < now->n; i++) { present[now->v[i].family == 6][now->v[i].cidr] = true; }
-}
-
 bool firc_nf_prefixes_narrow(const firc_nf_prefixes_t *was, const firc_nf_prefixes_t *now) {
-    bool present[2][129] = {{false}};
-    mark_present(now, present);
+    bool present[2][129];
+    firc_nf_prefixes_lengths(now, present);
     for (size_t i = 0; i < was->n; i++) {
-        if (!prefix_covered(&was->v[i], now, present[was->v[i].family == 6])) { return true; }
+        if (!firc_nf_prefixes_cover(now, present, &was->v[i])) { return true; }
     }
     return false;
 }
@@ -643,11 +649,11 @@ firc_err_t firc_nf_prefixes_lost(const firc_nf_prefixes_t *was, const firc_nf_pr
     if (was->n == 0) { return FIRC_OK; }
     firc_nf_prefix_t *v = malloc(was->n * sizeof(*v));
     if (v == NULL) { return FIRC_ERR_NOMEM; }
-    bool present[2][129] = {{false}};
-    mark_present(now, present);
+    bool present[2][129];
+    firc_nf_prefixes_lengths(now, present);
     size_t n = 0;
     for (size_t i = 0; i < was->n; i++) {
-        if (!prefix_covered(&was->v[i], now, present[was->v[i].family == 6])) { v[n++] = was->v[i]; }
+        if (!firc_nf_prefixes_cover(now, present, &was->v[i])) { v[n++] = was->v[i]; }
     }
     if (n == 0) {
         free(v);

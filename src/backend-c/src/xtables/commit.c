@@ -18,6 +18,7 @@ struct firc_xt {
     uint8_t mac_rev;
     firc_logrep_t failing[4];
     firc_xt_info_t left[4];
+    uint64_t writes[4];
     char *dump_dir;
     int refusal;
 };
@@ -308,7 +309,10 @@ static firc_err_t commit_table(firc_xt_t *xt, const char *table, const firc_xt_s
                       errname(refused, eb, sizeof(eb)), ni.num_entries, (ni.size + 1023u) / 1024u);
     }
     if (err == FIRC_ERR_NOMEM) { return stage_failed(xt, err, "no memory for the old counters", table); }
-    if (err == FIRC_OK) { xt->left[table_slot(table)] = ni; }
+    if (err == FIRC_OK) {
+        xt->left[table_slot(table)] = ni;
+        xt->writes[table_slot(table)]++;
+    }
     return err;
 }
 
@@ -362,6 +366,8 @@ firc_err_t firc_xt_commit(firc_xt_t *xt, const char *table, const firc_xt_stage_
 }
 
 int firc_xt_refusal(const firc_xt_t *xt) { return xt->refusal; }
+
+uint64_t firc_xt_writes(const firc_xt_t *xt, const char *table) { return xt->writes[table_slot(table)]; }
 
 firc_xt_info_t firc_xt_left_shape(const firc_xt_t *xt, const char *table) { return xt->left[table_slot(table)]; }
 

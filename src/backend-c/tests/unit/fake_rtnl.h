@@ -11,6 +11,7 @@ typedef struct fake_rtnl_msg {
     uint16_t type;
     uint8_t family;
     uint8_t rtm_type;
+    uint8_t action;
     uint32_t table;
     uint32_t priority;
     uint32_t oif;

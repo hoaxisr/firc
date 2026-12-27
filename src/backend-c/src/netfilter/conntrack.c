@@ -52,6 +52,7 @@ typedef enum {
     SCAN_BY_MARK,
     SCAN_POOL_REPLIES,
     SCAN_STALE_MARKS,
+    SCAN_WANTED,
 } scan_mode_t;
 
 typedef struct {
@@ -83,6 +84,8 @@ typedef struct {
     bool pool_untrusted;
     const bool *held;
     uint32_t only_field;
+    firc_ct_want_fn want;
+    void *want_ud;
     /* Kernel-side filter: narrows what arrives; wanted() still decides. */
     bool filter_mark;
     uint32_t filter_value, filter_mask;
@@ -139,9 +142,9 @@ static bool prefix_eq(const uint8_t *a, const uint8_t *b, uint8_t len) {
     return (a[whole] & mask) == (b[whole] & mask);
 }
 
-static bool tuple_src(const struct nlattr *tuple, int family, uint8_t *src) {
+static bool tuple_addr(const struct nlattr *tuple, int family, bool dst, uint8_t *out) {
     size_t alen = family == AF_INET ? 4u : 16u;
-    uint16_t want = family == AF_INET ? CTA_IP_V4_SRC : CTA_IP_V6_SRC;
+    uint16_t want = family == AF_INET ? (dst ? CTA_IP_V4_DST : CTA_IP_V4_SRC) : (dst ? CTA_IP_V6_DST : CTA_IP_V6_SRC);
     firc_nlattr_iter_t it;
     const struct nlattr *a;
     if (!firc_nlattr_iter_init_nested(&it, tuple)) { return false; }
@@ -152,7 +155,7 @@ static bool tuple_src(const struct nlattr *tuple, int family, uint8_t *src) {
         if (!firc_nlattr_iter_init_nested(&in, a)) { continue; }
         while (firc_nlattr_iter_next(&in, &b)) {
             if (mnl_attr_get_type(b) == want && mnl_attr_get_payload_len(b) == alen) {
-                memcpy(src, mnl_attr_get_payload(b), alen);
+                memcpy(out, mnl_attr_get_payload(b), alen);
                 return true;
             }
         }
@@ -160,25 +163,31 @@ static bool tuple_src(const struct nlattr *tuple, int family, uint8_t *src) {
     return false;
 }
 
-static bool tuple_dst(const struct nlattr *tuple, int family, uint8_t *dst) {
-    size_t alen = family == AF_INET ? 4u : 16u;
-    uint16_t want = family == AF_INET ? CTA_IP_V4_DST : CTA_IP_V6_DST;
+static void tuple_proto(const struct nlattr *tuple, uint8_t *proto, uint16_t *dport) {
     firc_nlattr_iter_t it;
     const struct nlattr *a;
-    if (!firc_nlattr_iter_init_nested(&it, tuple)) { return false; }
+    if (!firc_nlattr_iter_init_nested(&it, tuple)) { return; }
     while (firc_nlattr_iter_next(&it, &a)) {
-        if (mnl_attr_get_type(a) != CTA_TUPLE_IP) { continue; }
+        if (mnl_attr_get_type(a) != CTA_TUPLE_PROTO) { continue; }
         firc_nlattr_iter_t in;
         const struct nlattr *b;
         if (!firc_nlattr_iter_init_nested(&in, a)) { continue; }
         while (firc_nlattr_iter_next(&in, &b)) {
-            if (mnl_attr_get_type(b) == want && mnl_attr_get_payload_len(b) == alen) {
-                memcpy(dst, mnl_attr_get_payload(b), alen);
-                return true;
-            }
+            uint16_t t = mnl_attr_get_type(b), len = mnl_attr_get_payload_len(b);
+            if (t == CTA_PROTO_NUM && len == 1) { *proto = mnl_attr_get_u8(b); }
+            if (t == CTA_PROTO_DST_PORT && len == 2) { *dport = ntohs(mnl_attr_get_u16(b)); }
         }
     }
-    return false;
+}
+
+static bool read_flow(int family, const struct nlattr *orig, const struct nlattr *reply, uint32_t mark,
+                      firc_ct_flow_t *f) {
+    memset(f, 0, sizeof(*f));
+    f->family = (uint8_t)family;
+    f->mark = mark;
+    tuple_proto(orig, &f->proto, &f->dport);
+    return reply != NULL && tuple_addr(orig, family, false, f->src) && tuple_addr(orig, family, true, f->dst) &&
+           tuple_addr(reply, family, false, f->reply_src) && tuple_addr(reply, family, true, f->reply_dst);
 }
 
 static bool in_pool(const scan_t *s, int family, const uint8_t *dst) {
@@ -373,7 +382,7 @@ static bool wanted(const struct nlmsghdr *h, scan_t *s, ct_hit_t *out) {
     if (s->mode == SCAN_POOL_REPLIES) {
         /* An unbound flow replies from the fake address it was given. */
         uint8_t reply_src[16] = {0};
-        if (reply == NULL || !tuple_src(reply, family, reply_src)) { return false; }
+        if (reply == NULL || !tuple_addr(reply, family, false, reply_src)) { return false; }
         const uint8_t *pool = family == AF_INET ? s->v4 : s->v6;
         uint8_t len = family == AF_INET ? s->v4_len : s->v6_len;
         if (pool == NULL || !prefix_eq(reply_src, pool, len)) { return false; }
@@ -384,11 +393,14 @@ static bool wanted(const struct nlmsghdr *h, scan_t *s, ct_hit_t *out) {
         /* No handled bit: not ours. This keeps firmware policy marks out; the converse does not hold. */
         if ((mark & FIRC_MARK_HANDLED) == 0 || firc_mark_is_firmware(mark)) { return false; }
         uint8_t orig_dst[16] = {0};
-        if (!tuple_dst(orig, family, orig_dst)) { return false; }
+        if (!tuple_addr(orig, family, true, orig_dst)) { return false; }
         const char *why = "stale";
         if (!mark_is_left_over(s, family, orig_dst, field, &why)) { return false; }
         stale_why = why;
         memcpy(stale_dst, orig_dst, sizeof(stale_dst));
+    } else if (s->mode == SCAN_WANTED) {
+        firc_ct_flow_t f;
+        if (!read_flow(family, orig, reply, mark, &f) || !s->want(s->want_ud, &f)) { return false; }
     }
 
     size_t whole = (size_t)MNL_ALIGN(mnl_attr_get_len(orig));
@@ -768,6 +780,11 @@ firc_err_t firc_ct_flush_pool_replies(firc_ct_t *ct, const uint8_t v4[4], uint8_
     s.v4_len = v4_len;
     s.v6 = v6;
     s.v6_len = v6_len;
+    return flush(ct, &s, deleted);
+}
+
+firc_err_t firc_ct_flush_wanted(firc_ct_t *ct, firc_ct_want_fn want, void *ud, size_t *deleted) {
+    scan_t s = {.mode = SCAN_WANTED, .want = want, .want_ud = ud};
     return flush(ct, &s, deleted);
 }
 

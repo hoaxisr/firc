@@ -132,6 +132,7 @@ NETFILTER_SRCS := \
     src/netfilter/conntrack.c \
     src/netfilter/setnl.c \
     src/netfilter/stale_marks.c \
+    src/netfilter/misrouted.c \
     src/netfilter/fields_file.c \
     src/netfilter/stable_fields.c \
     src/netfilter/committer.c \

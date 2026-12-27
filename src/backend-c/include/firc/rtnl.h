@@ -130,6 +130,8 @@ void firc_rtnl_fields_now(const firc_rtnl_t *r, firc_rtnl_fields_fn fn, void *ud
 
 /* Removes ip rules a previous instance left (firc's mask at firc's priority); call at startup. */
 firc_err_t firc_rtnl_clean_stale_rules(firc_rtnl_t *r, size_t *removed);
+firc_err_t firc_rtnl_guard_groups(firc_rtnl_t *r);
+firc_err_t firc_rtnl_drop_guards(firc_rtnl_t *r);
 
 typedef struct {
     firc_ip_t base;

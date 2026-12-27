@@ -1,11 +1,24 @@
 #ifndef FIRC_IFADDR_H
 #define FIRC_IFADDR_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
+#include "firc/err.h"
+
 /* Writes the first IPv4 address of interface name as text; 0, or -1 when it has none. */
 int firc_iface_ipv4(const char *name, char *out, size_t cap);
+
+typedef struct {
+    char iface[16];
+    uint8_t family;
+    uint8_t prefix;
+    bool peer;
+    uint8_t addr[16];
+} firc_ifaddr_t;
+
+firc_err_t firc_ifaddr_list(firc_ifaddr_t **out, size_t *n);
 
 typedef struct {
     char name[16];

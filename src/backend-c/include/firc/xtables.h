@@ -149,6 +149,8 @@ firc_err_t firc_xt_commit(firc_xt_t *xt, const char *table, const firc_xt_stage_
 
 int firc_xt_refusal(const firc_xt_t *xt);
 
+uint64_t firc_xt_writes(const firc_xt_t *xt, const char *table);
+
 /* The shape the last firc_xt_commit of table left in the kernel; all zero when it failed. */
 firc_xt_info_t firc_xt_left_shape(const firc_xt_t *xt, const char *table);
 

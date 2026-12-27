@@ -4,6 +4,7 @@
 #include <net/if.h>
 #include <stdio.h>
 #include <string.h>
+#include <linux/fib_rules.h>
 #include <linux/rtnetlink.h>
 #include <sys/socket.h>
 
@@ -51,6 +52,109 @@ TEST the_sweep_removes_only_rules_with_firc_s_mask_at_firc_s_priority(void) {
         ASSERTm("the foreign rule over our bits stays", m[i].mark != 0x30000);
     }
     ASSERT_EQ_FMT((size_t)3, dels, "%zu");
+    down(&f);
+    PASS();
+}
+
+static bool rule_seen(fx_t *f, uint16_t type, const fake_rtnl_msg_t *want) {
+    fake_rtnl_msg_t m[32];
+    size_t n = fake_rtnl_messages(f->kernel, m, 32);
+    for (size_t i = 0; i < n; i++) {
+        if (m[i].type == type && m[i].family == want->family && m[i].mark == want->mark && m[i].mask == want->mask &&
+            m[i].table == want->table && m[i].priority == want->priority && m[i].action == want->action) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static size_t messages_of(fx_t *f, uint16_t type) {
+    fake_rtnl_msg_t m[32];
+    size_t n = fake_rtnl_messages(f->kernel, m, 32), hits = 0;
+    for (size_t i = 0; i < n; i++) { hits += m[i].type == type; }
+    return hits;
+}
+
+TEST every_ipv4_group_rule_gets_a_blackhole_behind_it(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    fake_rtnl_add_rule(f.kernel, AF_INET, 0x10000, 0xff0000, 100, 50);
+    fake_rtnl_add_rule(f.kernel, AF_INET, 0x30000, 0xff0000, 101, 50);
+    fake_rtnl_add_rule(f.kernel, AF_INET, 0x10000, 0xff0000, RT_TABLE_MAIN, 49);
+    fake_rtnl_add_rule(f.kernel, AF_INET, 0x50000, 0xff0000, 102, 48);
+    fake_rtnl_add_rule(f.kernel, AF_INET6, 0x60000, 0xff0000, 103, 50);
+    fake_rtnl_add_rule(f.kernel, AF_INET, 0x70000, 0xffffffff, 104, 50);
+    ASSERT_EQ(FIRC_OK, firc_rtnl_guard_groups(f.rtnl));
+    ASSERT_EQ_FMT((size_t)2, messages_of(&f, RTM_NEWRULE), "%zu");
+    fake_rtnl_msg_t one = {.family = AF_INET, .mark = 0x40010000, .mask = 0x40ff0000, .priority = 51,
+                           .action = FR_ACT_BLACKHOLE};
+    fake_rtnl_msg_t two = one;
+    two.mark = 0x40030000;
+    ASSERT(rule_seen(&f, RTM_NEWRULE, &one));
+    ASSERT(rule_seen(&f, RTM_NEWRULE, &two));
+    ASSERT_EQ_FMTm("the rules themselves stay", (size_t)0, messages_of(&f, RTM_DELRULE), "%zu");
+    down(&f);
+    PASS();
+}
+
+TEST a_group_that_leaves_as_the_main_route_does_gets_no_guard(void) {
+    static const uint8_t any[4] = {0}, net[4] = {10, 0, 0, 0};
+    fx_t f;
+    ASSERT(up(&f));
+    fake_rtnl_add_rule(f.kernel, AF_INET, 0x10000, 0xff0000, 100, 50);
+    fake_rtnl_add_rule(f.kernel, AF_INET, 0x20000, 0xff0000, 101, 50);
+    fake_rtnl_add_rule(f.kernel, AF_INET, 0x30000, 0xff0000, 102, 50);
+    fake_rtnl_add_route(f.kernel, AF_INET, RT_TABLE_MAIN, RTN_UNICAST, RTPROT_BOOT, any, 0, 0);
+    fake_rtnl_route_via(f.kernel, 7, NULL, 0);
+    fake_rtnl_add_route(f.kernel, AF_INET, RT_TABLE_MAIN, RTN_UNICAST, RTPROT_BOOT, net, 8, 0);
+    fake_rtnl_route_via(f.kernel, 8, NULL, 0);
+    fake_rtnl_add_route(f.kernel, AF_INET, 100, RTN_UNICAST, 102, any, 0, 10);
+    fake_rtnl_route_via(f.kernel, 7, NULL, 0);
+    fake_rtnl_add_route(f.kernel, AF_INET, 101, RTN_UNICAST, 102, any, 0, 10);
+    fake_rtnl_route_via(f.kernel, 8, NULL, 0);
+    fake_rtnl_add_route(f.kernel, AF_INET, 102, RTN_UNREACHABLE, 102, any, 0, 20);
+    ASSERT_EQ(FIRC_OK, firc_rtnl_guard_groups(f.rtnl));
+    ASSERT_EQ_FMT((size_t)2, messages_of(&f, RTM_NEWRULE), "%zu");
+    fake_rtnl_msg_t two = {.family = AF_INET, .mark = 0x40020000, .mask = 0x40ff0000, .priority = 51,
+                           .action = FR_ACT_BLACKHOLE};
+    fake_rtnl_msg_t three = two;
+    three.mark = 0x40030000;
+    ASSERT(rule_seen(&f, RTM_NEWRULE, &two));
+    ASSERT(rule_seen(&f, RTM_NEWRULE, &three));
+    down(&f);
+    PASS();
+}
+
+TEST a_guard_already_there_is_not_an_error(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    fake_rtnl_add_rule(f.kernel, AF_INET, 0x10000, 0xff0000, 100, 50);
+    fake_rtnl_fail_next_of(f.kernel, RTM_NEWRULE, EEXIST);
+    ASSERT_EQ(FIRC_OK, firc_rtnl_guard_groups(f.rtnl));
+    fake_rtnl_fail_next_of(f.kernel, RTM_NEWRULE, EPERM);
+    ASSERTm("a refusal is", firc_rtnl_guard_groups(f.rtnl) != FIRC_OK);
+    down(&f);
+    PASS();
+}
+
+TEST the_sweep_of_stale_rules_leaves_the_guards_and_the_drop_takes_only_them(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    fake_rtnl_add_rule(f.kernel, AF_INET, 0x40010000, 0x40ff0000, 0, 51);
+    fake_rtnl_add_rule(f.kernel, AF_INET, 0x40020000, 0x40ff0000, 0, 51);
+    fake_rtnl_add_rule(f.kernel, AF_INET, 0x40020000, 0x40ff0000, 7, 90);
+    fake_rtnl_add_rule(f.kernel, AF_INET, 0x40020000, 0xffffffff, 7, 51);
+    size_t removed = 9;
+    ASSERT_EQ(FIRC_OK, firc_rtnl_clean_stale_rules(f.rtnl, &removed));
+    ASSERT_EQ_FMT((size_t)0, removed, "%zu");
+    fake_rtnl_add_rule(f.kernel, AF_INET, 0x10000, 0xff0000, 100, 50);
+    ASSERT_EQ(FIRC_OK, firc_rtnl_drop_guards(f.rtnl));
+    ASSERT_EQ_FMT((size_t)2, messages_of(&f, RTM_DELRULE), "%zu");
+    fake_rtnl_msg_t one = {.family = AF_INET, .mark = 0x40010000, .mask = 0x40ff0000, .priority = 51};
+    fake_rtnl_msg_t two = one;
+    two.mark = 0x40020000;
+    ASSERT(rule_seen(&f, RTM_DELRULE, &one));
+    ASSERT(rule_seen(&f, RTM_DELRULE, &two));
     down(&f);
     PASS();
 }
@@ -652,5 +756,9 @@ int main(int argc, char **argv) {
     RUN_TEST(a_link_is_named_by_its_index);
     RUN_TEST(a_retried_ipv6_dump_keeps_the_ipv4_devices);
     RUN_TEST(a_failed_ipv6_dump_fails_the_read);
+    RUN_TEST(every_ipv4_group_rule_gets_a_blackhole_behind_it);
+    RUN_TEST(a_group_that_leaves_as_the_main_route_does_gets_no_guard);
+    RUN_TEST(a_guard_already_there_is_not_an_error);
+    RUN_TEST(the_sweep_of_stale_rules_leaves_the_guards_and_the_drop_takes_only_them);
     GREATEST_MAIN_END();
 }

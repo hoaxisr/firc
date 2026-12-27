@@ -17,6 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "firc/keenetic_policy.h"
 #include "firc/keenetic_rci.h"
 #include "firc/mark.h"
 #include "firc/json.h"
@@ -28,6 +29,7 @@
 #include "firc/log.h"
 #include "firc/logrep.h"
 #include "firc/match.h"
+#include "firc/misrouted.h"
 #include "firc/dnat.h"
 #include "firc/mss.h"
 #include "firc/localmark.h"
@@ -211,6 +213,13 @@ struct firc_app {
     size_t n_set_recs;
     size_t cap_set_recs;
     char *sets_swept;
+    uint64_t set_writes;
+    uint64_t marks_swept;
+    uint64_t marks_owed;
+    int misrouted_timer;
+    bool misrouted_retried;
+    bool misrouted_asked;
+    uint32_t misrouted_wait_ms;
     bool sweep_again;
     bool sweep_said;
     int set_retry_timer;
@@ -413,8 +422,8 @@ static void tap_reader_down(firc_app_t *app);
 static void on_tap_deadline(firc_loop_t *loop, void *ud);
 static firc_err_t capture_end(firc_app_t *app, const char *token, const char *how);
 static void autolist_stop(firc_app_t *app);
-static void report_committed(firc_app_t *app, uint64_t gen, bool full, uint64_t ticket, firc_ktcp_image_t *image,
-                             const redir_seen_t *redir, bool sets_failed);
+static void report_committed(firc_app_t *app, uint64_t gen, bool full, uint64_t ticket, uint64_t marks,
+                             firc_ktcp_image_t *image, const redir_seen_t *redir, bool sets_failed);
 static const firc_fakeip_snapshot_t *rules_snapshot(void *ud);
 static void pool_forget_group_id(firc_app_t *app, firc_id_t gid);
 static void pool_drop_group_id(firc_app_t *app, firc_id_t gid);
@@ -1937,6 +1946,7 @@ firc_app_t *firc_app_create(const firc_app_deps_t *deps) {
     app->tap_iface_index = deps->iface_index != NULL ? deps->iface_index : if_nametoindex;
     app->tap_seconds = deps->capture_seconds > 0 ? deps->capture_seconds : FIRC_CAPTURE_SECONDS;
     app->mono_ms = deps->mono_ms != NULL ? deps->mono_ms : real_mono_ms;
+    app->misrouted_wait_ms = (FIRC_KN_POLICY_REFRESH_SECS + 5u) * 1000u;
     app->wall_s = deps->wall_s != NULL ? deps->wall_s : real_wall_s;
     app->proxy = deps->proxy;
     app->doh = deps->doh;
@@ -2033,6 +2043,8 @@ void firc_app_destroy(firc_app_t *app) {
     app->cf_soon_timer = 0;
     if (app->set_retry_timer != 0) { (void)firc_loop_del_timer(app->loop, app->set_retry_timer); }
     app->set_retry_timer = 0;
+    if (app->misrouted_timer != 0) { (void)firc_loop_del_timer(app->loop, app->misrouted_timer); }
+    app->misrouted_timer = 0;
     firc_app_stop_list_worker(app); /* before the config it reports about goes: a result it posts could reach a loop whose app no longer exists */
     (void)firc_app_capture_stop(app, NULL);
     autolist_stop(app);
@@ -4747,6 +4759,7 @@ static void sets_record(firc_app_t *app, const set_job_t *jobs, size_t n, bool w
             rec->failed = false;
             rec->live = true;
             rec->print = j->print;
+            app->set_writes++;
             if (firc_ruleset_pass(rs) == FIRC_RULESET_PASS_LEFT_OUT) {
                 firc_ruleset_set_pass(rs, FIRC_RULESET_PASS_ON_TRIAL);
             }
@@ -6953,6 +6966,7 @@ static firc_err_t firc_app_rebuild_netfilter_locked(firc_app_t *app, firc_cancel
     if (err == FIRC_OK) { sets_sweep(app); }
     if (set_gone) { sets_forget_gone(app); }
     bool sets_failed = sets_failing(app);
+    uint64_t marks = firc_ipt_mark_writes(app->ipt4) + firc_ipt_mark_writes(app->ipt6) + app->set_writes;
     pass_snapshot_end(app);
     clock_gettime(CLOCK_MONOTONIC, &pass_t1);
     firc_ipt_take_report(app->ipt4, report4, sizeof(report4));
@@ -6974,7 +6988,7 @@ static firc_err_t firc_app_rebuild_netfilter_locked(firc_app_t *app, firc_cancel
     if (app->ipt6) { firc_ipt_set_cancel(app->ipt6, NULL); }
 
     if (app->nf_mu_ready) { pthread_mutex_unlock(&app->nf_mu); }
-    if (err == FIRC_OK) { report_committed(app, gen, full, ticket, &image, &redir, sets_failed); }
+    if (err == FIRC_OK) { report_committed(app, gen, full, ticket, marks, &image, &redir, sets_failed); }
     return err;
 }
 
@@ -7013,11 +7027,88 @@ static void sweep_fail_open_flows(firc_app_t *app) {
     }
 }
 
+static const firc_group_snapshot_t *snapshot_group(const firc_ruleset_snapshot_t *snap, firc_id_t id);
+
+static size_t misrouted_groups(const firc_app_t *app, firc_misrouted_group_t *out) {
+    const firc_ruleset_snapshot_t *snap = app->pipeline != NULL ? firc_dns_pipeline_snapshot(app->pipeline) : NULL;
+    size_t n = 0;
+    for (size_t i = 0; i < app->n_rulesets; i++) {
+        const firc_ruleset_t *rs = app->rulesets[i];
+        const firc_ipset_to_link_t *link = firc_ruleset_link(rs);
+        if (link == NULL || !staged_in_pass(rs, NULL)) { continue; }
+        const firc_group_snapshot_t *gs = snap != NULL ? snapshot_group(snap, firc_ruleset_group(rs)->id) : NULL;
+        firc_misrouted_group_t *g = &out[n];
+        *g = (firc_misrouted_group_t){.iface = firc_ruleset_active_iface(rs),
+                                      .devices = gs != NULL ? gs->devices : NULL,
+                                      .rendered = firc_ruleset_devices(rs),
+                                      .unsure = firc_ruleset_sets_stale(rs) ||
+                                                (gs == NULL && firc_ruleset_has_devices(rs))};
+        firc_ipset_to_link_subnets(link, &g->v4, &g->n4, &g->v6, &g->n6);
+        n += g->n4 + g->n6 > 0;
+    }
+    return n;
+}
+
+static void on_misrouted_retry(firc_loop_t *loop, void *ud);
+
+void firc_app_set_misrouted_wait_for_test(firc_app_t *app, uint32_t ms) { app->misrouted_wait_ms = ms; }
+
+static bool misrouted_look_in(firc_app_t *app, uint32_t ms) {
+    if (app->loop == NULL) { return false; }
+    if (app->misrouted_timer != 0) { (void)firc_loop_del_timer(app->loop, app->misrouted_timer); }
+    app->misrouted_timer = 0;
+    return firc_loop_add_timer(app->loop, ms, 0, on_misrouted_retry, app, &app->misrouted_timer) == FIRC_OK;
+}
+
+static bool misrouted_retry(firc_app_t *app, bool progress) {
+    if (app->misrouted_retried && !progress) { return false; }
+    app->misrouted_retried = !progress;
+    return misrouted_look_in(app, FIRC_APP_RETRY_MIN_MS);
+}
+
+static void sweep_misrouted_flows(firc_app_t *app, uint64_t marks) {
+    if (app->ct == NULL || marks == app->marks_swept || app->n_rulesets == 0) { return; }
+    if (marks != app->marks_owed) { app->misrouted_retried = app->misrouted_asked = false; }
+    app->marks_owed = marks;
+    firc_misrouted_t m = {.wans = &app->wans, .pool = app->pool, .policy = app->tap_policy, .device = app->tap_device,
+                          .ud = app->tap_resolver_ud};
+    firc_misrouted_group_t *groups = calloc(app->n_rulesets, sizeof(*groups));
+    firc_ifaddr_t *addrs = NULL;
+    size_t dropped = 0, unsure = 0;
+    firc_err_t err = groups == NULL ? FIRC_ERR_NOMEM : FIRC_OK;
+    if (err == FIRC_OK) {
+        m.groups = groups;
+        m.n_groups = misrouted_groups(app, groups);
+        if (m.n_groups > 0) { err = firc_ifaddr_list(&addrs, &m.n_addrs); }
+        m.addrs = addrs;
+        if (err == FIRC_OK) { err = firc_misrouted_sweep(app->ct, &m, &dropped, &unsure); }
+    }
+    free(groups);
+    free(addrs);
+    if (dropped > 0) { FIRC_INFO("ended %zu connection(s) that had gone past a subnet rule", dropped); }
+    if (err == FIRC_OK) {
+        app->marks_swept = marks;
+        if (unsure > 0 && !app->misrouted_asked) { app->misrouted_asked = misrouted_look_in(app, app->misrouted_wait_ms); }
+    } else if (!misrouted_retry(app, dropped > 0)) {
+        FIRC_WARN("the check for connections that went past a subnet rule did not finish: %s; the next pass repeats it",
+                  firc_err_str(err));
+    }
+}
+
+static void on_misrouted_retry(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    firc_app_t *app = ud;
+    app->misrouted_timer = 0;
+    app->marks_swept = 0;
+    sweep_misrouted_flows(app, app->marks_owed);
+}
+
 typedef struct committed_report {
     firc_app_t *app;
     uint64_t gen;
     bool full;
     uint64_t ticket;
+    uint64_t marks;
     firc_ktcp_image_t image;
     bool image_same;
     redir_seen_t redir;
@@ -7070,6 +7161,7 @@ static void on_committed_posted(firc_loop_t *loop, void *ud) {
     if (r->full) { sweep_fail_open_flows(r->app); }
     pay_flushes(r->app, r->ticket);
     waits_due(r->app);
+    sweep_misrouted_flows(r->app, r->marks);
     firc_app_retry_groups(r->app, NULL);
     set_retry_arm(r->app, r->sets_failed);
     drop_report(r);
@@ -7082,8 +7174,8 @@ static void image_landed(firc_app_t *app, bool landed) {
     app->image_next = (staged_from_t){0};
 }
 
-static void report_committed(firc_app_t *app, uint64_t gen, bool full, uint64_t ticket, firc_ktcp_image_t *image,
-                             const redir_seen_t *redir, bool sets_failed) {
+static void report_committed(firc_app_t *app, uint64_t gen, bool full, uint64_t ticket, uint64_t marks,
+                             firc_ktcp_image_t *image, const redir_seen_t *redir, bool sets_failed) {
     if (app->loop == NULL) {
         if (app->nf_mu_ready) { pthread_mutex_lock(&app->nf_mu); }
         if (!app->pass_image_same) { push_image(app, image); }
@@ -7093,6 +7185,7 @@ static void report_committed(firc_app_t *app, uint64_t gen, bool full, uint64_t 
         if (full) { sweep_fail_open_flows(app); }
         pay_flushes(app, ticket);
         waits_due(app);
+        sweep_misrouted_flows(app, marks);
         if (app->nf_mu_ready) { pthread_mutex_unlock(&app->nf_mu); }
         return;
     }
@@ -7102,6 +7195,7 @@ static void report_committed(firc_app_t *app, uint64_t gen, bool full, uint64_t 
         r->gen = gen;
         r->full = full;
         r->ticket = ticket;
+        r->marks = marks;
         r->image = *image;
         r->image_same = app->pass_image_same;
         memset(image, 0, sizeof(*image));

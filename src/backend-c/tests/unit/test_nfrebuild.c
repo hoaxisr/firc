@@ -20,6 +20,7 @@
 #include "fake_setnl.h"
 #include "fake_iptables.h"
 #include "fake_xtables.h"
+#include "setnl_xt_bridge.h"
 
 #include "firc/app.h"
 #include "firc/dnat.h"
@@ -1482,7 +1483,15 @@ typedef struct {
     fake_setnl_t *setk;
     firc_setnl_t *sets;
     uint16_t ports[FIRC_KTCP_DEVICES];
+    fake_ct_t *ctk;
+    firc_ct_t *ct;
+    firc_fake_ipt_t *fake6;
+    firc_ipt_t *ipt6;
+    setnl_xt_bridge_t bridge;
+    firc_dns_pipeline_t *pipeline;
 } tun_rig_t;
+
+static bool g_rig_v6, g_rig_pipeline;
 
 static bool tun_rig_build(tun_rig_t *r, bool target, const char *lack, uint8_t rev, firc_loop_t *loop) {
     memset(r, 0, sizeof(*r));
@@ -1495,14 +1504,21 @@ static bool tun_rig_build(tun_rig_t *r, bool target, const char *lack, uint8_t r
     firc_xt_t *xt = firc_fake_ipt_as_xt(r->fake);
     (void)firc_xt_probe(xt);
     r->ipt = firc_ipt_new(xt, "FIRC_");
-    firc_netfilter_register_base_chains(r->ipt, NULL);
+    if (g_rig_v6) {
+        r->fake6 = firc_fake_ipt_new(FIRC_IPT_PROTO_IPV6);
+        seed_foreign_rules(r->fake6);
+        r->ipt6 = firc_ipt_new(firc_fake_ipt_as_xt(r->fake6), "FIRC_");
+    }
+    firc_netfilter_register_base_chains(r->ipt, r->ipt6);
     r->kernel = fake_rtnl_start(&r->rtnl);
     if (r->kernel == NULL) { return false; }
     fake_rtnl_set_link_flags(r->kernel, 0x1 | 0x10);
     r->setk = fake_setnl_start(&r->sets);
-    if (r->setk == NULL) { return false; }
-    firc_app_deps_t deps = {.cfg = &r->cfg, .ipt4 = r->ipt, .rtnl = r->rtnl, .sets = r->sets, .pool = r->pool,
-                            .loop = loop};
+    r->ctk = fake_ct_start(&r->ct);
+    if (r->setk == NULL || r->ctk == NULL) { return false; }
+    if (g_rig_pipeline) { r->pipeline = firc_dns_pipeline_create(); }
+    firc_app_deps_t deps = {.cfg = &r->cfg, .ipt4 = r->ipt, .ipt6 = r->ipt6, .pipeline = r->pipeline, .rtnl = r->rtnl, .sets = r->sets,
+                            .pool = r->pool, .ct = r->ct, .loop = loop};
     r->app = firc_app_create(&deps);
     r->remap = firc_port_remap_new(r->cfg.app.netfilter.iptables.chain_prefix, 53, 3553, NULL, 0, r->ipt, NULL);
     if (r->app == NULL || firc_port_remap_enable(r->remap) != FIRC_OK) { return false; }
@@ -1521,10 +1537,14 @@ static void tun_rig_down(tun_rig_t *r) {
     firc_app_destroy(r->app);
     firc_setnl_free(r->sets);
     fake_setnl_stop(r->setk);
+    firc_ct_close(r->ct);
+    fake_ct_stop(r->ctk);
     firc_port_remap_free(r->remap);
     firc_rtnl_close(r->rtnl);
     fake_rtnl_stop(r->kernel);
     firc_ipt_free(r->ipt);
+    firc_ipt_free(r->ipt6);
+    firc_dns_pipeline_destroy(r->pipeline);
     firc_fakeip_free(r->pool);
     firc_config_clear(&r->cfg);
 }
@@ -2200,12 +2220,13 @@ static void wan_link(tun_rig_t *r, bool there) {
     fake_rtnl_name_link(r->kernel, IF_PPP0, there ? "ppp0" : NULL);
 }
 
-static bool wan_rig_up(tun_rig_t *r) {
+static bool wan_rig_build(tun_rig_t *r, firc_loop_t *loop, const char *first, const char *second) {
     firc_event_reset_for_test();
     firc_rtnl_set_nametoindex_for_test(wan_links);
     firc_ip_t f1 = {{0}, 0}, f2 = {{0}, 0};
-    if (!tun_rig_up(r) || !add_tun_group(r, 1, "tunvless3", "a.example", "0.0.0.0/0", &f1) ||
-        !add_tun_group(r, 2, "blackhole", "b.example", "0.0.0.0/0", &f2)) {
+    if (!tun_rig_build(r, false, NULL, 0, loop) ||
+        !add_tun_group(r, 1, "tunvless3", "a.example", first, &f1) ||
+        (second != NULL && !add_tun_group(r, 2, "blackhole", "b.example", second, &f2))) {
         return false;
     }
     wan_link(r, true);
@@ -2214,6 +2235,8 @@ static bool wan_rig_up(tun_rig_t *r) {
     fake_rtnl_name_link(r->kernel, IF_NWG2, "nwg2");
     return true;
 }
+
+static bool wan_rig_up(tun_rig_t *r) { return wan_rig_build(r, NULL, "0.0.0.0/0", "0.0.0.0/0"); }
 
 static void wan_rig_down(tun_rig_t *r) {
     tun_rig_down(r);
@@ -2254,6 +2277,277 @@ TEST a_default_route_puts_its_device_in_every_groups_chain(void) {
     ASSERT_EQ_FMT((size_t)1, said_since(0, "subnet rules do not apply to connections that come in by nwg2, ppp0; "
                                             "an interface listed in app.link is exempt"), "%zu");
     wan_rig_down(&r);
+    PASS();
+}
+
+static const uint8_t k_left_from[4] = {192, 168, 1, 10}, k_left_wan[4] = {203, 0, 113, 7};
+
+static void leak_flow(tun_rig_t *r, uint8_t last) {
+    const uint8_t dst[4] = {198, 51, 100, last};
+    fake_ct_add(r->ctk, AF_INET, k_left_from, dst, dst, 0);
+    fake_ct_last_left_as(r->ctk, k_left_wan);
+}
+
+static bool leak_ended(tun_rig_t *r, uint8_t last) {
+    const uint8_t dst[4] = {198, 51, 100, last};
+    return fake_ct_deleted(r->ctk, dst, 4);
+}
+
+static bool leak_rig_up(tun_rig_t *r, firc_loop_t *loop) {
+    static struct sockaddr_in addr[2], mask;
+    if (!wan_rig_build(r, loop, "198.51.100.0/24", NULL)) { return false; }
+    bridge_attach(&r->bridge, r->setk, r->fake, r->fake6);
+    stub_reset();
+    addr[0].sin_family = addr[1].sin_family = mask.sin_family = AF_INET;
+    memcpy(&addr[0].sin_addr, (uint8_t[]){192, 168, 1, 1}, 4);
+    memcpy(&addr[1].sin_addr, k_left_wan, 4);
+    memcpy(&mask.sin_addr, (uint8_t[]){255, 255, 255, 0}, 4);
+    g_ifa[0] = (struct ifaddrs){.ifa_name = (char *)"br0", .ifa_addr = (struct sockaddr *)&addr[0],
+                                .ifa_netmask = (struct sockaddr *)&mask};
+    g_ifa[1] = (struct ifaddrs){.ifa_name = (char *)"ppp0", .ifa_addr = (struct sockaddr *)&addr[1]};
+    g_ifa_n = 2;
+    wan_default(r, AF_INET, RT_TABLE_MAIN, IF_PPP0);
+    return firc_app_refresh_wans(r->app);
+}
+
+static void leak_rig_down(tun_rig_t *r) {
+    g_ifa_stub = false;
+    bridge_detach(&r->bridge);
+    wan_rig_down(r);
+}
+
+TEST a_pass_that_writes_the_marks_ends_the_flows_that_went_past_them(void) {
+    tun_rig_t r;
+    ASSERT(leak_rig_up(&r, NULL));
+    leak_flow(&r, 1);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT(leak_ended(&r, 1));
+    ASSERT_EQ_FMT((size_t)1, said_since(0, "ended 1 connection(s) that had gone past a subnet rule"), "%zu");
+
+    leak_flow(&r, 2);
+    unsigned reads = g_ifa_reads;
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_FALSEm("the marks were in place all along", leak_ended(&r, 2));
+    ASSERT_EQ_FMT(reads, g_ifa_reads, "%u");
+
+    seed_foreign_rules(r.fake);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERTm("the firmware had taken them away", leak_ended(&r, 2));
+    leak_rig_down(&r);
+    PASS();
+}
+
+TEST a_sweep_that_failed_is_repeated_by_the_next_pass(void) {
+    tun_rig_t r;
+    ASSERT(leak_rig_up(&r, NULL));
+    leak_flow(&r, 1);
+    g_ifa_fail = true;
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_FALSE(leak_ended(&r, 1));
+    g_ifa_fail = false;
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT(leak_ended(&r, 1));
+    leak_rig_down(&r);
+    PASS();
+}
+
+enum { K_IFF_POINTOPOINT = 0x10 };
+static unsigned g_leak_ticks;
+
+static void leak_loop_tick(firc_loop_t *loop, void *ud) {
+    tun_rig_t *r = ud;
+    if (leak_ended(r, 1) || --g_leak_ticks == 0) { firc_loop_stop(loop); }
+}
+
+TEST a_sweep_that_failed_is_repeated_without_a_pass(void) {
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    tun_rig_t r;
+    ASSERT(leak_rig_up(&r, loop));
+    leak_flow(&r, 1);
+    g_ifa_fail = true;
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_EQ(FIRC_OK, firc_loop_post(loop, stop_the_loop, NULL));
+    ASSERT_EQ(FIRC_OK, firc_loop_run(loop));
+    ASSERT_FALSE(leak_ended(&r, 1));
+    g_ifa_fail = false;
+    int tick = 0;
+    g_leak_ticks = 500;
+    ASSERT_EQ(FIRC_OK, firc_loop_add_timer(loop, 10, 10, leak_loop_tick, &r, &tick));
+    ASSERT_EQ(FIRC_OK, firc_loop_run(loop));
+    ASSERT(leak_ended(&r, 1));
+    leak_rig_down(&r);
+    firc_loop_destroy(loop);
+    PASS();
+}
+
+static bool g_leak_known;
+
+static size_t leak_device(const firc_ip_t *client, firc_ip_t *out, size_t cap, firc_mac_t *mac, void *ud) {
+    (void)client;
+    (void)out;
+    (void)cap;
+    (void)ud;
+    memset(mac, 0, sizeof(*mac));
+    if (g_leak_known) { mac->b[0] = 2; }
+    return 0;
+}
+
+TEST a_device_the_table_did_not_know_is_looked_at_once_more(void) {
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    tun_rig_t r;
+    g_rig_pipeline = true;
+    bool up = leak_rig_up(&r, loop);
+    g_rig_pipeline = false;
+    ASSERT(up);
+    firc_ruleset_t *rs = firc_app_find_group_by_id(r.app, tag_id(1));
+    firc_group_t *g = firc_ruleset_group_mut(rs);
+    g->devices.deny = calloc(1, sizeof(char *));
+    ASSERT(g->devices.deny != NULL);
+    g->devices.deny[0] = strdup("mac:02:00:00:00:00:99");
+    g->devices.n_deny = 1;
+    ASSERT_EQ(FIRC_OK, firc_app_sync_group(r.app, rs));
+    firc_app_set_policy_resolver(r.app, NULL, leak_device, NULL);
+    firc_app_set_misrouted_wait_for_test(r.app, 200);
+    leak_flow(&r, 1);
+    g_leak_known = false;
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_EQ(FIRC_OK, firc_loop_post(loop, stop_the_loop, NULL));
+    ASSERT_EQ(FIRC_OK, firc_loop_run(loop));
+    ASSERT_FALSE(leak_ended(&r, 1));
+    g_leak_known = true;
+    int tick = 0;
+    g_leak_ticks = 500;
+    ASSERT_EQ(FIRC_OK, firc_loop_add_timer(loop, 10, 10, leak_loop_tick, &r, &tick));
+    ASSERT_EQ(FIRC_OK, firc_loop_run(loop));
+    ASSERT(leak_ended(&r, 1));
+    leak_rig_down(&r);
+    firc_loop_destroy(loop);
+    PASS();
+}
+
+TEST a_set_that_took_a_new_prefix_is_a_reason_to_look(void) {
+    tun_rig_t r;
+    ASSERT(leak_rig_up(&r, NULL));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    leak_flow(&r, 1);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_FALSE(leak_ended(&r, 1));
+    firc_ruleset_t *rs = firc_app_find_group_by_id(r.app, tag_id(1));
+    firc_group_add_rule(firc_ruleset_group_mut(rs), a_rule(FIRC_RULE_SUBNET, "10.5.0.0/16"));
+    ASSERT_EQ(FIRC_OK, firc_app_sync_group(r.app, rs));
+    uint64_t marks = firc_ipt_mark_writes(r.ipt);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_EQ_FMTm("the table was not written", marks, firc_ipt_mark_writes(r.ipt), "%lu");
+    ASSERT(leak_ended(&r, 1));
+    leak_rig_down(&r);
+    PASS();
+}
+
+TEST a_group_whose_set_is_not_written_ends_nothing(void) {
+    tun_rig_t r;
+    ASSERT(leak_rig_up(&r, NULL));
+    fake_setnl_fail_add_at(r.setk, 1, ENOMEM);
+    leak_flow(&r, 1);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_FALSEm("the group is left out", leak_ended(&r, 1));
+    firc_ruleset_t *rs = firc_app_find_group_by_id(r.app, tag_id(1));
+    firc_group_add_rule(firc_ruleset_group_mut(rs), a_rule(FIRC_RULE_SUBNET, "10.5.0.0/16"));
+    ASSERT_EQ(FIRC_OK, firc_app_sync_group(r.app, rs));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT(leak_ended(&r, 1));
+
+    firc_group_add_rule(firc_ruleset_group_mut(rs), a_rule(FIRC_RULE_SUBNET, "10.6.0.0/16"));
+    ASSERT_EQ(FIRC_OK, firc_app_sync_group(r.app, rs));
+    fake_setnl_fail_add_at(r.setk, 1, ENOMEM);
+    seed_foreign_rules(r.fake);
+    leak_flow(&r, 2);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_FALSEm("the set is behind", leak_ended(&r, 2));
+    leak_rig_down(&r);
+    PASS();
+}
+
+TEST a_group_the_kernel_refused_ends_nothing(void) {
+    tun_rig_t r;
+    firc_ip_t f2 = {{0}, 0};
+    ASSERT(leak_rig_up(&r, NULL));
+    ASSERT(add_tun_group(&r, 2, "tunvless4", "b.example", "198.51.101.0/24", &f2));
+    leak_flow(&r, 1);
+    firc_fake_ipt_refuse_rules_containing(r.fake, "FIRC_01010101");
+    for (int i = 0; i < 3 && firc_app_rebuild_netfilter(r.app, NULL) != FIRC_OK; i++) {}
+    ASSERT_EQ_FMT((unsigned)FIRC_RULESET_PASS_LEFT_OUT,
+                  (unsigned)firc_ruleset_pass(firc_app_find_group_by_id(r.app, tag_id(1))), "%u");
+    ASSERT_FALSE(leak_ended(&r, 1));
+    leak_rig_down(&r);
+    PASS();
+}
+
+TEST a_group_whose_selector_is_not_published_ends_nothing(void) {
+    tun_rig_t r;
+    ASSERT(leak_rig_up(&r, NULL));
+    firc_ruleset_t *rs = firc_app_find_group_by_id(r.app, tag_id(1));
+    firc_group_t *g = firc_ruleset_group_mut(rs);
+    g->devices.allow = calloc(1, sizeof(char *));
+    ASSERT(g->devices.allow != NULL);
+    g->devices.allow[0] = strdup("192.168.1.10");
+    g->devices.n_allow = 1;
+    ASSERT_EQ(FIRC_OK, firc_app_sync_group(r.app, rs));
+    leak_flow(&r, 1);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_FALSE(leak_ended(&r, 1));
+    leak_rig_down(&r);
+    PASS();
+}
+
+TEST marks_written_in_ipv6_alone_are_a_reason_to_look(void) {
+    tun_rig_t r;
+    g_rig_v6 = true;
+    bool up = leak_rig_up(&r, NULL);
+    g_rig_v6 = false;
+    ASSERT(up);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    leak_flow(&r, 1);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT_FALSE(leak_ended(&r, 1));
+    seed_foreign_rules(r.fake6);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    ASSERT(leak_ended(&r, 1));
+    leak_rig_down(&r);
+    PASS();
+}
+
+TEST interface_addresses_lose_their_label_and_gain_their_far_end(void) {
+    static struct sockaddr_in near, far, lan, bcast;
+    near.sin_family = far.sin_family = lan.sin_family = bcast.sin_family = AF_INET;
+    memcpy(&near.sin_addr, (uint8_t[]){172, 16, 3, 1}, 4);
+    memcpy(&far.sin_addr, (uint8_t[]){172, 16, 3, 33}, 4);
+    memcpy(&lan.sin_addr, (uint8_t[]){192, 168, 1, 1}, 4);
+    memcpy(&bcast.sin_addr, (uint8_t[]){192, 168, 1, 255}, 4);
+    stub_reset();
+    g_ifa[0] = (struct ifaddrs){.ifa_name = (char *)"br0:1", .ifa_addr = (struct sockaddr *)&lan,
+                                .ifa_dstaddr = (struct sockaddr *)&bcast};
+    g_ifa[1] = (struct ifaddrs){.ifa_name = (char *)"sstp0", .ifa_addr = (struct sockaddr *)&near,
+                                .ifa_dstaddr = (struct sockaddr *)&far, .ifa_flags = K_IFF_POINTOPOINT};
+    g_ifa[2] = (struct ifaddrs){.ifa_name = (char *)"nwg2", .ifa_addr = (struct sockaddr *)&near,
+                                .ifa_dstaddr = (struct sockaddr *)&near, .ifa_flags = K_IFF_POINTOPOINT};
+    g_ifa_n = 3;
+    firc_ifaddr_t *v = NULL;
+    size_t n = 0;
+    firc_err_t err = firc_ifaddr_list(&v, &n);
+    g_ifa_stub = false;
+    ASSERT_EQ(FIRC_OK, err);
+    ASSERT_EQ_FMT((size_t)4, n, "%zu");
+    ASSERT_STR_EQ("br0", v[0].iface);
+    ASSERT_STR_EQ("sstp0", v[1].iface);
+    ASSERT_FALSE(v[1].peer);
+    ASSERT_STR_EQ("sstp0", v[2].iface);
+    ASSERT(v[2].peer);
+    ASSERT_MEM_EQ(((uint8_t[]){172, 16, 3, 33}), v[2].addr, 4);
+    ASSERT_STR_EQ("nwg2", v[3].iface);
+    ASSERT_FALSE(v[3].peer);
+    free(v);
     PASS();
 }
 
@@ -2596,6 +2890,16 @@ int main(int argc, char **argv) {
     RUN_TEST(the_home_segment_and_app_link_are_never_a_wan);
     RUN_TEST(a_wan_that_vanished_is_still_returned_for);
     RUN_TEST(an_unmoved_default_route_asks_for_no_pass);
+    RUN_TEST(a_pass_that_writes_the_marks_ends_the_flows_that_went_past_them);
+    RUN_TEST(a_sweep_that_failed_is_repeated_by_the_next_pass);
+    RUN_TEST(a_sweep_that_failed_is_repeated_without_a_pass);
+    RUN_TEST(a_device_the_table_did_not_know_is_looked_at_once_more);
+    RUN_TEST(a_set_that_took_a_new_prefix_is_a_reason_to_look);
+    RUN_TEST(a_group_whose_set_is_not_written_ends_nothing);
+    RUN_TEST(a_group_the_kernel_refused_ends_nothing);
+    RUN_TEST(a_group_whose_selector_is_not_published_ends_nothing);
+    RUN_TEST(marks_written_in_ipv6_alone_are_a_reason_to_look);
+    RUN_TEST(interface_addresses_lose_their_label_and_gain_their_far_end);
     RUN_TEST(a_failed_route_read_keeps_the_wans_and_says_so);
     RUN_TEST(a_wan_whose_link_is_down_is_still_returned_for);
     RUN_TEST(a_failed_look_at_a_known_wan_keeps_it);
