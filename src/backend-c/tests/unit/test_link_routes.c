@@ -1097,7 +1097,7 @@ TEST enable_writes_the_rules_and_leaves_the_chain_to_the_pass(void) {
     ASSERT_EQ(FIRC_OK, firc_ipset_to_link_prepare_iptables(f.link));
     ASSERT_EQ(FIRC_OK, firc_ipt_commit(f.ipt));
     ASSERTm("the pass writes it", firc_fake_ipt_chain_exists(f.fipt, "mangle", "FIRC_g1"));
-    ASSERT(jumps_to_g1(&f, "mangle", "PREROUTING"));
+    ASSERT(jumps_to_g1(&f, "mangle", "FIRC_GROUPS"));
     down(&f);
     PASS();
 }
@@ -1167,7 +1167,7 @@ TEST an_enable_that_rolls_back_writes_no_iptables(void) {
             fake_rtnl_count(f.kernel, RTM_DELROUTE, 0) > route_dels);
     ASSERT_EQ_FMTm("and wrote no iptables", restores, firc_fake_ipt_writes(f.fipt), "%zu");
     ASSERT(firc_fake_ipt_chain_exists(f.fipt, "mangle", "FIRC_g1"));
-    ASSERT(jumps_to_g1(&f, "mangle", "PREROUTING"));
+    ASSERT(jumps_to_g1(&f, "mangle", "FIRC_GROUPS"));
     down(&f);
     PASS();
 }

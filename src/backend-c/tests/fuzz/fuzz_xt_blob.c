@@ -6,25 +6,27 @@
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
-static firc_ipt_rule_t *g_r[2][3];
+static firc_ipt_rule_t *g_r[2][4];
 static firc_xt_stage_chain_t g_ch[2][2];
-static firc_xt_patch_op_t g_op[2][2];
+static firc_xt_patch_op_t g_op[2][3];
 
 static void fuzz_once(void) {
-    static const char *const words[2][3][8] = {
+    static const char *const words[2][4][8] = {
         {{"-d", "198.18.0.1/32", "-j", "DNAT", "--to-destination", "1.2.3.4"}, {"-j", "FIRC_DNAT"},
-         {"-d", "198.18.0.0/15", "-j", "FIRC_DNAT"}},
+         {"-d", "198.18.0.0/15", "-j", "FIRC_DNAT"}, {"-d", "198.18.0.0/16", "-j", "RETURN"}},
         {{"-d", "fd37:9a00::1/128", "-j", "DNAT", "--to-destination", "2001:db8::1"}, {"-j", "FIRC_DNAT"},
-         {"-d", "fd37:9a00::/48", "-j", "FIRC_DNAT"}},
+         {"-d", "fd37:9a00::/48", "-j", "FIRC_DNAT"}, {"-d", "fd37:9a00::/64", "-j", "RETURN"}},
     };
     for (int f = 0; f < 2; f++) {
         g_r[f][0] = firc_ipt_rule_new(words[f][0], 6);
         g_r[f][1] = firc_ipt_rule_new(words[f][1], 2);
         g_r[f][2] = firc_ipt_rule_new(words[f][2], 4);
-        g_op[f][0] = (firc_xt_patch_op_t){FIRC_IPT_OP_APPEND, 0, g_r[f][1]};
-        g_op[f][1] = (firc_xt_patch_op_t){FIRC_IPT_OP_INSERT, 1, g_r[f][2]};
+        g_r[f][3] = firc_ipt_rule_new(words[f][3], 4);
+        g_op[f][0] = (firc_xt_patch_op_t){.option = FIRC_IPT_OP_APPEND, .rule = g_r[f][1]};
+        g_op[f][1] = (firc_xt_patch_op_t){.option = FIRC_IPT_OP_INSERT, .rule_num = 1, .rule = g_r[f][2]};
+        g_op[f][2] = (firc_xt_patch_op_t){.option = FIRC_IPT_OP_BEFORE, .before = "FIRC_DNAT", .rule = g_r[f][3]};
         g_ch[f][0] = (firc_xt_stage_chain_t){"FIRC_DNAT", FIRC_XT_STAGE_OVERRIDE, &g_r[f][0], 1, NULL, 0, NULL};
-        g_ch[f][1] = (firc_xt_stage_chain_t){"PREROUTING", FIRC_XT_STAGE_PATCH, NULL, 0, g_op[f], 2, NULL};
+        g_ch[f][1] = (firc_xt_stage_chain_t){"PREROUTING", FIRC_XT_STAGE_PATCH, NULL, 0, g_op[f], 3, NULL};
     }
 }
 

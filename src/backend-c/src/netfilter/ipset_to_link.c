@@ -2,6 +2,7 @@
 #include "firc/models.h"
 #include "firc/log.h"
 #include "firc/logrep.h"
+#include "firc/keepmark.h"
 #include "firc/mark.h"
 
 #include <linux/rtnetlink.h>
@@ -316,8 +317,7 @@ firc_err_t firc_ipset_to_link_build_rules_list(firc_ipt_t *ipt, const char *chai
     const char *mangle1[] = {"-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"};
     err = firc_ipt_append(ipt, "mangle", chain_name, mangle1, 6);
     if (err != FIRC_OK) { return err; }
-    const char *pre_args[] = {"-j", chain_name};
-    err = firc_ipt_append(ipt, "mangle", "PREROUTING", pre_args, 2);
+    err = firc_keepmark_add_group(ipt, chain_name);
     if (err != FIRC_OK) { return err; }
 
     err = firc_ipt_register_chain_override(ipt, "nat", chain_name);
@@ -365,11 +365,27 @@ firc_err_t firc_ipset_to_link_build_rules(firc_ipt_t *ipt, const char *chain_nam
                                               NULL);
 }
 
+static firc_err_t leave_pool_to_chunks(const firc_ipset_to_link_t *l, firc_ipt_t *ipt, const firc_fakeip_snapshot_t *snap) {
+    bool v6 = ipt != NULL && firc_ipt_proto(ipt) == FIRC_IPT_PROTO_IPV6;
+    firc_ip_t base;
+    uint8_t len = 0;
+    if (ipt == NULL || snap == NULL || (v6 ? l->n_sub6 : l->n_sub4) == 0 ||
+        !firc_fakeip_snapshot_pool_prefix(snap, v6 ? FIRC_FAM_V6 : FIRC_FAM_V4, &base, &len)) {
+        return FIRC_OK;
+    }
+    char addr[INET6_ADDRSTRLEN], cidr[64];
+    if (inet_ntop(v6 ? AF_INET6 : AF_INET, base.b, addr, sizeof(addr)) == NULL) { return FIRC_ERR_INVAL; }
+    snprintf(cidr, sizeof(cidr), "%s/%u", addr, len);
+    const char *pool[] = {"-d", cidr, "-j", "RETURN"};
+    return firc_ipt_append(ipt, "mangle", l->chain_name, pool, 4);
+}
+
 static firc_err_t build_iptables_rules(firc_ipset_to_link_t *l, firc_ipt_t *ipt) {
+    const firc_fakeip_snapshot_t *snap = l->snap ? l->snap(l->snap_ud) : NULL;
     firc_err_t err = firc_ipset_to_link_build_rules_list(ipt, l->chain_name, (const char *const *)l->ifaces,
                                                          l->n_ifaces, l->mark, l->mark_field,
-                                                         l->snap ? l->snap(l->snap_ud) : NULL, l->group_id,
-                                                         &l->dev);
+                                                         snap, l->group_id, &l->dev);
+    if (err == FIRC_OK) { err = leave_pool_to_chunks(l, ipt, snap); }
     if (err != FIRC_OK) { return err; }
     return firc_ipset_to_link_build_subnet_rules_dev(ipt, l->chain_name, l->mark, l->sub4, l->n_sub4,
                                                      l->sub6, l->n_sub6, &l->dev, l->wans);

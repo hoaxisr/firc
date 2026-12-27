@@ -32,6 +32,7 @@
 #include "firc/misrouted.h"
 #include "firc/dnat.h"
 #include "firc/mss.h"
+#include "firc/keepmark.h"
 #include "firc/localmark.h"
 #include "firc/redir.h"
 #include "firc/pool_reject.h"
@@ -5050,6 +5051,8 @@ static firc_err_t rebuild_netfilter_locked(firc_app_t *app, firc_cancel_t *cance
     err = stage_mss(app, skip, prefix);
     if (err != FIRC_OK) { goto out; }
     err = stage_localmark(app, skip, prefix);
+    if (err != FIRC_OK) { goto out; }
+    if (app->ipt4) { err = firc_keepmark_build_rules(app->ipt4); }
     if (err != FIRC_OK) { goto out; }
 
     if (firc_cancel_raised(cancel)) {

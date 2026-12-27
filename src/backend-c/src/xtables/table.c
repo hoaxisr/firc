@@ -247,6 +247,14 @@ static firc_err_t do_patch(firc_xt_table_t *t, const firc_xt_stage_chain_t *sc, 
             e.staged = true;
             err = insert_rule(c, op->option == FIRC_IPT_OP_INSERT ? (size_t)op->rule_num - 1 : c->n_rules, &e);
             break;
+        case FIRC_IPT_OP_BEFORE: {
+            size_t to = 0;
+            while (to < c->n_rules && strcmp(c->rules[to].jump, op->before) != 0) { to++; }
+            if (to == c->n_rules) { break; }
+            e.staged = true;
+            err = insert_rule(c, to, &e);
+            break;
+        }
         default:
             snprintf(why, why_len, "a patch of %s carries an op firc does not write", c->name);
             err = FIRC_ERR_INVAL;

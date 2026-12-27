@@ -3563,7 +3563,7 @@ static int group_in_fake_of(locked_app_t *l, firc_fake_ipt_t *fake, firc_id_t gi
            (int)firc_fake_ipt_chain_exists(fake, "mangle", chain) +
            (int)firc_fake_ipt_chain_exists(fake, "nat", chain) +
            (int)jump_in_of(l, fake, "filter", "FORWARD", gid) +
-           (int)jump_in_of(l, fake, "mangle", "PREROUTING", gid) +
+           (int)jump_in_of(l, fake, "mangle", "FIRC_GROUPS", gid) +
            (int)jump_in_of(l, fake, "nat", "POSTROUTING", gid);
 }
 
@@ -11320,6 +11320,29 @@ static bool local_keep_is(locked_app_t *l, firc_fake_ipt_t *fake, bool want) {
     return want ? chain && jumped : !exists && !jumped;
 }
 
+static bool flow_keep_exists(locked_app_t *l, firc_fake_ipt_t *fake) {
+    firc_app_nf_enter(l->app);
+    bool exists = firc_fake_ipt_chain_exists(fake, "mangle", "FIRC_KEEP");
+    firc_app_nf_leave(l->app);
+    return exists;
+}
+
+TEST marked_ipv4_flows_keep_their_mark_while_a_group_is_staged(void) {
+    locked_app_t l;
+    ASSERT(mss_up(&l));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT_FALSE(flow_keep_exists(&l, l.fake));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, tunnel_group(1, "a.example", "tunvless1")));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT(flow_keep_exists(&l, l.fake));
+    ASSERT_FALSE(flow_keep_exists(&l, l.fake6));
+    ASSERT(firc_app_remove_group_by_id(l.app, tag_id(1)));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT_FALSE(flow_keep_exists(&l, l.fake));
+    mss_down(&l);
+    PASS();
+}
+
 TEST the_local_mark_keep_stays_while_a_group_is_staged(void) {
     locked_app_t l;
     ASSERT(mss_up(&l));
@@ -11386,7 +11409,7 @@ TEST the_local_mark_is_saved_only_while_a_pass_has_written_it(void) {
 TEST a_local_mark_refused_for_ipv6_is_not_saved_for_ipv6(void) {
     locked_app_t l;
     ASSERT(mss_up(&l));
-    firc_fake_ipt_refuse_rules_containing(l.fake6, "--restore-mark");
+    firc_fake_ipt_refuse_rules_containing(l.fake6, "--restore-mark --nfmask 0x40ff0000");
     firc_app_set_local_wanted(l.app, true);
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
     ASSERT(local_saved_is(&l, true, false));
@@ -11467,7 +11490,7 @@ TEST only_a_changed_local_want_asks_for_a_pass(void) {
 TEST a_refused_local_mark_keep_for_a_fetch_route_costs_only_itself(void) {
     locked_app_t l;
     ASSERT(mss_up(&l));
-    firc_fake_ipt_refuse_rules_containing(l.fake6, "--restore-mark");
+    firc_fake_ipt_refuse_rules_containing(l.fake6, "--restore-mark --nfmask 0x40ff0000");
     firc_app_set_local_wanted(l.app, true);
     uint64_t mark = journal_mark();
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
@@ -11638,8 +11661,8 @@ TEST a_refused_local_mark_keep_costs_only_itself(void) {
     static const char *const *const want[] = {k_clamp_tunvless1, k_clamp_tunvless2};
     locked_app_t l;
     ASSERT(two_redirected_tunnels_up(&l));
-    firc_fake_ipt_refuse_rules_containing(l.fake, "--restore-mark");
-    firc_fake_ipt_refuse_rules_containing(l.fake6, "--restore-mark");
+    firc_fake_ipt_refuse_rules_containing(l.fake, "--restore-mark --nfmask 0x40ff0000");
+    firc_fake_ipt_refuse_rules_containing(l.fake6, "--restore-mark --nfmask 0x40ff0000");
     uint64_t mark = journal_mark();
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
@@ -11663,8 +11686,8 @@ TEST a_refused_local_mark_keep_costs_only_itself(void) {
 TEST a_local_mark_refused_in_both_families_costs_no_retry(void) {
     locked_app_t l;
     ASSERT(two_redirected_tunnels_up(&l));
-    firc_fake_ipt_refuse_rules_containing(l.fake, "--restore-mark");
-    firc_fake_ipt_refuse_rules_containing(l.fake6, "--restore-mark");
+    firc_fake_ipt_refuse_rules_containing(l.fake, "--restore-mark --nfmask 0x40ff0000");
+    firc_fake_ipt_refuse_rules_containing(l.fake6, "--restore-mark --nfmask 0x40ff0000");
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
     size_t before = firc_fake_ipt_attempts(l.fake) + firc_fake_ipt_attempts(l.fake6);
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
@@ -13011,7 +13034,7 @@ TEST a_refused_piece_does_not_hide_the_group_the_kernel_refuses(void) {
         {false, "-j REDIRECT", "the kernel refused the kernel TCP redirect"},
         {false, "-j TCPMSS", "the kernel refused the TCP MSS clamp"},
         {true, "-j TCPMSS", "the kernel refused the TCP MSS clamp"},
-        {false, "--restore-mark", "the kernel refused the local connection mark"},
+        {false, "--restore-mark --nfmask 0x40ff0000", "the kernel refused the local connection mark"},
     };
     for (size_t k = 0; k < sizeof k_piece / sizeof k_piece[0]; k++) {
         locked_app_t l;
@@ -15795,6 +15818,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_refused_redir_keeps_the_clamp);
     RUN_TEST(a_refused_clamp_and_redir_in_one_pass_drop_both);
     RUN_TEST(a_foreign_opkgtun_gets_no_clamp);
+    RUN_TEST(marked_ipv4_flows_keep_their_mark_while_a_group_is_staged);
     RUN_TEST(the_local_mark_keep_stays_while_a_group_is_staged);
     RUN_TEST(the_local_mark_keep_stays_while_a_fetch_route_wants_it);
     RUN_TEST(only_a_changed_local_want_asks_for_a_pass);

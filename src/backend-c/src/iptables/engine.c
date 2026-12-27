@@ -177,6 +177,11 @@ firc_err_t firc_ipt_register_chain_override(firc_ipt_t *ipt, const char *table, 
     return register_chain(ipt, table, chain, false);
 }
 
+bool firc_ipt_staged(const firc_ipt_t *ipt, const char *table, const char *chain) {
+    int ti = table_index(table);
+    return ipt != NULL && ti >= 0 && chain != NULL && find_reg(&ipt->staged[ti], chain) != NULL;
+}
+
 bool firc_ipt_stage_written(firc_ipt_t *ipt, const char *table, const char *chain) {
     int ti = table_index(table);
     if (ipt == NULL || ti < 0 || chain == NULL) { return false; }
@@ -196,7 +201,7 @@ static void say_refused(firc_ipt_t *ipt, const char *table, const char *chain, c
     free(words);
 }
 
-static firc_err_t add_op(reg_t *r, firc_ipt_option_t op, int num, const firc_ipt_rule_t *rule) {
+static firc_err_t add_op(reg_t *r, const firc_xt_patch_op_t *op, const firc_ipt_rule_t *rule) {
     size_t kept = 0;
     for (size_t i = 0; i < r->n_ops; i++) {
         if (firc_ipt_rule_equal(r->ops[i].rule, rule)) {
@@ -215,7 +220,8 @@ static firc_err_t add_op(reg_t *r, firc_ipt_option_t op, int num, const firc_ipt
     }
     firc_ipt_rule_t *owned = firc_ipt_rule_clone(rule);
     if (owned == NULL) { return FIRC_ERR_NOMEM; }
-    r->ops[r->n_ops++] = (firc_xt_patch_op_t){op, num, owned};
+    r->ops[r->n_ops] = *op;
+    r->ops[r->n_ops++].rule = owned;
     return FIRC_OK;
 }
 
@@ -226,7 +232,7 @@ static void find_rewrite(void *ud, uint32_t index, firc_xt_role_t role, const ui
     if (role == FIRC_XT_ROLE_REWRITES) { *(bool *)ud = true; }
 }
 
-static firc_err_t rule_op(firc_ipt_t *ipt, const char *table, const char *chain, firc_ipt_option_t op, int num,
+static firc_err_t rule_op(firc_ipt_t *ipt, const char *table, const char *chain, const firc_xt_patch_op_t *op,
                           const char *const *args, size_t n_args) {
     int ti = table_index(table);
     reg_t *r = ipt == NULL || ti < 0 || chain == NULL ? NULL : find_reg(&ipt->staged[ti], chain);
@@ -242,8 +248,8 @@ static firc_err_t rule_op(firc_ipt_t *ipt, const char *table, const char *chain,
         if (err == FIRC_OK) { err = firc_xt_block_roles(&check, ipt->fam, find_rewrite, &rewrites); }
         if (err == FIRC_OK && rewrites) { err = FIRC_ERR_INVAL; }
         firc_xt_block_free(&check);
-        if (err == FIRC_OK) { err = add_op(r, op, num, rule); }
-    } else if (op == FIRC_IPT_OP_INSERT) {
+        if (err == FIRC_OK) { err = add_op(r, op, rule); }
+    } else if (op->option != FIRC_IPT_OP_APPEND) {
         err = FIRC_ERR_INVAL;
     } else {
         err = firc_xt_block_add_rule(&r->block, ipt->fam, rule);
@@ -254,11 +260,20 @@ static firc_err_t rule_op(firc_ipt_t *ipt, const char *table, const char *chain,
 }
 
 firc_err_t firc_ipt_append(firc_ipt_t *ipt, const char *table, const char *chain, const char *const *args, size_t n_args) {
-    return rule_op(ipt, table, chain, FIRC_IPT_OP_APPEND, 0, args, n_args);
+    return rule_op(ipt, table, chain, &(firc_xt_patch_op_t){.option = FIRC_IPT_OP_APPEND}, args, n_args);
 }
 firc_err_t firc_ipt_insert(firc_ipt_t *ipt, const char *table, const char *chain, int rule_num, const char *const *args,
                            size_t n_args) {
-    return rule_op(ipt, table, chain, FIRC_IPT_OP_INSERT, rule_num, args, n_args);
+    return rule_op(ipt, table, chain, &(firc_xt_patch_op_t){.option = FIRC_IPT_OP_INSERT, .rule_num = rule_num}, args,
+                   n_args);
+}
+firc_err_t firc_ipt_insert_before(firc_ipt_t *ipt, const char *table, const char *chain, const char *jumped_chain,
+                                  const char *const *args, size_t n_args) {
+    firc_xt_patch_op_t op = {.option = FIRC_IPT_OP_BEFORE};
+    if (jumped_chain == NULL || snprintf(op.before, sizeof(op.before), "%s", jumped_chain) >= (int)sizeof(op.before)) {
+        return FIRC_ERR_INVAL;
+    }
+    return rule_op(ipt, table, chain, &op, args, n_args);
 }
 
 firc_err_t firc_ipt_append_dnat(firc_ipt_t *ipt, const char *table, const char *chain, const uint8_t *fake,
@@ -277,6 +292,7 @@ static bool reg_equal(const reg_t *a, const reg_t *b) {
     if (a->n_ops != b->n_ops) { return false; }
     for (size_t i = 0; i < a->n_ops; i++) {
         if (a->ops[i].option != b->ops[i].option || a->ops[i].rule_num != b->ops[i].rule_num ||
+            strcmp(a->ops[i].before, b->ops[i].before) != 0 ||
             !firc_ipt_rule_equal(a->ops[i].rule, b->ops[i].rule)) {
             return false;
         }
@@ -458,7 +474,7 @@ static firc_err_t nat_part(const firc_ipt_t *ipt, const regs_t *nat, const cover
         firc_xt_block_init(&o->block);
         if (o->chain == NULL) { return FIRC_ERR_NOMEM; }
         for (size_t k = 0; r->patch && k < r->n_ops; k++) {
-            firc_err_t err = add_op(o, r->ops[k].option, r->ops[k].rule_num, r->ops[k].rule);
+            firc_err_t err = add_op(o, &r->ops[k], r->ops[k].rule);
             if (err != FIRC_OK) { return err; }
         }
         if (r->patch) { continue; }

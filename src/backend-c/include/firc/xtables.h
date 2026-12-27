@@ -101,6 +101,7 @@ firc_err_t firc_xt_block_keep(const firc_xt_block_t *in, firc_ipt_proto_t fam, c
 typedef struct firc_xt_patch_op {
     firc_ipt_option_t option;
     int rule_num;
+    char before[FIRC_XT_NAME_LEN];
     firc_ipt_rule_t *rule;
 } firc_xt_patch_op_t;
 

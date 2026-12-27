@@ -31,6 +31,7 @@ char *firc_ipt_rule_string(const firc_ipt_rule_t *r);
 typedef enum firc_ipt_option {
     FIRC_IPT_OP_APPEND = 0,
     FIRC_IPT_OP_INSERT,
+    FIRC_IPT_OP_BEFORE,
 } firc_ipt_option_t;
 
 typedef struct firc_ipt firc_ipt_t;
@@ -55,6 +56,7 @@ void firc_ipt_take_report(firc_ipt_t *ipt, char *out, size_t cap);
 firc_err_t firc_ipt_register_chain_patch(firc_ipt_t *ipt, const char *table, const char *chain);
 firc_err_t firc_ipt_register_chain_override(firc_ipt_t *ipt, const char *table, const char *chain);
 
+bool firc_ipt_staged(const firc_ipt_t *ipt, const char *table, const char *chain);
 bool firc_ipt_stage_written(firc_ipt_t *ipt, const char *table, const char *chain);
 
 /* FIRC_ERR_STATE for an unregistered chain; FIRC_ERR_INVAL, said once, for a rule outside what firc writes. */
@@ -62,6 +64,8 @@ firc_err_t firc_ipt_append(firc_ipt_t *ipt, const char *table, const char *chain
 /* Patches only. */
 firc_err_t firc_ipt_insert(firc_ipt_t *ipt, const char *table, const char *chain, int rule_num, const char *const *args,
                            size_t n_args);
+firc_err_t firc_ipt_insert_before(firc_ipt_t *ipt, const char *table, const char *chain, const char *jumped_chain,
+                                  const char *const *args, size_t n_args);
 /* Overrides only: -d fake/32 (/128) -m mark --mark handled/handled -j DNAT --to-destination real, from bytes
  * (4 or 16 as the family). */
 firc_err_t firc_ipt_append_dnat(firc_ipt_t *ipt, const char *table, const char *chain, const uint8_t *fake,

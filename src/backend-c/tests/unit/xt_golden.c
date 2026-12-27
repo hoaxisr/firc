@@ -874,7 +874,7 @@ void firc_test_stage_patch(firc_test_stage_t *s, const char *chain, size_t n, co
     for (size_t i = 0; i < n; i++) {
         firc_ipt_rule_t *r = firc_test_rule(lines[i]);
         s->rules[s->n_rules++] = r;
-        s->ops[s->n_ops++] = (firc_xt_patch_op_t){opts[i], nums[i], r};
+        s->ops[s->n_ops++] = (firc_xt_patch_op_t){.option = opts[i], .rule_num = nums[i], .rule = r};
     }
 }
 
@@ -1019,7 +1019,7 @@ void firc_test_stage_rules_file(firc_test_stage_t *s, const char *fixture, firc_
             if (s->n_ops == 16) { abort(); }
             firc_ipt_rule_t *r = firc_test_rule(rest);
             s->rules[s->n_rules++] = r;
-            s->ops[s->n_ops++] = (firc_xt_patch_op_t){a ? FIRC_IPT_OP_APPEND : FIRC_IPT_OP_INSERT, num, r};
+            s->ops[s->n_ops++] = (firc_xt_patch_op_t){.option = a ? FIRC_IPT_OP_APPEND : FIRC_IPT_OP_INSERT, .rule_num = num, .rule = r};
             c->n_ops++;
         }
     }

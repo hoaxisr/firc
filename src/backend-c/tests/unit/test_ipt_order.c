@@ -432,6 +432,29 @@ TEST a_selector_jump_covers_its_chunk(void) {
     PASS();
 }
 
+TEST a_selector_chunk_is_covered_through_the_chain_of_groups(void) {
+    firc_fake_ipt_t *f;
+    firc_ipt_t *ipt = engine(&f);
+    (void)firc_ipt_register_chain_patch(ipt, "mangle", "PREROUTING");
+    (void)firc_ipt_register_chain_override(ipt, "mangle", "FIRC_g1");
+    (void)firc_ipt_register_chain_override(ipt, "mangle", "FIRC_GROUPS");
+    (void)add(ipt, "mangle", "PREROUTING", "-j FIRC_GROUPS");
+    (void)add(ipt, "mangle", "FIRC_GROUPS", "-j FIRC_g1");
+    (void)add(ipt, "mangle", "FIRC_g1", "-d 198.18.0.0/24 -j FIRC_g1D");
+    (void)firc_ipt_register_chain_override(ipt, "mangle", "FIRC_g1D");
+    (void)add(ipt, "mangle", "FIRC_g1D", "-s 192.168.1.10/32 -j MARK --set-xmark 0x40010000/0x40ff0000");
+    (void)firc_ipt_register_chain_patch(ipt, "nat", "PREROUTING");
+    (void)add(ipt, "nat", "PREROUTING", "-d 198.18.0.0/15 -j FIRC_DNAT");
+    (void)firc_ipt_register_chain_override(ipt, "nat", "FIRC_DNAT");
+    const uint8_t fake[4] = {198, 18, 0, 5}, real[4] = {93, 184, 216, 31};
+    (void)firc_ipt_append_dnat(ipt, "nat", "FIRC_DNAT", fake, real);
+    ASSERT_EQ_FMT(FIRC_OK, firc_ipt_commit(ipt), "%d");
+    ASSERT(has(f, "nat", A_DNAT));
+    ASSERT(has(f, "mangle", "-A FIRC_g1 -d 198.18.0.0/24 -j FIRC_g1D"));
+    firc_ipt_free(ipt);
+    PASS();
+}
+
 #define A2_DNAT "-A FIRC_DNAT -d 198.18.0.6/32 -m mark --mark 0x40000000/0x40000000 -j DNAT --to-destination 93.184.216.40"
 #define BARRIER "-A FIRC_POOLREJECT -j DROP"
 
@@ -763,6 +786,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_cancel_after_the_first_nat_part_stops_and_the_next_pass_finishes);
     RUN_TEST(v6_rewrites_need_their_own_chunk_marked);
     RUN_TEST(a_selector_jump_covers_its_chunk);
+    RUN_TEST(a_selector_chunk_is_covered_through_the_chain_of_groups);
     RUN_TEST(a_mangle_rewritten_unheard_is_written_again_before_a_new_rewrite);
     RUN_TEST(a_nat_staging_over_marks_gone_unheard_is_refused);
     RUN_TEST(a_table_rewritten_unheard_is_written_again);

@@ -408,7 +408,7 @@ TEST a_rewrite_drops_a_removed_prefix_and_keeps_one_jump(void)
 
     firc_ipt_rule_t *const *rules = NULL;
     size_t n = 0, jumps = 0;
-    ASSERT(firc_fake_ipt_get_rules(f, "mangle", "PREROUTING", &rules, &n));
+    ASSERT(firc_fake_ipt_get_rules(f, "mangle", "FIRC_GROUPS", &rules, &n));
     for (size_t i = 0; i < n; i++) {
         jumps += rules[i]->n_parts == 2 && strcmp(rules[i]->parts[1], "FIRC_g1") == 0;
     }
@@ -459,6 +459,42 @@ TEST prefixes_set_on_the_object_reach_both_engines(void)
 
 static const firc_fakeip_snapshot_t *give_snapshot(void *ud) {
     return ud;
+}
+
+TEST a_subnet_rule_leaves_other_groups_fake_addresses_alone(void) {
+    firc_fakeip_t *pool = pool_with_two_v4_chunks();
+    firc_fakeip_snapshot_t *snap = firc_fakeip_snapshot_take(pool);
+    firc_fake_ipt_t *f = firc_fake_ipt_new(FIRC_IPT_PROTO_IPV4);
+    firc_ipt_t *ipt = firc_ipt_new(firc_fake_ipt_as_xt(f), "FIRC_");
+    firc_fake_xt_set(firc_fake_ipt_xt(f), "FIRC_g1S4", 1);
+    firc_ipset_to_link_t *l =
+        firc_ipset_to_link_new("FIRC_g1", "nwg0", ipt, NULL, NULL, 100, NULL, "g1", give_snapshot, snap);
+    ASSERT(l != NULL);
+    const firc_ipv4_subnet_t all[] = {{.cidr = 0, .proto = IPPROTO_UDP}};
+    for (size_t n = 0; n < 2; n++) {
+        ASSERT_EQ(FIRC_OK, firc_ipset_to_link_set_subnets(l, all, n, NULL, 0, NULL));
+        ASSERT_EQ(FIRC_OK, firc_netfilter_register_base_chains(ipt, NULL));
+        ASSERT_EQ(FIRC_OK, firc_ipset_to_link_stage_for_test(l));
+        ASSERT_EQ(FIRC_OK, firc_ipt_commit(ipt));
+        firc_ipt_rule_t *const *v = NULL;
+        size_t len = 0, chunk = SIZE_MAX, leave = SIZE_MAX, subnet = SIZE_MAX;
+        ASSERT(firc_fake_ipt_get_rules(f, "mangle", "FIRC_g1", &v, &len));
+        for (size_t i = 0; i < len; i++) {
+            char *text = firc_ipt_rule_string(v[i]);
+            if (strstr(text, "-d 198.18.0.64/26 -j CONNMARK") != NULL) { chunk = i; }
+            if (strcmp(text, "-d 198.18.0.0/22 -j RETURN") == 0) { leave = i; }
+            if (subnet == SIZE_MAX && strstr(text, "-p udp") != NULL) { subnet = i; }
+            free(text);
+        }
+        ASSERT(chunk != SIZE_MAX);
+        ASSERT_EQ(n == 1, leave != SIZE_MAX);
+        ASSERT(n == 0 || (chunk < leave && leave < subnet && subnet != SIZE_MAX));
+    }
+    firc_ipset_to_link_free(l);
+    firc_fakeip_snapshot_free(snap);
+    firc_fakeip_free(pool);
+    firc_ipt_free(ipt);
+    PASS();
 }
 
 /* Catches: chunk rules built from the running pass's snapshot instead of the current one. */
@@ -1969,6 +2005,7 @@ int main(int argc, char **argv)
     RUN_TEST(a_rewrite_drops_a_removed_prefix_and_keeps_one_jump);
     RUN_TEST(prefixes_set_on_the_object_reach_both_engines);
     RUN_TEST(the_chunk_rules_come_from_the_snapshot_the_object_is_given);
+    RUN_TEST(a_subnet_rule_leaves_other_groups_fake_addresses_alone);
     RUN_TEST(a_group_with_no_chunks_emits_no_chunk_rules);
     RUN_TEST(a_group_without_a_selector_marks_its_chunks_as_before);
     RUN_TEST(a_selector_group_jumps_from_each_chunk_to_its_devices_chain);

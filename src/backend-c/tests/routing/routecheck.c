@@ -665,8 +665,8 @@ static int do_xtnat(const char *what, const char *fam_text) {
     firc_err_t err = FIRC_OK;
     for (int i = 0; i < 2 && err == FIRC_OK; i++) { err = firc_xt_block_add_dnat(&dnat, fam, fake[i], real[i]); }
     firc_ipt_rule_t *masq[1] = {firc_ipt_rule_new(m1, 8)};
-    firc_xt_patch_op_t pre = {FIRC_IPT_OP_APPEND, 0, firc_ipt_rule_new(v6 ? j1_6 : j1_4, 4)};
-    firc_xt_patch_op_t post = {FIRC_IPT_OP_APPEND, 0, firc_ipt_rule_new(j2, 2)};
+    firc_xt_patch_op_t pre = {.option = FIRC_IPT_OP_APPEND, .rule = firc_ipt_rule_new(v6 ? j1_6 : j1_4, 4)};
+    firc_xt_patch_op_t post = {.option = FIRC_IPT_OP_APPEND, .rule = firc_ipt_rule_new(j2, 2)};
     firc_xt_stage_chain_t chains[] = {
         {"FIRC_DNAT", FIRC_XT_STAGE_OVERRIDE, NULL, 0, NULL, 0, &dnat},
         {out ? "OUTPUT" : "PREROUTING", FIRC_XT_STAGE_PATCH, NULL, 0, &pre, 1, NULL},
