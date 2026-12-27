@@ -45,6 +45,8 @@ bool dsymem_epoch_token(struct dsy_mem *m, const char *token);
 void dsymem_token(struct dsy_mem *m, char out[DSYMEM_TOKEN_MAX + 1]);
 void dsymem_clear(struct dsy_mem *m);
 size_t dsymem_recent(struct dsy_mem *m, struct dsy_top *out, size_t cap, uint64_t now_s);
+size_t dsymem_all(struct dsy_mem *m, struct dsy_top *out, size_t cap, uint64_t now_s);
+int dsymem_forget(struct dsy_mem *m, enum dsy_proto p, const char *sni);
 size_t dsymem_take_changed(struct dsy_mem *m, struct dsy_top *out, size_t cap, uint64_t now_s);
 size_t dsymem_keys(struct dsy_mem *m, uint64_t now_s);
 void dsymem_owns(struct dsy_mem *m, int first, int n, struct dsy_own *out, uint64_t now_s);

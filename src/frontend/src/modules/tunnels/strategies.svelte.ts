@@ -1,8 +1,15 @@
 import { t } from "../../data/locale.svelte";
 
-import type { StrategiesRes, StrategyFile, StrategyFilesRes, StrategyRow } from "../../types";
+import type {
+  DesyncKey,
+  StrategiesRes,
+  StrategyFile,
+  StrategyFilesRes,
+  StrategyRow,
+} from "../../types";
 import { fetcher, HttpError } from "../../utils/fetcher";
-import { fileReason, refusalReason } from "./strategies";
+import { rowVerdict } from "./desync";
+import { fileReason, pinFault, refusalReason } from "./strategies";
 
 export const strategies = $state({
   rows: [] as StrategyRow[],
@@ -25,6 +32,11 @@ let queued: Promise<void> | null = null;
 let filesWanted = false;
 let rowMisses = 0;
 let fileMisses = 0;
+
+export const faultOf = (row: DesyncKey) =>
+  strategies.loaded && !strategies.failed ? pinFault(row, strategies.rows) : "";
+
+export const verdictOf = (row: DesyncKey) => rowVerdict(row, t, faultOf(row));
 
 export const ownRows = () =>
   strategies.rows

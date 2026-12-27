@@ -142,6 +142,8 @@ static void env_setup(const char *mode)
         char name[16];
         snprintf(name, sizeof name, "FAKE_RUN_%d", i);
         unsetenv(name);
+        snprintf(name, sizeof name, "FAKE_ASK_%d", i);
+        unsetenv(name);
     }
 }
 
@@ -5775,6 +5777,257 @@ TEST snapshot_keeps_last_32(void)
     PASS();
 }
 
+typedef struct {
+    firc_loop_t *loop;
+    int calls;
+    int stop_at;
+    firc_err_t err[4];
+    size_t n[4];
+    firc_dsy_entry_t rows[4][4];
+} asked_t;
+
+typedef struct {
+    asked_t *a;
+    int i;
+} asked_one_t;
+
+static void on_asked(firc_err_t err, const firc_dsy_entry_t *rows, size_t n, void *ud)
+{
+    asked_one_t *o = ud;
+    asked_t *a = o->a;
+    a->calls++;
+    a->err[o->i] = err;
+    a->n[o->i] = n;
+    for (size_t k = 0; k < n && k < 4; k++) {
+        a->rows[o->i][k] = rows[k];
+    }
+    if (a->calls >= a->stop_at) {
+        firc_loop_stop(a->loop);
+    }
+}
+
+static void desync_up(rec_t *r, asked_t *a, int stop_at, const char *first_key)
+{
+    static firc_tunnel_t t;
+    static firc_tunnels_t set;
+    desync_one(&t, &set);
+    rec_open(r);
+    memset(a, 0, sizeof *a);
+    a->loop = r->loop;
+    a->stop_at = stop_at;
+    firc_tunsup_apply(r->s, &set, NULL, NULL);
+    run_until_dsy(r, 1, first_key, 3000);
+}
+
+#define EV_DSY_K "{\"type\":\"dsy\",\"key\":\"k.example\",\"id\":\"golden:3\",\"wins\":4,\"losses\":1,\"at\":100,\"keys\":1024}"
+#define ROW(req, key) "{\"type\":\"dsyrow\",\"req\":" #req ",\"key\":\"" key "\",\"id\":\"golden:5\",\"wins\":2,\"losses\":1,\"at\":7}\n"
+#define END(req, n) "{\"type\":\"dsyend\",\"req\":" #req ",\"count\":" #n "}"
+
+TEST a_full_list_is_answered_beside_the_kept_rows(void)
+{
+    env_setup("desync");
+    setenv("FAKE_EVENTS", EV_DSY_K, 1);
+    setenv("FAKE_ASK_1", "rows 1024\n" END(1, 1024), 1);
+    static rec_t r;
+    static asked_t a;
+    desync_up(&r, &a, 1, "k.example");
+    asked_one_t o = {&a, 0};
+    ASSERT_EQ(FIRC_OK, firc_tunsup_desync_ask(r.s, "a", NULL, false, on_asked, &o));
+    ASSERT_EQ(0, a.calls);
+    run_ms(&r, 5000);
+    ASSERT_EQ(1, a.calls);
+    ASSERT_EQ(FIRC_OK, a.err[0]);
+    ASSERT_EQ(1024, a.n[0]);
+    ASSERT_STR_EQ("n3.a-usual-length.example", a.rows[0][3].key);
+    ASSERT_STR_EQ("golden:7", a.rows[0][3].strategy);
+    ASSERT_EQ(3u, a.rows[0][3].wins);
+    ASSERT_EQ(1u, a.rows[0][3].losses);
+    ASSERT_EQ(1700000000, a.rows[0][3].at);
+    ASSERT_EQ(FIRC_DSY_VIA_DESYNC, a.rows[0][3].via);
+    static firc_dsy_entry_t e[40];
+    ASSERT_EQ(1, firc_tunsup_desync_snapshot(r.s, "a", e, 40, DSY_NOW));
+    ASSERT_STR_EQ("k.example", e[0].key);
+    ASSERT_EQ(1024, firc_tunsup_desync_count(r.s, "a"));
+    char in[512];
+    read_file(g_stdin, in, sizeof in);
+    ASSERT(strstr(in, "\nlist 1\n") != NULL);
+    rec_close(&r);
+    ASSERT_EQ(1, a.calls);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST two_lists_at_once_are_told_apart(void)
+{
+    env_setup("desync");
+    setenv("FAKE_EVENTS", EV_DSY_K, 1);
+    setenv("FAKE_ASK_1", ROW(1, "a1.example"), 1);
+    setenv("FAKE_ASK_2", ROW(2, "b1.example") ROW(1, "a2.example") ROW(9, "c1.example") ROW(2, "b2.example") END(2, 2) "\n"
+           ROW(1, "a3.example") ROW(2, "b3.example") END(1, 3), 1);
+    static rec_t r;
+    static asked_t a;
+    desync_up(&r, &a, 2, "k.example");
+    asked_one_t one = {&a, 0}, two = {&a, 1};
+    ASSERT_EQ(FIRC_OK, firc_tunsup_desync_ask(r.s, "a", NULL, false, on_asked, &one));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_desync_ask(r.s, "a", NULL, false, on_asked, &two));
+    run_ms(&r, 5000);
+    ASSERT_EQ(2, a.calls);
+    ASSERT_EQ(FIRC_OK, a.err[0]);
+    ASSERT_EQ(FIRC_OK, a.err[1]);
+    ASSERT_EQ(3, a.n[0]);
+    ASSERT_STR_EQ("a1.example", a.rows[0][0].key);
+    ASSERT_STR_EQ("a2.example", a.rows[0][1].key);
+    ASSERT_STR_EQ("a3.example", a.rows[0][2].key);
+    ASSERT_EQ(2, a.n[1]);
+    ASSERT_STR_EQ("b1.example", a.rows[1][0].key);
+    ASSERT_STR_EQ("b2.example", a.rows[1][1].key);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_list_longer_than_the_memory_is_cut(void)
+{
+    env_setup("desync");
+    setenv("FAKE_EVENTS", EV_DSY_K, 1);
+    setenv("FAKE_ASK_1", "rows 1030\n" END(1, 1030), 1);
+    static rec_t r;
+    static asked_t a;
+    desync_up(&r, &a, 1, "k.example");
+    asked_one_t o = {&a, 0};
+    ASSERT_EQ(FIRC_OK, firc_tunsup_desync_ask(r.s, "a", NULL, false, on_asked, &o));
+    run_ms(&r, 5000);
+    ASSERT_EQ(1, a.calls);
+    ASSERT_EQ(FIRC_TUN_DSY_MAX, a.n[0]);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_silent_child_times_the_list_out(void)
+{
+    env_setup("desync");
+    setenv("FAKE_EVENTS", EV_DSY_K, 1);
+    setenv("FAKE_ASK_1", ROW(1, "a1.example"), 1);
+    static rec_t r;
+    static asked_t a;
+    desync_up(&r, &a, 1, "k.example");
+    firc_tunsup_set_second_ms_for_test(r.s, 100);
+    asked_one_t o = {&a, 0};
+    int64_t t0 = now_ms();
+    ASSERT_EQ(FIRC_OK, firc_tunsup_desync_ask(r.s, "a", NULL, false, on_asked, &o));
+    run_ms(&r, 5000);
+    int64_t took = now_ms() - t0;
+    ASSERT_EQ(1, a.calls);
+    ASSERT_EQ(FIRC_ERR_TIMEOUT, a.err[0]);
+    ASSERT(took >= 290 && took < 3000);
+    rec_close(&r);
+    ASSERT_EQ(1, a.calls);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_child_that_dies_midway_releases_every_ask(void)
+{
+    env_setup("desync");
+    setenv("FAKE_EVENTS", EV_DSY_K, 1);
+    setenv("FAKE_ASK_2", ROW(2, "b1.example") "die", 1);
+    static rec_t r;
+    static asked_t a;
+    desync_up(&r, &a, 2, "k.example");
+    asked_one_t one = {&a, 0}, two = {&a, 1};
+    ASSERT_EQ(FIRC_OK, firc_tunsup_desync_ask(r.s, "a", "k.example", false, on_asked, &one));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_desync_ask(r.s, "a", NULL, false, on_asked, &two));
+    int64_t t0 = now_ms();
+    run_ms(&r, 5000);
+    ASSERT(now_ms() - t0 < 2500);
+    ASSERT_EQ(2, a.calls);
+    ASSERT_EQ(FIRC_ERR_IO, a.err[0]);
+    ASSERT_EQ(FIRC_ERR_IO, a.err[1]);
+    rec_close(&r);
+    ASSERT_EQ(2, a.calls);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_stopped_tunnel_releases_its_ask(void)
+{
+    env_setup("desync");
+    setenv("FAKE_EVENTS", EV_DSY_K, 1);
+    static rec_t r;
+    static asked_t a;
+    desync_up(&r, &a, 1, "k.example");
+    asked_one_t o = {&a, 0};
+    ASSERT_EQ(FIRC_OK, firc_tunsup_desync_ask(r.s, "a", NULL, false, on_asked, &o));
+    rec_close(&r);
+    ASSERT_EQ(1, a.calls);
+    ASSERT_EQ(FIRC_ERR_IO, a.err[0]);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_forget_takes_the_row_and_the_total(void)
+{
+    env_setup("desync");
+    g_dsy_ev[0] = 0;
+    dsy_raw("{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":\"quic:5\",\"wins\":1,\"losses\":0,\"at\":90,\"proto\":\"quic\",\"keys\":1}");
+    setenv("FAKE_EVENTS", g_dsy_ev, 1);
+    setenv("FAKE_ASK_1", "{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":\"golden:5\",\"wins\":1,\"losses\":0,\"at\":90,\"keys\":2}\n"
+           "{\"type\":\"dsy\",\"gone\":true,\"key\":\"q.example\",\"proto\":\"quic\",\"keys\":1}\n" END(1, 1), 1);
+    setenv("FAKE_ASK_2", "{\"type\":\"dsy\",\"gone\":true,\"key\":\"other.example\",\"keys\":1}\n" END(2, 0), 1);
+    static rec_t r;
+    static asked_t a;
+    desync_up(&r, &a, 2, "q.example");
+    asked_one_t one = {&a, 0}, two = {&a, 1};
+    ASSERT_EQ(FIRC_OK, firc_tunsup_desync_ask(r.s, "a", "q.example", true, on_asked, &one));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_desync_ask(r.s, "a", "other.example", false, on_asked, &two));
+    run_ms(&r, 5000);
+    ASSERT_EQ(2, a.calls);
+    ASSERT_EQ(FIRC_OK, a.err[0]);
+    ASSERT_EQ(FIRC_ERR_NOENT, a.err[1]);
+    firc_dsy_entry_t e[4];
+    ASSERT_EQ(1, firc_tunsup_desync_snapshot(r.s, "a", e, 4, DSY_NOW));
+    ASSERT_STR_EQ("q.example", e[0].key);
+    ASSERT_FALSE(e[0].quic);
+    ASSERT_EQ(1, firc_tunsup_desync_count(r.s, "a"));
+    char in[512];
+    read_file(g_stdin, in, sizeof in);
+    ASSERT(strstr(in, "\nforget 1 quic q.example\nforget 2 tcp other.example\n") != NULL);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST an_ask_needs_a_running_desync_child(void)
+{
+    env_setup("ok");
+    static rec_t r;
+    static asked_t a;
+    asked_one_t o = {&a, 0};
+    memset(&a, 0, sizeof a);
+    rec_open(&r);
+    ASSERT_EQ(FIRC_ERR_STATE, firc_tunsup_desync_ask(r.s, "a", NULL, false, on_asked, &o));
+    firc_tunnel_t t;
+    firc_tunnels_t set = {.t = &t, .n = 1};
+    tun_init(&t, "a", 0, NULL, 0);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 500);
+    ASSERT(firc_tunsup_ready(r.s, "a"));
+    ASSERT_EQ(FIRC_ERR_STATE, firc_tunsup_desync_ask(r.s, "a", NULL, false, on_asked, &o));
+    rec_close(&r);
+    ASSERT_EQ(0, a.calls);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
 TEST snapshot_update_moves_the_key_to_the_end(void)
 {
     env_setup("desync");
@@ -7240,6 +7493,14 @@ int main(int argc, char **argv)
     RUN_TEST(a_nodes_tunnel_argv_has_no_desync_option);
     RUN_TEST(a_desync_child_is_up_on_ready_and_stays_up);
     RUN_TEST(snapshot_keeps_last_32);
+    RUN_TEST(a_full_list_is_answered_beside_the_kept_rows);
+    RUN_TEST(two_lists_at_once_are_told_apart);
+    RUN_TEST(a_list_longer_than_the_memory_is_cut);
+    RUN_TEST(a_silent_child_times_the_list_out);
+    RUN_TEST(a_child_that_dies_midway_releases_every_ask);
+    RUN_TEST(a_stopped_tunnel_releases_its_ask);
+    RUN_TEST(a_forget_takes_the_row_and_the_total);
+    RUN_TEST(an_ask_needs_a_running_desync_child);
     RUN_TEST(snapshot_update_moves_the_key_to_the_end);
     RUN_TEST(dsy_table_keeps_tcp_and_quic_rows);
     RUN_TEST(snapshot_lists_failing_id0_rows_by_age);

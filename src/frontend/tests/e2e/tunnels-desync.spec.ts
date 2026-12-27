@@ -40,6 +40,10 @@ const desyncTunnel = (id: string, device: string, extra: Record<string, unknown>
 
 type Memory = {
   rows: Record<string, unknown>[];
+  whole: Record<string, unknown>[] | null;
+  wholes: number;
+  refuse: { status: number; error: string } | null;
+  forgets: Record<string, unknown>[];
   groups?: { id: string; name: string; keys: string[] }[];
   full?: true;
   gets: number;
@@ -47,10 +51,36 @@ type Memory = {
 };
 
 async function memory(page: Page, rows: Record<string, unknown>[] = ROWS): Promise<Memory> {
-  const seen: Memory = { rows, gets: 0, clears: 0 };
+  const seen: Memory = {
+    rows,
+    whole: null,
+    wholes: 0,
+    refuse: null,
+    forgets: [],
+    gets: 0,
+    clears: 0,
+  };
+  const refusal = () =>
+    seen.refuse && { status: seen.refuse.status, json: { error: seen.refuse.error } };
   await page.route(/\/tunnels\/[^/]+\/desync$/, (route) => {
     seen.gets++;
     return route.fulfill({ json: { keys: seen.rows, groups: seen.groups, full: seen.full } });
+  });
+  await page.route(/\/tunnels\/[^/]+\/desync\?all=1$/, (route) => {
+    seen.wholes++;
+    return route.fulfill(
+      refusal() ?? { json: { keys: seen.whole ?? seen.rows, groups: seen.groups } },
+    );
+  });
+  await page.route(/\/tunnels\/[^/]+\/desync\/forget$/, (route) => {
+    const { key, proto } = route.request().postDataJSON();
+    seen.forgets.push({ key, proto });
+    const refused = refusal();
+    if (refused) return route.fulfill(refused);
+    const kept = (r: Record<string, unknown>) => r.key !== key || r.proto !== proto;
+    seen.rows = seen.rows.filter(kept);
+    seen.whole = seen.whole?.filter(kept) ?? null;
+    return route.fulfill({ status: 204, body: "" });
   });
   await page.route(/\/tunnels\/[^/]+\/desync\/clear$/, (route) => {
     seen.clears++;
@@ -1558,4 +1588,291 @@ test.describe("Domains without a strategy", () => {
       expect(box.x + box.width).toBeLessThanOrEqual(320);
     });
   }
+});
+
+test.describe("The whole strategy memory", () => {
+  const entry = (key: string, extra: Record<string, unknown> = {}) => ({
+    key,
+    strategy: "golden:7",
+    wins: 3,
+    losses: 1,
+    at: AT - 600,
+    proto: "tcp",
+    closed: false,
+    ...extra,
+  });
+  const lost = { strategy: "none", wins: 0, via: "fallback" };
+  const WHOLE = [
+    entry("alpha.example", { at: AT - 100 }),
+    entry("bravo.example", { at: AT - 200, strategy: "silver:3" }),
+    entry("bravo.example", { at: AT - 300, strategy: "quic:4", proto: "quic" }),
+    entry("charlie.example", { at: AT - 400, ...lost }),
+    entry("delta.example", { at: AT - 500, ...lost, proto: "quic" }),
+    entry("echo.example", { at: AT - 700, wins: 90 }),
+  ];
+
+  type Options = NonNullable<Parameters<typeof setup>[1]> & { groups?: Memory["groups"] };
+
+  async function card(page: Page, options: Options = {}) {
+    const { groups, ...rest } = options;
+    const seen = await memory(page, WHOLE.slice(0, 2));
+    seen.whole = WHOLE;
+    seen.groups = groups;
+    const ui = await setup(page, {
+      steps: 0,
+      folded: true,
+      tunnels: [desyncTunnel("d", "tunvless0")],
+      ...rest,
+    });
+    ui.states[0].desyncKeys = WHOLE.length;
+    const tunnels = new TunnelsPage(page);
+    const box = tunnels.card("d");
+    await box.getByRole("button", { name: /^(Expand|Развернуть)$/ }).click();
+    await tunnels.stillAfterAnimation("d");
+    const whole = page.locator("[data-desync-whole]");
+    const rows = whole.locator("[data-desync-row]");
+    return {
+      ...ui,
+      seen,
+      card: box,
+      cardTable: box.locator("[data-desync-memory] table"),
+      count: box.locator("[data-desync-count]"),
+      all: box.locator("[data-desync-all]"),
+      whole,
+      rows,
+      names: () => rows.evaluateAll((all) => all.map((el) => el.getAttribute("data-desync-row"))),
+      search: whole.locator("[data-desync-search]"),
+      chip: (name: string) => whole.locator(`[data-desync-filter="${name}"]`),
+      total: ui.dialog.locator("[data-desync-total]"),
+      again: ui.dialog.locator("[data-desync-reload]"),
+      failure: whole.locator("[data-desync-failure]"),
+    };
+  }
+
+  async function opened(page: Page, options: Options = {}) {
+    const ui = await card(page, options);
+    await ui.all.click();
+    await expect(ui.rows).toHaveCount(WHOLE.length);
+    return ui;
+  }
+
+  test("the card counts its rows of the whole and opens it while it remembers anything", async ({
+    page,
+  }) => {
+    const ui = await card(page);
+    await expect(ui.count).toHaveText("2 of 6");
+    await expect(ui.all).toHaveText("Show all names");
+    ui.states[0].desyncKeys = 2;
+    await expect(ui.count).toHaveText("2");
+    await expect(ui.all).toBeVisible();
+    ui.states[0].desyncKeys = 0;
+    ui.seen.rows = [];
+    await expect(ui.all).toHaveCount(0);
+  });
+
+  test("the dialog loads when it opens and on Refresh, and never by itself", async ({ page }) => {
+    const ui = await opened(page);
+    await expect(ui.dialog).toContainText("Strategy memory: tunvless0");
+    await expect(ui.search).toBeFocused();
+    expect(await ui.names()).toEqual(WHOLE.map(({ key }) => key));
+    await expect(ui.total).toHaveText("Total: 6, the limit is 1024");
+    ui.seen.whole = [entry("fresh.example"), ...WHOLE];
+    const polled = ui.seen.gets;
+    await expect.poll(() => ui.seen.gets, { timeout: 8000 }).toBeGreaterThan(polled + 1);
+    expect(ui.seen.wholes).toBe(1);
+    await expect(ui.rows).toHaveCount(6);
+    await ui.again.click();
+    await expect(ui.rows).toHaveCount(7);
+    expect(ui.seen.wholes).toBe(2);
+    await page.keyboard.press("Escape");
+    await expect(ui.dialog).toHaveCount(0);
+    await expect(ui.all).toBeFocused();
+    await ui.all.click();
+    await expect(ui.rows).toHaveCount(7);
+    expect(ui.seen.wholes).toBe(3);
+  });
+
+  test("chips and search narrow the list and say how much is shown", async ({ page }) => {
+    const ui = await opened(page);
+    await expect(ui.whole.locator("[data-desync-filter]")).toHaveText([
+      "All names 6",
+      "Without a strategy 2",
+      "Sites (TCP) 4",
+      "QUIC 2",
+    ]);
+    await expect(ui.whole.getByRole("button", { name: "Group" })).toHaveCount(0);
+    await ui.chip("lost").click();
+    await expect(ui.chip("lost")).toHaveAttribute("aria-pressed", "true");
+    await expect(ui.chip("all")).toHaveAttribute("aria-pressed", "false");
+    expect(await ui.names()).toEqual(["charlie.example", "delta.example"]);
+    await expect(ui.total).toHaveText("Shown: 2 of 6");
+    await ui.chip("quic").click();
+    expect(await ui.names()).toEqual(["bravo.example", "delta.example"]);
+    await ui.search.fill("BRAVO");
+    await expect(ui.total).toHaveText("Shown: 1 of 6");
+    await ui.chip("all").click();
+    await ui.search.fill("silver #3");
+    await expect(ui.rows).toHaveCount(1);
+    await ui.search.fill("nowhere");
+    await expect(ui.whole.locator("[data-desync-none]")).toHaveText("Nothing matched");
+    await expect(ui.total).toHaveText("Shown: 0 of 6");
+  });
+
+  test("with two groups the list is narrowed to one or to the other domains", async ({ page }) => {
+    const ui = await opened(page, {
+      groups: [
+        { id: "a1", name: "Video", keys: ["alpha.example", "charlie.example"] },
+        { id: "a2", name: "Chat", keys: ["bravo.example"] },
+      ],
+    });
+    const select = ui.whole.getByRole("button", { name: "Group" });
+    const items = page.locator("[data-select-item]");
+    await select.click();
+    await expect(items).toHaveText(["All groups", "Video", "Chat", "Other domains"]);
+    await items.filter({ hasText: "Video" }).click();
+    await expect(ui.rows).toHaveCount(2);
+    expect(await ui.names()).toEqual(["alpha.example", "charlie.example"]);
+    await expect(ui.chip("lost")).toHaveText("Without a strategy 1");
+    await select.click();
+    await items.filter({ hasText: "Other domains" }).click();
+    await expect(ui.rows).toHaveCount(2);
+    expect(await ui.names()).toEqual(["delta.example", "echo.example"]);
+  });
+
+  test("a column sorts the dialog without touching the card", async ({ page }) => {
+    const ui = await opened(page);
+    const worked = ui.whole.getByRole("button", { name: "Worked", exact: true });
+    await worked.click();
+    await worked.click();
+    expect((await ui.names())[0]).toBe("echo.example");
+    await expect(ui.whole.locator("th[aria-sort]")).toHaveAttribute("aria-sort", "descending");
+    await expect(ui.cardTable.locator("th[aria-sort]")).toHaveCount(0);
+  });
+
+  test("a forgotten name leaves the list and the card, only over its protocol", async ({
+    page,
+  }) => {
+    const ui = await opened(page);
+    await ui.whole.getByRole("button", { name: "Forget bravo.example", exact: true }).focus();
+    await page.keyboard.press("Enter");
+    await expect(ui.rows).toHaveCount(5);
+    expect(await ui.names()).toEqual([
+      "alpha.example",
+      "bravo.example",
+      "charlie.example",
+      "delta.example",
+      "echo.example",
+    ]);
+    expect(ui.seen.forgets).toEqual([{ key: "bravo.example", proto: "tcp" }]);
+    await expect(ui.whole.getByRole("button", { name: "Forget bravo.example QUIC" })).toBeFocused();
+    await expect(ui.total).toHaveText("Total: 5, the limit is 1024");
+    await expect(ui.cardTable.locator("[data-desync-row]")).toHaveCount(1);
+  });
+
+  test("after the last row is forgotten the focus goes back to the search", async ({ page }) => {
+    const ui = await opened(page);
+    await ui.search.fill("alpha");
+    await expect(ui.rows).toHaveCount(1);
+    await ui.whole.getByRole("button", { name: "Forget alpha.example" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(ui.rows).toHaveCount(0);
+    await expect(ui.search).toBeFocused();
+  });
+
+  for (const [status, error, text, kept] of [
+    [404, "the tunnel does not remember this name", "", 5],
+    [504, "the tunnel did not answer in time", "The tunnel did not answer, try again", 6],
+  ] as const) {
+    test(`a name the tunnel answers ${status} for ${kept === 6 ? "stays" : "is gone"}`, async ({
+      page,
+    }) => {
+      const ui = await opened(page);
+      ui.seen.refuse = { status, error };
+      await ui.whole.getByRole("button", { name: "Forget alpha.example" }).click();
+      if (text) await expect(ui.failure).toHaveText(text);
+      await expect(ui.rows).toHaveCount(kept);
+      expect(ui.seen.forgets).toHaveLength(1);
+    });
+  }
+
+  test("a name is not forgotten and the list not refreshed at the same time", async ({ page }) => {
+    const ui = await opened(page);
+    let answer = () => {};
+    const held = new Promise<void>((done) => (answer = done));
+    await page.route(/\/desync\/forget$/, async (route) => {
+      await held;
+      await route.fallback();
+    });
+    await ui.whole.getByRole("button", { name: "Forget alpha.example" }).click();
+    await expect(ui.again).toHaveAttribute("aria-disabled", "true");
+    await ui.again.click({ force: true });
+    expect(ui.seen.wholes).toBe(1);
+    answer();
+    await expect(ui.rows).toHaveCount(5);
+    await expect(ui.again).toHaveAttribute("aria-disabled", "false");
+  });
+
+  test("a list that does not come says why, and Refresh brings it", async ({ page }) => {
+    const ui = await card(page);
+    ui.seen.refuse = { status: 503, error: "the tunnel is not running" };
+    await ui.all.click();
+    await expect(ui.failure).toHaveText("The tunnel is not running, try again later");
+    await expect(ui.whole.locator("[data-desync-none]")).toHaveCount(0);
+    ui.seen.refuse = null;
+    await ui.again.click();
+    await expect(ui.rows).toHaveCount(6);
+    await expect(ui.failure).toHaveCount(0);
+    ui.seen.refuse = { status: 504, error: "the tunnel did not answer in time" };
+    await ui.again.click();
+    await expect(ui.failure).toHaveText("The tunnel did not answer, try again");
+    await expect(ui.rows).toHaveCount(6);
+  });
+
+  test("a name without a strategy is searched for from its row", async ({ page }) => {
+    const ui = await opened(page);
+    await expect(ui.whole.locator("[data-desync-find]")).toHaveCount(2);
+    await ui.whole.getByRole("button", { name: "Find: delta.example" }).click();
+    await expect(ui.whole).toHaveCount(0);
+    await expect(ui.dialog.locator("input.site")).toHaveValue("delta.example");
+    await ui.dialog.locator("[data-find-button]").click();
+    await expect
+      .poll(() => ui.asked("POST", "/strategy-check").map((r) => r.body))
+      .toEqual([{ sites: ["delta.example"], find: "quick", tunnel: "d" }]);
+    await page.keyboard.press("Escape");
+    await expect(ui.dialog).toHaveCount(0);
+    await expect(ui.all).toBeFocused();
+  });
+
+  test("the dialog fits 320 px in Russian", async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 640 });
+    const ui = await card(page, { phone: true, locale: "ru" });
+    ui.seen.whole = [
+      ...WHOLE,
+      entry(`${"a".repeat(52)}.example`, { ...lost, wins: 12345, losses: 67890, proto: "quic" }),
+      entry("learning.example", { ...lost, learning: true }),
+    ];
+    ui.seen.groups = [
+      { id: "a1", name: "g".repeat(64), keys: ["alpha.example"] },
+      { id: "a2", name: "Chat", keys: ["bravo.example"] },
+    ];
+    await expect(ui.count).toHaveText("2 из 6");
+    await expect(ui.all).toHaveText("Показать все");
+    await ui.all.click();
+    await expect(ui.rows).toHaveCount(8);
+    const spill = await ui.dialog.evaluate((el) =>
+      [el, ...el.querySelectorAll("*")]
+        .filter((x) => x.clientWidth > 0 && !x.closest("input"))
+        .filter(
+          (x) =>
+            (x.scrollWidth > x.clientWidth + 1 && getComputedStyle(x).overflowX !== "visible") ||
+            x.getBoundingClientRect().right > innerWidth + 0.5,
+        )
+        .map((x) => `${x.tagName}.${x.className}`),
+    );
+    expect(spill).toEqual([]);
+    const search = (await ui.search.boundingBox())!;
+    const foot = (await ui.total.boundingBox())!;
+    expect(search.y).toBeGreaterThanOrEqual(0);
+    expect(foot.y + foot.height).toBeLessThanOrEqual(640);
+  });
 });

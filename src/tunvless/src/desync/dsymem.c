@@ -225,6 +225,20 @@ static void unlink_entry(struct dsy_mem *m, int idx) {
     *p = m->ent[idx]->next;
 }
 
+static void drop_at(struct dsy_mem *m, int idx) {
+    int last = (int)m->count - 1;
+    unlink_entry(m, idx);
+    free(m->ent[idx]);
+    if (idx != last) {
+        unlink_entry(m, last);
+        struct entry *e = m->ent[idx] = m->ent[last];
+        e->next = m->buckets[e->hash & (m->nbuckets - 1)];
+        m->buckets[e->hash & (m->nbuckets - 1)] = idx;
+    }
+    m->ent[last] = NULL;
+    m->count--;
+}
+
 static int held(struct entry *const *keep, int nkeep, const struct entry *e) {
     for (int i = 0; i < nkeep; i++)
         if (keep[i] == e) return 1;
@@ -1308,6 +1322,37 @@ size_t dsymem_recent(struct dsy_mem *m, struct dsy_top *out, size_t cap, uint64_
     pthread_mutex_unlock(&m->mu);
     free(pick);
     return n;
+}
+
+size_t dsymem_all(struct dsy_mem *m, struct dsy_top *out, size_t cap, uint64_t now_s) {
+    size_t n = 0;
+    pthread_mutex_lock(&m->mu);
+    for (size_t i = 0; i < m->count && n < cap; i++) n += (size_t)listed(m, m->ent[i], &out[n], now_s);
+    pthread_mutex_unlock(&m->mu);
+    return n;
+}
+
+int dsymem_forget(struct dsy_mem *m, enum dsy_proto p, const char *sni) {
+    char host[SNI_MAX + 1];
+    if (!m || normalize(sni, host) < 0) return 0;
+    struct keys ks;
+    pthread_mutex_lock(&m->mu);
+    build_keys(m, p, host, &ks);
+    const struct entry *e = find(m, ks.k[0], fnv(ks.k[0]));
+    if (e) {
+        for (int i = 1; i < ks.n - 1; i++) {
+            struct entry *up = find(m, ks.k[i], fnv(ks.k[i]));
+            for (int id = 0; up && id < DSY_MEM_MAX; id++)
+                if (e->slot[id].frozen) up->slot[id].frozen = 0;
+        }
+        int idx = 0;
+        while (m->ent[idx] != e) idx++;
+        drop_at(m, idx);
+        m->dirty = 1;
+        m->dirty_gen++;
+    }
+    pthread_mutex_unlock(&m->mu);
+    return e != NULL;
 }
 
 size_t dsymem_take_changed(struct dsy_mem *m, struct dsy_top *out, size_t cap, uint64_t now_s) {

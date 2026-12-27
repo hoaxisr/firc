@@ -379,6 +379,37 @@ static int token_ok(const char *t) {
     return 1;
 }
 
+static int req_of(const char *s, uint32_t *req, const char **rest) {
+    if (*s < '1' || *s > '9') return 0;
+    char *end;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno || v > UINT32_MAX) return 0;
+    *req = (uint32_t)v;
+    *rest = end;
+    return 1;
+}
+
+static int list_cmd(const char *line) {
+    uint32_t req;
+    const char *rest;
+    if (!g_cn.h.list || strncmp(line, "list ", 5) || !req_of(line + 5, &req, &rest) || *rest) return 0;
+    g_cn.h.list(req);
+    return 1;
+}
+
+static int forget_cmd(const char *line) {
+    uint32_t req;
+    const char *rest;
+    if (!g_cn.h.forget || strncmp(line, "forget ", 7) || !req_of(line + 7, &req, &rest)) return 0;
+    int quic = !strncmp(rest, " quic ", 6);
+    if (!quic && strncmp(rest, " tcp ", 5)) return 0;
+    rest += quic ? 6 : 5;
+    if (!*rest || strchr(rest, ' ')) return 0;
+    g_cn.h.forget(req, quic, rest);
+    return 1;
+}
+
 void ctln_read(FILE *in) {
     sl_set_interner(nodes_intern);
     char *line = NULL;
@@ -421,6 +452,8 @@ void ctln_read(FILE *in) {
             continue;
         } else if (!strcmp(line, "fallback up") || !strcmp(line, "fallback down")) {
             if (g_cn.h.fallback) g_cn.h.fallback(line[9] == 'u');
+            continue;
+        } else if (list_cmd(line) || forget_cmd(line)) {
             continue;
         } else {
             fprintf(stderr, LOG_W "stdin: unknown command — ignored\n");

@@ -1083,6 +1083,83 @@ static int changed_has(const struct dsyl_changed *c, size_t n, uint8_t proto, co
     return k;
 }
 
+static int row_of(struct dsy_mem *m, const char *name, struct dsy_top *out) {
+    struct dsy_top t[8];
+    size_t n = dsymem_recent(m, t, 8, wall_s());
+    for (size_t i = 0; i < n; i++)
+        if (strcmp(t[i].host, name) == 0) {
+            *out = t[i];
+            return 1;
+        }
+    return 0;
+}
+
+static void remembered(struct dsy_mem *m, const char *name) {
+    dsymem_record(m, DSY_TCP, name, 0, 0, 0, "deadline", wall_s());
+}
+
+static void a_forget_takes_the_name_from_the_learner_too(void) {
+    static struct dsyl_changed c[DSYL_BACKOFF_NAMES];
+    int s;
+    uint16_t port = start_listener(&s);
+    struct dsy_mem *m = dsymem_new(64);
+    dsymem_epoch_token(m, "f1");
+    remembered(m, "r.test");
+    check("forget: the learner starts", 0, dsylearn_start(m, 0));
+    gate(0);
+    dsylearn_submit(DSY_TCP, "a.test", LO, port, mono_ms());
+    dsylearn_submit(DSY_TCP, "b.test", LO, port, mono_ms());
+    check("forget: both workers wait on the server", 1, wait_held(2));
+    dsylearn_submit(DSY_TCP, "c.test", LO, port, mono_ms());
+    check("forget: an unknown name is not remembered", 0, dsylearn_forget(m, DSY_TCP, "zz.test"));
+    check("forget: the other protocol of a name is not remembered", 0, dsylearn_forget(m, DSY_QUIC, "a.test"));
+    check("forget: a name only a running sweep knows", 1, dsylearn_forget(m, DSY_TCP, "a.test"));
+    check("forget: a name only the queue knows", 1, dsylearn_forget(m, DSY_TCP, "c.test"));
+    check("forget: a second time there is nothing", 0, dsylearn_forget(m, DSY_TCP, "a.test"));
+    size_t n = dsylearn_take_changed(c, DSYL_BACKOFF_NAMES);
+    check("forget: only the kept name is still a change", 1, (long)n);
+    check("forget: and it is b", 1, changed_has(c, n, DSY_TCP, "b.test"));
+    gate(1);
+    check("forget: the kept name is learned", 1, wait_learned(m, "b.test"));
+    sleep_ms(300);
+    struct dsy_top t;
+    check("forget: the running sweep wrote nothing back", 0, row_of(m, "a.test", &t));
+    check("forget: the queued sweep never ran", 0, row_of(m, "c.test", &t));
+    dsylearn_submit(DSY_TCP, "r.test", LO, closed_port(), mono_ms());
+    check("forget: a refused sweep ends", 1, wait_ended("r.test"));
+    check("forget: and holds the name back", 0, dsylearn_submit(DSY_TCP, "r.test", LO, port, mono_ms()));
+    check("forget: the held back name", 1, dsylearn_forget(m, DSY_TCP, "r.test"));
+    check("forget: lifts the wait", 1, dsylearn_submit(DSY_TCP, "r.test", LO, port, mono_ms()));
+    dsylearn_stop();
+    dsymem_free(m);
+    stop_listener(s);
+}
+
+static void a_new_sweep_of_a_forgotten_name_counts_alone(void) {
+    int s;
+    uint16_t port = start_listener(&s);
+    struct dsy_mem *m = dsymem_new(64);
+    dsymem_epoch_token(m, "f2");
+    remembered(m, "a.test");
+    check("forget_twin: the learner starts", 0, dsylearn_start(m, 0));
+    gate(0);
+    dsylearn_submit(DSY_TCP, "a.test", LO, port, mono_ms());
+    check("forget_twin: the first sweep waits on the server", 1, wait_held(1));
+    check("forget_twin: forgotten", 1, dsylearn_forget(m, DSY_TCP, "a.test"));
+    check("forget_twin: queued afresh", 1, dsylearn_submit(DSY_TCP, "a.test", LO, port, mono_ms()));
+    check("forget_twin: both sweeps wait", 1, wait_held(2));
+    gate(1);
+    check("forget_twin: learned", 1, wait_learned(m, "a.test"));
+    sleep_ms(300);
+    struct dsy_top t;
+    check("forget_twin: the row is there", 1, row_of(m, "a.test", &t));
+    check("forget_twin: one win, not two", 1, (long)t.wins);
+    check("forget_twin: the old losses are gone", 0, (long)t.losses);
+    dsylearn_stop();
+    dsymem_free(m);
+    stop_listener(s);
+}
+
 static void via_follows_the_queue_the_sweep_and_the_backoff(void) {
     static struct dsyl_changed c[DSYL_BACKOFF_NAMES];
     int s;
@@ -1516,17 +1593,6 @@ static void bounded_play_gives_up_after_1s(void) {
           WIFEXITED(st) ? WEXITSTATUS(st) : 100 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0));
 }
 
-static int row_of(struct dsy_mem *m, const char *name, struct dsy_top *out) {
-    struct dsy_top t[8];
-    size_t n = dsymem_recent(m, t, 8, wall_s());
-    for (size_t i = 0; i < n; i++)
-        if (strcmp(t[i].host, name) == 0) {
-            *out = t[i];
-            return 1;
-        }
-    return 0;
-}
-
 static int load_alone(const char *text) {
     if (unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0) return 77;
     if (lo_up() != 0) return 77;
@@ -1758,6 +1824,8 @@ int main(void) {
     submit_after_stop_is_a_noop();
     backoff_resets_on_epoch_clear_and_fallback_down();
     epoch_and_clear_bump_the_generation_and_drop_the_queue();
+    a_forget_takes_the_name_from_the_learner_too();
+    a_new_sweep_of_a_forgotten_name_counts_alone();
     backoff_forget_restarts_the_doubling();
     a_name_tried_before_waits_for_the_new_ones();
     queue_ignores_a_running_job_of_an_old_generation();

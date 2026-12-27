@@ -3094,6 +3094,121 @@ static void a_frozen_pin_outlives_the_results_of_the_name(void) {
     unlink(tpath);
 }
 
+static int row_at(const struct dsy_top *t, size_t n, const char *host, int proto) {
+    for (size_t i = 0; i < n; i++)
+        if (t[i].proto == proto && strcmp(t[i].host, host) == 0) return (int)i;
+    return -1;
+}
+
+static void every_row_is_listed_at_once(void) {
+    struct dsy_mem *m = dsymem_new(256);
+    dsymem_epoch_token(m, "r1");
+    char sni[64];
+    for (int i = 0; i < 100; i++) {
+        snprintf(sni, sizeof sni, "n%d.test", i);
+        feed(m, sni, 1 + i % 45, 1, 0, 1000 + (uint64_t)i);
+    }
+    qfeed(m, "n7.test", 3, 1, 2000);
+    static struct dsy_top t[256];
+    size_t n = dsymem_all(m, t, 256, 2000);
+    check("all: a hundred names and one more over QUIC", 101, (long)n);
+    check("all: as many as the count says", (long)dsymem_keys(m, 2000), (long)n);
+    int at = row_at(t, n, "n0.test", DSY_TCP);
+    check("all: the oldest name is there", 1, at >= 0 && t[at].id == 1 && t[at].wins == 1 && t[at].seen == 1000);
+    at = row_at(t, n, "n7.test", DSY_QUIC);
+    check("all: the QUIC row is there", 1, at >= 0 && t[at].id == 3);
+    check("all: no more than asked", 5, (long)dsymem_all(m, t, 5, 2000));
+    check("all: the forgotten are left out", 1, (long)dsymem_all(m, t, 256, 1100 + DSYMEM_TTL_S));
+    dsymem_epoch_token(m, "r2");
+    check("all: another route is left out", 0, (long)dsymem_all(m, t, 256, 2000));
+    dsymem_free(m);
+}
+
+static void a_forgotten_name_leaves_only_itself(void) {
+    struct dsy_mem *m = dsymem_new(8);
+    dsymem_epoch_token(m, "r1");
+    feed(m, "a.test", 5, 1, 0, 100);
+    qfeed(m, "a.test", 3, 1, 101);
+    feed(m, "b.test", 6, 1, 0, 102);
+    feed(m, "last.test", 7, 1, 0, 103);
+    size_t before = dsymem_count(m);
+    check("forget: a name never seen", 0, dsymem_forget(m, DSY_TCP, "c.test"));
+    check("forget: nothing left for it", (long)before, (long)dsymem_count(m));
+    check("forget: a.test over TCP, in any case", 1, dsymem_forget(m, DSY_TCP, "A.test"));
+    check("forget: one entry less", (long)before - 1, (long)dsymem_count(m));
+    check("forget: not twice", 0, dsymem_forget(m, DSY_TCP, "a.test"));
+    uint8_t id = 0;
+    check("forget: a.test is not learned", 0, dsymem_learned(m, DSY_TCP, "a.test", 110, &id));
+    check("forget: its QUIC side stays", 1, dsymem_learned(m, DSY_QUIC, "a.test", 110, &id) && id == 3);
+    check("forget: b.test stays", 1, dsymem_learned(m, DSY_TCP, "b.test", 110, &id) && id == 6);
+    check("forget: the last one stays", 1, dsymem_learned(m, DSY_TCP, "last.test", 110, &id) && id == 7);
+    check("forget: the last one goes too", 1, dsymem_forget(m, DSY_TCP, "last.test"));
+    check("forget: and is gone", 0, dsymem_learned(m, DSY_TCP, "last.test", 110, &id));
+    feed(m, "a.test", 9, 1, 0, 120);
+    check("forget: a.test is learned afresh", 1, dsymem_learned(m, DSY_TCP, "a.test", 121, &id) && id == 9);
+    struct dsy_top t;
+    check("forget: with no old counts", 1, dsymem_top(m, DSY_TCP, "a.test", &t, 121) == 1 && t.wins == 1 && t.losses == 0);
+    dsymem_free(m);
+}
+
+static void a_forget_lifts_the_freeze_of_the_name(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    uint8_t v[DSY_MEM_MAX];
+    int n = dsymem_rank(m, DSY_TCP, "a.x.com", v, DSY_MEM_MAX, 1000);
+    int was = place_of(v, n, 5);
+    dsymem_froze(m, DSY_TCP, "a.x.com", 5, 1000);
+    dsymem_froze(m, DSY_TCP, "b.x.com", 6, 1000);
+    n = dsymem_rank(m, DSY_TCP, "a.x.com", v, DSY_MEM_MAX, 1001);
+    check("forget_freeze: it goes back while it is frozen", 1, place_of(v, n, 5) > was);
+    int neighbour = place_of(v, n, 6);
+    check("forget_freeze: forgotten", 1, dsymem_forget(m, DSY_TCP, "a.x.com"));
+    n = dsymem_rank(m, DSY_TCP, "a.x.com", v, DSY_MEM_MAX, 1001);
+    check("forget_freeze: it has its place again", was, place_of(v, n, 5));
+    check("forget_freeze: what froze next door still warns", 1, place_of(v, n, 6) >= neighbour);
+    dsymem_free(m);
+}
+
+static void a_full_memory_takes_a_new_name_after_a_forget(void) {
+    struct dsy_mem *m = dsymem_new(4);
+    dsymem_epoch_token(m, "r1");
+    feed(m, "a.test", 5, 1, 0, 100);
+    feed(m, "b.test", 5, 1, 0, 101);
+    feed(m, "c.test", 5, 1, 0, 102);
+    uint8_t id;
+    check("forget_full: b goes", 1, dsymem_forget(m, DSY_TCP, "b.test"));
+    feed(m, "d.test", 5, 1, 0, 103);
+    check("forget_full: a, c and d are all there", 3,
+          dsymem_learned(m, DSY_TCP, "a.test", 104, &id) + dsymem_learned(m, DSY_TCP, "c.test", 104, &id) +
+              dsymem_learned(m, DSY_TCP, "d.test", 104, &id));
+    feed(m, "e.test", 5, 1, 0, 105);
+    check("forget_full: the oldest gives way", 0, dsymem_learned(m, DSY_TCP, "a.test", 106, &id));
+    check("forget_full: the rest stays", 3,
+          dsymem_learned(m, DSY_TCP, "c.test", 106, &id) + dsymem_learned(m, DSY_TCP, "d.test", 106, &id) +
+              dsymem_learned(m, DSY_TCP, "e.test", 106, &id));
+    dsymem_free(m);
+}
+
+static void a_forget_is_saved(void) {
+    char path[] = "/tmp/dsyforget.XXXXXX";
+    int fd = mkstemp(path);
+    close(fd);
+    struct dsy_mem *m = dsymem_new(8);
+    dsymem_epoch_token(m, "r1");
+    feed(m, "a.test", 5, 1, 0, 100);
+    feed(m, "b.test", 6, 1, 0, 100);
+    check("forget_saved: saved first", 0, dsymem_save_due(m, path, 1000, 110, 0));
+    dsymem_forget(m, DSY_TCP, "a.test");
+    check("forget_saved: saved when due", 0, dsymem_save_due(m, path, 9000, 111, 0));
+    struct dsy_mem *r = dsymem_new(8);
+    dsymem_load(r, path, 112);
+    uint8_t id;
+    check("forget_saved: a is not in the file", 0, dsymem_learned(r, DSY_TCP, "a.test", 112, &id));
+    check("forget_saved: b is", 1, dsymem_learned(r, DSY_TCP, "b.test", 112, &id));
+    dsymem_free(r);
+    dsymem_free(m);
+    unlink(path);
+}
+
 int main(void) {
     first_qualifying_level_wins();
     host_gate_level_via_peek();
@@ -3226,5 +3341,10 @@ int main(void) {
     a_frozen_pin_is_remembered_for_a_day();
     a_frozen_pin_leaves_the_memory_alone();
     a_frozen_pin_outlives_the_results_of_the_name();
+    every_row_is_listed_at_once();
+    a_forgotten_name_leaves_only_itself();
+    a_forget_lifts_the_freeze_of_the_name();
+    a_full_memory_takes_a_new_name_after_a_forget();
+    a_forget_is_saved();
     return unit_done("dsymemmatch");
 }

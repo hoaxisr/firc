@@ -241,3 +241,16 @@ export function probeRefusal(error: unknown, t: (key: string) => string): string
   }
   return t("Request failed");
 }
+
+export function desyncRefusal(error: unknown, t: (key: string) => string): string {
+  const status = error instanceof HttpError ? error.status : 0;
+  const message = error instanceof HttpError ? error.message : "";
+  if (status === 404 || status === 409) return t("This tunnel is no longer a desync tunnel");
+  if (status === 504) return t("The tunnel did not answer, try again");
+  if (status !== 503) return t("Request failed");
+  if (message.includes("starting or stopping"))
+    return t("The tunnel is starting or stopping, try again");
+  if (/the tunnel (is not running|stopped)/.test(message))
+    return t("The tunnel is not running, try again later");
+  return t("Tunnels are not running, try again later");
+}

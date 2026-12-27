@@ -35,6 +35,10 @@ void ctl_emit_svc(const char *url, int ok);
 void ctl_emit_dsy(const char *host, const char *id, uint32_t wins, uint32_t losses, uint64_t at, uint64_t seen,
                   bool quic, bool closed, const char *via, bool learning, uint64_t retry_at, size_t keys);
 void ctl_emit_dsy_reset(size_t keys);
+void ctl_emit_dsy_gone(const char *host, bool quic, size_t keys);
+bool ctl_emit_dsyrow(uint32_t req, const char *host, const char *id, uint32_t wins, uint32_t losses, uint64_t at,
+                     uint64_t seen, bool quic, bool closed, const char *via, bool learning, uint64_t retry_at);
+void ctl_emit_dsyend(uint32_t req, size_t count);
 void ctl_emit_dsyown(const char *id, const struct dsy_own *o, char last[CTL_DSYOWN_LINE]);
 void ctl_emit_bw(int running, const char *mode, uint64_t spent);
 void ctl_emit_bw_node(int index, const char *node, double mbps, uint64_t bytes, int admitted, const char *why,

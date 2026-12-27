@@ -21,6 +21,8 @@ struct ctln_hooks {
     void (*net)(void);
     int (*names_cmd)(FILE *in, char **line, size_t *cap, int all);
     void (*names_ack)(int count);
+    void (*list)(uint32_t req);
+    void (*forget)(uint32_t req, int quic, const char *name);
 };
 
 #define CTLN_REFUSED_MAX 4096

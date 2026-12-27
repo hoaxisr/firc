@@ -6,6 +6,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
 #include <signal.h>
@@ -45,6 +46,7 @@ extern char **environ;
 #define NUDGE_SETTLE_S 2
 #define SVC_INTERVAL_MIN_S 300
 #define SVC_INTERVAL_MAX_S 86400
+#define ASK_S 3
 
 static const char k_inb_verb[] = "inbounds\n";
 static const char k_wake_verb[] = "wake\n";
@@ -53,6 +55,8 @@ static const char k_clear_verb[] = "clear\n";
 static const char k_fallback_verb[] = "fallback ";
 static const char k_svc_verb[] = "svc ";
 static const char k_net_verb[] = "net\n";
+static const char k_list_verb[] = "list";
+static const char k_forget_verb[] = "forget";
 
 typedef struct {
     bool inb;
@@ -65,6 +69,17 @@ typedef struct {
     char code[24];
     char why[96];
 } ref_t;
+
+typedef struct ask {
+    struct ask *next;
+    struct slot *sl;
+    uint32_t req;
+    int timer;
+    firc_dsy_entry_t *rows;
+    size_t n;
+    firc_dsy_ask_fn fn;
+    void *ud;
+} ask_t;
 
 typedef struct slot {
     firc_tunsup_t *s;
@@ -134,6 +149,7 @@ typedef struct slot {
     uint32_t n_keys;
     firc_dsy_own_t own[FIRC_DSY_OWN_MAX];
     size_t n_own;
+    ask_t *asks;
     char **svc;
     size_t n_svc;
 } slot_t;
@@ -154,6 +170,7 @@ struct firc_tunsup {
     bool stopped;
     uint64_t seq;
     uint32_t gate_seq;
+    uint32_t ask_seq;
     char tcp_pool[2][INET6_ADDRSTRLEN + 4];
     char *check_url;
     int svc_interval_s;
@@ -330,8 +347,41 @@ static void own_clear(slot_t *sl)
     sl->n_own = 0;
 }
 
+static ask_t *ask_find(slot_t *sl, uint32_t req)
+{
+    ask_t *a = sl->asks;
+    while (a != NULL && a->req != req) {
+        a = a->next;
+    }
+    return a;
+}
+
+static void ask_done(ask_t *a, firc_err_t err)
+{
+    ask_t **at = &a->sl->asks;
+    while (*at != a) {
+        at = &(*at)->next;
+    }
+    *at = a->next;
+    drop_timer(a->sl->s, &a->timer);
+    a->fn(err, a->rows, a->n, a->ud);
+    free(a->rows);
+    free(a);
+}
+
+static void ask_late(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    ask_t *a = ud;
+    a->timer = 0;
+    ask_done(a, FIRC_ERR_TIMEOUT);
+}
+
 static void release_io(slot_t *sl)
 {
+    while (sl->asks != NULL) {
+        ask_done(sl->asks, FIRC_ERR_IO);
+    }
     close_in(sl);
     drop_fd(sl->s, &sl->out_fd);
     drop_fd(sl->s, &sl->err_fd);
@@ -984,30 +1034,14 @@ static void drop_forgotten(slot_t *sl, int64_t now_s)
     sl->n_dsy = kept;
 }
 
-static void keep_dsy(slot_t *sl, const firc_tev_t *ev)
+static void dsy_drop(slot_t *sl, size_t at)
 {
-    sl->n_keys = ev->dsy_keys;
-    if (ev->dsy_reset) {
-        sl->n_dsy = 0;
-        own_clear(sl);
-        return;
-    }
-    drop_forgotten(sl, ev->seen);
-    size_t at = dsy_find(sl, ev->key, ev->dsy_quic);
-    if (at == sl->n_dsy && sl->n_dsy == FIRC_TUN_DSY_KEEP) {
-        at = dsy_oldest_none(sl);
-        if (at == sl->n_dsy) {
-            if (dsy_none(ev->dsy_via, ev->dsy_strategy, ev->wins)) {
-                return;
-            }
-            at = 0;
-        }
-    }
-    if (at < sl->n_dsy) {
-        memmove(&sl->dsy[at], &sl->dsy[at + 1], (sl->n_dsy - at - 1) * sizeof sl->dsy[0]);
-        sl->n_dsy--;
-    }
-    firc_dsy_entry_t *e = &sl->dsy[sl->n_dsy++];
+    memmove(&sl->dsy[at], &sl->dsy[at + 1], (sl->n_dsy - at - 1) * sizeof sl->dsy[0]);
+    sl->n_dsy--;
+}
+
+static void dsy_fill(firc_dsy_entry_t *e, const firc_tev_t *ev)
+{
     memcpy(e->key, ev->key, sizeof e->key);
     memcpy(e->strategy, ev->dsy_strategy, sizeof e->strategy);
     e->wins = ev->wins;
@@ -1019,6 +1053,54 @@ static void keep_dsy(slot_t *sl, const firc_tev_t *ev)
     e->via = ev->dsy_via;
     e->learning = ev->dsy_learning;
     e->retry_at = ev->retry_at;
+}
+
+static void keep_dsy(slot_t *sl, const firc_tev_t *ev)
+{
+    sl->n_keys = ev->dsy_keys;
+    if (ev->dsy_reset) {
+        sl->n_dsy = 0;
+        own_clear(sl);
+        return;
+    }
+    size_t at = dsy_find(sl, ev->key, ev->dsy_quic);
+    if (ev->dsy_gone) {
+        if (at < sl->n_dsy) {
+            dsy_drop(sl, at);
+        }
+        return;
+    }
+    drop_forgotten(sl, ev->seen);
+    at = dsy_find(sl, ev->key, ev->dsy_quic);
+    if (at == sl->n_dsy && sl->n_dsy == FIRC_TUN_DSY_KEEP) {
+        at = dsy_oldest_none(sl);
+        if (at == sl->n_dsy) {
+            if (dsy_none(ev->dsy_via, ev->dsy_strategy, ev->wins)) {
+                return;
+            }
+            at = 0;
+        }
+    }
+    if (at < sl->n_dsy) {
+        dsy_drop(sl, at);
+    }
+    dsy_fill(&sl->dsy[sl->n_dsy++], ev);
+}
+
+static void on_ask_line(slot_t *sl, const firc_tev_t *ev)
+{
+    ask_t *a = ask_find(sl, ev->req);
+    if (a == NULL) {
+        return;
+    }
+    if (ev->kind == FIRC_TEV_DSYEND) {
+        if (a->rows != NULL && a->n != (size_t)ev->count) {
+            firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "strategy memory: %zu of %d names were readable", a->n, ev->count);
+        }
+        ask_done(a, a->rows == NULL && ev->count == 0 ? FIRC_ERR_NOENT : FIRC_OK);
+    } else if (a->rows != NULL && a->n < FIRC_TUN_DSY_MAX) {
+        dsy_fill(&a->rows[a->n++], ev);
+    }
 }
 
 static void keep_own(slot_t *sl, const firc_tev_t *ev)
@@ -1135,6 +1217,10 @@ static void on_out_line(const char *line, size_t len, void *ud)
         if (sl->cfg.desync) {
             keep_dsy(sl, &ev);
         }
+        return;
+    case FIRC_TEV_DSYROW:
+    case FIRC_TEV_DSYEND:
+        on_ask_line(sl, &ev);
         return;
     case FIRC_TEV_DSYOWN:
         if (sl->cfg.desync) {
@@ -2497,6 +2583,19 @@ static firc_err_t keep_tail(slot_t *sl, const char *tail, size_t len)
     return FIRC_OK;
 }
 
+static firc_err_t send_text(slot_t *sl, const char *text, size_t len)
+{
+    size_t done = 0;
+    firc_err_t err = write_out(sl, text, len, &done);
+    if (err == FIRC_OK && done < len) {
+        err = keep_tail(sl, text + done, len - done);
+    }
+    if (err != FIRC_OK && err != FIRC_ERR_IO && done > 0) {
+        restart_child(sl);
+    }
+    return err;
+}
+
 static bool token_ok(const char *t, size_t len)
 {
     if (t == NULL || len == 0 || len > 15) {
@@ -2603,11 +2702,7 @@ firc_err_t firc_tunsup_command(firc_tunsup_t *s, const char *id, firc_tun_cmd_t 
         text = framed;
         len += vl + 1;
     }
-    size_t done = 0;
-    firc_err_t err = write_out(sl, text, len, &done);
-    if (err == FIRC_OK && done < len) {
-        err = keep_tail(sl, text + done, len - done);
-    }
+    firc_err_t err = send_text(sl, text, len);
     if (err == FIRC_OK && kind == FIRC_TUN_CMD_INBOUNDS) {
         pend_push(sl, true, ih, in_n);
         ih = NULL;
@@ -2615,9 +2710,6 @@ firc_err_t firc_tunsup_command(firc_tunsup_t *s, const char *id, firc_tun_cmd_t 
     free(ih);
     free(framed);
     if (err != FIRC_OK) {
-        if (err != FIRC_ERR_IO && done > 0) {
-            restart_child(sl);
-        }
         return err;
     }
     if (counted) {
@@ -2625,6 +2717,48 @@ firc_err_t firc_tunsup_command(firc_tunsup_t *s, const char *id, firc_tun_cmd_t 
         *n_want += n_expect;
         arm_ack(sl);
     }
+    return FIRC_OK;
+}
+
+firc_err_t firc_tunsup_desync_ask(firc_tunsup_t *s, const char *id, const char *forget, bool quic, firc_dsy_ask_fn fn,
+                                  void *ud)
+{
+    assert(pthread_equal(s->loop_thread, pthread_self()));
+    slot_t *sl = find_slot(s, id);
+    if (!live(sl) || !sl->cfg.desync) {
+        return FIRC_ERR_STATE;
+    }
+    ask_t *a = calloc(1, sizeof *a);
+    if (a == NULL) {
+        return FIRC_ERR_NOMEM;
+    }
+    *a = (ask_t){.sl = sl, .fn = fn, .ud = ud};
+    a->rows = forget == NULL ? malloc(FIRC_TUN_DSY_MAX * sizeof *a->rows) : NULL;
+    if (forget == NULL && a->rows == NULL) {
+        free(a);
+        return FIRC_ERR_NOMEM;
+    }
+    s->ask_seq = s->ask_seq == UINT32_MAX ? 1 : s->ask_seq + 1;
+    a->req = s->ask_seq;
+    char line[FIRC_DSY_KEY_MAX + 32];
+    int len = forget == NULL ? snprintf(line, sizeof line, "%s %" PRIu32 "\n", k_list_verb, a->req)
+                             : snprintf(line, sizeof line, "%s %" PRIu32 " %s %s\n", k_forget_verb, a->req,
+                                        quic ? "quic" : "tcp", forget);
+    firc_err_t err = len > 0 && (size_t)len < sizeof line ? FIRC_OK : FIRC_ERR_INVAL;
+    if (err == FIRC_OK) {
+        err = firc_loop_add_timer(s->loop, (uint64_t)ASK_S * (uint64_t)s->second_ms, 0, ask_late, a, &a->timer);
+    }
+    if (err == FIRC_OK) {
+        err = send_text(sl, line, (size_t)len);
+    }
+    if (err != FIRC_OK) {
+        drop_timer(s, &a->timer);
+        free(a->rows);
+        free(a);
+        return err;
+    }
+    a->next = sl->asks;
+    sl->asks = a;
     return FIRC_OK;
 }
 

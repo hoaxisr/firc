@@ -166,6 +166,28 @@ static void on_fallback(int up) {
     pthread_mutex_unlock(&g_mu);
 }
 
+static char g_mem_cmds[8][64];
+static int g_mem_cmd_n;
+
+static void on_mem_cmd(const char *text) {
+    pthread_mutex_lock(&g_mu);
+    if (g_mem_cmd_n < 8) snprintf(g_mem_cmds[g_mem_cmd_n], sizeof g_mem_cmds[0], "%s", text);
+    g_mem_cmd_n++;
+    pthread_mutex_unlock(&g_mu);
+}
+
+static void on_list(uint32_t req) {
+    char t[64];
+    snprintf(t, sizeof t, "list %lu", (unsigned long)req);
+    on_mem_cmd(t);
+}
+
+static void on_forget(uint32_t req, int quic, const char *name) {
+    char t[64];
+    snprintf(t, sizeof t, "forget %lu %d %s", (unsigned long)req, quic, name);
+    on_mem_cmd(t);
+}
+
 static int g_names_all[8], g_names_n, g_names_acks[8], g_names_ack_n;
 
 static int on_names_cmd(FILE *in, char **line, size_t *cap, int all) {
@@ -358,7 +380,7 @@ int main(void) {
     transport_pin_host("dlpin1");
     struct cm_addr pool = cm_v4(htonl(0xc6120000u)), fake1 = cm_v4(htonl(0xc6120001u)), fake3 = cm_v4(htonl(0xc6120003u));
     ctlmap_init(&pool, 15, &(struct cm_addr){ { 0 } }, 0);
-    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear, on_fallback, on_refused, on_svc, on_net, on_names_cmd, on_names_ack };
+    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear, on_fallback, on_refused, on_svc, on_net, on_names_cmd, on_names_ack, on_list, on_forget };
     check("resolver thread started", 0, ctln_start(&h));
     int p[2];
     if (pipe(p) != 0) return 2;
@@ -396,6 +418,9 @@ int main(void) {
     unlink(fpath);
     int sf = dup(2);
     dup2(fo, 2);
+    put("list 1\nforget 4294967295 tcp a.test\nforget 3 quic b.test\n"
+        "list\nlist 0\nlist -1\nlist 4294967296\nlist 1 2\nlist 1x\n"
+        "forget 3 udp b.test\nforget 3 tcp\nforget 3 tcp \nforget 3 tcp a b\nforget tcp a.test\nforget 0 tcp a.test\n");
     put("fallback up\nfallback down\nfallback sideways\nfallback\nfallback up \nFallback down\n"
         "map\n198.18.0.6 1.2.3.4\n\n");
     int fmaps = wait_for(&g_map_ack_n, 4, 1000);
@@ -411,7 +436,11 @@ int main(void) {
     check("fallback_verbs_reach_the_hook: two exact verbs", 2, g_fallback_n);
     check("fallback_verbs_reach_the_hook: up passes 1", 1, g_fallback_ups[0]);
     check("fallback_verbs_reach_the_hook: down passes 0", 0, g_fallback_ups[1]);
-    check("fallback_verbs_reach_the_hook: four inexact lines warned", 4, count_in(fout, "unknown command"));
+    check("inexact fallback, list and forget lines warned", 16, count_in(fout, "unknown command"));
+    check("memory_verbs_reach_the_hooks: three exact verbs", 3, g_mem_cmd_n);
+    check_str("memory_verbs_reach_the_hooks: list", "list 1", g_mem_cmds[0]);
+    check_str("memory_verbs_reach_the_hooks: forget tcp", "forget 4294967295 0 a.test", g_mem_cmds[1]);
+    check_str("memory_verbs_reach_the_hooks: forget quic", "forget 3 1 b.test", g_mem_cmds[2]);
     pthread_mutex_unlock(&g_mu);
     settle();
     /* catches: an empty or partial set published before any of its nodes resolves */

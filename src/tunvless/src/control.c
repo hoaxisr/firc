@@ -7,7 +7,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
+
+#define ROW_BACKLOG 8192
+#define ROW_STEP_MS 2
+#define ROW_WAIT_MS 3000
 
 static int g_on;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -242,10 +248,11 @@ void ctl_emit_no_node(int retry_s) {
     emit(l, (size_t)n);
 }
 
-void ctl_emit_dsy(const char *host, const char *id, uint32_t wins, uint32_t losses, uint64_t at, uint64_t seen,
-                  bool quic, bool closed, const char *via, bool learning, uint64_t retry_at, size_t keys) {
-    char k[300], l[600], v[64] = "";
-    if (!ctl_json_str(k, sizeof k, host)) return;
+static bool dsy_body(char *out, size_t cap, const char *host, const char *id, uint32_t wins, uint32_t losses,
+                     uint64_t at, uint64_t seen, bool quic, bool closed, const char *via, bool learning,
+                     uint64_t retry_at) {
+    char k[300], v[64] = "";
+    if (!ctl_json_str(k, sizeof k, host)) return false;
     bool fb = via && strcmp(via, "fallback") == 0;
     if (fb && learning)
         snprintf(v, sizeof v, ",\"via\":\"fallback\",\"learning\":true");
@@ -253,11 +260,52 @@ void ctl_emit_dsy(const char *host, const char *id, uint32_t wins, uint32_t loss
         snprintf(v, sizeof v, ",\"via\":\"fallback\",\"retryAt\":%" PRIu64, retry_at);
     else if (via)
         snprintf(v, sizeof v, ",\"via\":\"%s\"", fb ? "fallback" : "desync");
-    int n = snprintf(l, sizeof l,
-                     "{\"type\":\"dsy\",\"key\":%s,\"id\":\"%s\",\"wins\":%" PRIu32 ",\"losses\":%" PRIu32
-                     ",\"at\":%" PRIu64 ",\"seen\":%" PRIu64 "%s%s%s,\"keys\":%zu}\n",
+    int n = snprintf(out, cap,
+                     "\"key\":%s,\"id\":\"%s\",\"wins\":%" PRIu32 ",\"losses\":%" PRIu32 ",\"at\":%" PRIu64
+                     ",\"seen\":%" PRIu64 "%s%s%s",
                      k, id, wins, losses, at, seen, quic ? ",\"proto\":\"quic\"" : "",
-                     quic && closed ? ",\"closed\":true" : "", v, keys);
+                     quic && closed ? ",\"closed\":true" : "", v);
+    return n > 0 && (size_t)n < cap;
+}
+
+void ctl_emit_dsy(const char *host, const char *id, uint32_t wins, uint32_t losses, uint64_t at, uint64_t seen,
+                  bool quic, bool closed, const char *via, bool learning, uint64_t retry_at, size_t keys) {
+    char b[560], l[620];
+    if (!dsy_body(b, sizeof b, host, id, wins, losses, at, seen, quic, closed, via, learning, retry_at)) return;
+    int n = snprintf(l, sizeof l, "{\"type\":\"dsy\",%s,\"keys\":%zu}\n", b, keys);
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+}
+
+static bool out_has_room(void) {
+    int held = 0;
+    for (int i = 0; i < ROW_WAIT_MS / ROW_STEP_MS; i++) {
+        if (ioctl(1, FIONREAD, &held) != 0 || held < ROW_BACKLOG) return true;
+        nanosleep(&(struct timespec){ .tv_nsec = ROW_STEP_MS * 1000000L }, NULL);
+    }
+    return false;
+}
+
+bool ctl_emit_dsyrow(uint32_t req, const char *host, const char *id, uint32_t wins, uint32_t losses, uint64_t at,
+                     uint64_t seen, bool quic, bool closed, const char *via, bool learning, uint64_t retry_at) {
+    char b[560], l[620];
+    if (!dsy_body(b, sizeof b, host, id, wins, losses, at, seen, quic, closed, via, learning, retry_at)) return true;
+    int n = snprintf(l, sizeof l, "{\"type\":\"dsyrow\",\"req\":%" PRIu32 ",%s}\n", req, b);
+    if (!out_has_room()) return false;
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+    return true;
+}
+
+void ctl_emit_dsyend(uint32_t req, size_t count) {
+    char l[80];
+    int n = snprintf(l, sizeof l, "{\"type\":\"dsyend\",\"req\":%" PRIu32 ",\"count\":%zu}\n", req, count);
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+}
+
+void ctl_emit_dsy_gone(const char *host, bool quic, size_t keys) {
+    char k[300], l[400];
+    if (!ctl_json_str(k, sizeof k, host)) return;
+    int n = snprintf(l, sizeof l, "{\"type\":\"dsy\",\"gone\":true,\"key\":%s%s,\"keys\":%zu}\n", k,
+                     quic ? ",\"proto\":\"quic\"" : "", keys);
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
 }
 

@@ -3307,6 +3307,15 @@ firc_err_t firc_tunrun_desync_clear(firc_tunrun_t *t, const char *id)
     return FIRC_OK;
 }
 
+firc_err_t firc_tunrun_desync_ask(firc_tunrun_t *t, const char *id, const char *forget, bool quic, firc_dsy_ask_fn fn,
+                                  void *ud)
+{
+    if (t->stopped || find(&t->cur, id) < 0 || !firc_tunsup_has_child(t->sup, id)) {
+        return FIRC_ERR_NOENT;
+    }
+    return firc_tunsup_desync_ask(t->sup, id, forget, quic, fn, ud);
+}
+
 uint64_t firc_tunrun_start_seq(const firc_tunrun_t *t)
 {
     return firc_tunsup_start_seq(t->sup);

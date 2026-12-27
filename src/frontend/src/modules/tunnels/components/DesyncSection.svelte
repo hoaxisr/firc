@@ -5,18 +5,18 @@
   import { interfaces } from "../../../data/interfaces.svelte";
   import { locale, t } from "../../../data/locale.svelte";
   import { ask } from "../../../utils/confirm.svelte";
-  import { strategies } from "../strategies.svelte";
   import { search } from "../strategy-search.svelte";
   import { STATE_POLL_MS, type TunnelsStore } from "../tunnels.svelte";
   import AdvancedSection from "./AdvancedSection.svelte";
+  import DesyncMemoryDialog from "./DesyncMemoryDialog.svelte";
+  import DesyncTable from "./DesyncTable.svelte";
   import RouterPoliciesRow from "./RouterPoliciesRow.svelte";
   import UplinkSelect from "./UplinkSelect.svelte";
 
   import { ChevronRight, Clear } from "../../../components/ui/icons";
   import type { DesyncKey, Tunnel } from "../../../types";
-  import { groupedRows, offerFor, rowVerdict, unopened, unopenedText } from "../desync";
-  import { describeId, pinFault } from "../strategies";
-  import { agoText, fallbackOptions } from "../tunnel-editor";
+  import { groupedRows, offerFor, unopened, unopenedText, type MemorySort } from "../desync";
+  import { fallbackOptions } from "../tunnel-editor";
   import { plain, type ClientTunnel } from "../tunnels-data";
 
   let { store, tunnel = $bindable() }: { store: TunnelsStore; tunnel: ClientTunnel } = $props();
@@ -28,16 +28,9 @@
   const groups = $derived(store.desyncGroups[tunnel.id] ?? []);
   const sections = $derived(groupedRows(groups, rows));
   let expanded = $state<Record<string, boolean>>({});
-  const columns = $derived([
-    { key: "key", label: t("Name") },
-    { key: "strategy", label: t("Strategy") },
-    { key: "wins", label: t("Worked") },
-    { key: "losses", label: t("Failed") },
-    { key: "at", label: t("Changed") },
-  ] as const);
-  type SortKey = (typeof columns)[number]["key"];
-  type Sort = { key: SortKey; direction: "asc" | "desc" };
-  let sorts = $state<Partial<Record<string, Sort>>>({});
+  let sorts = $state<Partial<Record<string, MemorySort>>>({});
+  let whole = $state(false);
+  const total = $derived(store.stateOf(tunnel.id)?.desyncKeys ?? 0);
   const tunnels = $derived(plain(store.data as Tunnel[]));
   const fallbackState = $derived(store.stateOf(tunnel.id)?.fallback);
   const fallbackChoices = $derived(fallbackOptions(tunnel, tunnels, interfaces.list, t));
@@ -68,36 +61,9 @@
     else tunnel.desyncFallback = value;
   }
 
-  function toggleSort(id: string, key: SortKey) {
-    const current = sorts[id];
-    sorts[id] = {
-      key,
-      direction: current?.key === key && current.direction === "asc" ? "desc" : "asc",
-    };
-  }
-
-  const faultOf = (row: DesyncKey) =>
-    strategies.loaded && !strategies.failed ? pinFault(row, strategies.rows) : "";
-  const verdictOf = (row: DesyncKey) => rowVerdict(row, t, faultOf(row));
-
-  function sortRows(entries: DesyncKey[], sort: Sort | undefined) {
-    if (!sort) return entries;
-    const { key, direction } = sort;
-    return [...entries].sort((a, b) => {
-      const cmp =
-        key === "strategy"
-          ? verdictOf(a).localeCompare(verdictOf(b), undefined, { numeric: true })
-          : key === "key"
-            ? a.key.localeCompare(b.key)
-            : a[key] - b[key];
-      return direction === "asc" ? cmp : -cmp;
-    });
-  }
-
-  function about(row: DesyncKey) {
-    const played = row.via !== "fallback" && !row.closed && row.wins > 0 ? row.strategy : "";
-    const id = row.pinned ?? played;
-    return id && !faultOf(row) ? describeId(id, strategies.rows, t, locale.current) : "";
+  function find(offer: ReturnType<typeof offerFor>) {
+    whole = false;
+    search.open(offer);
   }
 
   async function clear() {
@@ -130,58 +96,7 @@
       </div>
     {/if}
     <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            {#each columns as column (column.key)}
-              {@const sort = sorts[id]}
-              <th
-                class:num={column.key === "wins" || column.key === "losses"}
-                aria-sort={sort?.key === column.key
-                  ? sort.direction === "asc"
-                    ? "ascending"
-                    : "descending"
-                  : undefined}
-              >
-                <button type="button" class="sort" onclick={() => toggleSort(id, column.key)}>
-                  {column.label}
-                  {#if sort?.key === column.key}
-                    <span class="sort-dir" class:desc={sort.direction === "desc"}>
-                      <ChevronRight size={12} />
-                    </span>
-                  {/if}
-                </button>
-              </th>
-            {/each}
-          </tr>
-        </thead>
-        <tbody>
-          {#each sortRows(entries, sorts[id]) as row (row.proto + row.key)}
-            {@const how = about(row)}
-            {@const free = row.pinned === undefined}
-            {@const away = free && row.via === "fallback" && !row.closed}
-            {@const off = free
-              ? !away && (row.closed || row.wins === 0)
-              : !row.pinned || faultOf(row) !== ""}
-            <tr data-desync-row={row.key} data-desync-proto={row.proto}>
-              <td class="key"
-                >{row.key}{#if row.proto === "quic"}<span class="badge" data-desync-quic>QUIC</span
-                  >{/if}</td
-              >
-              <td class:off data-desync-verdict
-                >{#if away}<span
-                    class="badge via"
-                    class:quiet={!row.learning}
-                    data-desync-via={row.learning ? "learning" : "none"}>{verdictOf(row)}</span
-                  >{:else}{verdictOf(row)}{/if}{#if how}<span class="how">{how}</span>{/if}</td
-              >
-              <td class="num" data-label={t("Worked")}>{row.wins}</td>
-              <td class="num" data-label={t("Failed")}>{row.losses}</td>
-              <td class="ago">{t("{ago} ago").replace("{ago}", () => agoText(now, row.at, t))}</td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
+      <DesyncTable rows={entries} {now} bind:sort={sorts[id]} />
     </div>
   {/if}
 {/snippet}
@@ -189,7 +104,11 @@
 <section class="sec" data-desync-memory>
   <div class="sec-h">
     <span>{t("Strategy memory")}</span>
-    <span class="count">{rows.length}</span>
+    <span class="count" data-desync-count
+      >{total > rows.length
+        ? t("{n} of {total}").replace("{n}", String(rows.length)).replace("{total}", String(total))
+        : rows.length}</span
+    >
     {#if store.desyncStale[tunnel.id]}
       <span class="stale" data-desync-stale>{t("Could not refresh")}</span>
     {/if}
@@ -232,7 +151,28 @@
   {:else}
     {@render memoryTable(rows, "", unopened(rows))}
   {/if}
+  {#if rows.length > 0}
+    <div class="more">
+      <Button
+        small
+        class="find-btn"
+        aria-haspopup="dialog"
+        onclick={() => (whole = true)}
+        data-desync-all>{t("Show all names")}</Button
+      >
+    </div>
+  {/if}
 </section>
+
+{#if whole}
+  <DesyncMemoryDialog
+    {store}
+    tunnel={{ id: tunnel.id, device: tunnel.device }}
+    canFind={enabled}
+    onclose={() => (whole = false)}
+    onfind={find}
+  />
+{/if}
 
 <section class="sec" data-desync-connection>
   <div class="sec-h">
@@ -375,91 +315,11 @@
     padding-bottom: 6px;
     border-top: 1px solid var(--bg-light);
   }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 0.9rem;
-  }
-  th,
-  td {
-    padding: 6px 14px;
-    text-align: left;
-    overflow-wrap: anywhere;
-  }
-  th:nth-child(n + 3),
-  td:nth-child(n + 3) {
-    white-space: nowrap;
-  }
-  th {
-    color: var(--text-2);
-    font-weight: 600;
-    font-size: 0.8rem;
-  }
-  .sort {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 0;
-    border: 0;
-    background: none;
-    color: inherit;
-    font: inherit;
-    cursor: pointer;
-  }
-  .sort:hover,
-  .sort-dir {
-    color: var(--text);
-  }
-  .sort-dir {
-    display: inline-flex;
-    transform: rotate(-90deg);
-  }
-  .sort-dir.desc {
-    transform: rotate(90deg);
-  }
-  tbody tr {
+  .more {
+    display: flex;
+    justify-content: flex-end;
+    padding: 10px 14px;
     border-top: 1px solid var(--bg-light);
-  }
-  .num {
-    text-align: right;
-    font-variant-numeric: tabular-nums;
-  }
-  .key {
-    font-family: var(--font-mono, monospace);
-  }
-  .ago {
-    color: var(--text-2);
-  }
-  .off {
-    color: var(--text-2);
-  }
-  .how {
-    display: block;
-    color: var(--text-2);
-    font-size: 0.8rem;
-    line-height: 1.3;
-    text-wrap: pretty;
-  }
-  .badge {
-    margin-left: 8px;
-    padding: 1px 6px;
-    border-radius: 1rem;
-    background: color-mix(in oklab, var(--accent) 22%, transparent);
-    color: var(--accent);
-    font-family: inherit;
-    font-size: 0.7rem;
-    font-weight: 600;
-    white-space: nowrap;
-    vertical-align: 1px;
-  }
-  .via {
-    margin-left: -6px;
-    vertical-align: baseline;
-    font-size: 0.8rem;
-  }
-  .via.quiet {
-    background: var(--bg-light);
-    color: var(--text-2);
   }
   .sec :global(.row) {
     display: grid;
@@ -486,56 +346,6 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
-  }
-  @media (min-width: 901px) {
-    th:first-child {
-      width: 36%;
-    }
-    th:nth-child(n + 3) {
-      width: 1px;
-    }
-  }
-  @media (max-width: 900px) {
-    thead {
-      display: block;
-    }
-    thead tr {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 4px 12px;
-      padding: 6px 14px;
-    }
-    th {
-      padding: 0;
-    }
-    table,
-    tbody {
-      display: block;
-    }
-    tbody tr {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 2px 14px;
-      padding: 6px 14px;
-    }
-    td {
-      padding: 0;
-    }
-    td.key,
-    td[data-desync-verdict] {
-      flex: 1 0 100%;
-      min-width: 0;
-    }
-    td.num {
-      text-align: left;
-    }
-    td[data-label]::before {
-      content: attr(data-label) ": ";
-      color: var(--text-2);
-    }
-    .ago {
-      margin-left: auto;
-    }
   }
   @media (max-width: 700px) {
     .sec :global(.row) {

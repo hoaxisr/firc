@@ -346,6 +346,8 @@ static void teardown(void *ud)
     }
     setenv("FAKE_MODE", "ok", 1);
     unsetenv("FAKE_EVENTS");
+    unsetenv("FAKE_ASK_1");
+    unsetenv("FAKE_ASK_2");
     if (g_rt.open) {
         close(g_rt.p[0]);
         close(g_rt.p[1]);
@@ -2169,6 +2171,182 @@ TEST desync_snapshot_says_when_the_table_is_full(void)
     PASS();
 }
 
+#define ALL_PATH "/api/v1/tunnels/d/desync?all=1"
+#define ALL_ROW(req, key, id, proto) \
+    "{\"type\":\"dsyrow\",\"req\":" #req ",\"key\":\"" key "\",\"id\":\"" id "\",\"wins\":2,\"losses\":1,\"at\":1700000009" proto "}\n"
+#define ALL_QUIC ",\"proto\":\"quic\""
+#define ALL_END(req, n) "{\"type\":\"dsyend\",\"req\":" #req ",\"count\":" #n "}"
+#define ALL_WANT(key, id, proto) \
+    "{\"key\":\"" key "\",\"strategy\":\"" id "\",\"wins\":2,\"losses\":1,\"at\":1700000009,\"proto\":\"" proto "\",\"closed\":false"
+
+TEST the_whole_memory_reads_as_the_card_does(void)
+{
+    g_with_pipeline = true;
+    start_live_desync();
+    setenv("FAKE_ASK_1", ALL_ROW(1, "one.example", "golden:4", "") ALL_ROW(1, "one.example", "quic:3", ALL_QUIC)
+           ALL_ROW(1, "a.example", "none", "") ALL_ROW(1, "far.test", "user:cut", "") ALL_END(1, 4), 1);
+    hx_t *h = hx_start(DSY_LIVE, 0);
+    ASSERT(h != NULL);
+    on_loop(h, desync_group_rules);
+    ASSERT(wait_desync_keys("d", 41, 3000));
+    g_pins_on = true;
+    cJSON *ans = NULL;
+    int code = call_api("GET", ALL_PATH, NULL, &ans);
+    g_pins_on = false;
+    ASSERT_EQ(200, code);
+    ASSERT(same_json(ans, "{\"keys\":[" ALL_WANT("one.example", "golden:4", "tcp") "}," ALL_WANT("one.example", "quic:3", "quic") "},"
+                          ALL_WANT("a.example", "none", "tcp") ",\"pinned\":\"user:cut\"}," ALL_WANT("far.test", "user:cut", "tcp") "}],"
+                          "\"groups\":[{\"id\":\"000000a1\",\"name\":\"First\",\"keys\":[\"one.example\"]},"
+                          "{\"id\":\"000000a2\",\"name\":\"Second\",\"keys\":[\"one.example\",\"a.example\"]}]}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync?all=0", NULL, &ans));
+    ASSERT_EQ(3, cJSON_GetArraySize(at(ans, "keys")));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST two_whole_memories_at_once_are_both_answered(void)
+{
+    start_live_desync();
+    setenv("FAKE_ASK_1", ALL_ROW(1, "first.example", "golden:4", ""), 1);
+    setenv("FAKE_ASK_2", ALL_ROW(2, "second.example", "golden:4", "") ALL_END(2, 1) "\nrows 0\n"
+           ALL_ROW(1, "third.example", "golden:4", "") ALL_END(1, 2), 1);
+    ASSERT(hx_start(DSY_LIVE, 0) != NULL);
+    ASSERT(wait_desync_keys("d", 41, 3000));
+    int one = send_request("GET", ALL_PATH, NULL, true);
+    ASSERT(one >= 0);
+    sleep_ms(200);
+    int two = send_request("GET", ALL_PATH, NULL, true);
+    ASSERT(two >= 0);
+    ASSERT_EQ(200, read_answer(two, g_raw, sizeof g_raw, 15));
+    ASSERT(strstr(g_raw, "second.example") != NULL);
+    ASSERT(strstr(g_raw, "first.example") == NULL);
+    ASSERT_EQ(200, read_answer(one, g_raw, sizeof g_raw, 15));
+    ASSERT(strstr(g_raw, "first.example") != NULL);
+    ASSERT(strstr(g_raw, "third.example") != NULL);
+    ASSERT(strstr(g_raw, "second.example") == NULL);
+    PASS();
+}
+
+TEST a_memory_of_1024_rows_is_answered_whole(void)
+{
+    start_live_desync();
+    setenv("FAKE_ASK_1", "rows 1024\n" ALL_END(1, 1024), 1);
+    ASSERT(hx_start(DSY_LIVE, 0) != NULL);
+    ASSERT(wait_desync_keys("d", 41, 3000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("GET", ALL_PATH, NULL, &ans));
+    ASSERT_EQ(1024, cJSON_GetArraySize(at(ans, "keys")));
+    ASSERT_STR_EQ("n1023.a-usual-length.example", at(cJSON_GetArrayItem(at(ans, "keys"), 1023), "key")->valuestring);
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST the_whole_memory_504_when_the_child_is_silent(void)
+{
+    start_live_desync();
+    ASSERT(hx_start(DSY_LIVE, 0) != NULL);
+    ASSERT(wait_desync_keys("d", 41, 3000));
+    int fd = send_request("GET", ALL_PATH, NULL, true);
+    ASSERT(fd >= 0);
+    close(fd);
+    cJSON *ans = NULL;
+    int64_t t0 = now_ms();
+    ASSERT_EQ(504, call_api("GET", ALL_PATH, NULL, &ans));
+    int64_t took = now_ms() - t0;
+    ASSERT(took >= 2900 && took < 6000);
+    ASSERT(same_json(ans, "{\"error\":\"the tunnel did not answer in time\"}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST the_whole_memory_503_when_the_child_dies(void)
+{
+    start_live_desync();
+    setenv("FAKE_ASK_1", ALL_ROW(1, "first.example", "golden:4", "") "die", 1);
+    ASSERT(hx_start(DSY_LIVE, 0) != NULL);
+    ASSERT(wait_desync_keys("d", 41, 3000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(503, call_api("GET", ALL_PATH, NULL, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"the tunnel stopped before it answered\"}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST the_whole_memory_503_without_a_ready_child(void)
+{
+    ASSERT(hx_start("tunnels:\n  - id: d\n    device: tunvless0\n    enable: false\n    desync: true\n", 0) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(503, call_api("GET", ALL_PATH, NULL, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"the tunnel is not running\"}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(503, call_api("POST", "/api/v1/tunnels/d/desync/forget", "{\"key\":\"a.example\",\"proto\":\"tcp\"}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"the tunnel is not running\"}"));
+    cJSON_Delete(ans);
+    hx_stop(g_hx);
+    setenv("FAKE_MODE", "noread", 1);
+    ASSERT(hx_start("tunnels:\n  - id: d\n    device: tunvless0\n    desync: true\n", 0) != NULL);
+    ASSERT(wait_for_status("d", "starting", 3000));
+    ASSERT_EQ(503, call_api("GET", ALL_PATH, NULL, &ans));
+    ASSERT(same_json(ans, "{\"error\":\"the tunnel is starting or stopping, try again\"}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST forget_route_drops_one_row(void)
+{
+    start_live_desync();
+    setenv("FAKE_ASK_1", "{\"type\":\"dsy\",\"gone\":true,\"key\":\"one.example\",\"keys\":40}\n" ALL_END(1, 1), 1);
+    setenv("FAKE_ASK_2", ALL_END(2, 0), 1);
+    ASSERT(hx_start(DSY_LIVE, 0) != NULL);
+    ASSERT(wait_desync_keys("d", 41, 3000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(204, call_api("POST", "/api/v1/tunnels/d/desync/forget", "{\"key\":\"one.example\",\"proto\":\"tcp\"}", &ans));
+    ASSERT(ans == NULL);
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/d/desync", NULL, &ans));
+    ASSERT_EQ(2, cJSON_GetArraySize(at(ans, "keys")));
+    ASSERT_STR_EQ("two.example", at(cJSON_GetArrayItem(at(ans, "keys"), 0), "key")->valuestring);
+    ASSERT_STR_EQ("three.test", at(cJSON_GetArrayItem(at(ans, "keys"), 1), "key")->valuestring);
+    cJSON_Delete(ans);
+    ASSERT(wait_desync_keys("d", 40, 1000));
+    ASSERT_EQ(404, call_api("POST", "/api/v1/tunnels/d/desync/forget", "{\"key\":\"one.example\",\"proto\":\"quic\"}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"the tunnel does not remember this name\"}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST forget_route_refuses_what_is_no_row(void)
+{
+    start_live_desync();
+    ASSERT(hx_start(DSY_LIVE, 0) != NULL);
+    ASSERT(wait_desync_keys("d", 41, 3000));
+    static const char *const no_key[] = {
+        "{\"proto\":\"tcp\"}", "{\"key\":\"\",\"proto\":\"tcp\"}", "{\"key\":\"A.example\",\"proto\":\"tcp\"}",
+        "{\"key\":\"a b\",\"proto\":\"tcp\"}", "{\"key\":\"a\\nclear\",\"proto\":\"tcp\"}", "{\"key\":1,\"proto\":\"tcp\"}", "",
+    };
+    cJSON *ans = NULL;
+    for (size_t i = 0; i < sizeof no_key / sizeof no_key[0]; i++) {
+        ASSERT_EQm(no_key[i], 400, call_api("POST", "/api/v1/tunnels/d/desync/forget", no_key[i], &ans));
+        ASSERT(same_json(ans, "{\"error\":\"key must be a name from the memory\"}"));
+        cJSON_Delete(ans);
+    }
+    static const char *const no_proto[] = {
+        "{\"key\":\"a.example\"}", "{\"key\":\"a.example\",\"proto\":\"udp\"}", "{\"key\":\"a.example\",\"proto\":7}",
+    };
+    for (size_t i = 0; i < sizeof no_proto / sizeof no_proto[0]; i++) {
+        ASSERT_EQm(no_proto[i], 400, call_api("POST", "/api/v1/tunnels/d/desync/forget", no_proto[i], &ans));
+        ASSERT(same_json(ans, "{\"error\":\"proto must be tcp or quic\"}"));
+        cJSON_Delete(ans);
+    }
+    ASSERT_EQ(404, call_api("POST", "/api/v1/tunnels/zz/desync/forget", "{\"key\":\"a.example\",\"proto\":\"tcp\"}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"no tunnel with this id\"}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(409, call_api("POST", "/api/v1/tunnels/a/desync/forget", "{\"key\":\"a.example\",\"proto\":\"tcp\"}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"not a desync tunnel\"}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
 TEST desync_snapshot_empty_when_not_live(void)
 {
     ASSERT(hx_start("tunnels:\n  - id: d\n    device: tunvless0\n    enable: false\n    desync: true\n", 0) != NULL);
@@ -3538,6 +3716,14 @@ SUITE(tunnels_api)
     RUN_TEST(state_reports_fallback_target_and_up);
     RUN_TEST(desync_snapshot_marks_pinned_rows);
     RUN_TEST(desync_snapshot_says_when_the_table_is_full);
+    RUN_TEST(the_whole_memory_reads_as_the_card_does);
+    RUN_TEST(two_whole_memories_at_once_are_both_answered);
+    RUN_TEST(a_memory_of_1024_rows_is_answered_whole);
+    RUN_TEST(the_whole_memory_504_when_the_child_is_silent);
+    RUN_TEST(the_whole_memory_503_when_the_child_dies);
+    RUN_TEST(the_whole_memory_503_without_a_ready_child);
+    RUN_TEST(forget_route_drops_one_row);
+    RUN_TEST(forget_route_refuses_what_is_no_row);
     RUN_TEST(desync_snapshot_empty_when_not_live);
     RUN_TEST(desync_snapshot_404);
     RUN_TEST(desync_snapshot_409_nodes_tunnel);

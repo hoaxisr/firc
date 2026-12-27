@@ -7,7 +7,7 @@ import { streamSSE } from "hono/streaming";
 import { settingsTimeoutRefusal } from "../src/modules/settings/dns-proxy.ts";
 import type { Interfaces } from "../src/types.ts";
 import { isSinkAnswer } from "../src/utils/device-validators.ts";
-import { desyncView, pinnedBy } from "./desync-view.ts";
+import { desyncView, manyRows, pinnedBy } from "./desync-view.ts";
 import { fallbackRefusal, groupHasResolver, keptFallback } from "./group-resolve.ts";
 import { activeOf, listOf, moveUp, type MockIfaceState } from "./move-up.ts";
 import { MockStrategies } from "./strategies.ts";
@@ -1931,6 +1931,7 @@ const desyncRows = (tn: any): any[] => {
         proto: "tcp",
         closed: false,
       },
+      ...manyRows(804, at),
     ]);
   }
   return DESYNC_MEMORY.get(tn.id) as any[];
@@ -2325,10 +2326,14 @@ app.post(`${API_BASE}/tunnels/:id/restart`, (c) => {
 });
 
 app.get(`${API_BASE}/tunnels/:id/desync`, (c) => {
+  const whole = c.req.query("all") === "1";
   const tn = TUNNELS.find((x: any) => x.id === c.req.param("id"));
   if (!tn) return c.json({ error: "no tunnel with this id" }, 404);
   if (!tn.desync) return c.json({ error: "not a desync tunnel" }, 409);
-  const rows = desyncRows(tn);
+  if (whole && !tn.enable) return c.json({ error: "the tunnel is not running" }, 503);
+  const rows = whole
+    ? [...desyncRows(tn)].sort((a, b) => a.key.localeCompare(b.key))
+    : desyncRows(tn).slice(0, 32);
   const on = groupsOn(tn);
   const known = STRATEGIES.rows([], true).strategies;
   const plays = (key: string, proto: "tcp" | "quic") => {
@@ -2341,9 +2346,28 @@ app.get(`${API_BASE}/tunnels/:id/desync`, (c) => {
   const groups = on.map(({ id, name, rules }) => ({
     id,
     name,
-    keys: names.filter((key) => rules.some(({ rule }: any) => rule === key)),
+    keys: names.filter((key) =>
+      rules.some(({ rule }: any) => rule === key || key.endsWith(`.${rule}`)),
+    ),
   }));
-  return c.json({ keys, groups, ...(rows.length >= 32 ? { full: true } : {}) });
+  return c.json({ keys, groups, ...(!whole && rows.length >= 32 ? { full: true } : {}) });
+});
+
+app.post(`${API_BASE}/tunnels/:id/desync/forget`, async (c) => {
+  const tn = TUNNELS.find((x: any) => x.id === c.req.param("id"));
+  if (!tn) return c.json({ error: "no tunnel with this id" }, 404);
+  if (!tn.desync) return c.json({ error: "not a desync tunnel" }, 409);
+  const { key, proto } = await c.req.json();
+  if (!/^[a-z0-9.-]{1,253}$/.test(key))
+    return c.json({ error: "key must be a name from the memory" }, 400);
+  if (proto !== "tcp" && proto !== "quic")
+    return c.json({ error: "proto must be tcp or quic" }, 400);
+  if (!tn.enable) return c.json({ error: "the tunnel is not running" }, 503);
+  const rows = desyncRows(tn);
+  const at = rows.findIndex((row) => row.key === key && row.proto === proto);
+  if (at < 0) return c.json({ error: "the tunnel does not remember this name" }, 404);
+  rows.splice(at, 1);
+  return c.body(null, 204);
 });
 
 app.post(`${API_BASE}/tunnels/:id/desync/clear`, (c) => {

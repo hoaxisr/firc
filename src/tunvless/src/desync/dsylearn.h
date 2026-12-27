@@ -49,6 +49,7 @@ struct dsyl_job {
     uint8_t tried;
     bool cut;
     uint32_t gen;
+    uint32_t no;
 };
 
 struct dsyl_queue {
@@ -56,6 +57,7 @@ struct dsyl_queue {
     int n;
     struct dsyl_job run[DSYL_WORKERS];
     int nrun;
+    uint32_t popped;
 };
 
 int dsyl_queue_push(struct dsyl_queue *q, const struct dsyl_job *j, struct dsyl_job *out);
@@ -70,6 +72,7 @@ void dsylearn_stop(void);
 int dsylearn_submit(enum dsy_proto p, const char *name, const uint8_t addr[4], uint16_t port, uint64_t now_ms);
 bool dsylearn_epoch(struct dsy_mem *m, const char *token);
 void dsylearn_clear(struct dsy_mem *m);
+int dsylearn_forget(struct dsy_mem *m, enum dsy_proto p, const char *name);
 void dsylearn_fallback_down(void);
 
 struct dsyl_changed {

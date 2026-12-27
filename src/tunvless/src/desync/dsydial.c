@@ -32,6 +32,7 @@
 #include "dsypin.h"
 #include "../control.h"
 #include "sockmark.h"
+#include "tstack.h"
 
 #define DSY_FLIGHT_CAP 16384
 #define DSY_HELLO_CAP 8192
@@ -1658,7 +1659,7 @@ static int dsy_due(void *sess, uint64_t now_ms, int *next_ms) {
     return SEND_OK;
 }
 
-static void dsy_emit_top(const struct dsy_top *t, size_t keys) {
+static bool dsy_emit_top(const struct dsy_top *t, size_t keys, uint32_t req) {
     const char *via = NULL;
     bool learning = false;
     bool closed = t->closed;
@@ -1678,10 +1679,14 @@ static void dsy_emit_top(const struct dsy_top *t, size_t keys) {
         }
     }
     char sid[48];
-    if (dsystrat_id((enum dsy_proto)t->proto, t->id, sid, sizeof sid) != 0) return;
+    if (dsystrat_id((enum dsy_proto)t->proto, t->id, sid, sizeof sid) != 0) return true;
+    if (req)
+        return ctl_emit_dsyrow(req, t->host, sid, t->wins, t->losses, t->at, t->seen, t->proto == DSY_QUIC, closed,
+                               via, learning, retry_at);
     if (t->proto == DSY_QUIC) dsymem_tell_yields(g_mem, t->host, yields);
     ctl_emit_dsy(t->host, sid, t->wins, t->losses, t->at, t->seen, t->proto == DSY_QUIC, closed, via, learning,
                  retry_at, keys);
+    return true;
 }
 
 static void dsy_emit_turned(const struct dsy_top *t, size_t n) {
@@ -1692,7 +1697,7 @@ static void dsy_emit_turned(const struct dsy_top *t, size_t n) {
             dsymem_top(g_mem, DSY_QUIC, t[i].host, &quic, dsy_now_s()) != 1)
             continue;
         if (!keys) keys = dsymem_keys(g_mem, dsy_now_s());
-        dsy_emit_top(&quic, keys);
+        dsy_emit_top(&quic, keys, 0);
     }
 }
 
@@ -1710,7 +1715,7 @@ static void dsy_emit_stale(struct dsy_top *t, uint64_t now_ms) {
 
 static void dsy_emit_tops(const struct dsy_top *t, size_t n) {
     size_t keys = n ? dsymem_keys(g_mem, dsy_now_s()) : 0;
-    for (size_t i = 0; i < n; i++) dsy_emit_top(&t[i], keys);
+    for (size_t i = 0; i < n; i++) dsy_emit_top(&t[i], keys, 0);
     dsy_emit_turned(t, n);
     if (n) g_own_due = 1;
 }
@@ -1919,6 +1924,45 @@ void desync_tunnel_clear(void) {
     dsy_emit_own(1);
     pthread_mutex_unlock(&g_emit_mu);
     desync_tunnel_save();
+}
+
+static void *dsy_list(void *arg) {
+    uint32_t req = (uint32_t)(uintptr_t)arg;
+    struct dsy_top *t = malloc(sizeof *t * DSY_MEM_ENTRIES);
+    if (!t) return NULL;
+    size_t n = dsymem_all(g_mem, t, DSY_MEM_ENTRIES, dsy_now_s()), i = 0;
+    while (i < n && dsy_emit_top(&t[i], 0, req)) i++;
+    free(t);
+    if (i == n) ctl_emit_dsyend(req, n);
+    return NULL;
+}
+
+void desync_tunnel_list(uint32_t req) {
+    if (!g_mem) return;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    tstack_set(&a, 128 * 1024);
+    pthread_t th;
+    int err = pthread_create(&th, &a, dsy_list, (void *)(uintptr_t)req);
+    pthread_attr_destroy(&a);
+    if (err) fprintf(stderr, "tunvless[warn]: desync memory not listed: %s\n", strerror(err));
+}
+
+void desync_tunnel_forget(uint32_t req, int quic, const char *name) {
+    if (!g_mem) return;
+    enum dsy_proto p = quic ? DSY_QUIC : DSY_TCP;
+    struct dsy_top t[DSY_SNAPSHOT_KEYS];
+    pthread_mutex_lock(&g_emit_mu);
+    int gone = dsylearn_forget(g_mem, p, name);
+    if (gone) {
+        __atomic_fetch_add(&g_line, 1, __ATOMIC_RELAXED);
+        ctl_emit_dsy_gone(name, quic, dsymem_keys(g_mem, dsy_now_s()));
+        dsy_emit_tops(t, dsymem_recent(g_mem, t, DSY_SNAPSHOT_KEYS, dsy_now_s()));
+        g_own_due = 1;
+    }
+    pthread_mutex_unlock(&g_emit_mu);
+    ctl_emit_dsyend(req, (size_t)gone);
 }
 
 void desync_tunnel_pins_changed(void) {

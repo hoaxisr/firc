@@ -144,6 +144,7 @@ struct dsyl_job dsyl_queue_pop(struct dsyl_queue *q) {
     if (i < 0) i = 0;
     struct dsyl_job j;
     queue_take(q, i, &j);
+    j.no = ++q->popped;
     q->run[q->nrun++] = j;
     return j;
 }
@@ -234,10 +235,17 @@ static void log_verdict(const struct dsyl_job *j, uint8_t id, const char *verdic
             verdict, reason, (unsigned long long)ms);
 }
 
+static int current_locked(const struct dsyl_state *l, const struct dsyl_job *j) {
+    if (j->gen != l->gen) return 0;
+    for (int i = 0; i < l->q.nrun; i++)
+        if (l->q.run[i].no == j->no) return 1;
+    return 0;
+}
+
 static int record_if_current(struct dsyl_state *l, const struct dsyl_job *j, uint8_t id, int success,
                              uint32_t latency_ms, const char *reason, int host_only) {
     pthread_mutex_lock(&l->mu);
-    int cur = j->gen == l->gen;
+    int cur = current_locked(l, j);
     if (cur) dsymem_record_learn(l->mem, (enum dsy_proto)j->proto, j->name, id, success, latency_ms, reason,
                                  wall_s(), host_only);
     pthread_mutex_unlock(&l->mu);
@@ -246,7 +254,7 @@ static int record_if_current(struct dsyl_state *l, const struct dsyl_job *j, uin
 
 static void skipped_if_current(struct dsyl_state *l, const struct dsyl_job *j, uint8_t id, int unfit) {
     pthread_mutex_lock(&l->mu);
-    if (j->gen == l->gen) dsymem_skipped(l->mem, id, unfit, wall_s());
+    if (current_locked(l, j)) dsymem_skipped(l->mem, id, unfit, wall_s());
     pthread_mutex_unlock(&l->mu);
 }
 
@@ -262,7 +270,7 @@ static void unopened(struct dsyl_state *l, const struct dsyl_job *j, uint8_t id,
 
 static int is_stale(struct dsyl_state *l, const struct dsyl_job *j) {
     pthread_mutex_lock(&l->mu);
-    int stale = j->gen != l->gen;
+    int stale = !current_locked(l, j);
     pthread_mutex_unlock(&l->mu);
     return stale;
 }
@@ -473,12 +481,12 @@ static void *worker(void *arg) {
         int stale = 0;
         int won = sweep(l, &j, &stale);
         pthread_mutex_lock(&l->mu);
+        if (!current_locked(l, &j)) stale = 1;
         for (int i = 0; i < l->q.nrun; i++)
-            if (l->q.run[i].gen == j.gen && same_job(&l->q.run[i], &j)) {
+            if (l->q.run[i].no == j.no) {
                 l->q.run[i] = l->q.run[--l->q.nrun];
                 break;
             }
-        if (j.gen != l->gen) stale = 1;
         if (won == DSYL_YIELD && !stale && !l->stop) dsyl_queue_push(&l->q, &j, NULL);
         if (!stale) changed_locked(l, j.proto, j.name);
         char line[DSYMEM_HOST_MAX + 96];
@@ -630,6 +638,32 @@ void dsylearn_clear(struct dsy_mem *m) {
     dsymem_clear(m);
     drop_locked(l);
     pthread_mutex_unlock(&l->mu);
+}
+
+int dsylearn_forget(struct dsy_mem *m, enum dsy_proto p, const char *name) {
+    struct dsyl_state *l = learner();
+    if (!l) return dsymem_forget(m, p, name);
+    struct dsyl_job j;
+    j.proto = (uint8_t)p;
+    snprintf(j.name, sizeof j.name, "%s", name);
+    pthread_mutex_lock(&l->mu);
+    int gone = dsymem_forget(m, p, name);
+    struct dsyl_job out;
+    for (int i = l->q.n - 1; i >= 0; i--)
+        if (same_job(&l->q.v[i], &j)) {
+            queue_take(&l->q, i, &out);
+            gone = 1;
+        }
+    for (int i = l->q.nrun - 1; i >= 0; i--)
+        if (same_job(&l->q.run[i], &j)) {
+            l->q.run[i] = l->q.run[--l->q.nrun];
+            gone = 1;
+        }
+    for (int i = l->ch.n - 1; i >= 0; i--)
+        if (l->ch.v[i].proto == j.proto && strcmp(l->ch.v[i].name, name) == 0) l->ch.v[i] = l->ch.v[--l->ch.n];
+    dsyl_backoff_forget(&l->bo, j.proto, name);
+    pthread_mutex_unlock(&l->mu);
+    return gone;
 }
 
 void dsylearn_fallback_down(void) {

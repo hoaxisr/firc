@@ -1469,10 +1469,42 @@ static bool put_pinned(cJSON *e, const firc_pin_table_t *pins, const firc_dsy_en
     return cJSON_AddStringToObject(e, "pinned", strcmp(id, "!") == 0 ? "" : id) != NULL;
 }
 
+static int by_key(const void *a, const void *b)
+{
+    const firc_dsy_entry_t *x = *(const firc_dsy_entry_t *const *)a, *y = *(const firc_dsy_entry_t *const *)b;
+    int d = strcmp(x->key, y->key);
+    return d != 0 ? d : (x > y) - (x < y);
+}
+
+static bool *repeated_keys(const firc_dsy_entry_t *rows, size_t n)
+{
+    bool *seen = calloc(n + 1, sizeof *seen);
+    const firc_dsy_entry_t **at = calloc(n + 1, sizeof *at);
+    if (seen == NULL || at == NULL) {
+        free(seen);
+        free(at);
+        return NULL;
+    }
+    for (size_t i = 0; i < n; i++) {
+        at[i] = &rows[i];
+    }
+    qsort(at, n, sizeof *at, by_key);
+    for (size_t i = 1; i < n; i++) {
+        seen[at[i] - rows] = strcmp(at[i]->key, at[i - 1]->key) == 0;
+    }
+    free(at);
+    return seen;
+}
+
 static cJSON *desync_groups(firc_tunnels_ctx_t *ctx, const char *device, const firc_dsy_entry_t *rows, size_t n)
 {
     cJSON *a = cJSON_CreateArray();
     const firc_ruleset_snapshot_t *snap = firc_app_dns_snapshot(ctx->app);
+    bool *seen = repeated_keys(rows, n);
+    if (seen == NULL) {
+        cJSON_Delete(a);
+        return NULL;
+    }
     for (size_t i = 0; a != NULL && snap != NULL && i < snap->n_groups; i++) {
         const firc_group_snapshot_t *gs = snap->groups[i];
         firc_ruleset_t *rs = firc_app_find_group_by_id(ctx->app, gs->id);
@@ -1487,14 +1519,7 @@ static cJSON *desync_groups(firc_tunnels_ctx_t *ctx, const char *device, const f
         bool ok = o != NULL && keys != NULL && cJSON_AddStringToObject(o, "id", id) != NULL &&
                   cJSON_AddStringToObject(o, "name", g->name != NULL ? g->name : "") != NULL;
         for (size_t j = 0; ok && j < n; j++) {
-            bool seen = false;
-            for (size_t k = 0; k < j; k++) {
-                if (strcmp(rows[j].key, rows[k].key) == 0) {
-                    seen = true;
-                    break;
-                }
-            }
-            if (!seen && firc_matcher_match(gs->matcher, rows[j].key)) {
+            if (!seen[j] && firc_matcher_match(gs->matcher, rows[j].key)) {
                 cJSON *s = cJSON_CreateString(rows[j].key);
                 ok = s != NULL && cJSON_AddItemToArray(keys, s);
                 if (!ok) {
@@ -1510,21 +1535,16 @@ static cJSON *desync_groups(firc_tunnels_ctx_t *ctx, const char *device, const f
         if (!ok || !cJSON_AddItemToArray(a, o)) {
             cJSON_Delete(o);
             cJSON_Delete(a);
-            return NULL;
+            a = NULL;
         }
     }
+    free(seen);
     return a;
 }
 
-static void handle_desync_snapshot(firc_http_req_t *req, firc_http_res_t *res, void *ud)
+static cJSON *desync_json(firc_tunnels_ctx_t *ctx, const firc_tunnel_t *t, const firc_dsy_entry_t *rows, size_t n,
+                          bool full)
 {
-    firc_tunnels_ctx_t *ctx = ud;
-    const firc_tunnel_t *t = desync_target(ctx, req, res);
-    if (t == NULL) {
-        return;
-    }
-    firc_dsy_entry_t rows[FIRC_TUN_DSY_KEEP];
-    size_t n = firc_tunrun_desync_snapshot(ctx->run, t->id, rows, FIRC_TUN_DSY_KEEP);
     int dev = firc_tunnel_ktcp_dev(t);
     const firc_pin_table_t *pins = dev >= 0 && ctx->app != NULL ? firc_app_pin_table(ctx->app, (uint8_t)dev) : NULL;
     cJSON *o = cJSON_CreateObject();
@@ -1550,7 +1570,7 @@ static void handle_desync_snapshot(firc_http_req_t *req, firc_http_res_t *res, v
         a = NULL;
     }
     cJSON_Delete(a);
-    if (ok && firc_tunrun_desync_full(ctx->run, t->id)) {
+    if (ok && full) {
         ok = cJSON_AddTrueToObject(o, "full") != NULL;
     }
     if (ok) {
@@ -1565,10 +1585,119 @@ static void handle_desync_snapshot(firc_http_req_t *req, firc_http_res_t *res, v
     }
     if (!ok) {
         cJSON_Delete(o);
+        return NULL;
+    }
+    return o;
+}
+
+typedef struct {
+    firc_tunnels_ctx_t *ctx;
+    firc_http_deferred_t *pending;
+    bool list;
+    char id[FIRC_TUNNEL_ID_CAP];
+} desync_call_t;
+
+static void finish_json(firc_http_deferred_t *d, int status, cJSON *o)
+{
+    char *text = o != NULL ? firc_json_dump(o) : NULL;
+    cJSON_Delete(o);
+    if (text == NULL) {
+        status = 500;
+        text = strdup("{\"error\":\"out of memory\"}");
+    }
+    firc_http_deferred_finish(d, status, "application/json; charset=utf-8", (uint8_t *)text,
+                              text != NULL ? strlen(text) : 0);
+}
+
+static void desync_answered(firc_err_t err, const firc_dsy_entry_t *rows, size_t n, void *ud)
+{
+    desync_call_t *c = ud;
+    const firc_tunnel_t *t = err == FIRC_OK ? saved_tunnel(c->ctx, c->id) : NULL;
+    if (err == FIRC_ERR_TIMEOUT) {
+        finish_json(c->pending, 504, firc_json_error("the tunnel did not answer in time"));
+    } else if (err == FIRC_ERR_NOENT) {
+        finish_json(c->pending, 404, firc_json_error("the tunnel does not remember this name"));
+    } else if (err != FIRC_OK) {
+        finish_json(c->pending, 503, firc_json_error("the tunnel stopped before it answered"));
+    } else if (!c->list) {
+        firc_http_deferred_finish(c->pending, 204, NULL, NULL, 0);
+    } else if (t == NULL) {
+        finish_json(c->pending, 404, firc_json_error("no tunnel with this id"));
+    } else {
+        finish_json(c->pending, 200, desync_json(c->ctx, t, rows, n, false));
+    }
+    free(c);
+}
+
+static void desync_ask(firc_tunnels_ctx_t *ctx, firc_http_res_t *res, const char *id, const char *forget, bool quic)
+{
+    desync_call_t *c = calloc(1, sizeof *c);
+    if (c == NULL) {
+        firc_http_res_write_error(res, 500, "out of memory");
+        return;
+    }
+    c->ctx = ctx;
+    c->list = forget == NULL;
+    snprintf(c->id, sizeof c->id, "%s", id);
+    firc_err_t err = firc_tunrun_desync_ask(ctx->run, id, forget, quic, desync_answered, c);
+    if (err != FIRC_OK) {
+        free(c);
+    }
+    if (err == FIRC_ERR_NOENT) {
+        firc_http_res_write_error(res, 503, "the tunnel is not running");
+    } else if (err == FIRC_ERR_STATE) {
+        firc_http_res_write_error(res, 503, "the tunnel is starting or stopping, try again");
+    } else if (err != FIRC_OK) {
+        firc_http_res_write_error(res, 500, "the request could not be sent to the tunnel");
+    } else {
+        c->pending = firc_http_res_defer(res, NULL, NULL);
+        if (c->pending == NULL) {
+            firc_http_res_write_error(res, 500, "out of memory");
+        }
+    }
+}
+
+static void handle_desync_snapshot(firc_http_req_t *req, firc_http_res_t *res, void *ud)
+{
+    firc_tunnels_ctx_t *ctx = ud;
+    const firc_tunnel_t *t = desync_target(ctx, req, res);
+    if (t == NULL) {
+        return;
+    }
+    const char *all = firc_http_req_query(req, "all");
+    if (all != NULL && strcmp(all, "1") == 0) {
+        desync_ask(ctx, res, t->id, NULL, false);
+        return;
+    }
+    firc_dsy_entry_t rows[FIRC_TUN_DSY_KEEP];
+    size_t n = firc_tunrun_desync_snapshot(ctx->run, t->id, rows, FIRC_TUN_DSY_KEEP);
+    cJSON *o = desync_json(ctx, t, rows, n, firc_tunrun_desync_full(ctx->run, t->id));
+    if (o == NULL) {
         firc_http_res_write_error(res, 500, "out of memory");
         return;
     }
     firc_http_res_write_json(res, 200, o);
+}
+
+static void handle_desync_forget(firc_http_req_t *req, firc_http_res_t *res, void *ud)
+{
+    firc_tunnels_ctx_t *ctx = ud;
+    const firc_tunnel_t *t = desync_target(ctx, req, res);
+    if (t == NULL) {
+        return;
+    }
+    cJSON *body = parse_body_json(req);
+    const cJSON *key = cJSON_GetObjectItemCaseSensitive(body, "key");
+    const cJSON *proto = cJSON_GetObjectItemCaseSensitive(body, "proto");
+    bool quic = cJSON_IsString(proto) && strcmp(proto->valuestring, "quic") == 0;
+    if (!cJSON_IsString(key) || !firc_dsy_key_ok(key->valuestring)) {
+        firc_http_res_write_error(res, 400, "key must be a name from the memory");
+    } else if (!quic && (!cJSON_IsString(proto) || strcmp(proto->valuestring, "tcp") != 0)) {
+        firc_http_res_write_error(res, 400, "proto must be tcp or quic");
+    } else {
+        desync_ask(ctx, res, t->id, key->valuestring, quic);
+    }
+    cJSON_Delete(body);
 }
 
 static void handle_desync_clear(firc_http_req_t *req, firc_http_res_t *res, void *ud)
@@ -2410,6 +2539,7 @@ void firc_tunnels_register_routes(firc_httpd_t *h, firc_tunnels_ctx_t *ctx)
     must_route(h, "POST", "/api/v1/tunnels/{id}/restart", handle_restart, ctx);
     must_route(h, "GET", "/api/v1/tunnels/{id}/desync", handle_desync_snapshot, ctx);
     must_route(h, "POST", "/api/v1/tunnels/{id}/desync/clear", handle_desync_clear, ctx);
+    must_route(h, "POST", "/api/v1/tunnels/{id}/desync/forget", handle_desync_forget, ctx);
 }
 
 void firc_tunnels_api_close(firc_tunnels_ctx_t *ctx)

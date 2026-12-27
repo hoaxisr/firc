@@ -85,6 +85,22 @@ answer() {
     while IFS= read -r l; do
         case "$l" in 'epoch '* | clear | net | 'fallback '*) printf '%s\n' "$l" >> "$IN"; continue ;; esac
         case "$l" in
+        'list '* | 'forget '*)
+            printf '%s\n' "$l" >> "$IN"
+            r=${l#* }
+            r=${r%% *}
+            eval "ev=\${FAKE_ASK_$r:-}"
+            while IFS= read -r x; do
+                case "$x" in
+                die) exit 1 ;;
+                'rows '*) awk -v r="$r" -v c="${x#rows }" 'BEGIN { for (i = 0; i < c; i++)
+                    printf "{\"type\":\"dsyrow\",\"req\":%d,\"key\":\"n%d.a-usual-length.example\",\"id\":\"golden:7\",\"wins\":%d,\"losses\":1,\"at\":1700000000,\"seen\":1700000600,\"via\":\"desync\"}\n", r, i, i }' ;;
+                ?*) printf '%s\n' "$x" ;;
+                esac
+            done <<EOF
+$ev
+EOF
+            continue ;;
         'svc '*)
             printf '%s\n' "$l" >> "$IN"
             while IFS= read -r x; do

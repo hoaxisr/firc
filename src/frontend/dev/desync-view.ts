@@ -29,3 +29,36 @@ export function pinnedBy(groups: any[], key: string, proto: string): string | un
   });
   return new Set(pins).size > 1 ? "" : pins[0] || undefined;
 }
+
+const WORDS =
+  "video cdn img static api news shop forum mail music maps cloud play media blog wiki game store chat docs";
+const DOMAINS = "youtube.com discord.com example.com example.net example.org primer.test";
+
+export function manyRows(n: number, now: number): any[] {
+  const words = WORDS.split(" ");
+  const domains = DOMAINS.split(" ");
+  let seed = 7;
+  const pick = (max: number) => (seed = (seed * 16807) % 2147483647) % max;
+  return Array.from({ length: n }, (_, i) => {
+    const quic = pick(4) === 0;
+    const lost = pick(9) === 0;
+    const own = !quic && pick(5) === 0;
+    return {
+      key: `${words[pick(words.length)]}${i + 1}.${domains[pick(domains.length)]}`,
+      strategy: lost
+        ? "none"
+        : own
+          ? "user:discord-split"
+          : quic
+            ? `quic:${1 + pick(25)}`
+            : pick(4) === 0
+              ? `silver:${1 + pick(18)}`
+              : `golden:${1 + pick(45)}`,
+      wins: lost ? 0 : 1 + pick(90),
+      losses: pick(9),
+      at: now - 7300 - i * 95,
+      proto: quic ? "quic" : "tcp",
+      closed: quic && lost,
+    };
+  });
+}

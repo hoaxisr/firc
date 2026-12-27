@@ -668,6 +668,67 @@ TEST parse_dsy_reads_string_ids(void)
     PASS();
 }
 
+TEST a_list_row_reads_as_an_event_row_with_a_request(void)
+{
+    firc_tev_t e = parse("{\"type\":\"dsyrow\",\"req\":7,\"key\":\"q.example\",\"id\":\"quic:3\",\"wins\":4,\"losses\":25,"
+                         "\"at\":9,\"seen\":11,\"proto\":\"quic\",\"closed\":true,\"via\":\"fallback\",\"retryAt\":70}");
+    ASSERT_EQ(FIRC_TEV_DSYROW, e.kind);
+    ASSERT_EQ(7u, e.req);
+    ASSERT_STR_EQ("q.example", e.key);
+    ASSERT_STR_EQ("quic:3", e.dsy_strategy);
+    ASSERT_EQ(4u, e.wins);
+    ASSERT_EQ(25u, e.losses);
+    ASSERT_EQ(9, e.at);
+    ASSERT_EQ(11, e.seen);
+    ASSERT(e.dsy_quic);
+    ASSERT(e.dsy_closed);
+    ASSERT_EQ(FIRC_DSY_VIA_FALLBACK, e.dsy_via);
+    ASSERT_EQ(70, e.retry_at);
+    static const char *const bad[] = {
+        "{\"type\":\"dsyrow\",\"key\":\"a\",\"id\":\"none\",\"wins\":1,\"losses\":0,\"at\":5}",
+        "{\"type\":\"dsyrow\",\"req\":0,\"key\":\"a\",\"id\":\"none\",\"wins\":1,\"losses\":0,\"at\":5}",
+        "{\"type\":\"dsyrow\",\"req\":-1,\"key\":\"a\",\"id\":\"none\",\"wins\":1,\"losses\":0,\"at\":5}",
+        "{\"type\":\"dsyrow\",\"req\":1,\"key\":\"A\",\"id\":\"none\",\"wins\":1,\"losses\":0,\"at\":5}",
+        "{\"type\":\"dsyrow\",\"req\":1,\"key\":\"a\\u0000b\",\"id\":\"none\",\"wins\":1,\"losses\":0,\"at\":5}",
+        "{\"type\":\"dsyrow\",\"req\":1,\"key\":\"a\",\"id\":\"quic:3\",\"wins\":1,\"losses\":0,\"at\":5}",
+        "{\"type\":\"dsyrow\",\"req\":1,\"key\":\"a\",\"id\":\"none\",\"wins\":1,\"losses\":0}",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        ASSERT_EQ_FMTm(bad[i], FIRC_TEV_BAD, parse(bad[i]).kind, "%d");
+    }
+    PASS();
+}
+
+TEST a_list_end_reads_the_request_and_the_count(void)
+{
+    firc_tev_t e = parse("{\"type\":\"dsyend\",\"req\":4294967295,\"count\":1024}");
+    ASSERT_EQ(FIRC_TEV_DSYEND, e.kind);
+    ASSERT_EQ(4294967295u, e.req);
+    ASSERT_EQ(1024, e.count);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"dsyend\",\"req\":1}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"dsyend\",\"count\":1}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"dsyend\",\"req\":0,\"count\":1}").kind);
+    PASS();
+}
+
+TEST a_gone_row_names_the_host_the_protocol_and_the_total(void)
+{
+    firc_tev_t e = parse("{\"type\":\"dsy\",\"gone\":true,\"key\":\"a.example\",\"proto\":\"quic\",\"keys\":811}");
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT(e.dsy_gone);
+    ASSERT(e.dsy_quic);
+    ASSERT_STR_EQ("a.example", e.key);
+    ASSERT_EQ(811u, e.dsy_keys);
+    e = parse("{\"type\":\"dsy\",\"gone\":true,\"key\":\"a.example\",\"keys\":0}");
+    ASSERT_EQ(FIRC_TEV_DSY, e.kind);
+    ASSERT_FALSE(e.dsy_quic);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"dsy\",\"gone\":true,\"keys\":1}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"dsy\",\"gone\":true,\"key\":\"a.example\"}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"dsy\",\"gone\":false,\"key\":\"a.example\",\"keys\":1}").kind);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"dsy\",\"gone\":true,\"key\":\"a.example\",\"proto\":\"udp\",\"keys\":1}").kind);
+    PASS();
+}
+
 TEST parse_dsy_reads_proto_and_closed(void)
 {
     firc_tev_t e = parse("{\"type\":\"dsy\",\"key\":\"q.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":9,\"proto\":\"quic\",\"closed\":true,\"keys\":3}");
@@ -1300,6 +1361,9 @@ int main(int argc, char **argv)
     RUN_TEST(parse_dsy_reads_string_ids);
     RUN_TEST(tunproto_parses_dsy_reset);
     RUN_TEST(parse_dsy_reads_proto_and_closed);
+    RUN_TEST(a_list_row_reads_as_an_event_row_with_a_request);
+    RUN_TEST(a_list_end_reads_the_request_and_the_count);
+    RUN_TEST(a_gone_row_names_the_host_the_protocol_and_the_total);
     RUN_TEST(parse_dsy_defaults_tcp_open);
     RUN_TEST(parse_dsy_reads_seen);
     RUN_TEST(parse_dsy_reads_via_learning_retry_at);

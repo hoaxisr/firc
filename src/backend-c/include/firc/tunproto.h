@@ -52,6 +52,8 @@ typedef enum {
     FIRC_TEV_IBYTES,
     FIRC_TEV_INBOUNDS,
     FIRC_TEV_DSY,
+    FIRC_TEV_DSYROW,
+    FIRC_TEV_DSYEND,
     FIRC_TEV_DSYOWN,
     FIRC_TEV_CHECK,
     FIRC_TEV_REFUSED,
@@ -94,7 +96,9 @@ typedef struct {
     int ttfb_ms;
     char code[24];
     char arg[64];
+    uint32_t req;
     bool dsy_reset;
+    bool dsy_gone;
     bool dsy_quic;
     bool dsy_closed;
     char dsy_strategy[FIRC_DSY_STRATEGY_MAX + 1];
@@ -126,6 +130,7 @@ void firc_tun_event_parse(const char *line, size_t len, firc_tev_t *out);
 bool firc_tun_code_ok(const char *s);
 #define FIRC_DSY_QUIC_N 25
 
+bool firc_dsy_key_ok(const char *key);
 bool firc_dsy_strategy_ok(const char *id, bool quic);
 bool firc_dsy_user_name_ok(const char *name);
 

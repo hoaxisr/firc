@@ -3,7 +3,9 @@
 #include "ckcode.h"
 #include "dsymem.h"
 #include <fcntl.h>
+#include <pthread.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 static void up_a(void) { ctl_emit_node_up("A", 4); }
@@ -23,6 +25,7 @@ static void map3(void) { ctl_emit_map(3); }
 static void close2(void) { ctl_emit_close(2); }
 static void miss1(void) { ctl_emit_miss("198.18.0.1"); }
 static void bytes_max(void) { ctl_emit_bytes(4294967295u, 0); }
+static char g_long_host[400];
 static void dsy_tcp(void) { ctl_emit_dsy("a.example", "golden:7", 3, 1, 1700000000, 1700000600, false, true, NULL, false, 0, 12); }
 static void dsy_user(void) { ctl_emit_dsy("a.example", "user:my-cut", 1, 0, 5, 6, false, false, NULL, false, 0, 1); }
 static void dsy_quic(void) { ctl_emit_dsy("a.example", "none", 2, 0, 5, 6, true, false, NULL, false, 0, 1); }
@@ -33,6 +36,76 @@ static void dsy_via_learning(void) { ctl_emit_dsy("a.example", "none", 0, 0, 9, 
 static void dsy_via_retry(void) { ctl_emit_dsy("a.example", "golden:3", 0, 46, 9, 10, false, false, "fallback", false, 1700001800, 2); }
 static void dsy_via_plain(void) { ctl_emit_dsy("a.example", "none", 0, 0, 9, 10, false, false, "fallback", false, 0, 2); }
 static void dsy_via_closed(void) { ctl_emit_dsy("a.example", "none", 0, 25, 9, 10, true, true, "fallback", false, 4294967295u, 2); }
+static void dsyrow(void) { ctl_emit_dsyrow(7, "a.example", "golden:3", 0, 46, 9, 10, true, true, "fallback", false, 1700001800); }
+static void dsyrow_bad_name(void) { ctl_emit_dsyrow(7, g_long_host, "none", 0, 0, 0, 0, false, false, NULL, false, 0); }
+static void dsyend(void) { ctl_emit_dsyend(4294967295u, 1024); }
+static void dsygone_tcp(void) { ctl_emit_dsy_gone("a.example", false, 811); }
+static void dsygone_quic(void) { ctl_emit_dsy_gone("a.example", true, 0); }
+
+#define ROW_FLOOD 600
+static int g_row_ok;
+
+static void *row_flood(void *arg) {
+    (void)arg;
+    int ok = 0;
+    for (int i = 0; i < ROW_FLOOD; i++)
+        ok += ctl_emit_dsyrow(1, "a.example", "golden:7", 1, 2, 3, 4, false, false, "desync", false, 0);
+    g_row_ok = ok;
+    return NULL;
+}
+
+static void a_long_list_leaves_room_in_the_pipe(void) {
+    int p[2];
+    if (pipe(p) != 0) return;
+    int saved = dup(1);
+    dup2(p[1], 1);
+    pthread_t t;
+    pthread_create(&t, NULL, row_flood, NULL);
+    int held = 0;
+    for (int i = 0, still = 0; i < 500 && still < 20; i++) {
+        int was = held;
+        usleep(5000);
+        ioctl(p[0], FIONREAD, &held);
+        still = held && held == was ? still + 1 : 0;
+    }
+    int parked = held;
+    long lines = 0;
+    char buf[4096];
+    while (lines < ROW_FLOOD) {
+        ssize_t n = read(p[0], buf, sizeof buf);
+        if (n <= 0) break;
+        for (ssize_t i = 0; i < n; i++) lines += buf[i] == '\n';
+    }
+    pthread_join(t, NULL);
+    dup2(saved, 1);
+    close(saved);
+    close(p[0]);
+    close(p[1]);
+    check("a_long_list_leaves_room_in_the_pipe: it wrote something", 1, parked >= 4096);
+    check("a_long_list_leaves_room_in_the_pipe: and stopped far below 64 KB", 1, parked <= 16384);
+    check("a_long_list_leaves_room_in_the_pipe: every row came once it was read", ROW_FLOOD, lines);
+    check("a_long_list_leaves_room_in_the_pipe: every row was reported written", ROW_FLOOD, g_row_ok);
+}
+
+static void a_reader_that_stopped_ends_the_list(void) {
+    int p[2];
+    if (pipe(p) != 0) return;
+    int saved = dup(1);
+    dup2(p[1], 1);
+    char junk[16384];
+    memset(junk, 'x', sizeof junk);
+    ssize_t w = write(p[1], junk, sizeof junk);
+    bool ok = ctl_emit_dsyrow(1, "a.example", "none", 0, 0, 0, 0, false, false, NULL, false, 0);
+    int held = 0;
+    ioctl(p[0], FIONREAD, &held);
+    dup2(saved, 1);
+    close(saved);
+    close(p[0]);
+    close(p[1]);
+    check("a_reader_that_stopped_ends_the_list: refused", 0, ok);
+    check("a_reader_that_stopped_ends_the_list: nothing written", (long)w, held);
+}
+
 static struct dsy_own g_own;
 static char g_own_last[CTL_DSYOWN_LINE];
 static void own_names(int n, size_t len) {
@@ -197,6 +270,22 @@ int main(void) {
     check_str("dsy_line_carries_via_learning_and_retry_at: fallback alone",
               "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":0,\"losses\":0,\"at\":9,\"seen\":10,\"via\":\"fallback\",\"keys\":2}\n",
               (capture(ev, sizeof ev, dsy_via_plain), ev));
+    check_str("dsyrow_carries_the_request_and_the_same_row",
+              "{\"type\":\"dsyrow\",\"req\":7,\"key\":\"a.example\",\"id\":\"golden:3\",\"wins\":0,\"losses\":46,\"at\":9,\"seen\":10,\"proto\":\"quic\",\"closed\":true,\"via\":\"fallback\",\"retryAt\":1700001800}\n",
+              (capture(ev, sizeof ev, dsyrow), ev));
+    memset(g_long_host, 'a', sizeof g_long_host - 1);
+    check_str("dsyrow_of_an_oversized_name_is_left_out", "", (capture(ev, sizeof ev, dsyrow_bad_name), ev));
+    check_str("dsyend_carries_the_request_and_the_count",
+              "{\"type\":\"dsyend\",\"req\":4294967295,\"count\":1024}\n", (capture(ev, sizeof ev, dsyend), ev));
+    check_str("dsy_gone_names_the_row_and_the_new_total",
+              "{\"type\":\"dsy\",\"gone\":true,\"key\":\"a.example\",\"keys\":811}\n",
+              (capture(ev, sizeof ev, dsygone_tcp), ev));
+    check_str("dsy_gone_says_quic",
+              "{\"type\":\"dsy\",\"gone\":true,\"key\":\"a.example\",\"proto\":\"quic\",\"keys\":0}\n",
+              (capture(ev, sizeof ev, dsygone_quic), ev));
+    a_long_list_leaves_room_in_the_pipe();
+    a_reader_that_stopped_ends_the_list();
+
     check_str("dsy_line_carries_via_learning_and_retry_at: after closed, before keys",
               "{\"type\":\"dsy\",\"key\":\"a.example\",\"id\":\"none\",\"wins\":0,\"losses\":25,\"at\":9,\"seen\":10,\"proto\":\"quic\",\"closed\":true,\"via\":\"fallback\",\"retryAt\":4294967295,\"keys\":2}\n",
               (capture(ev, sizeof ev, dsy_via_closed), ev));

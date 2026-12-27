@@ -24,6 +24,7 @@ import { deviceProblem, fetchViaRefusal, restartingDevices } from "./tunnel-edit
 import {
   defaultDesyncTunnel,
   defaultTunnel,
+  desyncRefusal,
   fieldRefusal,
   MAX_TUNNELS,
   normalizeTunnel,
@@ -37,6 +38,7 @@ import {
 
 export const STATE_POLL_MS = 2000 as const;
 const STATE_TIMEOUT_MS = 4000 as const;
+const MEMORY_TIMEOUT_MS = 10000 as const;
 
 export class TunnelsStore {
   data = $state<ClientTunnel[]>([]);
@@ -255,26 +257,40 @@ export class TunnelsStore {
     try {
       await fetcher.post(`/tunnels/${encodeURIComponent(id)}/desync/clear`, {}, { quiet: true });
     } catch (error) {
-      if (error instanceof HttpError && error.status === 503) {
-        const busy = error.message.includes("starting or stopping");
-        toast.warning(
-          t(
-            busy
-              ? "The tunnel is starting or stopping, try again"
-              : "Tunnels are not running, try again later",
-          ),
-        );
-      } else if (error instanceof HttpError && (error.status === 404 || error.status === 409)) {
-        toast.warning(t("This tunnel is no longer a desync tunnel"));
-      } else {
-        toast.error(t("Request failed"));
-      }
+      const known = error instanceof HttpError && [404, 409, 503].includes(error.status);
+      toast[known ? "warning" : "error"](desyncRefusal(error, t));
       return false;
     }
     this.desyncRows[id] = [];
     this.desyncFull[id] = false;
     this.desyncGroups[id] = (this.desyncGroups[id] ?? []).map((group) => ({ ...group, keys: [] }));
+    const state = this.stateOf(id);
+    if (state?.desyncKeys) state.desyncKeys = 0;
     return true;
+  }
+
+  async wholeMemory(id: string): Promise<DesyncMemoryRes> {
+    const answer = await fetcher.get<DesyncMemoryRes>(
+      `/tunnels/${encodeURIComponent(id)}/desync?all=1`,
+      { quiet: true, signal: AbortSignal.timeout(MEMORY_TIMEOUT_MS) },
+    );
+    return answer ?? {};
+  }
+
+  async forgetDesync(id: string, { key, proto }: DesyncKey): Promise<void> {
+    try {
+      const path = `/tunnels/${encodeURIComponent(id)}/desync/forget`;
+      await fetcher.post(path, { key, proto }, { quiet: true });
+      const state = this.stateOf(id);
+      if (state?.desyncKeys) state.desyncKeys--;
+    } catch (error) {
+      if (!(error instanceof HttpError && error.status === 404)) throw error;
+    }
+    this.desyncRows[id] = (this.desyncRows[id] ?? []).filter(
+      (row) => row.key !== key || row.proto !== proto,
+    );
+    this.#desyncBusy.delete(id);
+    void this.loadDesync(id);
   }
 
   removeTunnel(id: string) {

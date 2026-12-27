@@ -1215,6 +1215,7 @@ static void ctl_start_map(void) {
         .select = noop_select, .ack = noop_ack, .resolve_ms = CTL_RESOLVE_MS, .map_ack = ctl_emit_map,
         .epoch = desync_tunnel_epoch, .clear = desync_tunnel_clear, .fallback = desync_tunnel_fallback,
         .names_cmd = dsypin_read_cmd, .names_ack = pins_ack,
+        .list = desync_tunnel_list, .forget = desync_tunnel_forget,
     };
     int err = ctln_start(&h);
     pthread_attr_t a;

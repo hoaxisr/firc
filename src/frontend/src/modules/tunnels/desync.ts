@@ -45,13 +45,44 @@ export function rowVerdict(
   return strategyLabel(row.strategy, t);
 }
 
+const lacksStrategy = ({ pinned, closed, via, wins }: DesyncKey) =>
+  pinned === undefined && !closed && (via === "fallback" || (!via && wins === 0));
+
+export const memoryFilters = {
+  all: () => true,
+  lost: lacksStrategy,
+  tcp: ({ proto }: DesyncKey) => proto === "tcp",
+  quic: ({ proto }: DesyncKey) => proto === "quic",
+};
+
+export type MemorySort = {
+  key: "key" | "strategy" | "wins" | "losses" | "at";
+  direction: "asc" | "desc";
+};
+
+type Verdict = (row: DesyncKey) => string;
+
+export function sortedRows(rows: DesyncKey[], sort: MemorySort | undefined, verdict: Verdict) {
+  if (!sort) return rows;
+  const { key, direction } = sort;
+  const sign = direction === "asc" ? 1 : -1;
+  if (key !== "strategy" && key !== "key")
+    return [...rows].sort((a, b) => sign * (a[key] - b[key]) || a.key.localeCompare(b.key));
+  const { compare } = new Intl.Collator(undefined, { numeric: key === "strategy" });
+  const told = new Map(rows.map((row) => [row, key === "key" ? row.key : verdict(row)]));
+  return [...rows].sort((a, b) => sign * compare(told.get(a)!, told.get(b)!));
+}
+
+export function searchedRows(rows: DesyncKey[], query: string, verdict: Verdict) {
+  const wanted = query.trim().toLowerCase();
+  if (!wanted) return rows;
+  return rows.filter((row) => `${row.key}\n${verdict(row)}`.toLowerCase().includes(wanted));
+}
+
 export function unopened(rows: DesyncKey[]): DesyncKey[] {
   const names = new Set(rows.filter(({ learning }) => learning).map(({ key }) => key));
   return rows
-    .filter(
-      ({ pinned, closed, via, wins }) =>
-        pinned === undefined && !closed && (via === "fallback" || (!via && wins === 0)),
-    )
+    .filter(lacksStrategy)
     .sort((a, b) => b.at - a.at)
     .filter(({ key }) => !names.has(key) && names.add(key));
 }

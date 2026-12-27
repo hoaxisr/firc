@@ -3507,6 +3507,20 @@ definitions:
           type: string
         type: array
     type: object
+  types.DesyncForgetReq:
+    properties:
+      key:
+        description: 'The row''s name'
+        example: www.example.com
+        type: string
+      proto:
+        description: 'The row''s protocol'
+        enum: [tcp, quic]
+        type: string
+    required:
+    - key
+    - proto
+    type: object
   types.DesyncMemoryRes:
     properties:
       full:
@@ -5597,12 +5611,16 @@ paths:
       - tunnels
   /api/v1/tunnels/{id}/desync:
     get:
-      description: 'Returns what the desync tunnel has learned: one row per name and protocol, at most 32 for both protocols together, the names last used first, rows that open without desync (id 0 with a win, not via fallback) after the rest; an empty list while the tunnel has no process'
+      description: 'Returns what the desync tunnel has learned: one row per name and protocol, at most 32 for both protocols together, the names last used first, rows that open without desync (id 0 with a win, not via fallback) after the rest; an empty list while the tunnel has no process. With all=1, every row on the current route instead, at most 1024, in no order: the tunnel''s process is asked, so without one there is no answer'
       parameters:
       - description: 'Tunnel ID'
         in: path
         name: id
         required: true
+        type: string
+      - description: '1 for every row, asked from the tunnel''s process; full is then never set'
+        in: query
+        name: all
         type: string
       produces:
       - application/json
@@ -5620,7 +5638,11 @@ paths:
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "503":
-          description: 'Service Unavailable -- tunnels are not running'
+          description: 'Service Unavailable -- tunnels are not running; with all=1 also: the tunnel has no process, it is starting or stopping, or it ended before it answered'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "504":
+          description: 'Gateway Timeout -- with all=1: the tunnel''s process did not answer in 3 seconds'
           schema:
             $ref: '#/definitions/types.ErrorRes'
       summary: 'Get a desync tunnel''s learned strategies'
@@ -5657,6 +5679,55 @@ paths:
           schema:
             $ref: '#/definitions/types.ErrorRes'
       summary: 'Clear a desync tunnel''s learned strategies'
+      tags:
+      - tunnels
+  /api/v1/tunnels/{id}/desync/forget:
+    post:
+      consumes:
+      - application/json
+      description: 'Makes the desync tunnel forget what it learned for one name over one protocol; a search running for that name records nothing'
+      parameters:
+      - description: 'Tunnel ID'
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: 'Name and protocol of the row'
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/types.DesyncForgetReq'
+      produces:
+      - application/json
+      responses:
+        "204":
+          description: 'No Content'
+        "400":
+          description: 'Bad Request -- key is no host name in lower case or proto is neither tcp nor quic'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "404":
+          description: 'Not Found -- no such tunnel, or it does not remember the name over this protocol'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "409":
+          description: 'Conflict -- not a desync tunnel'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "500":
+          description: 'Internal Server Error -- the request could not be sent to the tunnel''s process'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "503":
+          description: 'Service Unavailable -- tunnels are not running, the tunnel has no process, it is starting or stopping, or it ended before it answered'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "504":
+          description: 'Gateway Timeout -- the tunnel''s process did not answer in 3 seconds'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+      summary: 'Forget one learned strategy of a desync tunnel'
       tags:
       - tunnels
   /api/v1/strategies:

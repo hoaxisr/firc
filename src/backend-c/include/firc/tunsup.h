@@ -139,6 +139,7 @@ uint64_t firc_tunsup_started(const firc_tunsup_t *s, const char *id);
 uint64_t firc_tunsup_updated(const firc_tunsup_t *s, const char *id);
 
 #define FIRC_TUN_DSY_KEEP 32
+#define FIRC_TUN_DSY_MAX 1024
 
 typedef struct {
     char key[FIRC_DSY_KEY_MAX + 1];
@@ -156,6 +157,11 @@ size_t firc_tunsup_desync_snapshot(const firc_tunsup_t *s, const char *id, firc_
                                    int64_t now_s);
 size_t firc_tunsup_desync_count(const firc_tunsup_t *s, const char *id);
 bool firc_tunsup_desync_full(const firc_tunsup_t *s, const char *id);
+
+typedef void (*firc_dsy_ask_fn)(firc_err_t err, const firc_dsy_entry_t *rows, size_t n, void *ud);
+
+firc_err_t firc_tunsup_desync_ask(firc_tunsup_t *s, const char *id, const char *forget, bool quic, firc_dsy_ask_fn fn,
+                                  void *ud);
 
 typedef struct {
     char id[48];
