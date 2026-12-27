@@ -457,7 +457,7 @@ $(T)/ctlinbmatch: tests/ctlinbmatch.c src/proto/transport/trdial.c $(CTLN_SRC) $
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/ctlinbmatch.c $(CTLN_SRC) -lpthread
 
-$(T)/ibhsmatch: tests/ibhsmatch.c src/tunnel/ibhs.c src/tunnel/ibhs.h src/ctlinb.h
+$(T)/ibhsmatch: tests/ibhsmatch.c src/tunnel/ibhs.c src/tunnel/ibhs.h src/ctlinb.h src/tunnel/tun.h
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/ibhsmatch.c src/tunnel/ibhs.c
 
@@ -694,6 +694,7 @@ $(T)/hy2probe: tests/hy2probe.c $(O)/quic.o $(O)/qcssl.o $(O)/qcbrutal.o $(O)/hy
 interop: $(T)/vencprobe $(T)/xudpprobe $(T)/h2tap $(T)/hy2probe $(T)/ttlinkmatch $(O)/tunvless
 	BUILD=$(T) sh tests/venc.sh
 	BUILD=$(T) sh tests/xudp.sh
+	TUNVLESS=$(O)/tunvless sh tests/socks-dst.sh
 	BUILD=$(T) sh tests/ech.sh
 	TUNVLESS=$(O)/tunvless H2TAP=$(T)/h2tap sh tests/run-xray.sh
 	HY2PROBE=$(T)/hy2probe sh tests/hy2.sh

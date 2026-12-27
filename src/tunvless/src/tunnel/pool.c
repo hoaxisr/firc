@@ -414,29 +414,30 @@ static unsigned pl_rand(void) {
     return x;
 }
 
-static int pl_fits(const struct pl_slot *sl, int v6) {
-    return sl->node >= 0 && sl->up && (!v6 || sl->v6);
+enum { PL_V6 = 1, PL_UDP_NAME = 2 };
+
+static const struct dialer_ops *pl_ops_of(const void *node);
+
+static int pl_fits(const struct pl_slot *sl, int need) {
+    return sl->node >= 0 && sl->up && (!(need & PL_V6) || sl->v6) &&
+           (!(need & PL_UDP_NAME) || !(pl_ops_of(pl_node(sl->node))->caps & DC_NO_UDP_NAME));
 }
 
 static int pl_fit_tier(int c);
 
-static int pl_usable(int i, int v6, int fit) {
+static int pl_usable(int i, int need, int fit) {
     const struct pl_slot *sl = &g_pl.slot[i];
-    return pl_fits(sl, v6) && (!fit || !pl_fit_tier(sl->node));
+    return pl_fits(sl, need) && (!fit || !pl_fit_tier(sl->node));
 }
 
-/* The slot for a new connection. Under the lock. -1 — no slot has a node. With no live slot, a
- * dead one that has a node: the connection fails fast (RST). An IPv6 connection takes only a live
- * slot whose node carries IPv6, and no dead one: -1 without such a slot. */
-static int pl_pick(const struct flow_key *k) {
-    int v6 = k && k->v6;
+static int pl_pick_for(const struct flow_key *k, int need) {
     int live[64], nl = 0, any = -1, fit = 0;
     for (int i = 0; g_pl.svc_n && !fit && i < g_pl.n; i++)
-        fit = pl_fits(&g_pl.slot[i], v6) && !pl_fit_tier(g_pl.slot[i].node);
+        fit = pl_fits(&g_pl.slot[i], need) && !pl_fit_tier(g_pl.slot[i].node);
     for (int i = 0; i < g_pl.n; i++) {
         if (g_pl.slot[i].node < 0) continue;
-        if (any < 0 && !v6) any = i;
-        if (pl_usable(i, v6, fit) && nl < (int)(sizeof live / sizeof live[0])) live[nl++] = i;
+        if (any < 0 && !(need & PL_V6)) any = i;
+        if (pl_usable(i, need, fit) && nl < (int)(sizeof live / sizeof live[0])) live[nl++] = i;
     }
     if (!nl) return any;
     if (g_pl.cf.by == POOL_BY_CONNECTION || !k) return live[pl_rand() % (unsigned)nl];
@@ -450,9 +451,11 @@ static int pl_pick(const struct flow_key *k) {
     }
     int at = (int)(pl_mix(h) % (uint32_t)g_pl.n);
     for (int d = 0; d < g_pl.n; d++)
-        if (pl_usable((at + d) % g_pl.n, v6, fit)) return (at + d) % g_pl.n;
+        if (pl_usable((at + d) % g_pl.n, need, fit)) return (at + d) % g_pl.n;
     return any;
 }
+
+static int pl_pick(const struct flow_key *k) { return pl_pick_for(k, k && k->v6 ? PL_V6 : 0); }
 
 static void pl_bind(struct pl_sess *s, int slot) {
     s->slot = slot;
@@ -2766,7 +2769,7 @@ int pool_flow_open_on(void *sess, int node, const struct flow_key *k, int udp, i
                 pk.dst.v4 = (pk.dst.v4 ^ *p) * 0x01000193u;
         }
         pthread_mutex_lock(&g_pl.mu);
-        pl_bind(s, pl_pick(&pk));
+        pl_bind(s, pl_pick_for(&pk, (pk.v6 ? PL_V6 : 0) | (udp && host && host[0] ? PL_UDP_NAME : 0)));
         pthread_mutex_unlock(&g_pl.mu);
         if (!s->node) return -1;
         s->pinned = 0;

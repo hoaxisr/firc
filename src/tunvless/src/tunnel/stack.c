@@ -242,6 +242,7 @@ struct conn {
     uint8_t fin_up;
     uint8_t raw;
     struct oooq *ooo;
+    char *host;
 };
 
 typedef char conn_hot_size_check[sizeof(struct conn) <= 256 ? 1 : -1];
@@ -1599,6 +1600,7 @@ static void conn_drop(struct conn *c) {
     rtx_done(&c->rtx);
     oooq_free(&c->ooo);
     free(c->early);
+    free(c->host);
     memset(c, 0, sizeof(*c));
     c->fd = -1;
     c->cfd = -1;
@@ -1883,23 +1885,20 @@ static int emit_dgram(void *arg, const unsigned char *p, size_t n) {
 }
 
 static int emit_ib_dgram(void *arg, const unsigned char *p, size_t n) {
-    static unsigned char b[10 + 65535];
+    static unsigned char b[IBHS_UHDR + 65535];
     struct emit_ctx *e = arg;
     struct conn *c = e->c;
     struct ib_assoc *a = &g_assoc[c->ib_udp - 1];
-    union fk_addr src;
-    uint16_t sport;
+    struct ib_dst from;
     c->answered = 1;
-    if (n > sizeof b - 10 || !a->client.sin_family || udp_answer_src(c, &src, &sport) != 0) return 0;
+    if (n > sizeof b - IBHS_UHDR || !a->client.sin_family || udp_answer_src(c, &from.a, &from.port) != 0) return 0;
     c->last = g_now_s;
-    b[0] = b[1] = b[2] = 0;
-    b[3] = 1;
-    memcpy(b + 4, &src.v4, 4);
-    b[8] = (unsigned char)(sport >> 8);
-    b[9] = (unsigned char)sport;
-    memcpy(b + 10, p, n);
-    if (sendto(a->ufd, b, 10 + n, MSG_DONTWAIT, (const struct sockaddr *)&a->client, sizeof a->client) ==
-        (ssize_t)(10 + n))
+    from.v6 = c->key.v6;
+    snprintf(from.host, sizeof from.host, "%s", c->host ? c->host : "");
+    size_t hn = ibhs_dgram_head(b, &from);
+    memcpy(b + hn, p, n);
+    if (sendto(a->ufd, b, hn + n, MSG_DONTWAIT, (const struct sockaddr *)&a->client, sizeof a->client) ==
+        (ssize_t)(hn + n))
         kb_add(c, n, 0);
     return 0;
 }
@@ -3552,9 +3551,10 @@ static void ib_connect(struct loop *L, struct ib_hs *s) {
     c->born_turn = g_turn;
     c->room_seen = UINT32_MAX;
     c->key.src.v4 = s->peer;
-    c->key.dst.v4 = htonl(s->h.ip);
+    c->key.dst = s->h.dst.a;
+    c->key.v6 = s->h.dst.v6;
     c->key.sport = s->pport;
-    c->key.dport = s->h.port;
+    c->key.dport = s->h.dst.port;
     c->key.proto = 6;
     c->ib = s->ib;
     c->ib_reply = s->h.http ? 2 : 1;
@@ -3571,7 +3571,7 @@ static void ib_connect(struct loop *L, struct ib_hs *s) {
         ib_refuse(c, IBHS_END_FULL);
         return;
     }
-    if (g_dl->ops->flow_open_on(SESS(c), node, &c->key, 0, 0, s->h.host) != 0) {
+    if (g_dl->ops->flow_open_on(SESS(c), node, &c->key, 0, 0, s->h.dst.host) != 0) {
         ib_refuse(c, IBHS_END_DIAL);
         return;
     }
@@ -3644,45 +3644,45 @@ static void ib_ctl_event(struct ib_assoc *a) {
     ib_assoc_end(a, n < 0);
 }
 
-static int ib_udp_is(const struct conn *c, const struct flow_key *k) {
-    return c->key.shared == k->shared &&
-           (k->shared || (c->key.dst.v4 == k->dst.v4 && c->key.dport == k->dport));
+static int ib_udp_is(const struct conn *c, const struct flow_key *k, const char *host) {
+    return c->key.shared == k->shared && c->key.v6 == k->v6 && !strcmp(c->host ? c->host : "", host) &&
+           (k->shared || (fk_same_addr(&c->key.dst, &k->dst) && c->key.dport == k->dport));
 }
 
-static struct conn *ib_udp_find(const struct ib_assoc *a, const struct flow_key *k, int *n, struct conn **silent) {
+static struct conn *ib_udp_find(const struct ib_assoc *a, const struct flow_key *k, const char *host, int *n,
+                                struct conn **silent) {
     *n = 0;
     *silent = NULL;
-    if (a->conn >= 0 && ib_udp_is(&g_conns[a->conn], k)) return &g_conns[a->conn];
+    if (a->conn >= 0 && ib_udp_is(&g_conns[a->conn], k, host)) return &g_conns[a->conn];
     for (int li = 0; li < g_live_n; li++) {
         struct conn *c = &g_conns[g_live[li]];
         if (c->ib_udp != a - g_assoc + 1) continue;
-        if (ib_udp_is(c, k)) return c;
+        if (ib_udp_is(c, k, host)) return c;
         ++*n;
         if (!c->pending && (!*silent || c->last < (*silent)->last)) *silent = c;
     }
     return NULL;
 }
 
-static void ib_udp_out(struct loop *L, struct ib_assoc *a, uint32_t dst, uint16_t port, const unsigned char *p,
-                       size_t n) {
+static void ib_udp_out(struct loop *L, struct ib_assoc *a, const struct ib_dst *to, const unsigned char *p, size_t n) {
     struct flow_key k;
     memset(&k, 0, sizeof k);
     k.src.v4 = a->client_ip;
-    k.dst.v4 = dst;
+    k.dst = to->a;
+    k.v6 = to->v6;
     k.sport = ntohs(a->client.sin_port);
-    k.dport = port;
+    k.dport = to->port;
     k.proto = 17;
-    k.shared = (uint8_t)udp_shares(&k);
+    k.shared = (uint8_t)(!to->host[0] && udp_shares(&k));
     int n_of;
-    struct conn *silent, *c = ib_udp_find(a, &k, &n_of, &silent);
+    struct conn *silent, *c = ib_udp_find(a, &k, to->host, &n_of, &silent);
     if (!c) {
         int node = ib_node_of(a->ib);
         if (node == -1) return;
-        if (n_of >= IB_UDP_MAX) {
-            if (!silent) return;
-            conn_drop(silent);
-        }
-        if (ib_live() >= IB_CONNS_MAX || conn_free_n() < ib_reserve_for(g_conn_cap) || !(c = conn_new(&L->tun))) return;
+        int evict = n_of >= IB_UDP_MAX;
+        if ((evict && !silent) || ib_live() - evict >= IB_CONNS_MAX ||
+            conn_free_n() + evict < ib_reserve_for(g_conn_cap) || !(c = conn_new(&L->tun)))
+            return;
         memset(c, 0, sizeof(*c));
         c->used = 1;
         c->is_udp = 1;
@@ -3693,7 +3693,13 @@ static void ib_udp_out(struct loop *L, struct ib_assoc *a, uint32_t dst, uint16_
         c->ib = a->ib;
         c->ib_udp = (uint8_t)(a - g_assoc + 1);
         live_put(c);
-        if (g_dl->ops->flow_open_on(SESS(c), node, &k, 1, dsyq_is_initial(p, n), NULL) != 0 || flow_link(c, 0) < 0) {
+        if ((to->host[0] && !(c->host = strdup(to->host))) ||
+            g_dl->ops->flow_open_on(SESS(c), node, &k, 1, dsyq_is_initial(p, n), to->host) != 0) {
+            conn_drop(c);
+            return;
+        }
+        if (evict && silent != c) conn_drop(silent);
+        if (flow_link(c, 0) < 0) {
             conn_drop(c);
             return;
         }
@@ -3704,20 +3710,18 @@ static void ib_udp_out(struct loop *L, struct ib_assoc *a, uint32_t dst, uint16_
 }
 
 static void ib_udp_event(struct loop *L, struct ib_assoc *a) {
-    static unsigned char b[10 + UDP_DGRAM_MAX + 1];
+    static unsigned char b[IBHS_UHDR + UDP_DGRAM_MAX + 1];
+    struct ib_dst to;
     for (int k = 0; a->ib && k < ACCEPT_MAX; k++) {
         struct sockaddr_in from;
         socklen_t fl = sizeof from;
         ssize_t n = recvfrom(a->ufd, b, sizeof b, MSG_DONTWAIT, (struct sockaddr *)&from, &fl);
         if (n < 0) return;
-        if (from.sin_addr.s_addr != a->client_ip || n <= 10 || (size_t)n > 10 + UDP_DGRAM_MAX || b[0] || b[1] ||
-            b[2] || b[3] != 1)
-            continue;
+        size_t hn = from.sin_addr.s_addr == a->client_ip ? ibhs_dgram(b, (size_t)n, &to) : 0;
+        if (!hn || (size_t)n - hn > UDP_DGRAM_MAX) continue;
         if (a->client.sin_family && a->client.sin_port != from.sin_port) continue;
         a->client = from;
-        uint32_t dst;
-        memcpy(&dst, b + 4, 4);
-        ib_udp_out(L, a, dst, (uint16_t)(b[8] << 8 | b[9]), b + 10, (size_t)n - 10);
+        ib_udp_out(L, a, &to, b + hn, (size_t)n - hn);
     }
 }
 

@@ -12,6 +12,9 @@
 #include "xconn.h"
 #include "client.h"
 #include "svcget.h"
+#include "ratelog.h"
+
+#define LOG_W "tunvless[warn]: "
 
 #define TT_TICK_MS 1000
 #define TT_WAIT_MS 10000
@@ -860,6 +863,15 @@ static int d_set_host(void *sess, const char *host) {
     struct tt_sess *s = sess;
     size_t n = host ? strlen(host) : 0;
     if (!n || n >= sizeof s->host) return -1;
+    if (s->udp) {
+        static struct ratelog said;
+        unsigned held;
+        char more[48];
+        if (ratelog_take(&said, ratelog_now(), 60, &held))
+            fprintf(stderr, LOG_W "TrustTunnel carries UDP to addresses only, a datagram to a name is dropped%s\n",
+                    ratelog_more(more, sizeof more, held));
+        return -1;
+    }
     memcpy(s->host, host, n + 1);
     return 0;
 }
@@ -974,7 +986,7 @@ const struct dialer_mux tt_mux = {
 
 const struct dialer_ops tt_dialer = {
     .name = "trusttunnel",
-    .caps = DC_REACH,
+    .caps = DC_REACH | DC_NO_UDP_NAME,
     .sess_size = sizeof(struct tt_sess),
     .peer = d_peer,
     .describe = d_describe,

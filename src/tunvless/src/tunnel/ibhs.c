@@ -38,10 +38,65 @@ static int cred_ok(const struct ib_cfg *c, const unsigned char *u, size_t ul, co
            memcmp(u, c->user, ul) == 0 && memcmp(p, c->pass, pl) == 0;
 }
 
-static int host_ok(const unsigned char *s, size_t n) {
-    for (size_t i = 0; i < n; i++)
-        if (s[i] < 0x20 || s[i] == 0x7f || s[i] == ':') return 0;
-    return 1;
+static int dst_name(struct ib_dst *d, const unsigned char *s, size_t n) {
+    unsigned char a6[16];
+    int colon = 0;
+    if (!n || n >= sizeof d->host) return -1;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] < 0x20 || s[i] == 0x7f) return -1;
+        colon |= s[i] == ':';
+    }
+    memset(&d->a, 0, sizeof d->a);
+    d->v6 = 0;
+    memcpy(d->host, s, n);
+    d->host[n] = 0;
+    if (inet_pton(AF_INET, d->host, d->a.b) == 1) d->host[0] = 0;
+    else if (colon) {
+        if (inet_pton(AF_INET6, d->host, a6) != 1) return -1;
+        d->v6 = (uint8_t)fk_from_v6(&d->a, a6);
+        d->host[0] = 0;
+    }
+    return 0;
+}
+
+static int dst_read(struct ib_dst *d, const unsigned char *b, size_t n) {
+    size_t used;
+    if (n < 2) return 0;
+    if (b[0] == 1 || b[0] == 4) {
+        used = b[0] == 1 ? 7 : 19;
+        if (n < used) return 0;
+        memset(&d->a, 0, sizeof d->a);
+        d->host[0] = 0;
+        d->v6 = 0;
+        if (b[0] == 1) memcpy(d->a.b, b + 1, 4);
+        else d->v6 = (uint8_t)fk_from_v6(&d->a, b + 1);
+    } else if (b[0] == 3) {
+        used = 4 + (size_t)b[1];
+        if (b[1] && n < used) return 0;
+        if (dst_name(d, b + 2, b[1]) != 0) return -1;
+    } else {
+        return -1;
+    }
+    d->port = (uint16_t)(b[used - 2] << 8 | b[used - 1]);
+    return (int)used;
+}
+
+size_t ibhs_dgram(const unsigned char *b, size_t n, struct ib_dst *d) {
+    if (n < 4 || b[0] || b[1] || b[2]) return 0;
+    int used = dst_read(d, b + 3, n - 3);
+    return used > 0 && n > 3 + (size_t)used ? 3 + (size_t)used : 0;
+}
+
+size_t ibhs_dgram_head(unsigned char out[IBHS_UHDR], const struct ib_dst *d) {
+    size_t i = 4, n = d->host[0] ? strlen(d->host) : d->v6 ? 16 : 4;
+    memset(out, 0, 3);
+    out[3] = d->host[0] ? 3 : d->v6 ? 4 : 1;
+    if (d->host[0]) out[i++] = (unsigned char)n;
+    memcpy(out + i, d->host[0] ? (const void *)d->host : d->a.b, n);
+    i += n;
+    out[i++] = (unsigned char)(d->port >> 8);
+    out[i++] = (unsigned char)d->port;
+    return i;
 }
 
 static enum step socks_start(struct ibhs *h, const struct ib_cfg *c, unsigned char *out, size_t *out_n,
@@ -88,43 +143,20 @@ static enum step socks_auth(struct ibhs *h, const struct ib_cfg *c, unsigned cha
 
 static enum step socks_req(struct ibhs *h, unsigned char *out, size_t *out_n, enum ibhs_rc *rc) {
     if (h->len < 4) return S_NEED;
-    unsigned char cmd = h->buf[1], atyp = h->buf[3];
-    size_t used;
+    unsigned char cmd = h->buf[1];
     if (h->buf[0] != 5 || (cmd != 1 && cmd != 3)) {
         socks_rep(out, out_n, h->buf[0] != 5 ? 1 : 7);
         *rc = IBHS_FAIL;
         return S_END;
     }
-    if (atyp == 1) {
-        if (h->len < 10) return S_NEED;
-        used = 10;
-        h->ip = (uint32_t)h->buf[4] << 24 | (uint32_t)h->buf[5] << 16 | (uint32_t)h->buf[6] << 8 | h->buf[7];
-        h->host[0] = 0;
-    } else if (atyp == 3) {
-        if (h->len < 5) return S_NEED;
-        size_t dl = h->buf[4];
-        if (dl == 0) {
-            socks_rep(out, out_n, 8);
-            *rc = IBHS_FAIL;
-            return S_END;
-        }
-        if (h->len < 7 + dl) return S_NEED;
-        if (!host_ok(h->buf + 5, dl)) {
-            socks_rep(out, out_n, 8);
-            *rc = IBHS_FAIL;
-            return S_END;
-        }
-        used = 7 + dl;
-        memcpy(h->host, h->buf + 5, dl);
-        h->host[dl] = 0;
-        h->ip = 0;
-    } else {
+    int used = dst_read(&h->dst, h->buf + 3, h->len - 3);
+    if (used == 0) return S_NEED;
+    if (used < 0) {
         socks_rep(out, out_n, 8);
         *rc = IBHS_FAIL;
         return S_END;
     }
-    h->port = (uint16_t)(h->buf[used - 2] << 8 | h->buf[used - 1]);
-    shift(h, used);
+    shift(h, 3 + (size_t)used);
     *rc = cmd == 1 ? IBHS_CONNECT : IBHS_UDP;
     return S_END;
 }
@@ -211,7 +243,7 @@ static enum step http_step(struct ibhs *h, const struct ib_cfg *c, unsigned char
         return http_fail(out, out_n, rc, H400, sizeof H400 - 1);
     size_t tl = (size_t)(sp - t);
     const unsigned char *colon = memrchr(t, ':', tl);
-    if (!colon || t[0] == '[') return http_fail(out, out_n, rc, H400, sizeof H400 - 1);
+    if (!colon) return http_fail(out, out_n, rc, H400, sizeof H400 - 1);
     size_t hl = (size_t)(colon - t), pl = tl - hl - 1;
     if (hl < 1 || hl > 255 || pl < 1 || pl > 5) return http_fail(out, out_n, rc, H400, sizeof H400 - 1);
     unsigned long port = 0;
@@ -219,16 +251,12 @@ static enum step http_step(struct ibhs *h, const struct ib_cfg *c, unsigned char
         if (colon[1 + i] < '0' || colon[1 + i] > '9') return http_fail(out, out_n, rc, H400, sizeof H400 - 1);
         port = port * 10 + (unsigned long)(colon[1 + i] - '0');
     }
-    if (port < 1 || port > 65535 || !host_ok(t, hl)) return http_fail(out, out_n, rc, H400, sizeof H400 - 1);
-    memcpy(h->host, t, hl);
-    h->host[hl] = 0;
-    h->port = (uint16_t)port;
-    struct in_addr a;
-    h->ip = 0;
-    if (inet_pton(AF_INET, h->host, &a) == 1) {
-        h->ip = ntohl(a.s_addr);
-        h->host[0] = 0;
-    }
+    int br = t[0] == '[';
+    if (br && t[hl - 1] != ']') return http_fail(out, out_n, rc, H400, sizeof H400 - 1);
+    if (br) t++, hl -= 2;
+    if (port < 1 || port > 65535 || (memchr(t, ':', hl) != NULL) != br || dst_name(&h->dst, t, hl) != 0)
+        return http_fail(out, out_n, rc, H400, sizeof H400 - 1);
+    h->dst.port = (uint16_t)port;
     shift(h, end + 4);
     *rc = IBHS_CONNECT;
     return S_END;

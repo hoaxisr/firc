@@ -5304,6 +5304,14 @@ static void t_ttd_request(void) {
     n = peer_drain(t.pfd, g_pb, sizeof g_pb, 50);
     struct fr_at r = frame_in(g_pb, n, FR_RST_STREAM, 1, 0);
     check("ttd: FIN is RST_STREAM NO_ERROR", 1, r.found && r.len == 4 && !memcmp(g_pb + r.body, "\0\0\0\0", 4));
+    struct flow_key uk;
+    memset(&uk, 0, sizeof uk);
+    uk.dport = 443;
+    tt_dialer.clear(&g_tts[7]);
+    check("ttd: a UDP flow opens", 0, tt_dialer.flow_open(&t.n, &g_tts[7], &uk, 1, 0));
+    check("ttd: UDP takes no name", -1, tt_dialer.set_host(&g_tts[7], "example.com"));
+    check("ttd: and the pool is told so", DC_NO_UDP_NAME, tt_dialer.caps & DC_NO_UDP_NAME);
+    tt_dialer.clear(&g_tts[7]);
     check("ttd: set_host puts the name in :authority", XA_WAIT, ttd_flow(&t, 3, "example.com"));
     tt_mux.pass(t.now, MUXP_LATE);
     n = peer_drain(t.pfd, g_pb, sizeof g_pb, 50);

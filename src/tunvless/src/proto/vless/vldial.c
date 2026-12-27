@@ -203,7 +203,7 @@ static void xudp_key_init(void) {
     }
 }
 
-static void xudp_gid(const struct flow_key *k, unsigned char gid[8]) {
+static void xudp_gid(const struct flow_key *k, const char *host, unsigned char gid[8]) {
     pthread_once(&g_xudp_once, xudp_key_init);
     uint64_t h = 1469598103934665603ULL;
     unsigned char in[16 + 16 + 2 + 16 + 2];
@@ -221,21 +221,28 @@ static void xudp_gid(const struct flow_key *k, unsigned char gid[8]) {
         in[n++] = (unsigned char)k->dport;
     }
     for (size_t i = 0; i < n; i++) { h ^= in[i]; h *= 1099511628211ULL; }
+    for (; *host; host++) { h ^= (unsigned char)*host; h *= 1099511628211ULL; }
     h ^= h >> 32;
     for (int i = 0; i < 8; i++) gid[i] = (unsigned char)(h >> (56 - 8 * i));
 }
 
-static size_t xudp_dest(const struct flow_key *k, unsigned char *meta) {
-    size_t m = 0;
+static size_t xudp_dest(const struct flow_key *k, const char *host, unsigned char *meta) {
+    size_t m = 0, hl = strlen(host);
     meta[m++] = 2;
     meta[m++] = (unsigned char)(k->dport >> 8);
     meta[m++] = (unsigned char)k->dport;
+    if (hl) {
+        meta[m++] = VLESS_ADDR_DOMAIN;
+        meta[m++] = (unsigned char)hl;
+        memcpy(meta + m, host, hl);
+        return m + hl;
+    }
     meta[m++] = k->v6 ? VLESS_ADDR_IPV6 : VLESS_ADDR_IPV4;
     memcpy(meta + m, k->dst.b, k->v6 ? 16 : 4);
     return m + (k->v6 ? 16 : 4);
 }
 
-static size_t xudp_frames(const struct flow_key *k, int first, const unsigned char *in, size_t n,
+static size_t xudp_frames(const struct flow_key *k, const char *host, int first, const unsigned char *in, size_t n,
                           unsigned char *out, size_t cap) {
     size_t o = 0;
     while (n) {
@@ -244,20 +251,20 @@ static size_t xudp_frames(const struct flow_key *k, int first, const unsigned ch
         in += 2;
         n -= 2;
         if (dl > n) return 0;
-        unsigned char meta[40];
+        unsigned char meta[280];
         size_t m = 0;
         meta[m++] = 0; meta[m++] = 0;
         if (first) {
             meta[m++] = 1;
             meta[m++] = 1;
-            m += xudp_dest(k, meta + m);
-            xudp_gid(k, meta + m);
+            m += xudp_dest(k, host, meta + m);
+            xudp_gid(k, host, meta + m);
             m += 8;
             first = 0;
         } else {
             meta[m++] = 2;
             meta[m++] = 1;
-            if (k->shared) m += xudp_dest(k, meta + m);
+            if (k->shared) m += xudp_dest(k, host, meta + m);
         }
         if (o + 2 + m + 2 + dl > cap) return 0;
         out[o++] = (unsigned char)(m >> 8);
@@ -387,7 +394,7 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     const int xudp = s->xudp;
     unsigned char xb[TUNNEL_BUF];
     if (xudp) {
-        size_t xn = xudp_frames(k, !s->header_sent, data, n, xb, sizeof xb);
+        size_t xn = xudp_frames(k, s->host, !s->header_sent, data, n, xb, sizeof xb);
         if (!xn) return SEND_FATAL;
         data = xb;
         n = xn;

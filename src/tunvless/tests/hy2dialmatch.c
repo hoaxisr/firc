@@ -2104,6 +2104,21 @@ static void an_inbound_name_goes_in_the_request(void) {
     end();
 }
 
+static void a_udp_name_goes_in_the_datagram(void) {
+    begin();
+    uint16_t port = peer_start(0, 0);
+    struct vless_node n;
+    node_make(&n, "127.0.0.1", port);
+    fl_open(1, &n, "0.0.0.0", 443, 1);
+    check("udp name: set_host takes it", 0, hy2_dialer.set_host(&g_s[1], "example.com"));
+    int a = fl_attach(1, 0);
+    check("udp name: ready", 1, a == XA_WAIT && PUMP_UNTIL(wakes(1, XW_DONE)) && wake_rc(1, XW_DONE) == 0);
+    check("udp name: a datagram goes", SEND_OK, fl_dgram(1, g_pat, 10));
+    check("udp name: the peer has it", 1, PUMP_UNTIL(g_p[0].dg_n >= 1));
+    check_str("udp name: to example.com:443", "example.com:443", g_p[0].dg[0].addr);
+    end();
+}
+
 static void a_udp_flow_is_one_session(void) {
     begin();
     uint16_t port = peer_start(0, 0);
@@ -2701,6 +2716,7 @@ int main(void) {
     a_close_while_bytes_are_held_after_a_server_fin_resets();
     a_clean_close_then_link_death_in_one_batch_ends_the_flow();
     an_inbound_name_goes_in_the_request();
+    a_udp_name_goes_in_the_datagram();
     a_udp_flow_is_one_session();
     each_datagram_goes_to_its_own_address();
     each_queued_answer_keeps_its_sender();

@@ -18855,20 +18855,168 @@ static void t_ib_udp_frag_dropped(void) {
     ib_udp_done(tcp, u);
 }
 
-/* Catches a datagram to a domain opened as a session (stage 1 carries IPv4 only). */
-static void t_ib_udp_domain_dropped(void) {
+static struct conn *ib_unamed(const char *host, uint16_t dport) {
+    for (int i = 0; i < 300; i++) {
+        for (int li = 0; li < g_live_n; li++) {
+            struct conn *c = &g_conns[g_live[li]];
+            if (c->ib_udp && c->host && !strcmp(c->host, host) && c->key.dport == dport && !c->pending && c->fd >= 0)
+                return c;
+        }
+        loop_turn(&g_L, 10);
+    }
+    return NULL;
+}
+
+static void t_ib_udp_name_has_its_own_session(void) {
     char cmd[512];
     int tcp, u;
     uint16_t relay;
     ib_udp_fixture(cmd, sizeof cmd, &tcp, &relay, &u);
     int n0 = srv_count();
-    static const unsigned char h[19] = { 0, 0, 0, 3, 11, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'c', 'o', 'm', 1, 187 };
-    ib_dgram(u, relay, h, 18, "x");
-    ib_to(u, relay, ip4(10, 9, 8, 6), 443, "y");
-    struct conn *b = ib_uready(ip4(10, 9, 8, 6), 443);
-    spin(5);
-    check(b && ib_ucount() == 1 && srv_count() == n0 + 1 && g_us_n == 1, "ATYP 3: dropped, no session; an IPv4 datagram opens one");
+    static const unsigned char ha[10] = { 0, 0, 0, 3, 3, 'a', '.', 'b', 0x13, 0x88 };
+    static const unsigned char hb[10] = { 0, 0, 0, 3, 3, 'c', '.', 'd', 0x13, 0x88 };
+    static const unsigned char hp[10] = { 0, 0, 0, 3, 3, 'a', '.', 'b', 0x13, 0x89 };
+    ib_dgram(u, relay, ha, sizeof ha, "1");
+    struct conn *a = ib_unamed("a.b", 5000);
+    ib_dgram(u, relay, hb, sizeof hb, "2");
+    struct conn *b = ib_unamed("c.d", 5000);
+    ib_dgram(u, relay, hp, sizeof hp, "3");
+    struct conn *p = ib_unamed("a.b", 5001);
+    ib_to(u, relay, ip4(203, 0, 113, 7), 5000, "4");
+    struct conn *s = ib_uready(ip4(203, 0, 113, 7), 5000);
+    const struct fsess *fa = a ? CINNER(SESS(a)) : NULL, *fb = b ? CINNER(SESS(b)) : NULL,
+                       *fs = s ? CINNER(SESS(s)) : NULL;
+    int ok = a && b && p && s && a != b && a != p && s != a && srv_count() == n0 + 4;
+    check(ok && !strcmp(fa->host, "a.b") && !strcmp(fb->host, "c.d") && !a->key.shared && a->key.dst.v4 == 0 &&
+              g_srv_node[n0] == &g_fn[1],
+          "a datagram to a name: the dialer gets the name, no address, a session on node 1 that is not shared");
+    check(ok && s->key.shared == 1 && !fs->host[0], "  a session per name and port, an address keeps the shared one");
+    if (!ok) { ib_udp_done(tcp, u); return; }
+    static const unsigned char w[6] = { 0, 1, '1', 0, 1, '5' };
+    ib_dgram(u, relay, ha, sizeof ha, "5");
+    check(ib_srv_got(pm_srv_of(a), w, sizeof w) && srv_count() == n0 + 4, "  the name again: the same session");
+    unsigned char back[12];
+    memcpy(back, hb, sizeof hb);
+    memcpy(back + 10, "ok", 2);
+    ib_send_all(pm_srv_of(b), "ok", 2);
+    check(ib_cli_got(u, relay, back, sizeof back), "  the answer carries the name that was asked");
     ib_udp_done(tcp, u);
+}
+
+static void t_ib_udp_a_refused_datagram_keeps_sessions(void) {
+    char cmd[512];
+    int tcp, u;
+    uint16_t relay;
+    ib_udp_fixture(cmd, sizeof cmd, &tcp, &relay, &u);
+    unsigned char h[10] = { 0, 0, 0, 3, 3, 'a', '.', 'b', 0, 0 };
+    static const unsigned char h6[22] = { 0, 0, 0, 4, 0x20, 0x01, 0x0d, 0xb8, [19] = 7, [20] = 1, [21] = 187 };
+    int up = 0;
+    for (int i = 0; i < IB_UDP_MAX; i++) {
+        h[9] = (unsigned char)(i + 1);
+        ib_dgram(u, relay, h, sizeof h, "x");
+        up += ib_unamed("a.b", (uint16_t)(i + 1)) != NULL;
+    }
+    g_ib[0].cfg.node = IB_NODE_POOL;
+    g_pl.slot[0].v6 = 0;
+    ib_dgram(u, relay, h6, sizeof h6, "x");
+    spin(5);
+    int kept = 0;
+    for (int i = 0; i < IB_UDP_MAX; i++) kept += ib_unamed("a.b", (uint16_t)(i + 1)) != NULL;
+    g_ib[0].cfg.node = 1;
+    h[9] = IB_UDP_MAX + 1;
+    ib_dgram(u, relay, h, sizeof h, "x");
+    struct conn *c = ib_unamed("a.b", IB_UDP_MAX + 1);
+    check(up == 16 && kept == 16 && c && ib_ucount() == 16,
+          "sixteen sessions: an IPv6 datagram no node can take ends none of them, one that opens replaces one");
+    ib_udp_done(tcp, u);
+}
+
+static void t_ib_udp_longest_name_and_payload(void) {
+    static unsigned char b[4 + 1 + 255 + 2 + UDP_DGRAM_MAX + 1], got[2 + UDP_DGRAM_MAX];
+    char cmd[512], name[256];
+    int tcp, u;
+    uint16_t relay;
+    ib_udp_fixture(cmd, sizeof cmd, &tcp, &relay, &u);
+    int n0 = srv_count();
+    memset(name, 'a', 255);
+    name[255] = 0;
+    memcpy(b, "\0\0\0\3\377", 5);
+    memcpy(b + 5, name, 255);
+    b[260] = 1;
+    b[261] = 187;
+    for (int i = 0; i <= UDP_DGRAM_MAX; i++) b[262 + i] = (unsigned char)(i * 7 + (i >> 8));
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(relay) };
+    a.sin_addr.s_addr = LO;
+    int over = sendto(u, b, sizeof b, 0, (struct sockaddr *)&a, sizeof a) == (ssize_t)sizeof b;
+    spin(5);
+    int none = ib_ucount() == 0 && srv_count() == n0;
+    int sent = sendto(u, b, sizeof b - 1, 0, (struct sockaddr *)&a, sizeof a) == (ssize_t)sizeof b - 1;
+    struct conn *c = ib_unamed(name, 443);
+    int srv = c ? pm_srv_of(c) : -1;
+    size_t n = 0;
+    for (int i = 0; srv >= 0 && i < 300 && n < sizeof got; i++) {
+        loop_turn(&g_L, 10);
+        ssize_t r = recv(srv, got + n, sizeof got - n, MSG_DONTWAIT);
+        if (r > 0) n += (size_t)r;
+    }
+    check(over && none && sent && n == 4098 && got[0] == 0x10 && got[1] == 0 && !memcmp(got + 2, b + 262, 4096),
+          "a 255-byte name with 4096 bytes of payload arrives whole; 4097 bytes are dropped");
+    ib_udp_done(tcp, u);
+}
+
+static void t_ib_udp_ipv6(void) {
+    char cmd[512];
+    int tcp, u;
+    uint16_t relay;
+    ib_udp_fixture(cmd, sizeof cmd, &tcp, &relay, &u);
+    int n0 = srv_count();
+    static const unsigned char h6[22] = { 0, 0, 0, 4, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0x13, 0x88 };
+    unsigned char h9[22], back[24];
+    memcpy(h9, h6, sizeof h9);
+    h9[19] = 9;
+    ib_to(u, relay, ip4(203, 0, 113, 7), 5000, "4");
+    struct conn *v4 = ib_uready(ip4(203, 0, 113, 7), 5000);
+    ib_dgram(u, relay, h6, sizeof h6, "6");
+    int six = ib_us_wait(2);
+    ib_dgram(u, relay, h9, sizeof h9, "9");
+    int nine = ib_us_wait(3);
+    struct conn *c = NULL;
+    for (int li = 0; li < g_live_n; li++)
+        if (g_conns[g_live[li]].key.v6) c = &g_conns[g_live[li]];
+    int ok = v4 && six && nine && c && c != v4;
+    check(ok && g_us_calls[1].k.v6 == 1 && !memcmp(g_us_calls[1].k.dst.b, h6 + 4, 16) && g_us_calls[1].k.dport == 5000 &&
+              !memcmp(g_us_calls[2].k.dst.b, h9 + 4, 16) && g_us_calls[1].k.shared == 1 && srv_count() == n0 + 2,
+          "ATYP 4 datagrams: one shared IPv6 session beside the IPv4 one, each for its own address");
+    if (!ok) { ib_udp_done(tcp, u); return; }
+    memcpy(back, h9, sizeof h9);
+    memcpy(back + 22, "ok", 2);
+    ib_send_all(pm_srv_of(c), "ok", 2);
+    check(ib_cli_got(u, relay, back, sizeof back), "  the answer carries ATYP 4 and the address");
+    ib_udp_done(tcp, u);
+}
+
+static void t_ib_connect_ipv6(void) {
+    static const unsigned char m[25] = { 5, 1, 0, 5, 1, 0, 4, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 1, 187 };
+    for (int pool = 0; pool < 3; pool++) {
+        ib_fixture();
+        g_pl.slot[0].v6 = pool == 2;
+        uint16_t p = free_port(LO);
+        char cmd[512];
+        ib_line(cmd, sizeof cmd, LO, p, "- -", pool ? "*" : IB_L1);
+        ib_cmd_spin(cmd);
+        int fd = ib_dial(LO, p);
+        int sent = ib_send_all(fd, m, sizeof m) == 0;
+        if (pool == 1) {
+            check(sent && ib_reply_is(fd, 4), "the whole pool with no node that carries IPv6: 04 at once");
+        } else {
+            struct conn *c = sent && ib_reply_is(fd, 0) ? k_conn_of(fd) : NULL;
+            const struct fsess *fs = c ? CINNER(SESS(c)) : NULL;
+            check(c && c->key.v6 == 1 && !memcmp(c->key.dst.b, m + 7, 16) && c->key.dport == 443 && !fs->host[0],
+                  pool ? "  with one that does: opened" : "SOCKS CONNECT to an IPv6 address: opened on the node of the port");
+        }
+        if (fd >= 0) close(fd);
+        g_pl.slot[0].v6 = 0;
+    }
 }
 
 /* Catches a destination drop that closes the relay socket or leaves its slot taken. */
@@ -19270,7 +19418,11 @@ static void ib_part(void) {
     t_a_socks_client_follows_the_tun_rule();
     t_ib_udp_foreign_source_dropped();
     t_ib_udp_frag_dropped();
-    t_ib_udp_domain_dropped();
+    t_ib_udp_name_has_its_own_session();
+    t_ib_udp_ipv6();
+    t_ib_udp_a_refused_datagram_keeps_sessions();
+    t_ib_udp_longest_name_and_payload();
+    t_ib_connect_ipv6();
     t_ib_udp_drop_keeps_relay();
     t_ib_udp_client_port_pinned();
     t_ib_udp_ends_on_address_change();
@@ -21773,6 +21925,36 @@ static void t_the_late_pass_combines(void) {
     check(busy == 5 && g_d0.busy == 1 && g_d1.busy == 1, "  busy is both muxes' jobs together");
 }
 
+static int names_on_kind1(int udp, int *failed) {
+    int n = 0;
+    *failed = 0;
+    for (int i = 0; i < 20; i++) {
+        char host[16];
+        snprintf(host, sizeof host, "h%d.example", i);
+        struct flow_key k = pm_key((uint16_t)(52100 + i), 0);
+        k.proto = udp ? 17 : 6;
+        struct conn *c = key_link(&k);
+        c->is_udp = (uint8_t)udp;
+        *failed += pool_flow_open_on(SESS(c), -1, &k, udp, 0, host) != 0;
+        n += k_sess(c)->kind == 1;
+        conn_drop(c);
+    }
+    return n;
+}
+
+static void t_a_udp_name_avoids_nodes_that_take_none(void) {
+    k_tables(0);
+    memset(g_kind, 0, sizeof g_kind);
+    g_kind[1] = 1;
+    k_pool(2, POOL_BY_SITE, 2);
+    int f0, f1, f2;
+    int any = names_on_kind1(1, &f0);
+    g_d1_ops.caps = DC_NO_UDP_NAME;
+    int none = names_on_kind1(1, &f1), tcp = names_on_kind1(0, &f2);
+    check(any > 0 && any < 20 && none == 0 && tcp == any && f0 + f1 + f2 == 0,
+          "names spread over both kinds; UDP ones skip a kind that takes no name, TCP ones do not");
+}
+
 static void t_a_datagram_is_framed_by_its_flows_dialer(void) {
     k_tables(0);
     memset(g_kind, 0, sizeof g_kind);
@@ -22149,6 +22331,7 @@ static void kind_part(void) {
     t_the_late_pass_combines();
     t_stop_runs_the_mux_stop_once();
     t_a_datagram_is_framed_by_its_flows_dialer();
+    t_a_udp_name_avoids_nodes_that_take_none();
     t_reach_tests_only_kind_zero_nodes();
     t_spares_never_go_to_a_sharing_node();
     t_seen_counts_shared_link_failures();

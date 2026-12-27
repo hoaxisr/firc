@@ -169,6 +169,40 @@ static void a_domain_sender_is_the_first_destination(void) {
 
 static void gid_tests(const struct flow_key *k4, const struct flow_key *k6);
 
+static void a_name_goes_in_the_new_frame(const struct flow_key *k4) {
+    static const unsigned char dg[5] = { 0, 3, 'a', 'b', 'c' };
+    struct flow_key k = *k4;
+    k.shared = 0;
+    memset(&k.dst, 0, sizeof k.dst);
+    unsigned char w[600], a[8], b[8];
+    size_t n = xudp_frames(&k, "a.bc", 1, dg, sizeof dg, w, sizeof w);
+    check("name, New: length", 2 + 21 + 2 + 3, (long)n);
+    check_hex("name, New: meta before the GlobalID", "0015" "0000" "010102" "01bb" "02" "04612e6263", w, 15);
+    check_hex("name, New: the datagram", "0003616263", w + 23, 5);
+    xudp_gid(&k, "a.bc", a);
+    check_mem("name, New: the GlobalID", a, w + 15, 8);
+    xudp_gid(&k, "a.bd", b);
+    check("two names from one port: two GlobalIDs", 1, memcmp(a, b, 8) != 0);
+    n = xudp_frames(&k, "a.bc", 0, dg, sizeof dg, w, sizeof w);
+    check("name, Keep: length", 2 + 4 + 5, (long)n);
+    check_hex("name, Keep: no address", "0004" "0000" "0201" "0003616263", w, 11);
+    char big[256];
+    memset(big, 'h', 255);
+    big[255] = 0;
+    n = xudp_frames(&k, big, 1, dg, sizeof dg, w, sizeof w);
+    check("a name of 255: length", 2 + 272 + 5, (long)n);
+    check_hex("a name of 255: head", "0110" "0000" "010102" "01bb" "02" "ff68", w, 12);
+    check_hex("a name of 255: the datagram", "0003616263", w + 274, 5);
+
+    sess_up("", &k);
+    check("a plain node: set_host", 0, vless_dialer.set_host(&g_s, "a.bc"));
+    check("a plain node: send", SEND_OK, vless_dialer.send(&g_node, &g_s, &k, 1, dg, 5));
+    n = sess_wire(w, sizeof w);
+    check("a plain node: command 2, header 27 + datagram 5", 32, (long)n);
+    check_hex("a plain node: command, port, name, datagram", "02" "01bb" "02" "04612e6263" "0003616263", w + 18, 14);
+    sess_down();
+}
+
 int main(void) {
     static const unsigned char dg[5] = { 0, 3, 'a', 'b', 'c' };
     unsigned char out[128];
@@ -184,16 +218,16 @@ int main(void) {
     k4.dport = 443;
     k4.shared = 1;
 
-    size_t n = xudp_frames(&k6, 1, dg, sizeof dg, out, sizeof out);
+    size_t n = xudp_frames(&k6, "", 1, dg, sizeof dg, out, sizeof out);
     check("v6 New frame: total length", 2 + 32 + 2 + 3, (long)n);
     check_hex("v6 New frame: meta before the GlobalID",
               "0020" "0000" "010102" "01bb" "03" "20010db8000000000000000000000007", out, 26);
     check_hex("v6 New frame: datagram after the GlobalID", "0003616263", out + 34, 5);
 
-    xudp_gid(&k6, want);
+    xudp_gid(&k6, "", want);
     check_mem("v6 New frame: GlobalID is the key's", want, out + 26, 8);
 
-    n = xudp_frames(&k4, 1, dg, sizeof dg, out, sizeof out);
+    n = xudp_frames(&k4, "", 1, dg, sizeof dg, out, sizeof out);
     check("v4 New frame: total length unchanged", 2 + 20 + 2 + 3, (long)n);
     check_hex("v4 New frame: meta before the GlobalID",
               "0014" "0000" "010102" "01bb" "01" "c6336407", out, 14);
@@ -204,14 +238,14 @@ int main(void) {
     memcpy(in4 + 16, k4.src.b, 4);
     in4[20] = 5000 >> 8; in4[21] = 5000 & 0xff;
     fnv_gid(in4, sizeof in4, want);
-    xudp_gid(&k4, a);
+    xudp_gid(&k4, "", a);
     check_mem("v4 GlobalID: key, 4 source bytes, source port", want, a, 8);
 
     memcpy(in6, g_xudp_key, 16);
     memcpy(in6 + 16, k6.src.b, 16);
     in6[32] = 5000 >> 8; in6[33] = 5000 & 0xff;
     fnv_gid(in6, sizeof in6, want);
-    xudp_gid(&k6, a);
+    xudp_gid(&k6, "", a);
     check_mem("v6 GlobalID: key, 16 source bytes, source port", want, a, 8);
 
     static const unsigned char pos[] = { 0, 4, 8, 15 };
@@ -219,23 +253,23 @@ int main(void) {
         struct flow_key o = k6;
         char what[64];
         o.src.b[pos[i]] ^= 0x80;
-        xudp_gid(&k6, a);
-        xudp_gid(&o, b);
+        xudp_gid(&k6, "", a);
+        xudp_gid(&o, "", b);
         snprintf(what, sizeof what, "v6 GlobalID differs when source byte %u differs", pos[i]);
         check(what, 1, memcmp(a, b, 8) != 0);
     }
 
     struct flow_key o = k6;
     o.sport++;
-    xudp_gid(&k6, a);
-    xudp_gid(&o, b);
+    xudp_gid(&k6, "", a);
+    xudp_gid(&o, "", b);
     check("v6 GlobalID differs when the source port differs", 1, memcmp(a, b, 8) != 0);
 
     struct flow_key m = k4;
     memset(m.src.b + 4, 0, 12);
     m.v6 = 1;
-    xudp_gid(&k4, a);
-    xudp_gid(&m, b);
+    xudp_gid(&k4, "", a);
+    xudp_gid(&m, "", b);
     check("v4 and v6 keys with the same first 4 bytes differ", 1, memcmp(a, b, 8) != 0);
 
     {
@@ -266,7 +300,7 @@ int main(void) {
         unsigned char o2[64];
         sh.dst.b[0] = 192; sh.dst.b[1] = 0; sh.dst.b[2] = 2; sh.dst.b[3] = 2;
         sh.dport = 2000;
-        size_t n2 = xudp_frames(&sh, 0, dg, sizeof dg, o2, sizeof o2);
+        size_t n2 = xudp_frames(&sh, "", 0, dg, sizeof dg, o2, sizeof o2);
         check("keep_names_its_destination: length", 14 + 5, (long)n2);
         check_hex("keep_names_its_destination: Keep frame",
                   "000c" "0000" "0201" "02" "07d0" "01" "c0000202" "0003616263", o2, 19);
@@ -274,14 +308,14 @@ int main(void) {
         memset(sh.dst.b, 0, 16);
         sh.dst.b[0] = 0x20; sh.dst.b[1] = 0x01; sh.dst.b[15] = 7;
         sh.dport = 443;
-        n2 = xudp_frames(&sh, 0, dg, sizeof dg, o2, sizeof o2);
+        n2 = xudp_frames(&sh, "", 0, dg, sizeof dg, o2, sizeof o2);
         check("keep v6: length", 2 + 24 + 5, (long)n2);
         check_hex("keep v6: Keep frame",
                   "0018" "0000" "0201" "02" "01bb" "03" "20010000000000000000000000000007" "0003616263",
                   o2, 31);
         struct flow_key un = k4;
         un.shared = 0;
-        n2 = xudp_frames(&un, 0, dg, sizeof dg, o2, sizeof o2);
+        n2 = xudp_frames(&un, "", 0, dg, sizeof dg, o2, sizeof o2);
         check("unshared Keep has no address: length", 2 + 4 + 5, (long)n2);
         check_hex("unshared Keep has no address", "0004" "0000" "0201" "0003616263", o2, 11);
     }
@@ -389,6 +423,7 @@ int main(void) {
     }
     a_domain_sender_is_the_first_destination();
     gid_tests(&k4, &k6);
+    a_name_goes_in_the_new_frame(&k4);
 
     return unit_done("xudpmatch");
 }
@@ -398,8 +433,8 @@ static void gid_tests(const struct flow_key *k4, const struct flow_key *k6) {
     struct flow_key s4 = *k4, d4 = *k4, d6 = *k6;
     s4.dst.b[3] ^= 1;
     s4.dport = 80;
-    xudp_gid(k4, a);
-    xudp_gid(&s4, b);
+    xudp_gid(k4, "", a);
+    xudp_gid(&s4, "", b);
     check("one_source_one_global_id_when_shared", 0, memcmp(a, b, 8));
 
     d4.shared = 0;
@@ -411,7 +446,7 @@ static void gid_tests(const struct flow_key *k4, const struct flow_key *k6) {
     memcpy(in4 + 22, d4.dst.b, 4);
     in4[26] = 443 >> 8; in4[27] = 443 & 0xff;
     fnv_gid(in4, sizeof in4, want);
-    xudp_gid(&d4, a);
+    xudp_gid(&d4, "", a);
     check_mem("not shared v4: key, source, port, destination, port", want, a, 8);
     memcpy(in6, g_xudp_key, 16);
     memcpy(in6 + 16, d6.src.b, 16);
@@ -419,19 +454,19 @@ static void gid_tests(const struct flow_key *k4, const struct flow_key *k6) {
     memcpy(in6 + 34, d6.dst.b, 16);
     in6[50] = 443 >> 8; in6[51] = 443 & 0xff;
     fnv_gid(in6, sizeof in6, want);
-    xudp_gid(&d6, a);
+    xudp_gid(&d6, "", a);
     check_mem("not shared v6: key, source, port, destination, port", want, a, 8);
 
     struct flow_key o = d4;
     o.dport = 444;
-    xudp_gid(&d4, a);
-    xudp_gid(&o, b);
+    xudp_gid(&d4, "", a);
+    xudp_gid(&o, "", b);
     check("each_destination_its_own_when_not: port", 1, memcmp(a, b, 8) != 0);
     o = d4;
     o.dst.b[3] ^= 1;
-    xudp_gid(&o, b);
+    xudp_gid(&o, "", b);
     check("each_destination_its_own_when_not: address", 1, memcmp(a, b, 8) != 0);
     o = d4;
-    xudp_gid(&o, b);
+    xudp_gid(&o, "", b);
     check("not shared: same source and destination, same id", 0, memcmp(a, b, 8));
 }
