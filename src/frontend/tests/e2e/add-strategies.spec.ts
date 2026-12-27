@@ -546,12 +546,12 @@ test.describe("The dialog that adds strategies", () => {
 
   test("more QUIC ticks than its places say how many to take away", async ({ page }) => {
     const udp = (n: number) => `--filter-udp=443 --lua-desync=udplen:increment=${n}`;
-    const own = Array.from({ length: 7 }, (_, i) => ({ name: `q-${i}`, text: udp(20 + i) }));
+    const own = Array.from({ length: 20 }, (_, i) => ({ name: `q-${i}`, text: udp(20 + i) }));
     const ui = await setup(page, { locale: "ru", own });
     await paste(ui, [udp(1), udp(2), udp(3), cuts(1)].join(" --new "));
     await expect(ui.dialog.locator("[data-too-many]")).toHaveCount(0);
     await expect(ui.dialog.locator("[data-too-many-quic]")).toHaveText(
-      "Своих стратегий для QUIC может быть не больше 8, свободно 1. Снимите 2 галочки",
+      "Своих стратегий для QUIC может быть не больше 21, свободно 1. Снимите 2 галочки",
     );
     await expect(addButton(ui)).toHaveAttribute("aria-disabled", "true");
     for (const n of [1, 2]) await ui.candidate(n).locator("label").first().click();
@@ -562,7 +562,7 @@ test.describe("The dialog that adds strategies", () => {
   });
 
   test("more ticks than free places say how many to take away", async ({ page }) => {
-    const own = Array.from({ length: 30 }, (_, i) => ({
+    const own = Array.from({ length: 62 }, (_, i) => ({
       name: `own-${i}`,
       text: `--lua-desync=multisplit:pos=${i + 500}`,
     }));
@@ -570,7 +570,7 @@ test.describe("The dialog that adds strategies", () => {
     await paste(ui, cuts(7));
     const add = ui.dialog.getByRole("button", { name: "Добавить без проверки" });
     await expect(ui.dialog.locator("[data-too-many]")).toHaveText(
-      "Можно хранить не больше 32 своих стратегий, свободно 2. Снимите 5 галочек",
+      "Можно хранить не больше 64 своих стратегий, свободно 2. Снимите 5 галочек",
     );
     await expect(add).toHaveAttribute("aria-disabled", "true");
     await add.click({ force: true });
@@ -831,7 +831,7 @@ test.describe("The dialog that adds strategies", () => {
     page,
   }) => {
     const text = (n: number) => `--lua-desync=multisplit:pos=${n + 500}`;
-    const own = Array.from({ length: 30 }, (_, i) => ({ name: `own-${i}`, text: text(i) }));
+    const own = Array.from({ length: 62 }, (_, i) => ({ name: `own-${i}`, text: text(i) }));
     const ui = await setup(page, { locale: "ru", own });
     await paste(ui, cuts(2));
     const many = ui.dialog.locator("[data-too-many]");

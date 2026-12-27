@@ -37,7 +37,7 @@ describe("the mock's strategy routes", () => {
         [5, "known", "", "", "golden:5"],
       ],
     );
-    assert.strictEqual(free, 32);
+    assert.strictEqual(free, 64);
     assert.deepStrictEqual(found[0].parts, [
       { kind: "fake", arg: "vk.com" },
       { kind: "split", arg: "1,midsld" },
@@ -224,15 +224,15 @@ describe("the mock's strategy routes", () => {
     );
   });
 
-  it("over 32 saved strategies says how many are too many", () => {
+  it("over 64 saved strategies says how many are too many", () => {
     const s = store();
     const many = (from: number, n: number) =>
       Array.from({ length: n }, (_, i) => ({
         name: `s-${from + i}`,
         text: `--lua-desync=multisplit:pos=${100 + from + i}`,
       }));
-    assert.strictEqual(s.add(many(1, 31)).status, 201);
-    const room = s.add(many(40, 3));
+    assert.strictEqual(s.add(many(1, 63)).status, 201);
+    const room = s.add(many(100, 3));
     assert.deepStrictEqual(
       [room.status, (room.body as any).code, (room.body as any).arg],
       [409, "room", "2"],
@@ -253,9 +253,9 @@ describe("the mock's strategy routes", () => {
     assert.deepStrictEqual([found[0].code, found[0].arg], ["value", "blob="]);
   });
 
-  it("files that cannot be used take no place among the 32", () => {
+  it("files that cannot be used take no place among the 64", () => {
     const text = (n: number) => `--lua-desync=multisplit:pos=${n}`;
-    const own = Array.from({ length: 31 }, (_, i) => ({ name: `s-${i}`, text: text(100 + i) }));
+    const own = Array.from({ length: 63 }, (_, i) => ({ name: `s-${i}`, text: text(100 + i) }));
     own.push({ name: "broken", text: "--lua-desync=fake:tcp_md5" }, { name: "Bad Name", text: "" });
     const s = new MockStrategies({ own, files: [], now: () => 1 });
     const { free, freeQuic } = s.parse(text(5)).body as any;
@@ -267,12 +267,12 @@ describe("the mock's strategy routes", () => {
 
   it("a QUIC strategy has a limit, a base and pins of its own", () => {
     const text = (n: number) => `--filter-udp=443 --lua-desync=udplen:increment=${n}`;
-    const own = Array.from({ length: 7 }, (_, i) => ({ name: `q-${i}`, text: text(10 + i) }));
+    const own = Array.from({ length: 20 }, (_, i) => ({ name: `q-${i}`, text: text(10 + i) }));
     const s = new MockStrategies({ own, files: [], now: () => 1 });
     const read = s.parse(`${text(8)} --new --lua-desync=multisplit:pos=3`).body as any;
     assert.deepStrictEqual(
       [read.free, read.freeQuic, read.found.map((c: any) => c.proto)],
-      [25, 1, ["quic", "tcp"]],
+      [44, 1, ["quic", "tcp"]],
     );
     const useless = s.parse("--filter-udp=443 --lua-desync=multisplit:pos=1").body as any;
     assert.deepStrictEqual(

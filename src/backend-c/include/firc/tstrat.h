@@ -72,7 +72,7 @@ typedef struct {
 } firc_strat_found_t;
 
 #define FIRC_STRAT_PATH 4096
-#define FIRC_STRAT_ADD_MAX ((size_t)DSY_USER_MAX * DSY_USER_TEXT_MAX)
+#define FIRC_STRAT_ADD_MAX ((size_t)512 * 1024)
 
 const char *firc_strat_dir(void);
 const char *firc_strat_files_dir(void);

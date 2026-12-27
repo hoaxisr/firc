@@ -417,13 +417,13 @@ export function reasonText(
         : t("The same strategy is already here");
     case "room":
       return about(
-        t("At most 32 own strategies can be kept"),
-        t("At most 32 own strategies can be kept, too many by {arg}"),
+        t("At most 64 own strategies can be kept"),
+        t("At most 64 own strategies can be kept, too many by {arg}"),
       );
     case "quic_room":
       return about(
-        t("At most 8 own strategies can be for QUIC"),
-        t("At most 8 own strategies can be for QUIC, too many by {arg}"),
+        t("At most 21 own strategies can be for QUIC"),
+        t("At most 21 own strategies can be for QUIC, too many by {arg}"),
       );
     case "used":
       return about(

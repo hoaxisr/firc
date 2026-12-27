@@ -247,25 +247,25 @@ describe("the words of the strategy check", () => {
 
   it("too many ticks say how many to take away", () => {
     const said = (over: number, free: number) => untickText(over, free, tr, "ru");
-    const lead = "Можно хранить не больше 32 своих стратегий, свободно";
+    const lead = "Можно хранить не больше 64 своих стратегий, свободно";
     assert.strictEqual(said(1, 2), `${lead} 2. Снимите 1 галочку`);
     assert.strictEqual(said(3, 0), `${lead} 0. Снимите 3 галочки`);
     assert.strictEqual(said(76, 29), `${lead} 29. Снимите 76 галочек`);
     assert.strictEqual(
       untickText(2, 1, en, "en"),
-      "At most 32 own strategies can be kept, free places: 1. Take away 2 ticks",
+      "At most 64 own strategies can be kept, free places: 1. Take away 2 ticks",
     );
   });
 
   it("too many ticks for QUIC say so apart", () => {
     const said = (over: number, free: number) => untickQuicText(over, free, tr, "ru");
-    const lead = "Своих стратегий для QUIC может быть не больше 8, свободно";
+    const lead = "Своих стратегий для QUIC может быть не больше 21, свободно";
     assert.strictEqual(said(1, 7), `${lead} 7. Снимите 1 галочку`);
     assert.strictEqual(said(2, 0), `${lead} 0. Снимите 2 галочки`);
     assert.strictEqual(said(5, 1), `${lead} 1. Снимите 5 галочек`);
     assert.strictEqual(
       untickQuicText(2, 1, en, "en"),
-      "At most 8 own strategies can be for QUIC, free places: 1. Take away 2 ticks",
+      "At most 21 own strategies can be for QUIC, free places: 1. Take away 2 ticks",
     );
   });
 

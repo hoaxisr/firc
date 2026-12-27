@@ -6,8 +6,8 @@
 #include "dsygolden.h"
 
 #define DSY_USER_TEXT_MAX 16384
-#define DSY_USER_MAX 32
-#define DSY_USER_QUIC_MAX 8
+#define DSY_USER_MAX 64
+#define DSY_USER_QUIC_MAX 21
 #define DSY_PASTE_MAX 65536
 #define DSY_SPLIT_MAX 128
 #define DSY_USER_NAME_RULE "name must match ^[a-z0-9][a-z0-9_-]{0,31}$"

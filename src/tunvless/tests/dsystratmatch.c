@@ -216,43 +216,43 @@ static void quic_files_are_quic_strategies(void) {
     drop(dir);
 }
 
-static void at_most_8_quic_files(void) {
+static void at_most_21_quic_files(void) {
     char dir[] = "/tmp/dsystratXXXXXX";
     char name[16], text[80];
     if (!mkdtemp(dir)) {
         check("mkdtemp", 0, -1);
         return;
     }
-    for (int i = 0; i < 9; i++) {
+    for (int i = 0; i < 22; i++) {
         snprintf(name, sizeof name, "q%02d", i);
         snprintf(text, sizeof text, "--filter-udp=443 --lua-desync=udplen:increment=%d", 1 + i);
         put(dir, name, text);
     }
     put(dir, "tls", "--lua-desync=multisplit:pos=1");
-    check("9 quic files and one of tls load 9", 9, dsystrat_load_dir(dir));
-    check("the eighth is in", 71, dsystrat_find(DSY_QUIC, "user:q07"));
-    check("the ninth is not", -1, dsystrat_find(DSY_QUIC, "user:q08"));
-    check("the tls one behind it is", 72, dsystrat_find(DSY_TCP, "user:tls"));
+    check("22 quic files and one of tls load 22", 22, dsystrat_load_dir(dir));
+    check("the 21st is in", 84, dsystrat_find(DSY_QUIC, "user:q20"));
+    check("the 22nd is not", -1, dsystrat_find(DSY_QUIC, "user:q21"));
+    check("the tls one behind it is", 85, dsystrat_find(DSY_TCP, "user:tls"));
     drop(dir);
 }
 
-static void at_most_32_users(void) {
+static void at_most_64_users(void) {
     char dir[] = "/tmp/dsystratXXXXXX";
     char name[16], text[64];
     if (!mkdtemp(dir)) {
         check("mkdtemp", 0, -1);
         return;
     }
-    for (int i = 0; i < 33; i++) {
+    for (int i = 0; i < 65; i++) {
         snprintf(name, sizeof name, "s%02d", i);
         snprintf(text, sizeof text, "--lua-desync=multisplit:pos=1,%d", 10 + i);
         put(dir, name, text);
     }
-    check("33 files load 32", 32, dsystrat_load_dir(dir));
+    check("65 files load 64", 64, dsystrat_load_dir(dir));
     check("the count is the memory size", DSY_MEM_MAX, dsystrat_count());
-    check("memory size", 96, DSY_MEM_MAX);
-    check_str("slot 95", "user:s31", id_of(DSY_TCP, 95));
-    check("find s32", -1, dsystrat_find(DSY_TCP, "user:s32"));
+    check("memory size", 128, DSY_MEM_MAX);
+    check_str("slot 127", "user:s63", id_of(DSY_TCP, 127));
+    check("find s64", -1, dsystrat_find(DSY_TCP, "user:s64"));
     drop(dir);
 }
 
@@ -386,8 +386,8 @@ int main(void) {
     a_reload_replaces_the_users();
     the_last_quic_row_is_a_decoy_for_google();
     quic_files_are_quic_strategies();
-    at_most_8_quic_files();
-    at_most_32_users();
+    at_most_21_quic_files();
+    at_most_64_users();
     idents();
     strategy_with_a_file_loads_when_the_file_is_there();
     unreadable_files_directory_is_an_error_not_no_files();

@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "dsyuser.h"
 #include "firc/fakeip_addr.h"
 #include "firc/log.h"
 
@@ -15,7 +16,7 @@
 #define FIRC_DSY_VIA_NONE 0
 #define FIRC_DSY_VIA_DESYNC 1
 #define FIRC_DSY_VIA_FALLBACK 2
-#define FIRC_DSY_OWN_MAX 32
+#define FIRC_DSY_OWN_MAX DSY_USER_MAX
 #define FIRC_DSY_OWN_NAMES 32
 #define FIRC_TUN_SVC_URL_MAX 256
 #define FIRC_TUN_SVC_MAX 16

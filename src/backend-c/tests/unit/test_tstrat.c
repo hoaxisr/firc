@@ -450,19 +450,19 @@ TEST list_skips_dotfiles(void)
     PASS();
 }
 
-TEST thirty_third_is_409(void)
+TEST sixty_fifth_is_409(void)
 {
     char why[160] = "", name[16], text[96];
-    for (int i = 0; i < 32; i++) {
+    for (int i = 0; i < 64; i++) {
         snprintf(name, sizeof name, "s%02d", i);
         snprintf(text, sizeof text, "--lua-desync=multisplit:pos=1,%d", 200 + i);
         ASSERT_EQ(201, add(dir, name, text, why, sizeof why));
     }
     ASSERT_EQ(409, add(dir, "s99", "--lua-desync=multisplit:pos=1,300", why, sizeof why));
-    ASSERT_STR_EQ("1 over the limit of 32", why);
+    ASSERT_STR_EQ("1 over the limit of 64", why);
     ASSERT_STR_EQ("room", no.code);
     ASSERT_STR_EQ("1", no.arg);
-    ASSERT_EQ(32, nfiles());
+    ASSERT_EQ(64, nfiles());
     PASS();
 }
 
@@ -517,14 +517,14 @@ TEST bad_named_file_can_be_removed_by_its_name(void)
 TEST file_past_the_limit_carries_the_limit_reason(void)
 {
     char name[16], text[96];
-    for (int i = 0; i < 33; i++) {
+    for (int i = 0; i < 65; i++) {
         snprintf(name, sizeof name, "s%02d", i);
         snprintf(text, sizeof text, "--lua-desync=multisplit:pos=1,%d", 200 + i);
         put(name, text);
     }
-    ASSERT_EQ(89 + 33, list());
-    ASSERT(!find("user:s31")->error[0]);
-    ASSERT_STR_EQ("over the limit of 32", find("user:s32")->error);
+    ASSERT_EQ(89 + 65, list());
+    ASSERT(!find("user:s63")->error[0]);
+    ASSERT_STR_EQ("over the limit of 64", find("user:s64")->error);
     PASS();
 }
 
@@ -991,16 +991,16 @@ TEST free_slots_too_few_is_room_with_the_count(void)
                                   {"b", OK_B},
                                   {"c", "--lua-desync=multisplit:pos=1,97"},
                                   {"d", "--lua-desync=multisplit:pos=1,96"}};
-    fill(0, 30);
+    fill(0, 62);
     put("broken", BAD_ARG);
     put("Upper", "--lua-desync=multisplit:pos=1,95");
     ASSERT_EQ(409, firc_strat_add_all(dir, v, 4, &no));
     ASSERT_STR_EQ("room", no.code);
     ASSERT_STR_EQ("2", no.arg);
     ASSERT_EQ(4u, (unsigned)no.at);
-    ASSERT_EQ(32, nfiles());
+    ASSERT_EQ(64, nfiles());
     ASSERT_EQ(201, firc_strat_add_all(dir, v, 2, &no));
-    ASSERT_EQ(34, nfiles());
+    ASSERT_EQ(66, nfiles());
     PASS();
 }
 
@@ -1128,32 +1128,32 @@ static int split(const char *text)
     return firc_strat_parse(dir, text, &found, &no);
 }
 
-TEST the_ninth_quic_strategy_has_no_room(void)
+TEST the_22nd_quic_strategy_has_no_room(void)
 {
-    char text[8][96], name[8][8], why[160];
-    firc_strat_new_t v[9];
-    for (int i = 0; i < 8; i++) {
-        snprintf(text[i], sizeof text[i], "--filter-udp=443 --lua-desync=fake:blob=stun:repeats=%d", i + 1);
+    char text[21][96], name[21][8], why[160];
+    firc_strat_new_t v[22];
+    for (int i = 0; i < 21; i++) {
+        snprintf(text[i], sizeof text[i], "--filter-udp=443 --lua-desync=udplen:increment=%d", i + 1);
         snprintf(name[i], sizeof name[i], "q%d", i);
         v[i] = (firc_strat_new_t){name[i], text[i]};
     }
-    v[8] = (firc_strat_new_t){"t", OK_A};
-    put("q", "--filter-udp=443 --lua-desync=fake:blob=stun:repeats=9");
-    ASSERT_EQ(409, firc_strat_add_all(dir, v, 9, &no));
+    v[21] = (firc_strat_new_t){"t", OK_A};
+    put("q", "--filter-udp=443 --lua-desync=udplen:increment=30");
+    ASSERT_EQ(409, firc_strat_add_all(dir, v, 22, &no));
     ASSERT_STR_EQ("quic_room", no.code);
     ASSERT_STR_EQ("1", no.arg);
-    ASSERT_STR_EQ("1 over the limit of 8 for quic", no.why);
-    ASSERT_EQ(9u, (unsigned)no.at);
+    ASSERT_STR_EQ("1 over the limit of 21 for quic", no.why);
+    ASSERT_EQ(22u, (unsigned)no.at);
     ASSERT_EQ(1, nfiles());
-    ASSERT_EQ(201, firc_strat_add_all(dir, v + 1, 8, &no));
+    ASSERT_EQ(201, firc_strat_add_all(dir, v + 1, 21, &no));
     ASSERT_EQ(201, add(dir, "t2", OK_B, why, sizeof why));
     ASSERT_EQ(200, split(OK_A));
     ASSERT_EQ(0u, (unsigned)found.free_quic);
-    ASSERT_EQ(22u, (unsigned)found.free);
+    ASSERT_EQ(41u, (unsigned)found.free);
     firc_strat_found_free(&found);
-    put("q90", "--filter-udp=443 --lua-desync=fake:blob=stun:repeats=10");
-    put("q91", "--filter-udp=443 --lua-desync=fake:blob=stun:repeats=11");
-    ASSERT_EQ(89 + 12, list());
+    put("q90", "--filter-udp=443 --lua-desync=udplen:increment=31");
+    put("q91", "--filter-udp=443 --lua-desync=udplen:increment=32");
+    ASSERT_EQ(89 + 25, list());
     ASSERT_STR_EQ("quic_room", find("user:q91")->code);
     ASSERT_STR_EQ("2", find("user:q91")->arg);
     ASSERT(find("user:q91")->quic);
@@ -1171,7 +1171,7 @@ TEST proposed_names_take_the_first_free_numbers(void)
     ASSERT_STR_EQ("strategy-2", found.about[0].name);
     ASSERT_STR_EQ("strategy-4", found.about[1].name);
     ASSERT_STR_EQ("strategy-5", found.about[2].name);
-    ASSERT_EQ(31u, (unsigned)found.free);
+    ASSERT_EQ(63u, (unsigned)found.free);
     ASSERT_EQ(2, nfiles());
     firc_strat_found_free(&found);
     PASS();
@@ -1400,7 +1400,7 @@ TEST a_fresh_change_is_read_again_until_it_is_old_enough(void)
 
 TEST quic_places_are_never_more_than_all_places(void)
 {
-    fill(0, 31);
+    fill(0, 63);
     ASSERT_EQ(200, split(OK_A));
     ASSERT_EQ(1u, (unsigned)found.free);
     ASSERT_EQ(1u, (unsigned)found.free_quic);
@@ -1511,7 +1511,7 @@ int main(int argc, char **argv)
     RUN_TEST(add_refuses_a_name_held_by_a_dangling_symlink);
     RUN_TEST(stale_temp_file_is_replaced_by_the_next_add);
     RUN_TEST(list_skips_dotfiles);
-    RUN_TEST(thirty_third_is_409);
+    RUN_TEST(sixty_fifth_is_409);
     RUN_TEST(hand_copied_files_are_listed_with_their_own_error_and_text);
     RUN_TEST(long_hand_copied_name_is_shown_whole_and_removable);
     RUN_TEST(bad_named_file_can_be_removed_by_its_name);
@@ -1527,7 +1527,7 @@ int main(int argc, char **argv)
     RUN_TEST(resolve_accepts_valid_ids_only);
     RUN_TEST(resolve_with_missing_dir_keeps_builtins);
     RUN_TEST(a_strategy_resolves_for_its_own_protocol_alone);
-    RUN_TEST(the_ninth_quic_strategy_has_no_room);
+    RUN_TEST(the_22nd_quic_strategy_has_no_room);
     RUN_TEST(users_lists_the_valid_names_and_known_reads_them);
     RUN_TEST(users_of_a_dir_that_cannot_be_read_say_why);
     RUN_TEST(add_needs_the_file_a_strategy_names);

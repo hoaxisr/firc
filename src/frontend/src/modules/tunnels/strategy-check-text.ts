@@ -197,9 +197,9 @@ export function untickQuicText(over: number, free: number, t: T, locale: string)
   return counted(
     over,
     locale,
-    t("At most 8 own strategies can be for QUIC, free places: {free}. Take away {n} tick"),
-    t("At most 8 own strategies can be for QUIC, free places: {free}. Take away {n} ticks (2-4)"),
-    t("At most 8 own strategies can be for QUIC, free places: {free}. Take away {n} ticks"),
+    t("At most 21 own strategies can be for QUIC, free places: {free}. Take away {n} tick"),
+    t("At most 21 own strategies can be for QUIC, free places: {free}. Take away {n} ticks (2-4)"),
+    t("At most 21 own strategies can be for QUIC, free places: {free}. Take away {n} ticks"),
   ).replace("{free}", String(free));
 }
 
@@ -207,9 +207,9 @@ export function untickText(over: number, free: number, t: T, locale: string): st
   return counted(
     over,
     locale,
-    t("At most 32 own strategies can be kept, free places: {free}. Take away {n} tick"),
-    t("At most 32 own strategies can be kept, free places: {free}. Take away {n} ticks (2-4)"),
-    t("At most 32 own strategies can be kept, free places: {free}. Take away {n} ticks"),
+    t("At most 64 own strategies can be kept, free places: {free}. Take away {n} tick"),
+    t("At most 64 own strategies can be kept, free places: {free}. Take away {n} ticks (2-4)"),
+    t("At most 64 own strategies can be kept, free places: {free}. Take away {n} ticks"),
   ).replace("{free}", String(free));
 }
 

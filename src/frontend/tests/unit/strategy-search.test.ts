@@ -1032,7 +1032,7 @@ describe("the search for strategies", () => {
 
   it("the free places are counted from the saved ones that can run", async () => {
     const search = await opened(done(), FINDS);
-    strategies.rows = Array.from({ length: 31 }, (_, i) => ({
+    strategies.rows = Array.from({ length: 63 }, (_, i) => ({
       id: `user:s${i}`,
       kind: "user",
       name: `s${i}`,
@@ -1042,7 +1042,7 @@ describe("the search for strategies", () => {
     assert.deepStrictEqual([search.free, search.over, search.canAdd], [2, 1, false]);
   });
 
-  it("QUIC has eight places of its own, and never more than are free", async () => {
+  it("QUIC has 21 places of its own, and never more than are free", async () => {
     const search = await opened(done(), FINDS);
     const own = (quic: number, broken: number, tcp: number) => {
       strategies.rows = Array.from({ length: quic + broken + tcp }, (_, i) => ({
@@ -1055,11 +1055,11 @@ describe("the search for strategies", () => {
       })) as any;
       return search.freeQuic;
     };
-    assert.strictEqual(own(0, 0, 0), 8);
-    assert.strictEqual(own(7, 1, 0), 1);
-    assert.strictEqual(own(9, 0, 0), 0);
-    assert.strictEqual(own(0, 0, 30), 2);
-    assert.strictEqual(own(0, 0, 33), 0);
+    assert.strictEqual(own(0, 0, 0), 21);
+    assert.strictEqual(own(20, 1, 0), 1);
+    assert.strictEqual(own(22, 0, 0), 0);
+    assert.strictEqual(own(0, 0, 62), 2);
+    assert.strictEqual(own(0, 0, 65), 0);
   });
 
   it("no question to the router waits for ever, and finds that do not come are a miss", async () => {

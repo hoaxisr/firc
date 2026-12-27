@@ -611,8 +611,13 @@ static void loader_rejections(void) {
     check("an ident of a golden slot rejected", 0, load_count_now(b, n, 0, 100));
 
     tmp_path();
-    struct tids id96 = {1, {96}, {7}};
-    n = build_ids(b, 5, 0, 1, &ok1, 1, 0, &id96);
+    struct tids id127 = {1, {127}, {7}};
+    n = build_ids(b, 5, 0, 1, &ok1, 1, 0, &id127);
+    check("an ident of the last slot loads", 1, load_count_now(b, n, 0, 100));
+
+    tmp_path();
+    struct tids id128 = {1, {128}, {7}};
+    n = build_ids(b, 5, 0, 1, &ok1, 1, 0, &id128);
     check("an ident past the last slot rejected", 0, load_count_now(b, n, 0, 100));
 
     tmp_path();
@@ -1037,6 +1042,30 @@ static void quic_rows_follow_their_ident(void) {
     r = load_as(66, SV, U1 + 100, U2);
     dsymem_peek(r, DSY_QUIC, "q.com", 64, &sc, 20);
     checkf("a changed file starts anew", 0.5, sc);
+    dsymem_free(r);
+    unlink(tpath);
+}
+
+static void the_row_of_the_64th_file_follows_it(void) {
+    tmp_path();
+    uint64_t v[128] = {0};
+    v[64] = U1;
+    v[127] = U2;
+    struct dsy_mem *m = dsymem_new(0);
+    dsymem_set_idents(m, v, 128);
+    feed(m, "a.com", 127, 1, 0, 10);
+    check("saved", 0, dsymem_save_due(m, tpath, 0, 20, 1));
+    dsymem_free(m);
+    struct dsy_mem *r = dsymem_new(0);
+    dsymem_set_idents(r, v, 128);
+    check("loaded", 0, dsymem_load(r, tpath, 20));
+    checkf("the last slot keeps its row", 2.0 / 3, score(r, "a.com", 127));
+    dsymem_free(r);
+    r = load_as(66, 0, U1, U2);
+    checkf("with fewer files the row moved", 2.0 / 3, score(r, "a.com", 65));
+    dsymem_free(r);
+    r = load_as(65, 0, U1, 0);
+    check("with the file gone the entry goes", 0, (long)dsymem_count(r));
     dsymem_free(r);
     unlink(tpath);
 }
@@ -3104,6 +3133,7 @@ int main(void) {
     a_file_of_sixty_two_built_ins_moves_its_user_row_past_silver_18();
     two_rows_of_one_ident_rejected();
     quic_rows_follow_their_ident();
+    the_row_of_the_64th_file_follows_it();
     a_v3_file_loads_empty_and_is_rewritten_as_v5();
     every_record_marks_pending();
     recent_lists_newest_oldest_first();

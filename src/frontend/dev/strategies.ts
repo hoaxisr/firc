@@ -43,8 +43,9 @@ const PASTE_MAX = 65536;
 const TEXT_MAX = 16384;
 const ADD_MAX = 512 * 1024;
 const SPLIT_MAX = 128;
-const OWN_MAX = 32;
-const OWN_QUIC_MAX = 8;
+const OWN_MAX = 64;
+const OWN_QUIC_MAX = 21;
+const FILES_MAX = 32;
 const FILE_MAX = 8192;
 const NOTES_MAX = 8;
 
@@ -616,8 +617,8 @@ export class MockStrategies {
     const usedBy = old ? this.#usedBy(name) : [];
     if (usedBy.length > 0)
       return no(409, "used", usedBy.join(", "), `${name} is in use`, { usedBy });
-    if (!old && this.#files.length >= OWN_MAX) {
-      return no(409, "files_full", "", `over the limit of ${OWN_MAX} files`);
+    if (!old && this.#files.length >= FILES_MAX) {
+      return no(409, "files_full", "", `over the limit of ${FILES_MAX} files`);
     }
     this.loseFile(name);
     this.#files.push({ name, size, at: this.#now() });

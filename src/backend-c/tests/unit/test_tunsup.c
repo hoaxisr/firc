@@ -6440,16 +6440,16 @@ TEST own_stats_keep_the_last_line_of_each_strategy(void)
     PASS();
 }
 
-TEST own_stats_hold_32_strategies(void)
+TEST own_stats_hold_64_strategies(void)
 {
     env_setup("desync");
     g_dsy_ev[0] = 0;
-    for (int i = 0; i < 33; i++) {
+    for (int i = 0; i < 65; i++) {
         char id[16];
         snprintf(id, sizeof id, "user:s%d", i);
         dsyown_line(id, (unsigned)i, 0, "");
     }
-    dsyown_line("user:s31", 77, 0, "");
+    dsyown_line("user:s63", 77, 0, "");
     dsy_line(1, 1, 1, 0, 10);
     setenv("FAKE_EVENTS", g_dsy_ev, 1);
     firc_tunnel_t t;
@@ -6461,9 +6461,9 @@ TEST own_stats_hold_32_strategies(void)
     run_until_dsy(&r, 1, "k1.example", 3000);
     size_t n = 0;
     const firc_dsy_own_t *own = firc_tunsup_own(r.s, "a", &n);
-    ASSERT_EQ(32, n);
-    ASSERT_STR_EQ("user:s31", own[31].id);
-    ASSERT_EQ(77u, own[31].tried);
+    ASSERT_EQ(64, n);
+    ASSERT_STR_EQ("user:s63", own[63].id);
+    ASSERT_EQ(77u, own[63].tried);
     rec_close(&r);
     ASSERT(no_children());
     env_teardown();
@@ -7252,7 +7252,7 @@ int main(int argc, char **argv)
     RUN_TEST(full_table_keeps_a_failing_nonzero_id_row);
     RUN_TEST(reset_and_exit_drop_table);
     RUN_TEST(own_stats_keep_the_last_line_of_each_strategy);
-    RUN_TEST(own_stats_hold_32_strategies);
+    RUN_TEST(own_stats_hold_64_strategies);
     RUN_TEST(stats_go_when_the_child_goes);
     RUN_TEST(real_tunvless_runs_a_desync_slot);
     RUN_TEST(desync_count_is_the_childs_key_count);

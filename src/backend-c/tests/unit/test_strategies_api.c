@@ -600,7 +600,7 @@ TEST parse_saves_nothing(void)
         "{\"n\":2,\"state\":\"refused\",\"proto\":\"tcp\",\"name\":\"strategy-2\",\"text\":\"" BAD_ARG "\",\"parts\":[],"
         "\"error\":\"stage 1: tcp_nop_del is not supported\",\"code\":\"argument\",\"arg\":\"tcp_nop_del\"},"
         "{\"n\":3,\"state\":\"refused\",\"proto\":\"quic\",\"name\":\"strategy-3\",\"text\":\"--filter-udp=443 " OK_A "\",\"parts\":[],"
-        "\"notes\":[{\"code\":\"no_effect\",\"arg\":\"multisplit\"}],\"error\":\"no stage acts on the quic initial\",\"code\":\"no_quic\",\"arg\":\"multisplit\"}],\"free\":32,\"freeQuic\":8}"));
+        "\"notes\":[{\"code\":\"no_effect\",\"arg\":\"multisplit\"}],\"error\":\"no stage acts on the quic initial\",\"code\":\"no_quic\",\"arg\":\"multisplit\"}],\"free\":64,\"freeQuic\":21}"));
     ASSERT_EQ(-1, access(g_sx->strat, F_OK));
     ASSERT_EQ(-1, access(g_sx->blobs, F_OK));
     ASSERT_EQ(0, restarts());
@@ -636,7 +636,7 @@ TEST parse_marks_known_with_same(void)
     ASSERT_STR_EQ("same", str_at(cJSON_GetArrayItem(found, 2), "code"));
     ASSERT_STR_EQ("1", str_at(cJSON_GetArrayItem(found, 2), "arg"));
     ASSERT_EQ(NULL, str_at(cJSON_GetArrayItem(found, 2), "same"));
-    ASSERT_EQ(31, cJSON_GetObjectItemCaseSensitive(ans, "free")->valueint);
+    ASSERT_EQ(63, cJSON_GetObjectItemCaseSensitive(ans, "free")->valueint);
     cJSON_Delete(ans);
     PASS();
 }
@@ -734,8 +734,8 @@ TEST a_quic_file_is_listed_as_quic(void)
     ASSERT_EQ(NULL, str_at(row, "error"));
     cJSON_Delete(ans);
     ASSERT_EQ(200, call("POST", "/api/v1/strategies/parse", "{\"text\":\"" QUIC_A " --new " OK_A "\"}", &ans));
-    ASSERT_EQ(7, cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(ans, "freeQuic")));
-    ASSERT_EQ(31, cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(ans, "free")));
+    ASSERT_EQ(20, cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(ans, "freeQuic")));
+    ASSERT_EQ(63, cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(ans, "free")));
     const cJSON *found = cJSON_GetObjectItemCaseSensitive(ans, "found");
     ASSERT_STR_EQ("quic", str_at(cJSON_GetArrayItem(found, 0), "proto"));
     ASSERT_STR_EQ("known", str_at(cJSON_GetArrayItem(found, 0), "state"));
@@ -784,14 +784,14 @@ TEST every_store_refusal_has_a_code(void)
         ASSERT_EQ_FMT(t[i].status, call("POST", "/api/v1/strategies", t[i].body, &ans), "%d");
         ASSERT(answer_is(ans, t[i].want));
     }
-    for (int i = 1; i < 32; i++) {
+    for (int i = 1; i < 64; i++) {
         char name[16], text[64];
         snprintf(name, sizeof name, "s%d", i);
         snprintf(text, sizeof text, "--lua-desync=multisplit:pos=1,%d", 200 + i);
         strat_file(g_sx, name, text);
     }
     ASSERT_EQ(409, call("POST", "/api/v1/strategies", ONE("x", "--lua-desync=multisplit:pos=1,98"), &ans));
-    ASSERT(answer_is(ans, "{\"error\":\"1 over the limit of 32\",\"code\":\"room\",\"arg\":\"1\"}"));
+    ASSERT(answer_is(ans, "{\"error\":\"1 over the limit of 64\",\"code\":\"room\",\"arg\":\"1\"}"));
     ASSERT_EQ(400, call("DELETE", "/api/v1/strategies/.x", NULL, &ans));
     ASSERT_STR_EQ("name", str_at(ans, "code"));
     cJSON_Delete(ans);

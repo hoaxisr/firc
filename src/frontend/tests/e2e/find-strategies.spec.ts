@@ -327,7 +327,7 @@ test.describe("The dialog that finds strategies", () => {
   for (const [why, options, due] of [
     ["it is due", {}, true],
     ["the tunnel does not run", { running: false }, false],
-    ["there is no room", { own: 31 }, false],
+    ["there is no room", { own: 63 }, false],
   ] as const) {
     test(`the restart after an add is told only when it will come, ${why}`, async ({ page }) => {
       const own = Array.from({ length: "own" in options ? options.own : 0 }, (_, i) => ({
@@ -386,10 +386,14 @@ test.describe("The dialog that finds strategies", () => {
     await expect(protocol.getByRole("radio", { name: "QUIC (HTTP/3)" })).toBeChecked();
   });
 
-  test("QUIC finds over the eight places are not added until enough are unticked", async ({
+  test("QUIC finds over the free places are not added until enough are unticked", async ({
     page,
   }) => {
-    const ui = await open(page);
+    const own = Array.from({ length: 13 }, (_, i) => ({
+      name: `q-${i}`,
+      text: `--filter-udp=443 --lua-desync=udplen:increment=${100 + i}`,
+    }));
+    const ui = await open(page, { own });
     await overQuic(ui, "rutracker.org");
     ui.advance(30);
     await expect(ui.summary).toHaveText("Прошли все 105, найдено 10");
@@ -400,7 +404,7 @@ test.describe("The dialog that finds strategies", () => {
     await expect(addButton(ui)).toHaveAttribute("aria-disabled", "false");
     await free.first().press("Space");
     await expect(ui.dialog.locator("[data-too-many-quic]")).toHaveText(
-      "Своих стратегий для QUIC может быть не больше 8, свободно 8. Снимите 1 галочку",
+      "Своих стратегий для QUIC может быть не больше 21, свободно 8. Снимите 1 галочку",
     );
     await expect(addButton(ui)).toHaveAttribute("aria-disabled", "true");
     await ui.tick(5).press("Space");

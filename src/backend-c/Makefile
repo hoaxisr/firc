@@ -554,13 +554,13 @@ FUZZ_RUNS ?= 100000
 $(BUILDDIR)/fuzz/fuzz_singbox $(BUILDDIR)/fuzz/fuzz_srs: $(BUILDDIR)/fuzz/%: tests/fuzz/%.c $(CORE_SRCS) $(CONFIG_SRCS) \
                                                      src/tunnels/tunproto.c
 	@mkdir -p $(dir $@)
-	$(FUZZ_CC) -std=c11 -g -O1 -Iinclude -D_POSIX_C_SOURCE=200809L \
+	$(FUZZ_CC) -std=c11 -g -O1 -Iinclude -I$(TUNVLESS_DIR)/src/desync -D_POSIX_C_SOURCE=200809L \
 	    -fsanitize=fuzzer,address,undefined -o $@ $< $(CORE_SRCS) $(CONFIG_SRCS) src/tunnels/tunproto.c $(DEP_LIBS)
 
 $(BUILDDIR)/fuzz/fuzz_release: tests/fuzz/fuzz_release.c src/update/release.c src/api/json.c $(CORE_SRCS) \
                                $(CONFIG_SRCS) src/tunnels/tunproto.c
 	@mkdir -p $(dir $@)
-	$(FUZZ_CC) -std=c11 -g -O1 -Iinclude -D_POSIX_C_SOURCE=200809L \
+	$(FUZZ_CC) -std=c11 -g -O1 -Iinclude -I$(TUNVLESS_DIR)/src/desync -D_POSIX_C_SOURCE=200809L \
 	    -fsanitize=fuzzer,address,undefined -o $@ $< src/update/release.c src/api/json.c $(CORE_SRCS) \
 	    $(CONFIG_SRCS) src/tunnels/tunproto.c $(DEP_LIBS)
 

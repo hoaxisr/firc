@@ -2919,7 +2919,7 @@ definitions:
         description: 'Stored all or none; the texts are at most 524288 bytes together'
         items:
           $ref: '#/definitions/types.StrategyNew'
-        maxItems: 32
+        maxItems: 64
         minItems: 1
         type: array
     required:
@@ -3445,7 +3445,7 @@ definitions:
         description: 'Only with code, as in StrategyErrorRes; for name the whole file name'
         type: string
       code:
-        description: 'Only on a user file that cannot be used, as in StrategyErrorRes; room: past the limit of 32, arg is its place past it; quic_room: past the limit of 8 for QUIC, the same'
+        description: 'Only on a user file that cannot be used, as in StrategyErrorRes; room: past the limit of 64, arg is its place past it; quic_room: past the limit of 21 for QUIC, the same'
         type: string
       error:
         description: 'Only on a user file that cannot be used: why'
@@ -5699,7 +5699,7 @@ paths:
           schema:
             $ref: '#/definitions/types.StrategyErrorRes'
         "409":
-          description: 'Conflict -- a name is taken, on the router or earlier in the request (taken), the same strategy exists there (same), or there would be more than 32 (room) or more than 8 for QUIC (quic_room)'
+          description: 'Conflict -- a name is taken, on the router or earlier in the request (taken), the same strategy exists there (same), or there would be more than 64 (room) or more than 21 for QUIC (quic_room)'
           schema:
             $ref: '#/definitions/types.StrategyErrorRes'
         "500":

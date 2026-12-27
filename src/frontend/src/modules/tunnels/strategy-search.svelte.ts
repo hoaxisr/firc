@@ -16,8 +16,8 @@ const IDLE_MS = 10000;
 const SITE_KEY = "strategy-find-site";
 const SEEN_KEY = "strategy-find-seen";
 const FIRST_SITE = "youtube.com";
-const OWN_MAX = 32;
-const OWN_QUIC_MAX = 8;
+const OWN_MAX = 64;
+const OWN_QUIC_MAX = 21;
 const TICKED = 3;
 const NO_FINDS: StrategyFindsRes = { id: 0, site: "", set: "", found: [] };
 
