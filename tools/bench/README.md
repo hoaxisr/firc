@@ -34,6 +34,8 @@ firc needs a figure from a script here.
   the router.
 - `run_ktcp_ab.sh` — one timed window of router CPU per payload, for kernel TCP
   A/B runs. Run it on the router.
+- `compare_bars.py` — `img/benchmark.svg` of the README from the two JSONL files
+  of a `docs/benchmarks/` folder;
 - `ktcp_ab_summary.py` — medians and the `B<A` verdict from its lines;
   `--self-test` checks the formulas.
 
