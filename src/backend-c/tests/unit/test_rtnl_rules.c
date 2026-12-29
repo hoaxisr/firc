@@ -724,6 +724,113 @@ TEST a_failed_ipv6_dump_fails_the_read(void) {
     PASS();
 }
 
+static size_t adds_at(fx_t *f, int family, uint32_t priority, const char *iif) {
+    fake_rtnl_msg_t m[64];
+    size_t n = fake_rtnl_messages(f->kernel, m, 64), hits = 0;
+    for (size_t i = 0; i < n; i++) {
+        hits += m[i].type == RTM_NEWRULE && m[i].family == family && m[i].priority == priority &&
+                m[i].mark == 0x10000 && m[i].mask == FIRC_MARK_GROUP_MASK && m[i].table == 100 &&
+                strcmp(m[i].iif, iif) == 0;
+    }
+    return hits;
+}
+
+static bool three_rules(fx_t *f) {
+    return up(f) &&
+           firc_rtnl_rule_add(f->rtnl, AF_INET, 0x10000, FIRC_MARK_GROUP_MASK, 100, 50) == FIRC_OK &&
+           firc_rtnl_rule_add(f->rtnl, AF_INET6, 0x10000, FIRC_MARK_GROUP_MASK, 100, 50) == FIRC_OK &&
+           firc_rtnl_rule_add_reply(f->rtnl, AF_INET, 0x10000, FIRC_MARK_GROUP_MASK, "nwg1", 100, 49) == FIRC_OK;
+}
+
+TEST a_lost_rule_is_put_back_in_each_family(void) {
+    fx_t f;
+    ASSERT(three_rules(&f));
+    fake_rtnl_lose_rules(f.kernel, 50);
+    size_t restored = 0;
+    ASSERT_EQ(FIRC_OK, firc_rtnl_put_back_rules(f.rtnl, &restored));
+    ASSERT_EQ_FMT((size_t)2, restored, "%zu");
+    ASSERT_EQ_FMT((size_t)2, adds_at(&f, AF_INET, 50, ""), "%zu");
+    ASSERT_EQ_FMT((size_t)2, adds_at(&f, AF_INET6, 50, ""), "%zu");
+    ASSERT_EQ_FMTm("the reply rule was there", (size_t)1, adds_at(&f, AF_INET, 49, "nwg1"), "%zu");
+    down(&f);
+    PASS();
+}
+
+TEST a_lost_reply_rule_comes_back_with_its_iif(void) {
+    fx_t f;
+    ASSERT(three_rules(&f));
+    fake_rtnl_lose_rules(f.kernel, 49);
+    fake_rtnl_add_rule(f.kernel, AF_INET, 0x10000, FIRC_MARK_GROUP_MASK, 100, 49);
+    size_t restored = 0;
+    ASSERT_EQ(FIRC_OK, firc_rtnl_put_back_rules(f.rtnl, &restored));
+    ASSERT_EQ_FMT((size_t)1, restored, "%zu");
+    fake_rtnl_msg_t m[64];
+    size_t n = fake_rtnl_messages(f.kernel, m, 64);
+    size_t last = n;
+    for (size_t i = 0; i < n; i++) {
+        if (m[i].type == RTM_NEWRULE) { last = i; }
+    }
+    ASSERT(last < n);
+    ASSERT_STR_EQ("nwg1", m[last].iif);
+    ASSERT_EQ_FMT(0, m[last].suppress, "%d");
+    ASSERT_EQ_FMT(49u, m[last].priority, "%u");
+    down(&f);
+    PASS();
+}
+
+TEST nothing_is_written_while_every_rule_is_there(void) {
+    fx_t f;
+    ASSERT(three_rules(&f));
+    size_t restored = 9;
+    ASSERT_EQ(FIRC_OK, firc_rtnl_put_back_rules(f.rtnl, &restored));
+    ASSERT_EQ_FMT((size_t)0, restored, "%zu");
+    ASSERT_EQ_FMT((size_t)3, messages_of(&f, RTM_NEWRULE), "%zu");
+    down(&f);
+    PASS();
+}
+
+TEST a_rule_firc_deleted_is_not_put_back(void) {
+    fx_t f;
+    ASSERT(three_rules(&f));
+    ASSERT_EQ(FIRC_OK, firc_rtnl_rule_del(f.rtnl, AF_INET, 0x10000, FIRC_MARK_GROUP_MASK, 100, 50));
+    ASSERT_EQ(FIRC_OK, firc_rtnl_rule_del_reply(f.rtnl, AF_INET, 0x10000, FIRC_MARK_GROUP_MASK, "nwg1", 100, 49));
+    size_t restored = 9;
+    ASSERT_EQ(FIRC_OK, firc_rtnl_put_back_rules(f.rtnl, &restored));
+    ASSERT_EQ_FMT((size_t)0, restored, "%zu");
+    fake_rtnl_lose_rules(f.kernel, 50);
+    ASSERT_EQ(FIRC_OK, firc_rtnl_put_back_rules(f.rtnl, &restored));
+    ASSERT_EQ_FMTm("the IPv6 one is still ours", (size_t)1, restored, "%zu");
+    down(&f);
+    PASS();
+}
+
+TEST rules_are_left_alone_when_the_kernel_does_not_list_them(void) {
+    fx_t f;
+    ASSERT(three_rules(&f));
+    fake_rtnl_fail_times(f.kernel, RTM_GETRULE, EPERM, 2);
+    size_t restored = 9;
+    ASSERT(firc_rtnl_put_back_rules(f.rtnl, &restored) != FIRC_OK);
+    ASSERT_EQ_FMT((size_t)0, restored, "%zu");
+    ASSERT_EQ_FMT((size_t)3, messages_of(&f, RTM_NEWRULE), "%zu");
+    down(&f);
+    PASS();
+}
+
+TEST one_refused_rule_does_not_stop_the_others(void) {
+    fx_t f;
+    ASSERT(three_rules(&f));
+    fake_rtnl_lose_rules(f.kernel, 50);
+    fake_rtnl_lose_rules(f.kernel, 49);
+    fake_rtnl_fail_next_of(f.kernel, RTM_NEWRULE, EPERM);
+    size_t restored = 0;
+    ASSERT(firc_rtnl_put_back_rules(f.rtnl, &restored) != FIRC_OK);
+    ASSERT_EQ_FMT((size_t)2, restored, "%zu");
+    ASSERT_EQ(FIRC_OK, firc_rtnl_put_back_rules(f.rtnl, &restored));
+    ASSERT_EQ_FMTm("the refused one next time", (size_t)1, restored, "%zu");
+    down(&f);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -760,5 +867,11 @@ int main(int argc, char **argv) {
     RUN_TEST(a_group_that_leaves_as_the_main_route_does_gets_no_guard);
     RUN_TEST(a_guard_already_there_is_not_an_error);
     RUN_TEST(the_sweep_of_stale_rules_leaves_the_guards_and_the_drop_takes_only_them);
+    RUN_TEST(a_lost_rule_is_put_back_in_each_family);
+    RUN_TEST(a_lost_reply_rule_comes_back_with_its_iif);
+    RUN_TEST(nothing_is_written_while_every_rule_is_there);
+    RUN_TEST(a_rule_firc_deleted_is_not_put_back);
+    RUN_TEST(rules_are_left_alone_when_the_kernel_does_not_list_them);
+    RUN_TEST(one_refused_rule_does_not_stop_the_others);
     GREATEST_MAIN_END();
 }

@@ -26,6 +26,7 @@ typedef struct {
     int family;
     uint32_t mark, mask, table, priority;
     uint8_t action;
+    char iif[16];
 } fake_rule_t;
 
 typedef struct {
@@ -373,7 +374,6 @@ static void put_error(uint8_t *buf, const struct nlmsghdr *req, int err) {
     e->msg = *req;
 }
 
-/* An added rule is reported in later dumps, as the kernel does, so mark fields stay distinct. */
 static void store_rule(fake_rtnl_t *f, const struct nlmsghdr *h) {
     const struct fib_rule_hdr *frh = mnl_nlmsg_get_payload(h);
     fake_rule_t r = {.family = frh->family, .table = frh->table, .action = frh->action};
@@ -386,6 +386,7 @@ static void store_rule(fake_rtnl_t *f, const struct nlmsghdr *h) {
             case FRA_PRIORITY: r.priority = mnl_attr_get_u32(a); break;
             case FRA_FWMARK: r.mark = mnl_attr_get_u32(a); break;
             case FRA_FWMASK: r.mask = mnl_attr_get_u32(a); break;
+            case FRA_IIFNAME: snprintf(r.iif, sizeof(r.iif), "%s", mnl_attr_get_str(a)); break;
             default: break;
             }
         }
@@ -395,7 +396,6 @@ static void store_rule(fake_rtnl_t *f, const struct nlmsghdr *h) {
     pthread_mutex_unlock(&f->mu);
 }
 
-/* A deleted rule stops being reported; firc's deletes name priority, table and mark. */
 static void forget_rule(fake_rtnl_t *f, const struct nlmsghdr *h) {
     const struct fib_rule_hdr *frh = mnl_nlmsg_get_payload(h);
     fake_rule_t want = {.family = frh->family, .table = frh->table};
@@ -408,6 +408,7 @@ static void forget_rule(fake_rtnl_t *f, const struct nlmsghdr *h) {
             case FRA_PRIORITY: want.priority = mnl_attr_get_u32(a); break;
             case FRA_FWMARK: want.mark = mnl_attr_get_u32(a); break;
             case FRA_FWMASK: want.mask = mnl_attr_get_u32(a); break;
+            case FRA_IIFNAME: snprintf(want.iif, sizeof(want.iif), "%s", mnl_attr_get_str(a)); break;
             default: break;
             }
         }
@@ -417,6 +418,7 @@ static void forget_rule(fake_rtnl_t *f, const struct nlmsghdr *h) {
         if (f->rules[i].family != want.family) { continue; }
         if (f->rules[i].table != want.table || f->rules[i].priority != want.priority) { continue; }
         if (f->rules[i].mark != want.mark || f->rules[i].mask != want.mask) { continue; }
+        if (want.iif[0] != '\0' && strcmp(f->rules[i].iif, want.iif) != 0) { continue; }
         f->rules[i] = f->rules[--f->n_rules];
         break;
     }
@@ -512,6 +514,7 @@ static void answer(fake_rtnl_t *f, const struct nlmsghdr *req) {
                     mnl_attr_put_u32(nlh, FRA_FWMARK, f->rules[i].mark);
                     mnl_attr_put_u32(nlh, FRA_FWMASK, f->rules[i].mask);
                 }
+                if (f->rules[i].iif[0] != '\0') { mnl_attr_put_strz(nlh, FRA_IIFNAME, f->rules[i].iif); }
                 off += nlh->nlmsg_len;
             }
         }
@@ -721,8 +724,18 @@ void fake_rtnl_add_rule(fake_rtnl_t *f, int family, uint32_t mark, uint32_t mask
                         uint32_t priority) {
     pthread_mutex_lock(&f->mu);
     if (f->n_rules < FAKE_RTNL_MAX_RULES) {
-        f->rules[f->n_rules++] = (fake_rule_t){family, mark, mask, table, priority, FR_ACT_TO_TBL};
+        f->rules[f->n_rules++] = (fake_rule_t){family, mark, mask, table, priority, FR_ACT_TO_TBL, ""};
     }
+    pthread_mutex_unlock(&f->mu);
+}
+
+void fake_rtnl_lose_rules(fake_rtnl_t *f, uint32_t priority) {
+    pthread_mutex_lock(&f->mu);
+    size_t kept = 0;
+    for (size_t i = 0; i < f->n_rules; i++) {
+        if (f->rules[i].priority != priority) { f->rules[kept++] = f->rules[i]; }
+    }
+    f->n_rules = kept;
     pthread_mutex_unlock(&f->mu);
 }
 

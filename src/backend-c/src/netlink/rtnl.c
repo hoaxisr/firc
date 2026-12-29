@@ -25,6 +25,13 @@ typedef struct {
     uint32_t field;
 } field_hint_t;
 
+typedef struct {
+    int family;
+    uint32_t mark, mask, table, priority;
+    char iif[IFNAMSIZ];
+    bool seen;
+} kept_rule_t;
+
 struct firc_rtnl {
     struct mnl_socket *nl; /* NULL when opened over a caller's fd */
     int fd;
@@ -34,6 +41,9 @@ struct firc_rtnl {
     firc_rtnl_fields_fn on_fields;
     void *on_fields_ud;
     firc_lograte_t defaults_dropped;
+    kept_rule_t *rules;
+    size_t n_rules, cap_rules;
+    firc_lograte_t rules_gone;
 };
 
 static uint32_t hint_for(const firc_rtnl_t *r, const char *owner) {
@@ -105,6 +115,7 @@ void firc_rtnl_close(firc_rtnl_t *r) {
     } else {
         close(r->fd);
     }
+    free(r->rules);
     free(r);
 }
 
@@ -219,14 +230,43 @@ struct nlmsghdr *firc_rtnl_build_rule(void *buf, bool add, uint32_t seq, int fam
     return nlh;
 }
 
-static firc_err_t rule_add(firc_rtnl_t *r, int family, uint32_t mark, uint32_t mask,
-                           uint32_t table, uint32_t priority, const char *reply_iif) {
+static bool same_rule(const kept_rule_t *a, const kept_rule_t *b) {
+    return a->family == b->family && a->mark == b->mark && a->mask == b->mask && a->table == b->table &&
+           a->priority == b->priority && strcmp(a->iif, b->iif) == 0;
+}
+
+static kept_rule_t kept_rule(int family, uint32_t mark, uint32_t mask, uint32_t table, uint32_t priority,
+                             const char *iif) {
+    kept_rule_t k = {.family = family, .mark = mark, .mask = mask, .table = table, .priority = priority};
+    if (iif != NULL) { snprintf(k.iif, sizeof(k.iif), "%s", iif); }
+    return k;
+}
+
+static bool rules_room(firc_rtnl_t *r) {
+    if (r->n_rules < r->cap_rules) { return true; }
+    size_t cap = r->cap_rules != 0 ? r->cap_rules * 2 : 16;
+    kept_rule_t *v = realloc(r->rules, cap * sizeof(*v));
+    if (v == NULL) { return false; }
+    r->rules = v;
+    r->cap_rules = cap;
+    return true;
+}
+
+static void forget_rule(firc_rtnl_t *r, const kept_rule_t *k) {
+    for (size_t i = 0; i < r->n_rules; i++) {
+        if (!same_rule(&r->rules[i], k)) { continue; }
+        r->rules[i] = r->rules[--r->n_rules];
+        return;
+    }
+}
+
+static firc_err_t rule_send(firc_rtnl_t *r, const kept_rule_t *k) {
     uint8_t buf[FIRC_RTNL_REQBUF];
     memset(buf, 0, sizeof(buf));
     struct nlmsghdr *nlh =
-        firc_rtnl_build_rule(buf, true, ++r->seq, family, mark, mask, table, priority);
-    if (reply_iif != NULL) {
-        mnl_attr_put_strz(nlh, FRA_IIFNAME, reply_iif);
+        firc_rtnl_build_rule(buf, true, ++r->seq, k->family, k->mark, k->mask, k->table, k->priority);
+    if (k->iif[0] != '\0') {
+        mnl_attr_put_strz(nlh, FRA_IIFNAME, k->iif);
         mnl_attr_put_u32(nlh, FIRC_FRA_SUPPRESS_PREFIXLEN, 0);
     }
 
@@ -235,6 +275,18 @@ static firc_err_t rule_add(firc_rtnl_t *r, int family, uint32_t mark, uint32_t m
     if (err != FIRC_OK) { return err; }
     if (code == 0) { return FIRC_OK; }
     return firc_err_from_errno(code);
+}
+
+static firc_err_t rule_add(firc_rtnl_t *r, int family, uint32_t mark, uint32_t mask,
+                           uint32_t table, uint32_t priority, const char *reply_iif) {
+    if (!rules_room(r)) { return FIRC_ERR_NOMEM; }
+    kept_rule_t k = kept_rule(family, mark, mask, table, priority, reply_iif);
+    firc_err_t err = rule_send(r, &k);
+    if (err == FIRC_OK) {
+        forget_rule(r, &k);
+        r->rules[r->n_rules++] = k;
+    }
+    return err;
 }
 
 firc_err_t firc_rtnl_rule_add(firc_rtnl_t *r, int family, uint32_t mark, uint32_t mask,
@@ -251,6 +303,8 @@ firc_err_t firc_rtnl_rule_add_reply(firc_rtnl_t *r, int family, uint32_t mark, u
 firc_err_t firc_rtnl_rule_del_reply(firc_rtnl_t *r, int family, uint32_t mark, uint32_t mask, const char *iif,
                                     uint32_t table, uint32_t priority) {
     if (iif == NULL || iif[0] == '\0' || strlen(iif) >= IFNAMSIZ) { return FIRC_ERR_INVAL; }
+    const kept_rule_t k = kept_rule(family, mark, mask, table, priority, iif);
+    forget_rule(r, &k);
     uint8_t buf[FIRC_RTNL_REQBUF];
     memset(buf, 0, sizeof(buf));
     struct nlmsghdr *nlh = firc_rtnl_build_rule(buf, false, ++r->seq, family, mark, mask, table, priority);
@@ -264,6 +318,8 @@ firc_err_t firc_rtnl_rule_del_reply(firc_rtnl_t *r, int family, uint32_t mark, u
 
 firc_err_t firc_rtnl_rule_del(firc_rtnl_t *r, int family, uint32_t mark, uint32_t mask,
                               uint32_t table, uint32_t priority) {
+    const kept_rule_t k = kept_rule(family, mark, mask, table, priority, NULL);
+    forget_rule(r, &k);
     uint8_t buf[FIRC_RTNL_REQBUF];
     memset(buf, 0, sizeof(buf));
     struct nlmsghdr *nlh =
@@ -489,6 +545,73 @@ static firc_err_t dump_family(firc_rtnl_t *r, uint16_t msg_type, int family,
         int code = 0;
         err = nl_execute(r, nlh, &code, cb, ud);
         if (err == FIRC_OK && code != 0) { err = firc_err_from_errno(code); }
+    }
+    return err;
+}
+
+typedef struct {
+    firc_rtnl_t *r;
+    int family;
+} kept_ctx_t;
+
+static void kept_begin(void *ud, bool retry) {
+    (void)retry;
+    const kept_ctx_t *ctx = ud;
+    for (size_t i = 0; i < ctx->r->n_rules; i++) {
+        if (ctx->r->rules[i].family == ctx->family) { ctx->r->rules[i].seen = false; }
+    }
+}
+
+static void kept_scan_cb(const struct nlmsghdr *h, void *ud) {
+    const kept_ctx_t *ctx = ud;
+    if (h->nlmsg_type != RTM_NEWRULE || !payload_at_least(h, sizeof(struct fib_rule_hdr))) { return; }
+    const struct fib_rule_hdr *frh = mnl_nlmsg_get_payload(h);
+    if (frh->action != FR_ACT_TO_TBL) { return; }
+    kept_rule_t k = {.family = ctx->family, .table = frh->table};
+    firc_nlattr_iter_t it;
+    const struct nlattr *a;
+    if (!firc_nlattr_iter_init_nlmsg(&it, h, sizeof(struct fib_rule_hdr))) { return; }
+    while (firc_nlattr_iter_next(&it, &a)) {
+        uint16_t t = mnl_attr_get_type(a), len = mnl_attr_get_payload_len(a);
+        if (t == FRA_IIFNAME) {
+            snprintf(k.iif, sizeof(k.iif), "%.*s", (int)len, (const char *)mnl_attr_get_payload(a));
+        } else if (len != 4) {
+            continue;
+        } else if (t == FRA_FWMARK) {
+            k.mark = mnl_attr_get_u32(a);
+        } else if (t == FRA_FWMASK) {
+            k.mask = mnl_attr_get_u32(a);
+        } else if (t == FRA_PRIORITY) {
+            k.priority = mnl_attr_get_u32(a);
+        } else if (t == FRA_TABLE) {
+            k.table = mnl_attr_get_u32(a);
+        }
+    }
+    for (size_t i = 0; i < ctx->r->n_rules; i++) {
+        if (same_rule(&ctx->r->rules[i], &k)) { ctx->r->rules[i].seen = true; }
+    }
+}
+
+firc_err_t firc_rtnl_put_back_rules(firc_rtnl_t *r, size_t *restored) {
+    *restored = 0;
+    if (r->n_rules == 0) { return FIRC_OK; }
+    static const int fams[2] = {AF_INET, AF_INET6};
+    firc_err_t err = FIRC_OK;
+    for (size_t f = 0; f < 2; f++) {
+        kept_ctx_t ctx = {.r = r, .family = fams[f]};
+        firc_err_t e = dump_family(r, RTM_GETRULE, fams[f], kept_scan_cb, &ctx, kept_begin);
+        bool known = e == FIRC_OK;
+        for (size_t i = 0; known && i < r->n_rules; i++) {
+            if (r->rules[i].family != fams[f] || r->rules[i].seen) { continue; }
+            firc_err_t sent = rule_send(r, &r->rules[i]);
+            if (sent == FIRC_OK) { (*restored)++; }
+            if (sent != FIRC_OK && sent != FIRC_ERR_EXIST) { e = sent; }
+        }
+        if (err == FIRC_OK) { err = e; }
+    }
+    if (*restored > 0) {
+        firc_lograte_say(&r->rules_gone, 60000, FIRC_LOG_WARN, NULL,
+                         "something removed ip rules of firc, put back: %zu", *restored);
     }
     return err;
 }

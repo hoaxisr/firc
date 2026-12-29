@@ -37,9 +37,9 @@ void fake_rtnl_set_link_flags(fake_rtnl_t *f, unsigned flags);
 void fake_rtnl_set_link_reply_padding(fake_rtnl_t *f, size_t bytes);
 void fake_rtnl_set_dump_reply_padding(fake_rtnl_t *f, size_t bytes);
 void fake_rtnl_set_gateway(fake_rtnl_t *f, uint32_t oif, const uint8_t *gw, uint8_t gw_len);
-/* An ip rule the kernel reports in RTM_GETRULE dumps */
 void fake_rtnl_add_rule(fake_rtnl_t *f, int family, uint32_t mark, uint32_t mask, uint32_t table,
                         uint32_t priority);
+void fake_rtnl_lose_rules(fake_rtnl_t *f, uint32_t priority);
 /* A route the kernel reports in RTM_GETROUTE dumps of `family`. dst is 4 or 16 bytes; dst_len in bits */
 void fake_rtnl_add_route(fake_rtnl_t *f, int family, uint32_t table, uint8_t rtm_type, uint8_t protocol,
                          const uint8_t *dst, uint8_t dst_len, uint32_t priority);

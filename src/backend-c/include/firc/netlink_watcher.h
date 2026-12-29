@@ -14,6 +14,7 @@ typedef void (*firc_nl_link_cb)(const char *iface_name, bool up, void *ud);
 typedef void (*firc_nl_addr_cb)(const char *iface_name, void *ud);
 /* Messages were lost: the listener must re-read the state it cares about. */
 typedef void (*firc_nl_lost_cb)(void *ud);
+typedef void (*firc_nl_rules_cb)(void *ud);
 
 typedef enum {
     FIRC_NL_RECV_DRAINED,
@@ -48,6 +49,7 @@ bool firc_nl_watcher_link_event(const struct nlmsghdr *h, char *name, size_t cap
 firc_err_t firc_nl_watcher_create(firc_loop_t *loop, firc_nl_link_cb link_cb, void *link_ud,
                                   firc_nl_addr_cb addr_cb, void *addr_ud, firc_nl_lost_cb lost_cb,
                                   void *lost_ud, firc_nl_watcher_t **out);
+void firc_nl_watcher_on_rule_gone(firc_nl_watcher_t *w, firc_nl_rules_cb cb, void *ud);
 void firc_nl_watcher_destroy(firc_nl_watcher_t *w);
 
 /* The netlink socket (for tests), or -1. */

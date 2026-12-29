@@ -31,6 +31,8 @@ struct firc_nl_watcher {
     void *addr_ud;
     firc_nl_lost_cb lost_cb;
     void *lost_ud;
+    firc_nl_rules_cb rules_cb;
+    void *rules_ud;
     int reopen_timer;
     unsigned failures;
     uint32_t ticks_left;
@@ -192,11 +194,12 @@ static void on_readable(firc_loop_t *loop, int fd, uint32_t events, void *ud) {
     (void)events;
     firc_nl_watcher_t *w = ud;
     uint8_t buf[FIRC_NL_WATCHER_RECVBUF];
+    bool rule_gone = false;
 
     for (;;) {
         ssize_t ret = mnl_socket_recvfrom(w->nl, buf, sizeof(buf));
         if (ret < 0) {
-            if (!firc_nl_watcher_handle_recv_error(w, errno)) { return; }
+            if (!firc_nl_watcher_handle_recv_error(w, errno)) { break; }
             continue;
         }
         if (ret == 0) { break; }
@@ -218,12 +221,16 @@ static void on_readable(firc_loop_t *loop, int fd, uint32_t events, void *ud) {
             case RTM_DELROUTE:
                 handle_route_msg(w, nh);
                 break;
+            case RTM_DELRULE:
+                rule_gone = true;
+                break;
             default:
                 break;
             }
             nh = mnl_nlmsg_next(nh, &len);
         }
     }
+    if (rule_gone && w->rules_cb) { w->rules_cb(w->rules_ud); }
 }
 
 static firc_err_t open_socket(firc_nl_watcher_t *w) {
@@ -242,7 +249,7 @@ static firc_err_t open_socket(firc_nl_watcher_t *w) {
     }
 
     unsigned int groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE |
-                          RTMGRP_IPV6_ROUTE;
+                          RTMGRP_IPV6_ROUTE | RTMGRP_IPV4_RULE | (1u << (RTNLGRP_IPV6_RULE - 1));
     firc_err_t err = FIRC_OK;
     int flags = 0;
     if (mnl_socket_bind(w->nl, groups, MNL_SOCKET_AUTOPID) < 0) {
@@ -312,6 +319,11 @@ firc_err_t firc_nl_watcher_create(firc_loop_t *loop, firc_nl_link_cb link_cb, vo
     }
     *out = w;
     return FIRC_OK;
+}
+
+void firc_nl_watcher_on_rule_gone(firc_nl_watcher_t *w, firc_nl_rules_cb cb, void *ud) {
+    w->rules_cb = cb;
+    w->rules_ud = ud;
 }
 
 int firc_nl_watcher_fd(const firc_nl_watcher_t *w) {

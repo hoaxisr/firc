@@ -264,6 +264,8 @@ TEST the_watcher_listens_for_route_changes_as_well_as_links_and_addresses(void) 
     ASSERTm("ipv6 addresses", (sa.nl_groups & RTMGRP_IPV6_IFADDR) != 0);
     ASSERTm("ipv4 routes", (sa.nl_groups & RTMGRP_IPV4_ROUTE) != 0);
     ASSERTm("ipv6 routes", (sa.nl_groups & RTMGRP_IPV6_ROUTE) != 0);
+    ASSERTm("ipv4 rules", (sa.nl_groups & 0x80u) != 0);
+    ASSERTm("ipv6 rules", (sa.nl_groups & 0x40000u) != 0);
     firc_nl_watcher_destroy(w);
     firc_loop_destroy(loop);
     PASS();
@@ -461,7 +463,7 @@ TEST a_dead_socket_is_reopened_until_it_works_and_the_listener_told(void) {
     socklen_t len = sizeof(sa);
     ASSERT_EQ(0, getsockname(fd, (struct sockaddr *)&sa, &len));
     ASSERT_EQ_FMTm("the same groups joined", (unsigned)(RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR |
-                                                       RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE),
+                                                       RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE | 0x80 | 0x40000),
                    sa.nl_groups, "%u");
     ASSERT_EQ_FMTm("the old socket is not kept open beside the new one", fds_before, open_fds(), "%d");
     ASSERT_EQ_FMTm("the new socket is read by the loop", FIRC_OK, firc_loop_del_fd(t.loop, fd), "%d");
@@ -652,6 +654,39 @@ TEST a_link_going_down_or_away_reaches_the_listener(void) {
     PASS();
 }
 
+static void count_and_stop(void *ud) {
+    links_seen_t *s = ud;
+    s->n++;
+    firc_loop_stop(s->loop);
+}
+
+TEST deleted_rules_reach_the_listener_once_and_added_ones_do_not(void) {
+    if (!can_poke()) { SKIPm("a netlink unicast needs CAP_NET_ADMIN; the gates run this in a user namespace"); }
+    links_seen_t s;
+    memset(&s, 0, sizeof(s));
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&s.loop));
+    firc_nl_watcher_t *w = NULL;
+    ASSERT_EQ(FIRC_OK, firc_nl_watcher_create(s.loop, NULL, NULL, NULL, NULL, NULL, NULL, &w));
+    firc_nl_watcher_on_rule_gone(w, count_and_stop, &s);
+    uint8_t buf[256];
+    int fd = firc_nl_watcher_fd(w);
+    struct nlmsghdr *h = firc_rtnl_build_rule(buf, true, 1, AF_INET, 0x10000, 0xff0000, 100, 50);
+    ASSERT(send_to_watcher(fd, h));
+    ASSERT_EQ(FIRC_OK, firc_loop_add_timer(s.loop, 100, 0, give_up, NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_loop_run(s.loop));
+    ASSERT_EQ_FMTm("an added rule is no news", 0, s.n, "%d");
+    memset(buf, 0, sizeof(buf));
+    h = firc_rtnl_build_rule(buf, false, 2, AF_INET, 0x10000, 0xff0000, 100, 50);
+    ASSERT(send_to_watcher(fd, h));
+    ASSERT(send_to_watcher(fd, h));
+    ASSERT_EQ(FIRC_OK, firc_loop_add_timer(s.loop, 3000, 0, give_up, NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_loop_run(s.loop));
+    ASSERT_EQ_FMT(1, s.n, "%d");
+    firc_nl_watcher_destroy(w);
+    firc_loop_destroy(s.loop);
+    PASS();
+}
+
 /* Catches: a failure reported while a reopen already waits arming a second timer. */
 TEST a_second_failure_while_a_reopen_waits_adds_nothing(void) {
     firc_loop_t *loop = NULL;
@@ -718,6 +753,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_read_on_the_reopened_socket_resets_the_wait);
     RUN_TEST(a_second_failure_while_a_reopen_waits_adds_nothing);
     RUN_TEST(a_link_going_down_or_away_reaches_the_listener);
+    RUN_TEST(deleted_rules_reach_the_listener_once_and_added_ones_do_not);
     RUN_TEST(no_netlink_socket_reaches_a_child);
     GREATEST_MAIN_END();
 }

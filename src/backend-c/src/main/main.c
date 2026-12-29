@@ -1231,10 +1231,19 @@ static void on_addr_change(const char *iface_name, void *ud)
     schedule_refresh(d, iface_name);
 }
 
+static void on_rule_gone(void *ud)
+{
+    struct daemon *d = ud;
+    size_t restored = 0;
+    firc_err_t err = firc_rtnl_put_back_rules(d->rtnl, &restored);
+    if (err != FIRC_OK) { FIRC_WARN("ip rules could not be checked or put back: %s", firc_err_str(err)); }
+}
+
 static void on_watcher_lost(void *ud)
 {
     struct daemon *d = ud;
     FIRC_DEBUG("netlink watcher missed events; re-reading every interface");
+    on_rule_gone(d);
     firc_tunrun_link(d->tunrun, NULL, false);
     firc_tunrun_net_event(d->tunrun, NULL);
     schedule_refresh(d, NULL);
@@ -1962,6 +1971,7 @@ int main(int argc, char **argv)
         firc_config_clear(&cfg);
         return 1;
     }
+    firc_nl_watcher_on_rule_gone(d.watcher, on_rule_gone, &d);
 
     firc_dnsproxy_config_t pcfg = {
         .listen_addr = cfg.app.dns_proxy.host.address,
