@@ -1,0 +1,2 @@
+--lua-desync=fake:blob=fake_default_quic:strategy=1
+--lua-desync=fake:blob=stun:strategy=2

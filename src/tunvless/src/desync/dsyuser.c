@@ -70,7 +70,7 @@ struct stage {
     size_t def[DSY_STAGE_DEFS];
     int number, ndef;
     uint32_t params;
-    uint8_t rotation, hello, own, ranged, syn, ack, quic, late;
+    uint8_t rotation, hello, tls, own, ranged, syn, ack, quic, late;
 };
 
 struct section {
@@ -614,6 +614,7 @@ static int survey(struct paste *c, size_t first, struct section *s) {
             c->st[c->nst] = now;
             c->st[c->nst].o = o;
             c->st[c->nst].number = number_of(o->v);
+            c->st[c->nst].tls = now.hello;
             for (const char *p = o->v; (p = strchr(p, ':')); p++) c->st[c->nst].params++;
             c->st[c->nst].rotation = (uint8_t)is_rotation(o->v);
             if (!answers || !now.in || !dsy_stage_takes_answers(o->v)) c->st[c->nst].in = NULL;
@@ -676,7 +677,14 @@ static int refuse_nfqws1(const struct opt *o, const struct dsy_say *to) {
     return dsy_refuse(DSY_NO_NFQWS1, about_name(to, o), "%.40s: an nfqws1 strategy, nfqws2 takes --lua-desync=", o->typed);
 }
 
-static int plays_quic(const struct paste *c, const struct section *s) {
+static int belongs(const struct paste *c, const struct section *s, size_t i, int which) {
+    int no = c->st[i].number;
+    if (which < 0 || s->whole) return 1;
+    if (s->rot != SIZE_MAX) return i < s->rot || (i > s->rot && no == which);
+    return !which || !no || no == which;
+}
+
+static int plays_quic(const struct paste *c, const struct section *s, int which) {
     int hello = 0, quic = 0, udp = 0, tcp = 0;
     if (s->udp && s->uports & PORT_443 && s->l7 && s->quic && !s->tls) return 1;
     if (s->tcp || s->proto) return 0;
@@ -687,7 +695,8 @@ static int plays_quic(const struct paste *c, const struct section *s) {
         const char *v;
         char own[64];
         size_t n;
-        int is_hello = st->hello, is_quic = st->quic, unused, proto = st->rotation ? 0 : dsy_call_proto(st->o->v);
+        int is_hello = st->tls, is_quic = st->quic, unused, proto = st->rotation ? 0 : dsy_call_proto(st->o->v);
+        if (!belongs(c, s, i, which)) continue;
         if (strncmp(st->o->v, "send:", 5) && dsy_stage_arg(st->o->v, "payload", &v, &n) && n < sizeof own) {
             memcpy(own, v, n);
             own[n] = 0;
@@ -716,7 +725,7 @@ static int judge(const struct paste *c, struct section *s, const struct dsy_say 
     const struct opt *o;
     int bad = 0;
     for (size_t i = s->first; i < s->last; i++) bad |= read_option(s, &c->opt[i], bad || s->old ? &quiet : to) != 0;
-    if (!s->side) s->side = plays_quic(c, s) ? 1 : -1;
+    if (!s->side) s->side = plays_quic(c, s, -1) ? 1 : -1;
     if (s->old) return refuse_nfqws1(s->old, to);
     if (bad) return -1;
     if (s->l3 && !s->ipv4)
@@ -1161,13 +1170,6 @@ int dsy_profile_sane(const struct dsy_profile *p, char *why, size_t cap) {
     return p && p->proto == DSY_QUIC ? udp_sane(p, at, &to) : sane(p, at, &to);
 }
 
-static int belongs(const struct paste *c, const struct section *s, size_t i, int which) {
-    int no = c->st[i].number;
-    if (which < 0 || s->whole) return 1;
-    if (s->rot != SIZE_MAX) return i < s->rot || (i > s->rot && no == which);
-    return !which || !no || no == which;
-}
-
 static int nothing_acts(enum dsy_proto proto, const struct opt *left, const struct dsy_say *to) {
     char own[64] = "";
     const char *list = own, *v;
@@ -1338,9 +1340,15 @@ static size_t quoted(const char *s, char *out) {
 
 static void keep(struct paste *c, const struct opt *o) { c->tok[o->tok].keep = c->tok[o->vtok].keep = 1; }
 
+static const char *lost_filter(const struct paste *c, const struct job *job) {
+    const struct section *s = &c->sec[job->sec];
+    if (s->verdict < 0 || (plays_quic(c, s, job->which) ? 1 : -1) == s->side) return "";
+    return s->side > 0 ? "--filter-l7=quic" : "--filter-l7=tls";
+}
+
 static size_t choose(struct paste *c, const struct job *job) {
     const struct section *s = &c->sec[job->sec];
-    size_t open[O_IN - O_PAYLOAD + 1] = {0}, st = s->st, n = 0;
+    size_t open[O_IN - O_PAYLOAD + 1] = {0}, st = s->st, n = strlen(lost_filter(c, job));
     int marked = 0;
     for (size_t i = 0; i < c->ntok; i++) c->tok[i].keep = 0;
     for (size_t i = 0; i < c->defs.n; i++) c->defs.v[i].used = 0;
@@ -1384,6 +1392,8 @@ static char *excerpt(const struct paste *c, const struct job *job, size_t size, 
     int nl = 0, flat = is_list(c, s->first, s->last, 1);
     char *text = malloc((size < limit ? size : limit) + 1), *out = text;
     if (!text) return NULL;
+    out = stpcpy(out, lost_filter(c, job));
+    nl = out > text;
     for (size_t i = 0; i < c->ntok; i++) {
         const struct token *t = &c->tok[i];
         nl |= t->nl;

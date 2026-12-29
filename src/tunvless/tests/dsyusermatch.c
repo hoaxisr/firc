@@ -2495,6 +2495,16 @@ static void every_excerpt_parses_to_the_same_ident(void) {
     check("every_excerpt_parses_to_the_same_ident: enough of them", 1, rows > 300);
 }
 
+static void a_cut_strategy_keeps_its_protocol(void) {
+    static const char what[] = "a_cut_strategy_keeps_its_protocol";
+    static const char lines[] = "--lua-desync=fake:blob=fake_default_quic:strategy=1\n--lua-desync=fake:blob=stun:strategy=2";
+    if (!holds(what, lines, 2)) return;
+    check("the whole paste is for quic", DSY_QUIC, cand[1].u.prof.proto);
+    check("each parses to itself", 0, (long)same_after_a_cut(what, lines));
+    check_str("one that says quic itself is left as typed", "--lua-desync=fake:blob=fake_default_quic:strategy=1", cand[0].text);
+    check_str("the other gets a filter", "--filter-l7=quic\n--lua-desync=fake:blob=stun:strategy=2", cand[1].text);
+}
+
 static void excerpt_keeps_the_blob_lines_its_stages_use(void) {
     if (holds("excerpt_keeps_the_blob_lines_its_stages_use",
               "--qnum=200 --blob=a:0x0102 --blob=b:0x03 --blob=c:0x04 --filter-tcp=443 --payload=http_req --payload=all --lua-desync=fake:blob=b:tcp_md5 "
@@ -3743,6 +3753,7 @@ int main(void) {
     gap_and_bad_numbers();
     one_strategy_keeps_its_bytes();
     every_excerpt_parses_to_the_same_ident();
+    a_cut_strategy_keeps_its_protocol();
     excerpt_keeps_the_blob_lines_its_stages_use();
     a_backslash_at_a_token_end_joins_nothing();
     a_rotation_with_a_number_is_no_stage();
