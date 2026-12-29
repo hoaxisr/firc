@@ -11,7 +11,8 @@ export async function copyText(text: string): Promise<boolean> {
   area.setAttribute("readonly", "");
   area.style.position = "fixed";
   area.style.opacity = "0";
-  document.body.appendChild(area);
+  const dialog = document.querySelector('[data-dialog-content][data-state="open"]');
+  (dialog ?? document.body).appendChild(area);
   area.select();
   try {
     return document.execCommand("copy");
