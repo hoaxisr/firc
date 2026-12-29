@@ -631,6 +631,8 @@ static int rank_locked(struct dsy_mem *m, enum dsy_proto p, const struct keys *k
             tier[id] = TIER_FROZEN;
         } else if (he && he->slot[id].n > 0 && !won) {
             tier[id] = TIER_LOST;
+        } else if (won && strcmp(he->slot[id].reason, "ok") == 0) {
+            tier[id] = TIER_WON;
         } else if (ordered) {
             tier[id] = (uint8_t)ordered_tier(m, ks, id, now_s);
         } else if (ks && dsystrat_has(p, id) && own_untried(m, ks, id, now_s)) {

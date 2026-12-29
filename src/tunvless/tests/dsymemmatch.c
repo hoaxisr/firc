@@ -2967,6 +2967,18 @@ static void a_video_name_moves_past_the_cuts_that_lost(void) {
     dsymem_free(m);
 }
 
+static void what_opened_the_site_leads_over_what_opens_many_others(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    static const char *const others[] = {"a.com", "b.com", "c.com", "d.com", "e.com"};
+    for (int i = 0; i < 5; i++) dsymem_record(m, DSY_TCP, others[i], 7, 1, 10, "ok", 10);
+    check_rank("site win: unknown, the common winner leads", m, "x.org", (uint8_t[]){7, 0, OOB}, 3, 10);
+    dsymem_record(m, DSY_TCP, "x.org", 9, 1, 10, "ok", 10);
+    check_rank("site win: its own winner leads", m, "x.org", (uint8_t[]){9, 7, 0, OOB}, 4, 10);
+    dsymem_record(m, DSY_TCP, "x.org", 9, 0, 0, "reset", 10);
+    check_rank("site win: not after it lost", m, "x.org", (uint8_t[]){7, 0, OOB}, 3, 10);
+    dsymem_free(m);
+}
+
 static void the_warm_up_that_won_on_one_node_leads_on_the_next(void) {
     struct dsy_mem *m = dsymem_new(0);
     uint8_t v[DSY_MEM_MAX];
@@ -3512,6 +3524,7 @@ int main(void) {
     an_own_strategy_below_never_plays_before_the_fallback();
     a_lost_or_frozen_warm_up_keeps_its_place();
     a_video_name_moves_past_the_cuts_that_lost();
+    what_opened_the_site_leads_over_what_opens_many_others();
     the_warm_up_that_won_on_one_node_leads_on_the_next();
     a_frozen_win_is_no_longer_learned();
     a_freeze_warns_the_neighbours();
