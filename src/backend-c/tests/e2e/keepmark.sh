@@ -144,9 +144,15 @@ ip netns exec $R python3 -c '
 import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.bind(("10.82.0.5", 9999))
+print(flush=True)
 while True:
-    s.sendto(*s.recvfrom(9))' &
+    s.sendto(*s.recvfrom(9))' > "$W/echo" &
 EP=$!
+i=0
+while [ $i -lt 100 ] && [ ! -s "$W/echo" ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
 
 send() {
     ip netns exec $N python3 -c '
