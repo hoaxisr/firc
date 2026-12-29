@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 
 #include "firc/log.h"
+#include "firc/match.h"
 
 struct firc_port_remap {
     char *chain_name;
@@ -18,6 +19,8 @@ struct firc_port_remap {
     uint16_t from, to;
     firc_ipt_t *ipt4, *ipt6;
     bool enabled;
+    char **links, **except;
+    size_t n_links, n_except;
 };
 
 firc_port_remap_t *firc_port_remap_new(const char *chain_prefix, uint16_t from, uint16_t to,
@@ -144,11 +147,81 @@ firc_err_t firc_port_remap_collect(char *const *names, size_t n_names, bool warn
     return FIRC_OK;
 }
 
+static void strings_free(char **v, size_t n) {
+    for (size_t i = 0; v != NULL && i < n; i++) { free(v[i]); }
+    free(v);
+}
+
+static char **strings_dup(char *const *v, size_t n) {
+    char **out = calloc(n > 0 ? n : 1, sizeof(*out));
+    for (size_t i = 0; out != NULL && i < n; i++) {
+        out[i] = strdup(v[i]);
+        if (out[i] == NULL) {
+            strings_free(out, i);
+            return NULL;
+        }
+    }
+    return out;
+}
+
+firc_err_t firc_port_remap_take_foreign(firc_port_remap_t *p, char *const *links, size_t n_links, char *const *except,
+                                        size_t n_except) {
+    char **l = strings_dup(links, n_links), **e = strings_dup(except, n_except);
+    if (l == NULL || e == NULL) {
+        strings_free(l, n_links);
+        strings_free(e, n_except);
+        return FIRC_ERR_NOMEM;
+    }
+    strings_free(p->links, p->n_links);
+    strings_free(p->except, p->n_except);
+    p->links = l;
+    p->n_links = n_links;
+    p->except = e;
+    p->n_except = n_except;
+    return FIRC_OK;
+}
+
 void firc_port_remap_free(firc_port_remap_t *p) {
     if (!p) { return; }
+    strings_free(p->links, p->n_links);
+    strings_free(p->except, p->n_except);
     free(p->chain_name);
     free(p->addrs);
     free(p);
+}
+
+static firc_err_t leave_alone(const firc_port_remap_t *p, firc_ipt_t *ipt, const char *net) {
+    const char *args[] = {"-d", net, "-j", "RETURN"};
+    return firc_ipt_append(ipt, "nat", p->chain_name, args, 4);
+}
+
+static firc_err_t build_foreign(const firc_port_remap_t *p, firc_ipt_t *ipt, bool v6) {
+    static const char *const home4[] = {"10.0.0.0/8",    "100.64.0.0/10",  "169.254.0.0/16",
+                                        "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3"};
+    static const char *const home6[] = {"fc00::/7", "fe80::/10", "ff00::/8"};
+    const char *const *home = v6 ? home6 : home4;
+    const size_t n_home = v6 ? sizeof(home6) / sizeof(home6[0]) : sizeof(home4) / sizeof(home4[0]);
+    firc_err_t err = FIRC_OK;
+    for (size_t i = 0; err == FIRC_OK && i < n_home; i++) { err = leave_alone(p, ipt, home[i]); }
+    for (size_t i = 0; err == FIRC_OK && i < p->n_except; i++) {
+        firc_ipv4_subnet_t n4;
+        firc_ipv6_subnet_t n6;
+        char ip[INET6_ADDRSTRLEN], net[INET6_ADDRSTRLEN + 4];
+        if (v6 ? !firc_rule_parse_subnet6(p->except[i], &n6) : !firc_rule_parse_subnet4(p->except[i], &n4)) { continue; }
+        inet_ntop(v6 ? AF_INET6 : AF_INET, v6 ? n6.addr : n4.addr, ip, sizeof(ip));
+        snprintf(net, sizeof(net), "%s/%u", ip, v6 ? n6.cidr : n4.cidr);
+        err = leave_alone(p, ipt, net);
+    }
+    char from[8], to[8];
+    snprintf(from, sizeof(from), "%u", p->from);
+    snprintf(to, sizeof(to), "%u", p->to);
+    for (size_t i = 0; err == FIRC_OK && i < p->n_links * 2; i++) {
+        const char *args[] = {"-i", p->links[i / 2], "-p",       i % 2 == 0 ? "tcp" : "udp",
+                              "--dport", from,       "-j",       "REDIRECT",
+                              "--to-ports", to};
+        err = firc_ipt_append(ipt, "nat", p->chain_name, args, 10);
+    }
+    return err;
 }
 
 static firc_err_t build_rules(firc_port_remap_t *p, firc_ipt_t *ipt) {
@@ -180,6 +253,11 @@ static firc_err_t build_rules(firc_port_remap_t *p, firc_ipt_t *ipt) {
         const char *udp_args[] = {"-p", "udp", "-d", ip_str, "--dport", from_str,
                                   "-j", "DNAT", "--to-destination", to_dest};
         err = firc_ipt_append(ipt, "nat", p->chain_name, udp_args, 10);
+        if (err != FIRC_OK) { return err; }
+    }
+
+    if (p->n_links > 0) {
+        err = build_foreign(p, ipt, proto == FIRC_IPT_PROTO_IPV6);
         if (err != FIRC_OK) { return err; }
     }
 

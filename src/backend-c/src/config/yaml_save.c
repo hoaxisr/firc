@@ -397,6 +397,18 @@ static void emit_app(emitter_ctx_t *ctx, const firc_app_config_t *a)
     map_end(ctx);
     emit_plain(ctx, "disableRemap53");
     emit_bool(ctx, a->dns_proxy.disable_remap53);
+    if (a->dns_proxy.force_remap53) {
+        emit_plain(ctx, "forceRemap53");
+        emit_bool(ctx, true);
+    }
+    if (a->dns_proxy.n_force_remap53_exclude > 0) {
+        emit_plain(ctx, "forceRemap53Exclude");
+        seq_start(ctx, false);
+        for (size_t i = 0; i < a->dns_proxy.n_force_remap53_exclude; i++) {
+            emit_string(ctx, a->dns_proxy.force_remap53_exclude[i]);
+        }
+        seq_end(ctx);
+    }
     emit_plain(ctx, "disableDropAAAA");
     emit_bool(ctx, a->dns_proxy.disable_drop_aaaa);
     emit_plain(ctx, "dropHttps");

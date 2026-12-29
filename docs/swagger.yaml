@@ -343,7 +343,12 @@ definitions:
           DNS is waited for; a save that carries app.dnsProxy.timeout or
           app.dnsProxy.groupTimeout is a 400 with field app.dnsProxy.timeout
           when app.dnsProxy.timeout (0 counts as 5000) is below groupTimeout
-          + 250.
+          + 250. app.dnsProxy.forceRemap53 (false by default, from the next
+          start) also takes DNS queries (TCP and UDP port 53) that devices
+          on the app.link interfaces send to other servers; private, link-local
+          and multicast addresses are left alone, and so is every address or
+          subnet of app.dnsProxy.forceRemap53Exclude (at most 64). It does
+          nothing while app.dnsProxy.disableRemap53 is true.
         example:
           app.dnsProxy.upstream.address: 127.0.0.1
           app.dnsProxy.upstream.port: 53

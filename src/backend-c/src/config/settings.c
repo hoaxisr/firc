@@ -12,6 +12,7 @@
 #include "firc/id.h"
 #include "firc/ifacename.h"
 #include "firc/log.h"
+#include "firc/match.h"
 #include "firc/mark.h"
 #include "firc/pool_reject.h"
 #include "firc/rtnl.h"
@@ -43,6 +44,9 @@ const firc_setting_t firc_settings[] = {
     {"app.dnsProxy.host.address", FIRC_SK_ADDR, RESTART, AT(dns_proxy.host.address), 0, FIRC_APPLY_NONE},
     {"app.dnsProxy.host.port", FIRC_SK_PORT, RESTART, AT(dns_proxy.host.port), 0, FIRC_APPLY_NONE},
     {"app.dnsProxy.disableRemap53", FIRC_SK_BOOL, RESTART, AT(dns_proxy.disable_remap53), 0, FIRC_APPLY_NONE},
+    {"app.dnsProxy.forceRemap53", FIRC_SK_BOOL, RESTART, AT(dns_proxy.force_remap53), 0, FIRC_APPLY_NONE},
+    {"app.dnsProxy.forceRemap53Exclude", FIRC_SK_LIST, RESTART, AT(dns_proxy.force_remap53_exclude),
+     AT(dns_proxy.n_force_remap53_exclude), FIRC_APPLY_NONE},
     {"app.addressPool.ttlClamp", FIRC_SK_SEC, RESTART, AT(fakeip.ttl_clamp), 0, FIRC_APPLY_NONE},
     {"app.addressPool.maxNames", FIRC_SK_U32, RESTART, AT(fakeip.max_names), 0, FIRC_APPLY_NONE},
     {"app.addressPool.v4.pool", FIRC_SK_STRING, RESTART, AT(fakeip.v4.pool), 0, FIRC_APPLY_NONE},
@@ -420,6 +424,20 @@ firc_err_t firc_app_config_check(const firc_app_config_t *c, const char **field,
         REFUSE("app.dnsProxy.upstream.address", NOT_ADDR);
     }
     if (c->dns_proxy.upstream.port == 0) { REFUSE("app.dnsProxy.upstream.port", BAD_PORT); }
+    if (c->dns_proxy.n_force_remap53_exclude > 64) { REFUSE("app.dnsProxy.forceRemap53Exclude", "at most 64 addresses"); }
+    for (size_t i = 0; i < c->dns_proxy.n_force_remap53_exclude; i++) {
+        firc_ipv4_subnet_t v4;
+        firc_ipv6_subnet_t v6;
+        const char *text = c->dns_proxy.force_remap53_exclude[i];
+        if (!firc_rule_parse_subnet4(text, &v4) && !firc_rule_parse_subnet6(text, &v6)) {
+            REFUSE("app.dnsProxy.forceRemap53Exclude", "an IPv4 or IPv6 address, or a subnet such as 9.9.9.0/24");
+        }
+        for (size_t k = 0; k < i; k++) {
+            if (strcmp(c->dns_proxy.force_remap53_exclude[k], text) == 0) {
+                REFUSE("app.dnsProxy.forceRemap53Exclude", "an address is listed twice");
+            }
+        }
+    }
     /* cast to 32-bit ms by the caller: a negative or oversized value wraps; 0 means the 5s default */
     if (c->dns_proxy.timeout < 0 ||
         c->dns_proxy.timeout / FIRC_DURATION_MS > (firc_duration_t)UINT32_MAX) {

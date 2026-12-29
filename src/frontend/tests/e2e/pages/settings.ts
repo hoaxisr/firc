@@ -15,6 +15,8 @@ export const DEFAULTS: Record<string, unknown> = {
   "app.dnsProxy.host.address": "[::]",
   "app.dnsProxy.host.port": 3553,
   "app.dnsProxy.disableRemap53": false,
+  "app.dnsProxy.forceRemap53": false,
+  "app.dnsProxy.forceRemap53Exclude": [],
   "app.addressPool.ttlClamp": 300,
   "app.addressPool.maxNames": 65536,
   "app.addressPool.v4.pool": "198.18.0.0/15",

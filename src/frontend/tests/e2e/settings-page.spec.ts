@@ -618,3 +618,31 @@ test("the service check interval saves live and a refused value shows the bound"
   await expect(dialog.getByRole("alert")).toHaveText("300 to 86400 seconds");
   expect(puts).toEqual([{ settings: { "app.check.serviceInterval": 299 } }]);
 });
+
+test("other DNS servers are intercepted by a switch, with servers left out", async ({ page }) => {
+  const puts: unknown[] = [];
+  await openSettings(page, async (r) => {
+    if (r.request().method() === "PUT") {
+      const body = r.request().postDataJSON();
+      puts.push(body);
+      return r.fulfill({ json: { applied: [], pendingRestart: Object.keys(body.settings) } });
+    }
+    return r.fulfill({ json: answer() });
+  });
+  await page.getByRole("switch", { name: "Intercept other DNS servers" }).click();
+  await page.getByRole("textbox", { name: "Do not intercept" }).fill("9.9.9.9\n2620:fe::fe");
+  await page.getByRole("textbox", { name: "Do not intercept" }).blur();
+  await page.getByRole("button", { name: "Save" }).first().click();
+  const dialog = page.getByRole("dialog");
+  if (await dialog.isVisible()) await dialog.getByRole("button", { name: /Save/ }).first().click();
+  await expect
+    .poll(() => puts)
+    .toEqual([
+      {
+        settings: {
+          "app.dnsProxy.forceRemap53": true,
+          "app.dnsProxy.forceRemap53Exclude": ["9.9.9.9", "2620:fe::fe"],
+        },
+      },
+    ]);
+});

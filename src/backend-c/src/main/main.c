@@ -2082,7 +2082,13 @@ int main(int argc, char **argv)
             firc_config_clear(&cfg);
             return 1;
         }
-        err = dns_down ? FIRC_OK : firc_port_remap_enable(d.port_remap);
+        err = FIRC_OK;
+        if (cfg.app.dns_proxy.force_remap53) {
+            err = firc_port_remap_take_foreign(d.port_remap, cfg.app.link, cfg.app.n_link,
+                                               cfg.app.dns_proxy.force_remap53_exclude,
+                                               cfg.app.dns_proxy.n_force_remap53_exclude);
+        }
+        if (err == FIRC_OK && !dns_down) { err = firc_port_remap_enable(d.port_remap); }
         if (err != FIRC_OK) {
             FIRC_ERROR("failed to override DNS: %s", firc_err_str(err));
             daemon_teardown(&d);

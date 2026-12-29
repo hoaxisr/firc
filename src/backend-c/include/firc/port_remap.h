@@ -22,6 +22,9 @@ firc_port_remap_t *firc_port_remap_new(const char *chain_prefix, uint16_t from, 
                                    firc_ipt_t *ipt6);
 void firc_port_remap_free(firc_port_remap_t *p);
 
+firc_err_t firc_port_remap_take_foreign(firc_port_remap_t *p, char *const *links, size_t n_links, char *const *except,
+                                        size_t n_except);
+
 firc_err_t firc_port_remap_enable(firc_port_remap_t *p);
 /* Writes nat with nothing of ours in it: for the daemon's teardown, after every group is gone. */
 firc_err_t firc_port_remap_disable(firc_port_remap_t *p);

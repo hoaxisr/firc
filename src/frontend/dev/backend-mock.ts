@@ -2592,6 +2592,8 @@ const SETTINGS_DEFAULTS: Record<string, unknown> = {
   "app.dnsProxy.host.address": "[::]",
   "app.dnsProxy.host.port": 3553,
   "app.dnsProxy.disableRemap53": false,
+  "app.dnsProxy.forceRemap53": false,
+  "app.dnsProxy.forceRemap53Exclude": [],
   "app.dnsProxy.disableStats": false,
   "app.dnsProxy.dropHttps": false,
   "app.addressPool.ttlClamp": 300,

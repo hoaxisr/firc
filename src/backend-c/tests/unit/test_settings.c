@@ -19,6 +19,8 @@ static const char EVERY_FIELD[] =
     "    host: {address: 127.0.0.1, port: 5353}\n"
     "    upstream: {address: 1.1.1.1, port: 5300}\n"
     "    disableRemap53: true\n"
+    "    forceRemap53: true\n"
+    "    forceRemap53Exclude: [9.9.9.9]\n"
     "    disableDropAAAA: true\n"
     "    dropHttps: true\n"
     "    disableStats: true\n"
@@ -91,6 +93,14 @@ TEST the_table_covers_every_field_but_enabled(void) {
 
 static void upstream_is_a_name(firc_app_config_t *c) { firc_strset(&c->dns_proxy.upstream.address, "dns.example"); }
 static void upstream_is_empty(firc_app_config_t *c) { firc_strset(&c->dns_proxy.upstream.address, ""); }
+static void except_servers(firc_app_config_t *c, const char *a, const char *b) {
+    c->dns_proxy.force_remap53_exclude = calloc(2, sizeof(char *));
+    c->dns_proxy.force_remap53_exclude[0] = strdup(a);
+    c->dns_proxy.force_remap53_exclude[1] = strdup(b);
+    c->dns_proxy.n_force_remap53_exclude = 2;
+}
+static void foreign_dns_except_a_name(firc_app_config_t *c) { except_servers(c, "9.9.9.9", "dns.google"); }
+static void foreign_dns_except_twice(firc_app_config_t *c) { except_servers(c, "2620:fe::fe", "2620:fe::fe"); }
 static void upstream_port_zero(firc_app_config_t *c) { c->dns_proxy.upstream.port = 0; }
 static void proxy_host_bad(firc_app_config_t *c) { firc_strset(&c->dns_proxy.host.address, "0.0.0.0.0"); }
 static void proxy_port_zero(firc_app_config_t *c) { c->dns_proxy.host.port = 0; }
@@ -202,6 +212,8 @@ static const struct {
     {unmatched_ttl_negative, "app.dnsProxy.unmatchedTtl"},
     {clamp_past_half_a_year, "app.addressPool.ttlClamp"},
     {names_zero, "app.addressPool.maxNames"},
+    {foreign_dns_except_a_name, "app.dnsProxy.forceRemap53Exclude"},
+    {foreign_dns_except_twice, "app.dnsProxy.forceRemap53Exclude"},
     {link_empty_name, "app.link"},
     {link_long_name, "app.link"},
     {link_with_newline, "app.link"},
@@ -594,6 +606,29 @@ TEST drop_https_is_a_live_setting_default_off(void) {
     PASS();
 }
 
+TEST foreign_dns_round_trips_and_is_not_written_by_default(void) {
+    firc_config_t cfg, back;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    char *out = emit_settings(&cfg.app);
+    ASSERT(out != NULL && strstr(out, "forceRemap53") == NULL);
+    free(out);
+    static const char text[] =
+        "app:\n  dnsProxy:\n    forceRemap53: true\n    forceRemap53Exclude: [9.9.9.9, 2620:fe::/48]\n";
+    ASSERT_EQ(FIRC_OK, firc_config_load_buffer(&cfg, text, strlen(text)));
+    out = emit_settings(&cfg.app);
+    ASSERT(out != NULL);
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
+    ASSERT_EQ(FIRC_OK, firc_config_load_buffer(&back, out, strlen(out)));
+    ASSERT(back.app.dns_proxy.force_remap53);
+    ASSERT_EQ(2u, back.app.dns_proxy.n_force_remap53_exclude);
+    ASSERT_STR_EQ("9.9.9.9", back.app.dns_proxy.force_remap53_exclude[0]);
+    ASSERT_STR_EQ("2620:fe::/48", back.app.dns_proxy.force_remap53_exclude[1]);
+    free(out);
+    firc_config_clear(&back);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
 TEST drop_https_round_trips_through_yaml(void) {
     firc_config_t cfg;
     ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
@@ -668,6 +703,7 @@ static const field_t NUMERIC[] = {
     FIELD("app.dnsProxy.maxIdleConns", dns_proxy.max_idle_conns),
     FIELD("app.dnsProxy.host.port", dns_proxy.host.port),
     FIELD("app.dnsProxy.disableRemap53", dns_proxy.disable_remap53),
+    FIELD("app.dnsProxy.forceRemap53", dns_proxy.force_remap53),
     FIELD("app.addressPool.ttlClamp", fakeip.ttl_clamp),
     FIELD("app.addressPool.maxNames", fakeip.max_names),
     FIELD("app.addressPool.v4.chunk", fakeip.v4.chunk),
@@ -733,6 +769,7 @@ int main(int argc, char **argv) {
     RUN_TEST(the_table_covers_every_field_but_enabled);
     RUN_TEST(disable_stats_is_off_by_default_and_round_trips);
     RUN_TEST(drop_https_is_a_live_setting_default_off);
+    RUN_TEST(foreign_dns_round_trips_and_is_not_written_by_default);
     RUN_TEST(drop_https_round_trips_through_yaml);
     RUN_TEST(the_check_names_the_field_that_broke);
     RUN_TEST(the_check_passes_what_the_daemon_accepts);

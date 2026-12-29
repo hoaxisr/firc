@@ -163,12 +163,40 @@ export const SECTIONS: Section[] = [
       ),
       row(
         () => t("Port 53 interception"),
-        () => t("Redirect clients' DNS to the proxy"),
+        () => t("DNS requests sent to the router go to firc"),
         [
           {
             key: "app.dnsProxy.disableRemap53",
             label: () => t("Port 53 interception"),
             control: { kind: "switch", invert: true },
+          },
+        ],
+      ),
+      row(
+        () => t("Intercept other DNS servers"),
+        () =>
+          t(
+            "Requests of a device with its own DNS server, 8.8.8.8 for example, reach firc too and the rules of the groups work for it; without this it goes past firc. Encrypted DNS (DoH, DoT, DoQ) is not intercepted, DNS servers in the home network are left alone. Works only together with port 53 interception",
+          ),
+        [
+          {
+            key: "app.dnsProxy.forceRemap53",
+            label: () => t("Intercept other DNS servers"),
+            control: { kind: "switch" },
+          },
+        ],
+      ),
+      row(
+        () => t("Do not intercept"),
+        () =>
+          t(
+            "DNS servers whose requests are let through, one address a line. With Pi-hole or AdGuard Home in the network put the servers it asks here, or requests may go round in circles",
+          ),
+        [
+          {
+            key: "app.dnsProxy.forceRemap53Exclude",
+            label: () => t("Do not intercept"),
+            control: { kind: "names", placeholder: () => "9.9.9.9" },
           },
         ],
       ),

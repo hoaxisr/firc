@@ -242,6 +242,9 @@ typedef struct firc_app_config {
             uint16_t port;
         } host, upstream;
         bool disable_remap53;
+        bool force_remap53;
+        char **force_remap53_exclude;
+        size_t n_force_remap53_exclude;
         bool disable_drop_aaaa;
         bool drop_https;
         bool disable_stats;

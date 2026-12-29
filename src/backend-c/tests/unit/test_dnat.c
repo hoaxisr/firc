@@ -502,6 +502,68 @@ TEST the_dns_remap_asks_for_no_mark(void) {
     PASS();
 }
 
+static const char *rule_text(firc_fake_ipt_t *f, const char *chain, size_t i, char *out, size_t cap) {
+    firc_ipt_rule_t *const *rules = NULL;
+    size_t n = 0, len = 0;
+    out[0] = '\0';
+    if (!firc_fake_ipt_get_rules(f, "nat", chain, &rules, &n) || i >= n) { return out; }
+    for (size_t j = 0; j < rules[i]->n_parts && len < cap; j++) {
+        len += (size_t)snprintf(out + len, cap - len, "%s%s", j > 0 ? " " : "", rules[i]->parts[j]);
+    }
+    return out;
+}
+
+TEST foreign_dns_is_taken_after_home_and_excepted_servers(void) {
+    static const char *const want4[] = {
+        "-d 192.168.1.1/32 -p tcp -m tcp --dport 53 -j DNAT --to-destination :3553",
+        "-d 192.168.1.1/32 -p udp -m udp --dport 53 -j DNAT --to-destination :3553",
+        "-d 10.0.0.0/8 -j RETURN",
+        "-d 100.64.0.0/10 -j RETURN",
+        "-d 169.254.0.0/16 -j RETURN",
+        "-d 172.16.0.0/12 -j RETURN",
+        "-d 192.168.0.0/16 -j RETURN",
+        "-d 224.0.0.0/3 -j RETURN",
+        "-d 9.9.9.9/32 -j RETURN",
+        "-d 77.88.8.0/24 -j RETURN",
+        "-i br0 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 3553",
+        "-i br0 -p udp -m udp --dport 53 -j REDIRECT --to-ports 3553",
+        "-i br1 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 3553",
+        "-i br1 -p udp -m udp --dport 53 -j REDIRECT --to-ports 3553",
+        "",
+    };
+    static const char *const want6[] = {
+        "-d fc00::/7 -j RETURN",
+        "-d fe80::/10 -j RETURN",
+        "-d ff00::/8 -j RETURN",
+        "-d 2620:fe::fe/128 -j RETURN",
+        "-i br0 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 3553",
+        "-i br0 -p udp -m udp --dport 53 -j REDIRECT --to-ports 3553",
+        "-i br1 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 3553",
+        "-i br1 -p udp -m udp --dport 53 -j REDIRECT --to-ports 3553",
+        "",
+    };
+    firc_fake_ipt_t *f4 = firc_fake_ipt_new(FIRC_IPT_PROTO_IPV4), *f6 = firc_fake_ipt_new(FIRC_IPT_PROTO_IPV6);
+    firc_ipt_t *ipt4 = firc_ipt_new(firc_fake_ipt_as_xt(f4), "FIRC_");
+    firc_ipt_t *ipt6 = firc_ipt_new(firc_fake_ipt_as_xt(f6), "FIRC_");
+    firc_remap_addr_t a = {AF_INET, {192, 168, 1, 1}, 4};
+    firc_port_remap_t *p = firc_port_remap_new("FIRC_", 53, 3553, &a, 1, ipt4, ipt6);
+    ASSERT(p != NULL);
+    char *links[] = {"br0", "br1"}, *except[] = {"9.9.9.9", "2620:fe::fe", "77.88.8.0/24"};
+    ASSERT_EQ(FIRC_OK, firc_port_remap_take_foreign(p, links, 2, except, 3));
+    ASSERT_EQ(FIRC_OK, firc_port_remap_enable(p));
+    char got[256];
+    for (size_t i = 0; i < sizeof(want4) / sizeof(want4[0]); i++) {
+        ASSERT_STR_EQ(want4[i], rule_text(f4, "FIRC_DNSOR", i, got, sizeof(got)));
+    }
+    for (size_t i = 0; i < sizeof(want6) / sizeof(want6[0]); i++) {
+        ASSERT_STR_EQ(want6[i], rule_text(f6, "FIRC_DNSOR", i, got, sizeof(got)));
+    }
+    firc_port_remap_free(p);
+    firc_ipt_free(ipt4);
+    firc_ipt_free(ipt6);
+    PASS();
+}
+
 static ssize_t rule_index(firc_fake_ipt_t *f, const char *chain, const char *const *want, size_t n_want) {
     firc_ipt_rule_t *const *rules = NULL;
     size_t n = 0;
@@ -767,6 +829,7 @@ int main(int argc, char **argv)
     RUN_TEST(the_dns_remap_registers_its_own_base_chain);
     RUN_TEST(a_wiped_mangle_leaves_only_conditional_dnat);
     RUN_TEST(the_dns_remap_asks_for_no_mark);
+    RUN_TEST(foreign_dns_is_taken_after_home_and_excepted_servers);
     RUN_TEST(a_cf_chunk_with_a_target_gets_two_range_rules);
     RUN_TEST(two_cf_chunks_get_two_pairs_of_range_rules);
     RUN_TEST(no_target_keeps_only_host_rules);
