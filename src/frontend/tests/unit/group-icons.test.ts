@@ -9,7 +9,7 @@ installSvelteRunesMocks();
 const { findIcons, iconUrl, parseIconRegistry, fetchIconRegistryText } =
   await import("../../src/modules/groups/group-icon.ts");
 const { QURE_BASE, QURE_ICONS } = await import("../../src/modules/groups/qure-icons.ts");
-const { cloneGroupWithNewIds, groupsFromFile, toConfigPayload } =
+const { cloneGroupWithNewIds, groupsFromFile, withoutStale } =
   await import("../../src/modules/groups/groups-data.ts");
 const processObj = (globalThis as unknown as { process?: { env?: unknown } }).process;
 const env = processObj ? Object.getOwnPropertyDescriptor(processObj, "env") : undefined;
@@ -29,6 +29,8 @@ if (processObj && env) Object.defineProperty(processObj, "env", env);
 
 const g = (id: string, extra = {}) =>
   ({ id, name: id, interface: "nwg0", enable: true, rules: [], lists: [], ...extra }) as any;
+
+const sentOf = (groups: Group[]) => ({ groups: groups.map(withoutStale) });
 
 describe("the icon catalog", () => {
   it("is pinned to one Qure commit", () => {
@@ -133,7 +135,7 @@ describe("a group's icon in the data", () => {
       "simpleicons.youtube",
       "lucide.gamepad-2",
     ]) {
-      const exported = JSON.stringify(toConfigPayload([g("aaaaaaa0", { icon })]));
+      const exported = JSON.stringify(sentOf([g("aaaaaaa0", { icon })]));
       const [back] = groupsFromFile("config.firc", exported);
       assert.strictEqual(back.icon, icon);
       assert.strictEqual(cloneGroupWithNewIds(back).icon, icon);

@@ -2164,6 +2164,10 @@ app.delete(`${API_BASE}/strategies/:name`, (c) =>
 
 app.get(`${API_BASE}/strategy-files`, (c) => c.json(STRATEGIES.listFiles()));
 
+app.get(`${API_BASE}/strategy-files/:name`, (c) =>
+  answer(c, STRATEGIES.readFile(c.req.param("name"))),
+);
+
 app.put(`${API_BASE}/strategy-files/:name`, async (c) =>
   answer(c, STRATEGIES.putFile(c.req.param("name"), (await jsonBody(c))?.data)),
 );

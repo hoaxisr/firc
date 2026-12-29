@@ -12,7 +12,7 @@ const { canBackup, toggleEntry, isHostsGroup } =
   await import("../../src/modules/groups/iface-list");
 const { isValidAnswer, isSinkAnswer } = await import("../../src/utils/rule-validators");
 const { hostsLine, parseImportLine, reasonLabel } = await import("../../src/utils/import-lines");
-const { lostByMove, toConfigPayload, withoutStaleAnswers } =
+const { lostByMove, withoutStale, withoutStaleAnswers } =
   await import("../../src/modules/groups/groups-data");
 const { describeDnsTail } = await import("../../src/modules/logs/journal");
 const { computeOverlaps } = await import("../../src/modules/groups/overlap");
@@ -22,6 +22,8 @@ const { resolverTag, submittedResolve, sharedResolve } =
 
 const id = (s: string) => s;
 const tr = (key: string) => (ru as Record<string, string>)[key] ?? key;
+
+const sentOf = (groups: Group[]) => ({ groups: groups.map(withoutStale) });
 
 describe("the hosts interface", () => {
   const list = [
@@ -381,7 +383,7 @@ describe("a hosts group's save body", () => {
   };
 
   it("a routing group keeps its answers on save", () => {
-    const [kept, wg, chain] = toConfigPayload([
+    const [kept, wg, chain] = sentOf([
       group("hosts", [rule]),
       group("nwg0", [{ ...rule, id: "0b000002" }], { id: "0a000002" }),
       group(["nwg0", "ppp0"], [{ ...rule, id: "0b000003" }], { id: "0a000003" }),
@@ -392,7 +394,7 @@ describe("a hosts group's save body", () => {
   });
 
   it("a group moved to block drops its answers", () => {
-    const sent = toConfigPayload(
+    const sent = sentOf(
       ["block", "dns", "blackhole", ["dns"]].map((iface, i) =>
         group(iface, [{ ...rule, id: `0b00001${i}` }], { id: `0a00001${i}` }),
       ),
@@ -443,7 +445,7 @@ describe("a hosts group's save body", () => {
   });
 
   it("drops cloudflare and turns a group route into the WAN on a hosts group", () => {
-    const [g] = toConfigPayload([
+    const [g] = sentOf([
       group("hosts", [], {
         cloudflare: true,
         lists: [

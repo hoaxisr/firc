@@ -149,6 +149,45 @@ int firc_files_put(const char *dir, const char *name, const uint8_t *data, size_
     return rc;
 }
 
+static int read_listed(const char *name, uint8_t **out, size_t *len, firc_strat_no_t *no)
+{
+    const char *why = NULL;
+    size_t n;
+    int err;
+    size_t i = find_file(name, &n, &err);
+    if (err != 0)
+        return firc_strat_failed(no, err);
+    if (i == n)
+        return firc_strat_refuse(no, 404, FILE_GONE, "", "no file named %.80s", name);
+    const struct dsy_named_blob *b = dsy_blob_find(name);
+    if (b == NULL) {
+        err = dsy_file_error(name, &why);
+        return err != 0 ? firc_strat_failed(no, err)
+                        : firc_strat_refuse(no, 404, FILE_GONE, "", "file %.80s cannot be used: %s", name,
+                                            why != NULL ? why : "empty");
+    }
+    *out = malloc(b->n);
+    if (*out == NULL)
+        return firc_strat_failed(no, ENOMEM);
+    memcpy(*out, b->b, b->n);
+    *len = b->n;
+    return 200;
+}
+
+int firc_files_read(const char *dir, const char *name, uint8_t **out, size_t *n, firc_strat_no_t *no)
+{
+    const firc_strat_store_t *s;
+    *out = NULL;
+    *n = 0;
+    memset(no, 0, sizeof *no);
+    int err = firc_strat_store_open(dir, &s);
+    if (err != 0)
+        return firc_strat_failed(no, err);
+    int rc = read_listed(name, out, n, no);
+    firc_strat_store_close();
+    return rc;
+}
+
 static int remove_listed(const firc_strat_store_t *s, const char *name, firc_file_t *used, firc_strat_no_t *no)
 {
     char path[FIRC_STRAT_PATH];

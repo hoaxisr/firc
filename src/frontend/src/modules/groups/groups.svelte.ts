@@ -32,16 +32,14 @@ import {
   isValidPorts,
   VALIDATOP_MAP,
 } from "../../utils/rule-validators";
+import type { Merged } from "./exchange";
 import {
-  cloneGroupsWithNewIds as cloneGroupsWithNewIdsData,
   cloneGroupWithNewIds as cloneGroupWithNewIdsData,
   effectiveFetchVia,
   lostByMove,
-  prependGroups as prependGroupsData,
   prependRules as prependRulesData,
   restoreGroupRulesOrder as restoreGroupRulesOrderData,
   sortGroupRules as sortGroupRulesData,
-  toConfigPayload as toConfigPayloadData,
   withoutStale,
 } from "./groups-data";
 import { ifaceList, ifaceValue, sharedChain } from "./iface-list";
@@ -60,8 +58,6 @@ export const GROUPS_STORE_CONTEXT = Symbol("groups-store");
 
 const SEARCH_DEBOUNCE_MS = 150 as const;
 const IMPORT_RULES_CHUNK_SIZE = 300 as const;
-const IMPORT_GROUPS_CLONE_CHUNK_SIZE = 20 as const;
-const IMPORT_GROUPS_INSERT_CHUNK_SIZE = 25 as const;
 const LIVE_POLL_MS = 5000 as const;
 const LIVE_TICK_MS = 30_000 as const;
 const LIVE_GAP_MS = 2000 as const;
@@ -2254,43 +2250,26 @@ export class GroupsStore {
     return true;
   }
 
-  toConfigPayload() {
-    return toConfigPayloadData($state.snapshot(this.data));
-  }
-
-  async cloneGroupsWithNewIds(groups: Group[]) {
-    return cloneGroupsWithNewIdsData(
-      groups,
-      () => this.#yieldToMain(),
-      IMPORT_GROUPS_CLONE_CHUNK_SIZE,
-    );
-  }
-
-  async addGroups(groups: Group[]) {
-    if (!groups.length || !this.canAdd) return;
-    await prependGroupsData(
-      this.data,
-      this.open_state,
-      groups,
-      () => this.#yieldToMain(),
-      IMPORT_GROUPS_INSERT_CHUNK_SIZE,
-    );
+  applyExchange({ groups, fresh, touched }: Pick<Merged, "groups" | "fresh" | "touched">) {
+    if (!this.canAdd) return;
+    const byId = new Map(groups.map((group) => [group.id, group]));
+    for (const was of this.data) {
+      const group = touched.includes(was.id) ? byId.get(was.id) : undefined;
+      if (!group) continue;
+      for (const list of was.lists ?? []) {
+        if (group.lists.some(({ id }) => id === list.id)) continue;
+        this.lists.forgetList(was.id, list.id);
+        this.#forgetListMeta(was.id, list.id);
+      }
+      Object.assign(was, group);
+    }
+    for (const id of fresh) {
+      const group = byId.get(id);
+      if (!group) continue;
+      this.data.push(group);
+      this.open_state[id] = true;
+    }
     this.markDataRevision();
-  }
-
-  async overwriteGroups(groups: Group[]) {
-    this.finishedGroupsCount = 0;
-    this.renderGroupsLimit = 1;
-    for (const removed of this.data) {
-      this.lists.forget(removed.id);
-      this.#forgetListMeta(removed.id);
-    }
-    this.data.splice(0, this.data.length);
-    this.open_state = {};
-    await this.addGroups(groups);
-    if (!groups.length) {
-      this.markDataRevision();
-    }
   }
 
   async addRulesToGroup(groupIndex: number, rules: Rule[]) {

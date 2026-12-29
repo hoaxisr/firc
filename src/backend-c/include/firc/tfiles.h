@@ -16,6 +16,7 @@ typedef struct {
 } firc_file_t;
 
 int firc_files_list(const char *dir, firc_file_t out[DSY_FILES_MAX], size_t *n, firc_strat_no_t *no);
+int firc_files_read(const char *dir, const char *name, uint8_t **out, size_t *n, firc_strat_no_t *no);
 void firc_files_free(firc_file_t *v, size_t n);
 int firc_files_put(const char *dir, const char *name, const uint8_t *data, size_t len, firc_file_t *used, bool *changed,
                    firc_strat_no_t *no);

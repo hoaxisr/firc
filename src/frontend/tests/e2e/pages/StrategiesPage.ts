@@ -62,7 +62,9 @@ export async function setup(page: Page, options: Options = {}) {
     if (path.startsWith("/strategies/")) return mock.remove(name, []);
     if (path === "/strategy-finds") return { status: 200, body: mock.finds() };
     if (path === "/strategy-files") return { status: 200, body: mock.listFiles() };
-    if (path.startsWith("/strategy-files/")) return mock.putFile(name, body.data);
+    if (path.startsWith("/strategy-files/")) {
+      return method === "GET" ? mock.readFile(name) : mock.putFile(name, body.data);
+    }
     if (method === "POST") return begin(body);
     if (method === "DELETE") {
       mock.stopCheck(Number(new URLSearchParams(path.split("?")[1]).get("id")));

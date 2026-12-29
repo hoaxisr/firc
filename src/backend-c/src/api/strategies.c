@@ -686,6 +686,32 @@ static void handle_put_file(firc_http_req_t *req, firc_http_res_t *res, void *ud
     cJSON_Delete(body);
 }
 
+static void handle_file(firc_http_req_t *req, firc_http_res_t *res, void *ud)
+{
+    (void)ud;
+    uint8_t *bytes;
+    size_t n;
+    firc_strat_no_t no;
+    int status = firc_files_read(firc_strat_dir(), firc_http_req_param(req, "name"), &bytes, &n, &no);
+    if (status != 200) {
+        write_refusal(res, status, no.why, no.code, no.arg, NULL);
+        return;
+    }
+    char *text = malloc(firc_base64_encoded_len(n) + 1);
+    cJSON *o = cJSON_CreateObject();
+    if (text != NULL) {
+        firc_base64_encode(bytes, n, text);
+    }
+    if (text != NULL && cJSON_AddStringToObject(o, "data", text) != NULL) {
+        firc_http_res_write_json(res, 200, o);
+    } else {
+        cJSON_Delete(o);
+        firc_http_res_write_error(res, 500, "out of memory");
+    }
+    free(text);
+    free(bytes);
+}
+
 static void handle_remove_file(firc_http_req_t *req, firc_http_res_t *res, void *ud)
 {
     firc_tunnels_ctx_t *ctx = ud;
@@ -709,6 +735,7 @@ void firc_strategies_register_routes(firc_httpd_t *h, firc_tunnels_ctx_t *ctx)
     must_route(h, "PUT", "/api/v1/strategies/order", handle_order, ctx);
     must_route(h, "DELETE", "/api/v1/strategies/{name}", handle_remove, ctx);
     must_route(h, "GET", "/api/v1/strategy-files", handle_files, ctx);
+    must_route(h, "GET", "/api/v1/strategy-files/{name}", handle_file, ctx);
     must_route(h, "PUT", "/api/v1/strategy-files/{name}", handle_put_file, ctx);
     must_route(h, "DELETE", "/api/v1/strategy-files/{name}", handle_remove_file, ctx);
 }

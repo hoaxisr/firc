@@ -14,6 +14,7 @@
   import GroupPanel from "./components/GroupPanel.svelte";
   import PoolStrip from "./components/PoolStrip.svelte";
   import Search from "./components/Search.svelte";
+  import ExportConfigDialog from "./dialogs/ExportConfigDialog.svelte";
   import GroupDialog from "./dialogs/GroupDialog.svelte";
   import ImportConfigDialog from "./dialogs/ImportConfigDialog.svelte";
   import ImportRulesDialog from "./dialogs/ImportRulesDialog.svelte";
@@ -29,9 +30,9 @@
   import { GroupsCollapse, GroupsExpand } from "../../components/ui/icons";
   import { answerMode } from "../../data/iface-choices";
   import { dnd_state, droppable } from "../../lib/dnd";
-  import { type Group, type Rule } from "../../types";
+  import type { Rule } from "../../types";
   import { toast } from "../../utils/events";
-  import { groupsFromFile, oldListsOf, type OldLists } from "./groups-data";
+  import { readExchange, type Exchange } from "./exchange";
   import {
     boxOf,
     edgeScroll,
@@ -75,9 +76,11 @@
     ruleId: null,
   });
 
-  let importConfigModal = $state<{ open: boolean; fileName: string }>({
+  let exportOpen = $state(false);
+  let importing = $state.raw<{ open: boolean; fileName: string; file: Exchange }>({
     open: false,
     fileName: "",
+    file: { groups: [], strategies: [], files: [], oldLists: { count: 0, urls: [] } },
   });
 
   let bulkBarHeight = $state(0);
@@ -106,17 +109,8 @@
     bulkBarWasShown = shown;
   });
 
-  let importedGroups = $state<Group[]>([]);
-  let importedOldLists = $state<OldLists>({ count: 0, urls: [] });
-  let isImportingConfig = $state(false);
   let isImportingRules = $state(false);
   let pendingToast = $state<string | null>(null);
-
-  function resetImportConfigModal() {
-    importConfigModal = { open: false, fileName: "" };
-    importedGroups = [];
-    importedOldLists = { count: 0, urls: [] };
-  }
 
   function openImportRulesModal(groupIndex: number) {
     importRulesModal = { open: true, groupIndex };
@@ -175,20 +169,6 @@
     }
   }
 
-  function exportConfig() {
-    const payload = store.toConfigPayload();
-    if (!payload.groups.length) {
-      toast.warning(t("Empty config exported"));
-    }
-    const blob = new Blob([JSON.stringify(payload)], { type: "application/json" });
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(blob);
-    link.download = "config.firc";
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-  }
-
   function importConfig(event: Event) {
     const input = event?.currentTarget as HTMLInputElement;
     const file = input?.files?.[0];
@@ -200,18 +180,12 @@
     const reader = new FileReader();
     reader.onload = (event) => {
       try {
-        const groups = groupsFromFile(file.name, event.target?.result as string);
-        if (!groups?.length) {
+        const parsed = readExchange(file.name, event.target?.result as string);
+        if (parsed.groups.length === 0 && parsed.strategies.length === 0) {
           toast.error(t("Invalid config file"));
           return;
         }
-
-        importedGroups = groups;
-        importedOldLists = oldListsOf(event.target?.result as string);
-        importConfigModal = {
-          open: true,
-          fileName: file.name,
-        };
+        importing = { open: true, fileName: file.name, file: parsed };
       } catch (error) {
         console.error("Error parsing CONFIG:", error);
         toast.error(t("Invalid config file"));
@@ -244,32 +218,10 @@
     }
   }
 
-  async function handleImportConfig(payload: { groups: Group[]; replace: boolean }) {
-    if (!payload.groups.length) return;
-
-    isImportingConfig = true;
-    await tick();
-    try {
-      const cloned = await store.cloneGroupsWithNewIds(payload.groups);
-      if (payload.replace) {
-        await store.overwriteGroups(cloned);
-      } else {
-        await store.addGroups(cloned);
-      }
-      pendingToast = `${t("Config imported")}: ${cloned.length}`;
-    } catch (error) {
-      console.error("Failed to import config:", error);
-      toast.error(t("Failed to import config"));
-    } finally {
-      isImportingConfig = false;
-      resetImportConfigModal();
-    }
-  }
-
   $effect(() => {
     const message = pendingToast;
     if (!message) return;
-    if (isImportingConfig || isImportingRules) return;
+    if (isImportingRules) return;
     if (!store.isAllRendered) return;
 
     let cancelled = false;
@@ -506,7 +458,7 @@
     importLabel={t("Import Config")}
     importAccept=".firc,.mtrickle"
     onAdd={openGroupDialog}
-    onExport={exportConfig}
+    onExport={() => (exportOpen = true)}
     onImport={importConfig}
     onSave={() => store.saveChanges()}
     saveButtonId="save-changes"
@@ -540,7 +492,7 @@
     <Placeholder variant="error" minHeight="auto" subtitle={t("Check connection or try again")}>
       {t("Failed to load groups")}
     </Placeholder>
-  {:else if isImportingConfig || isImportingRules || !store.isAllRendered}
+  {:else if isImportingRules || !store.isAllRendered}
     <Placeholder variant="loading" minHeight="auto">
       {t("Loading groups...")}
     </Placeholder>
@@ -558,8 +510,8 @@
     bind:this={groupList}
     class="group-list"
     tabindex="-1"
-    class:visible={store.isAllRendered && !isImportingConfig && !isImportingRules}
-    style={store.isAllRendered && !isImportingConfig && !isImportingRules ? "" : "display: none;"}
+    class:visible={store.isAllRendered && !isImportingRules}
+    style={store.isAllRendered && !isImportingRules ? "" : "display: none;"}
     oninput={store.markDataRevision}
     onchange={store.markDataRevision}
   >
@@ -658,13 +610,15 @@
   on:close={closeDevicesModal}
 />
 
+<ExportConfigDialog open={exportOpen} onclose={() => (exportOpen = false)} />
+
 <ImportConfigDialog
-  open={importConfigModal.open}
-  groups={importedGroups}
-  oldLists={importedOldLists}
-  fileName={importConfigModal.fileName}
-  onclose={resetImportConfigModal}
-  onimport={handleImportConfig}
+  {...importing}
+  onclose={() => (importing = { ...importing, open: false })}
+  onimport={(groups, strategies) => {
+    if (groups > 0) pendingToast = `${t("Config imported")}: ${groups}`;
+    else if (strategies > 0) pendingToast = `${t("Strategies added")}: ${strategies}`;
+  }}
 />
 
 <style>

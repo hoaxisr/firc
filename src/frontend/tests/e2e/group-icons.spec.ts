@@ -42,7 +42,9 @@ async function open(page: Page, seed: Seed[], cdn: "up" | "down" | "qure-down" =
   await page.route("**/groups?with_rules=true", (route) =>
     route.fulfill({ json: { groups: groups() } }),
   );
-  await page.route("**/interfaces", (route) => route.fulfill({ json: { interfaces: ["eth0"] } }));
+  await page.route("**/interfaces", (route) =>
+    route.fulfill({ json: { interfaces: [{ id: "eth0" }] } }),
+  );
   await new GroupsPage(page).goto();
   await expect(page.locator("input.group-name")).toHaveCount(seed.length);
 }
@@ -394,7 +396,6 @@ test("an imported copy keeps its extended icon when exported", async ({ page }) 
     ),
   });
   const dialog = page.getByRole("dialog");
-  await dialog.getByRole("button", { name: "All", exact: true }).click();
   await dialog.getByRole("button", { name: "Import", exact: true }).click();
   await expect(slot(page, 0).locator("img")).toHaveAttribute(
     "src",
@@ -402,9 +403,9 @@ test("an imported copy keeps its extended icon when exported", async ({ page }) 
   );
   const download = page.waitForEvent("download");
   await page.getByRole("button", { name: "Export Config" }).click();
-  const [{ id, icon: exportedIcon }] = JSON.parse(
+  await dialog.getByRole("button", { name: "Export to a file" }).click();
+  const [{ icon: exportedIcon }] = JSON.parse(
     await readFile((await (await download).path())!, "utf8"),
   ).groups;
-  expect(id).not.toBe("aaaaaaa0");
   expect(exportedIcon).toBe(icon);
 });

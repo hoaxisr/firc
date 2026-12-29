@@ -1225,21 +1225,15 @@ describe("a group's list, paged and searched", () => {
     }
   });
 
-  // Catches overwriteGroups leaving replaced groups' list state and sync streams behind.
-  it("overwriteGroups forgets every replaced group's list", async () => {
+  it("an import forgets the list it takes from a group", async () => {
     const id = "01d0001d";
-    let syncEventsSignal: AbortSignal | undefined;
     const original = globalThis.fetch;
-    (globalThis as any).fetch = async (input: unknown, init?: { signal?: AbortSignal }) => {
+    (globalThis as any).fetch = async (input: unknown) => {
       const path = String(input)
         .replace(/^https?:\/\/[^/]+/, "")
         .replace(/^\/api\/v1/, "");
       if (path === `/groups/${id}/lists/${LID}/rules?offset=0&limit=50`) {
         return { ok: true, status: 200, json: async () => structuredClone(rulesPage(0, 50)) };
-      }
-      if (path === `/groups/${id}/sync/events`) {
-        syncEventsSignal = init?.signal;
-        return new Promise(() => {});
       }
       throw new Error(`unstubbed fetch: ${path}`);
     };
@@ -1251,20 +1245,13 @@ describe("a group's list, paged and searched", () => {
 
       await store.lists.loadRules(id, LID, 0);
       store.lists.pageState[K(id)].rules[0].enable = false;
-      void store.lists.followSync(id);
-      await Promise.resolve();
-      assert.ok(syncEventsSignal, "fixture: the follow opened a stream");
-      assert.strictEqual(syncEventsSignal!.aborted, false, "fixture: not aborted yet");
-
       assert.strictEqual(store.lists.hasPendingEdits, true, "fixture: an edit is pending");
 
-      await store.overwriteGroups([]);
+      store.dataLoaded = true;
+      assert.strictEqual(store.listSaved(id, LID), true, "fixture: the list is a saved one");
+      store.applyExchange({ groups: [{ ...store.data[0], lists: [] }], fresh: [], touched: [id] });
+      assert.strictEqual(store.listSaved(id, LID), false);
 
-      assert.strictEqual(
-        syncEventsSignal!.aborted,
-        true,
-        "the follow for a group the import replaced must be aborted",
-      );
       assert.strictEqual(
         store.lists.pageState[K(id)],
         undefined,

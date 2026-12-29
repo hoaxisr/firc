@@ -26,7 +26,7 @@ export const AUTO = "auto";
 
 const RANK: Record<string, number> = { none: 0, golden: 1, silver: 2, user: 3, quic: 1 };
 
-function offered(row: StrategyRow, proto: StrategyProto): boolean {
+export function offered(row: StrategyRow, proto: StrategyProto): boolean {
   if (row.kind === "none") return true;
   if (row.kind === "user") return (row.proto ?? "tcp") === proto;
   return (row.kind === "quic") === (proto === "quic");
@@ -506,7 +506,7 @@ export function pinFault({ pinned, proto }: DesyncKey, rows: readonly StrategyRo
   return isRefused(row) || !offered(row, proto) ? "refused" : "";
 }
 
-function oneReason(
+export function oneReason(
   code: string | undefined,
   arg: string | undefined,
   error: string | undefined,
@@ -580,7 +580,7 @@ export function statusOf(row: StrategyRow, running: boolean, t: T, locale: strin
 
 type Refusal = { error: string; code?: string; arg?: string; name?: string };
 
-function refusalOf(message: string): Refusal {
+export function refusalOf(message: string): Refusal {
   try {
     const body = JSON.parse(message) as Refusal;
     if (typeof body.error === "string" && body.error) return body;

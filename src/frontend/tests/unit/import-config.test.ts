@@ -1,7 +1,8 @@
 import { deepStrictEqual } from "node:assert";
 import { describe, it } from "jsr:@std/testing@1.0.19/bdd";
 
-import { groupsFromFile, toConfigPayload } from "../../src/modules/groups/groups-data.ts";
+import { groupsFromFile, withoutStale } from "../../src/modules/groups/groups-data.ts";
+import type { Group } from "../../src/types.ts";
 
 const FILE = JSON.stringify({
   groups: [
@@ -26,6 +27,8 @@ const FILE = JSON.stringify({
     },
   ],
 });
+
+const sentOf = (groups: Group[]) => ({ groups: groups.map(withoutStale) });
 
 describe("an imported config file", () => {
   // Catches a .mtrickle file kept in its own order, where the last group wins.
@@ -85,7 +88,7 @@ const VIA = JSON.stringify({
 
 describe("a list's fetch route across an export and a restore", () => {
   it("keeps a routed group's route and gives the WAN to a block group's and an old switch", () => {
-    const exported = JSON.stringify(toConfigPayload(groupsFromFile("config.firc", VIA)));
+    const exported = JSON.stringify(sentOf(groupsFromFile("config.firc", VIA)));
     const restored = groupsFromFile("config.firc", exported);
     deepStrictEqual(
       restored.map((g) => [g.name, g.lists?.map((l) => l.fetchVia)]),

@@ -933,20 +933,6 @@ describe("a group's resolve", () => {
     assert.notStrictEqual(copy.resolve, source.resolve, "its own object");
     assert.strictEqual(copy.resolver, undefined, "a copy has fallen back nowhere yet");
   });
-
-  // The bulk clone has its own copy of the single clone's lines; catches the two drifting apart.
-  it("the bulk clone gives each duplicate its own resolve and no resolver", async () => {
-    const { cloneGroupsWithNewIds } = await import("../../src/modules/groups/groups-data.ts");
-    const source = {
-      ...makeGroup("5e5e0005"),
-      resolve: { tunnel: false, server: "1.1.1.1" },
-      resolver: { source: "off", servers: [] },
-    } as any;
-    const [copy] = (await cloneGroupsWithNewIds([source])) as any[];
-    assert.deepStrictEqual(copy.resolve, { tunnel: false, server: "1.1.1.1" });
-    assert.notStrictEqual(copy.resolve, source.resolve, "its own object");
-    assert.strictEqual(copy.resolver, undefined, "a copy has fallen back nowhere yet");
-  });
 });
 
 const byId = (store: any, id: string) => store.data.find((g: any) => g.id === id);

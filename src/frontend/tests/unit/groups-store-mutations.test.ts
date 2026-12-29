@@ -248,7 +248,7 @@ describe("GroupsStore mutations and validation", () => {
     const store = createStore();
     store.dataLoaded = false;
     await store.addGroup();
-    await store.addGroups([makeGroup("g1")]);
+    store.applyExchange({ groups: [makeGroup("g1")], fresh: ["g1"], touched: [] });
     assert.strictEqual(store.data.length, 0);
     store.dataLoaded = true;
     store.fetchError = true;
@@ -584,26 +584,21 @@ describe("GroupsStore mutations and validation", () => {
     assert.strictEqual(failed, false);
   });
 
-  it("addGroups prepends in source order and overwriteGroups resets state", async () => {
-    const store = createStore([makeGroup("base")]);
-
-    await store.addGroups([]);
-    assert.deepStrictEqual(groupIds(store), ["base"]);
-    assert.strictEqual(store.dataRevision, 0);
-
-    await store.addGroups([makeGroup("g1"), makeGroup("g2")]);
-    assert.deepStrictEqual(groupIds(store), ["g1", "g2", "base"]);
-    assert.strictEqual(store.open_state.g1, true);
-    assert.strictEqual(store.open_state.g2, true);
-
-    store.renderGroupsLimit = 5;
-    store.finishedGroupsCount = 9;
-    await store.overwriteGroups([makeGroup("new1")]);
-    assert.deepStrictEqual(groupIds(store), ["new1"]);
-    assert.strictEqual("g1" in store.open_state, false);
-    assert.strictEqual(store.open_state.new1, true);
-    assert.strictEqual(store.renderGroupsLimit, 1);
-    assert.strictEqual(store.finishedGroupsCount, 0);
+  it("an import touches the merged groups and opens the new ones", () => {
+    const store = createStore([makeGroup("kept"), makeGroup("mine", [makeRule("r1")])]);
+    const [kept, mine] = JSON.parse(JSON.stringify(store.data)) as Group[];
+    store.tracker.reset([kept, mine]);
+    const merged = [kept, { ...mine, rules: [...mine.rules, makeRule("r2")] }];
+    assert.strictEqual(store.tracker.isDirty, false);
+    store.applyExchange({ groups: merged, fresh: [], touched: ["mine"] });
+    assert.strictEqual(store.tracker.isDirty, true);
+    assert.strictEqual(store.tracker.isDirtyWithin(store.data[0]), false);
+    assert.strictEqual(store.tracker.isDirtyWithin(store.data[1]), true);
+    store.applyExchange({ groups: [...merged, makeGroup("new")], fresh: ["new"], touched: [] });
+    assert.deepStrictEqual(groupIds(store), ["kept", "mine", "new"]);
+    assert.deepStrictEqual(ruleIds(store, 1), ["r1", "r2"]);
+    assert.deepStrictEqual(store.open_state, { kept: false, mine: false, new: true });
+    assert.strictEqual(store.dataRevision, 2);
   });
 
   it("addRulesToGroup prepends rules and no-ops for empty or invalid target", async () => {
@@ -620,17 +615,6 @@ describe("GroupsStore mutations and validation", () => {
     await store.addRulesToGroup(99, [makeRule("r4")]);
     assert.deepStrictEqual(ruleIds(store, 0), ["r2", "r3", "r1"]);
     assert.strictEqual(store.dataRevision, 1);
-  });
-
-  it("toConfigPayload returns detached snapshot of current groups", () => {
-    const store = createStore([makeGroup("g1", [makeRule("r1")])]);
-
-    const payload = store.toConfigPayload();
-    payload.groups[0].name = "mutated";
-    payload.groups[0].rules[0].rule = "mutated.example.com";
-
-    assert.strictEqual(store.data[0].name, "group-g1");
-    assert.strictEqual(store.data[0].rules[0].rule, "r1.example.com");
   });
 });
 

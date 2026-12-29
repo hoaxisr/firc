@@ -36,6 +36,7 @@
     closed: "active" | "chain";
     offset?: number;
     class?: string;
+    placeholder?: string;
   };
 
   let {
@@ -45,9 +46,10 @@
     closed,
     offset,
     class: className,
+    placeholder,
   }: Props = $props();
 
-  let list = $derived(ifaceList({ interface: value }));
+  let list = $derived(value === "" ? [] : ifaceList({ interface: value }));
   let choices = $derived(groupChoices(interfaces.list, list));
   const MORE = "__more__";
   let opened = $state<boolean | null>(null);
@@ -226,6 +228,8 @@
   {/if}
 {/snippet}
 
+{#snippet unset()}<span class="iface-unset">{placeholder}</span>{/snippet}
+
 {#snippet footer()}
   <div class="iface-foot">
     <div class="iface-footer">{t("1 — first, 2–4 — backups in order")}</div>
@@ -243,7 +247,11 @@
   {shown}
   showSelectedDescription={!chain}
   {lead}
-  closed={chain || note || shownBadge ? closedValue : undefined}
+  closed={placeholder && list.length === 0
+    ? unset
+    : chain || note || shownBadge
+      ? closedValue
+      : undefined}
   footer={anyCircle ? footer : undefined}
   onOpenChange={(open: boolean) => {
     if (open) opened = null;
@@ -340,6 +348,7 @@
     background: var(--orange);
   }
 
+  .iface-unset,
   .iface-chain {
     color: var(--text-2);
   }

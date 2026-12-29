@@ -2,13 +2,11 @@ import assert from "node:assert";
 import { describe, it } from "jsr:@std/testing@1.0.19/bdd";
 
 import {
-  cloneGroupsWithNewIds,
-  prependGroups,
   prependRules,
   refusedListRows,
   restoreGroupRulesOrder,
   sortGroupRules,
-  toConfigPayload,
+  withoutStale,
 } from "../../src/modules/groups/groups-data";
 import type { Group, Rule } from "../../src/types";
 
@@ -27,21 +25,9 @@ const makeGroup = (id: string, rules: Rule[] = []): Group => ({
   rules,
 });
 
+const sentOf = (groups: Group[]) => ({ groups: groups.map(withoutStale) });
+
 describe("Groups data API", () => {
-  it("prepends groups in source order and updates open state", async () => {
-    const target: Group[] = [];
-    const openState: Record<string, boolean> = {};
-
-    await prependGroups(target, openState, [makeGroup("g1"), makeGroup("g2")]);
-
-    assert.deepStrictEqual(
-      target.map((group) => group.id),
-      ["g1", "g2"],
-    );
-    assert.strictEqual(openState.g1, true);
-    assert.strictEqual(openState.g2, true);
-  });
-
   it("prepends rules with stable order", async () => {
     const group = makeGroup("g1");
     const rules = [makeRule("r1"), makeRule("r2"), makeRule("r3")];
@@ -92,31 +78,11 @@ describe("Groups data API", () => {
     );
   });
 
-  it("clones groups with fresh ids", async () => {
-    const source = [makeGroup("g1", [makeRule("r1"), makeRule("r2")])];
-
-    const cloned = await cloneGroupsWithNewIds(source);
-
-    assert.strictEqual(cloned.length, 1);
-    assert.notStrictEqual(cloned[0].id, "g1");
-    assert.notStrictEqual(cloned[0].rules[0].id, "r1");
-    assert.notStrictEqual(cloned[0].rules[1].id, "r2");
-  });
-
-  it("creates detached config payload", () => {
-    const groups = [makeGroup("g1", [makeRule("r1")])];
-    const payload = toConfigPayload(groups);
-
-    payload.groups[0].name = "mutated";
-
-    assert.strictEqual(groups[0].name, "group-g1");
-  });
-
   // Catches a group moved off block still sending its answer (a field the daemon ignores there), or a block group losing it.
   it("sends a block answer only for a group on block", () => {
     const blocked = { ...makeGroup("g1", []), interface: "block", block: "nxdomain" as const };
     const moved = { ...makeGroup("g2", []), interface: "nwg0", block: "refused" as const };
-    const payload = toConfigPayload([blocked, moved]);
+    const payload = sentOf([blocked, moved]);
     assert.strictEqual(payload.groups[0].block, "nxdomain");
     assert.strictEqual("block" in payload.groups[1], false);
     assert.strictEqual(moved.block, "refused");
@@ -132,7 +98,7 @@ describe("Groups data API", () => {
       interface: "nwg0",
       resolve: { ...resolve, tunnel: false },
     };
-    const payload = toConfigPayload([dns, routed, hosts, direct]);
+    const payload = sentOf([dns, routed, hosts, direct]);
     assert.deepStrictEqual(payload.groups[0].resolve, resolve);
     assert.deepStrictEqual(payload.groups[1].resolve, resolve);
     assert.deepStrictEqual(payload.groups[2].resolve, { tunnel: true, server: "9.9.9.9" });
@@ -163,11 +129,7 @@ describe("Groups data API", () => {
     ];
     const on = (id: string, iface: string | string[]) =>
       ({ ...makeGroup(id, []), interface: iface, cloudflare: true, lists }) as unknown as Group;
-    const payload = toConfigPayload([
-      on("g1", "block"),
-      on("g2", ["dns"]),
-      on("g3", ["block", "nwg0"]),
-    ]);
+    const payload = sentOf([on("g1", "block"), on("g2", ["dns"]), on("g3", ["block", "nwg0"])]);
     for (const g of payload.groups.slice(0, 2) as any[]) {
       assert.strictEqual("cloudflare" in g, false);
       assert.deepStrictEqual(g.lists, [

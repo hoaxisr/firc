@@ -3525,6 +3525,13 @@ definitions:
     required:
     - data
     type: object
+  types.StrategyFileRes:
+    properties:
+      data:
+        description: 'The bytes of the file in base64'
+        example: FgMBAgABAAH8AwM=
+        type: string
+    type: object
   types.StrategyFilesRes:
     properties:
       files:
@@ -6565,6 +6572,32 @@ paths:
       tags:
       - tunnels
   /api/v1/strategy-files/{name}:
+    get:
+      description: 'Returns the bytes of an uploaded file; the ones that ship with firc are not given'
+      parameters:
+      - description: 'File name: 1 to 64 of A-Z a-z 0-9 . _ -, not starting with a dot or 0x'
+        in: path
+        name: name
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/types.StrategyFileRes'
+        "404":
+          description: 'Not Found -- no uploaded file with that name, or one strategies cannot use (empty, over 8192 bytes)'
+          schema:
+            $ref: '#/definitions/types.StrategyErrorRes'
+        "500":
+          description: 'Internal Server Error -- the file cannot be read (the system error), or no memory'
+          schema:
+            $ref: '#/definitions/types.StrategyErrorRes'
+      summary: 'Read a strategy file'
+      tags:
+      - tunnels
     delete:
       description: 'Removes an uploaded file no user strategy names'
       parameters:

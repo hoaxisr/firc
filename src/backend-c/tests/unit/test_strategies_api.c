@@ -1146,6 +1146,40 @@ TEST files_go_there_and_back(void)
     PASS();
 }
 
+TEST a_file_reads_back_as_it_was_put(void)
+{
+    ASSERT(sx_start(NULL) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(204, call("PUT", "/api/v1/strategy-files/own.bin", "{\"data\":\"AAEC/w==\"}", NULL));
+    ASSERT_EQ(200, call("GET", "/api/v1/strategy-files/own.bin", NULL, &ans));
+    ASSERT(answer_is(ans, "{\"data\":\"AAEC/w==\"}"));
+    ASSERT_EQ(204, call("PUT", "/api/v1/strategy-files/own.bin", "{\"data\":\"Bw==\"}", NULL));
+    ASSERT_EQ(200, call("GET", "/api/v1/strategy-files/own.bin", NULL, &ans));
+    ASSERT(answer_is(ans, "{\"data\":\"Bw==\"}"));
+    PASS();
+}
+
+TEST a_file_that_is_not_there_is_404(void)
+{
+    ASSERT(sx_start(NULL) != NULL);
+    char outside[200];
+    snprintf(outside, sizeof outside, "%s/../outside", g_sx->blobs);
+    write_file(outside, "secret");
+    own_file(g_sx, ".hidden", "abc");
+    own_file(g_sx, "empty.bin", "");
+    const char *const paths[] = {"own.bin", "..%2foutside", ".hidden", "empty.bin", "quic_initial"};
+    for (size_t i = 0; i < sizeof paths / sizeof *paths; i++) {
+        char path[80];
+        snprintf(path, sizeof path, "/api/v1/strategy-files/%s", paths[i]);
+        cJSON *ans = NULL;
+        ASSERT_EQ_FMT(404, call("GET", path, NULL, &ans), "%d");
+        ASSERT(strlen(str_at(ans, "error")) > 0);
+        cJSON_Delete(ans);
+    }
+    unlink(outside);
+    PASS();
+}
+
 TEST a_used_file_is_409_with_its_users(void)
 {
     static const char *const want =
@@ -1241,6 +1275,7 @@ TEST without_the_tunnels_files_are_only_listed(void)
     ASSERT(sx_start_run(NULL, false) != NULL);
     own_file(g_sx, "own.bin", "abc");
     ASSERT_EQ(200, call("GET", "/api/v1/strategy-files", NULL, NULL));
+    ASSERT_EQ(200, call("GET", "/api/v1/strategy-files/own.bin", NULL, NULL));
     ASSERT_EQ(503, call("PUT", "/api/v1/strategy-files/own.bin", "{\"data\":\"YWJjZA==\"}", NULL));
     ASSERT_EQ(503, call("DELETE", "/api/v1/strategy-files/own.bin", NULL, NULL));
     ASSERT(own_file_is("own.bin", "abc"));
@@ -2033,6 +2068,8 @@ SUITE(strategies_api)
     RUN_TEST(stats_name_at_most_32_sites);
     RUN_TEST(names_of_pinning_groups_travel_whole);
     RUN_TEST(files_go_there_and_back);
+    RUN_TEST(a_file_reads_back_as_it_was_put);
+    RUN_TEST(a_file_that_is_not_there_is_404);
     RUN_TEST(a_used_file_is_409_with_its_users);
     RUN_TEST(every_file_refusal_has_a_code);
     RUN_TEST(a_file_over_the_limit_tells_its_size);

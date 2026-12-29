@@ -245,7 +245,7 @@ const bytes = (text: string) => new TextEncoder().encode(text).length;
 
 export class MockStrategies {
   own: MockOwn[];
-  #files: { name: string; size: number; at: number }[];
+  #files: { name: string; size: number; at: number; data?: string }[];
   #unreadable: string[];
   #now: () => number;
   #tunnels: () => MockTunnel[];
@@ -634,8 +634,16 @@ export class MockStrategies {
 
   listFiles(): StrategyFilesRes {
     return {
-      files: this.#files.map((f): StrategyFile => ({ ...f, usedBy: this.#usedBy(f.name) })),
+      files: this.#files.map(
+        ({ name, size, at }): StrategyFile => ({ name, size, at, usedBy: this.#usedBy(name) }),
+      ),
     };
+  }
+
+  readFile(name: string): MockAnswer {
+    const file = this.#files.find((f) => f.name === name);
+    if (!file) return { status: 404, body: { error: `no file named ${name}` } };
+    return { status: 200, body: { data: file.data ?? btoa("\0".repeat(file.size)) } };
   }
 
   putFile(name: string, data: unknown): MockAnswer {
@@ -660,7 +668,7 @@ export class MockStrategies {
       return no(409, "files_full", "", `over the limit of ${FILES_MAX} files`);
     }
     this.loseFile(name);
-    this.#files.push({ name, size, at: this.#now() });
+    this.#files.push({ name, size, at: this.#now(), data: String(data) });
     return { status: 204 };
   }
 

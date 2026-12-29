@@ -21,7 +21,7 @@ const {
   missingFileNote,
   fileToUpload,
 } = await import("../../src/modules/tunnels/strategies.ts");
-const { toConfigPayload } = await import("../../src/modules/groups/groups-data.ts");
+const { withoutStale } = await import("../../src/modules/groups/groups-data.ts");
 
 const tr = (key: string) => (ru as Record<string, string>)[key] ?? key;
 const en = (key: string) => key;
@@ -41,6 +41,8 @@ const ROWS: StrategyRow[] = [
   row("user:zeta", "user"),
   row("user:alpha", "user"),
 ];
+
+const sentOf = (groups: Group[]) => ({ groups: groups.map(withoutStale) });
 
 describe("the file a strategy can be given", () => {
   const note = (code: string, arg = "x.bin") => ({ code, arg });
@@ -252,7 +254,7 @@ describe("the save shape", () => {
     }) as unknown as Group;
 
   it("drops strategyError and keeps the pin", () => {
-    const [g] = toConfigPayload([
+    const [g] = sentOf([
       group("tunvless1", [
         {
           id: "0b000001",
@@ -274,7 +276,7 @@ describe("the save shape", () => {
   });
 
   it("drops the pin of a rule that became a subnet", () => {
-    const [g] = toConfigPayload([
+    const [g] = sentOf([
       group("tunvless1", [
         {
           id: "0b000002",
@@ -299,7 +301,7 @@ describe("the save shape", () => {
   });
 
   it("drops the pin in a group that answers or asks by itself", () => {
-    const sent = toConfigPayload(
+    const sent = sentOf(
       ["block", "dns", "hosts", "blackhole"].map((iface) =>
         group(iface, [
           {

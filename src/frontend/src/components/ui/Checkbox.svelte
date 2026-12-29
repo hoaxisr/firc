@@ -2,6 +2,7 @@
   import { createEventDispatcher } from "svelte";
 
   export let checked = false;
+  export let mixed = false;
   export let disabled = false;
   export let name: string | undefined = undefined;
   export let value: string | undefined = undefined;
@@ -22,12 +23,13 @@
 
 <div
   class="checkbox"
-  data-checked={checked ? "true" : undefined}
+  data-checked={checked || mixed ? "true" : undefined}
   data-disabled={disabled ? "true" : undefined}
 >
   <input
     type="checkbox"
     bind:checked
+    indeterminate={mixed}
     {disabled}
     {name}
     {value}
@@ -38,7 +40,7 @@
   />
   <span class="box">
     <svg viewBox="0 0 16 16" aria-hidden="true">
-      <path d="M3.2 8.2 6.4 11.4 12.8 5" />
+      <path d={mixed ? "M3.5 8h9" : "M3.2 8.2 6.4 11.4 12.8 5"} />
     </svg>
   </span>
 </div>

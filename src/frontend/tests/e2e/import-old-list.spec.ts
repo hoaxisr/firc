@@ -2,6 +2,8 @@ import { expect, test, type Page } from "@playwright/test";
 
 import { signedIn } from "./pages/session";
 
+const NOTICE = "These lists are not imported";
+
 const old = (n: number, url: string) => ({
   id: (0x0a000000 + n).toString(16),
   name: `Old ${n}`,
@@ -14,7 +16,9 @@ const old = (n: number, url: string) => ({
 
 async function importFile(page: Page, body: unknown) {
   await signedIn(page);
-  await page.route("**/interfaces", (route) => route.fulfill({ json: { interfaces: ["eth0"] } }));
+  await page.route("**/interfaces", (route) =>
+    route.fulfill({ json: { interfaces: [{ id: "eth0" }] } }),
+  );
   await page.route(/\/groups(\?.*)?$/, (route) => route.fulfill({ json: { groups: [] } }));
   await page.goto("/");
   await page
@@ -29,7 +33,6 @@ async function importFile(page: Page, body: unknown) {
 }
 
 test.describe("Importing a config with the old list key", () => {
-  // Catches an import dropping a group's old list without telling, or naming the wrong urls.
   test("names the first three urls and counts the rest", async ({ page }) => {
     const long = "https://long.example/" + "a".repeat(300);
     const dialog = await importFile(page, {
@@ -41,7 +44,7 @@ test.describe("Importing a config with the old list key", () => {
         old(5, "https://five.example/e.txt"),
       ],
     });
-    const warning = dialog.locator(".old-lists");
+    const warning = dialog.getByRole("status").filter({ hasText: NOTICE });
     await expect(warning).toBeVisible();
     await expect(warning).toContainText("https://one.example/a.txt");
     await expect(warning).toContainText("https://two.example/b.txt");
@@ -51,11 +54,10 @@ test.describe("Importing a config with the old list key", () => {
     await expect(warning).toContainText("and 2 more");
   });
 
-  // Catches the notice showing for a config whose groups carry no old list.
   test("shows nothing for a config without it", async ({ page }) => {
     const { list, ...fresh } = old(1, "https://one.example/a.txt");
     const dialog = await importFile(page, { groups: [fresh] });
-    await expect(dialog.locator(".import-config")).toBeVisible();
-    await expect(dialog.locator(".old-lists")).toHaveCount(0);
+    await expect(dialog.getByRole("checkbox")).toHaveCount(1);
+    await expect(dialog.getByText(NOTICE)).toHaveCount(0);
   });
 });
