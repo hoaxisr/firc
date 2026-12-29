@@ -141,6 +141,7 @@ static int g_fallback_up;
 static uint32_t g_fallback_gen;
 static int g_fallback_mark_told;
 static char g_mem_path[4096];
+static char g_strat_dir[4096];
 static int g_mem_keep;
 static int g_pins_new;
 static pthread_mutex_t g_emit_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1058,7 +1059,7 @@ static int dsy_vdue(struct dsy_sess *s, uint64_t now_ms, int *next_ms) {
         *next_ms = (int)(s->trial_due_ms - now_ms);
         return SEND_OK;
     }
-    *next_ms = -2;
+    *next_ms = -1;
     return dsy_vlost(s, "silent");
 }
 
@@ -1345,7 +1346,7 @@ static int dsy_udue(struct dsy_sess *s, uint64_t now_ms, int *next_ms) {
             *next_ms = (int)(s->hold_due_ms - now_ms);
             return SEND_OK;
         }
-        *next_ms = -2;
+        *next_ms = -1;
         if (s->deferred) {
             s->replay = RP_PASS;
             s->phase = PH_WAIT;
@@ -1358,7 +1359,7 @@ static int dsy_udue(struct dsy_sess *s, uint64_t now_ms, int *next_ms) {
             *next_ms = (int)(s->hold_due_ms - now_ms);
             return SEND_OK;
         }
-        *next_ms = -2;
+        *next_ms = -1;
         return SEND_REDIAL;
     }
     if (s->phase == PH_PLAYED) {
@@ -1370,24 +1371,24 @@ static int dsy_udue(struct dsy_sess *s, uint64_t now_ms, int *next_ms) {
             uint8_t id;
             if (s->pinned || __atomic_load_n(&g_fallback_gen, __ATOMIC_SEQ_CST) != s->fb_gen ||
                 dsymem_learned(g_mem, DSY_QUIC, s->cat.sni, dsy_now_s(), &id)) {
-                *next_ms = -2;
+                *next_ms = -1;
                 return dsy_fallback_lost(s, "silent");
             }
             dsy_log_fallback(s, "loss", "silent");
             dsymem_fb_silent(g_mem, s->cat.sni, dsy_now_s());
             dsy_qdone(s);
             s->phase = PH_REFUSE;
-            *next_ms = -2;
+            *next_ms = -1;
             return SEND_OK;
         }
         int soe = 0;
         socklen_t sl = sizeof soe;
         if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &soe, &sl) != 0) soe = 0;
         dsy_cat_fail(s, soe ? "icmp" : "silent");
-        *next_ms = -2;
+        *next_ms = -1;
         return dsy_qafter_loss(s);
     }
-    *next_ms = -2;
+    *next_ms = -1;
     return SEND_OK;
 }
 
@@ -1585,11 +1586,11 @@ static int dsy_due(void *sess, uint64_t now_ms, int *next_ms) {
         dsy_fsm_step(&s->fsm, DSY_EV_HELLO_TIMEOUT);
         if (s->deferred) {
             dsy_defer_pass(s);
-            *next_ms = -2;
+            *next_ms = -1;
             return SEND_REDIAL;
         }
         if (dsy_passthru(s) == SEND_FATAL) {
-            *next_ms = -2;
+            *next_ms = -1;
             return SEND_FATAL;
         }
     }
@@ -1597,7 +1598,7 @@ static int dsy_due(void *sess, uint64_t now_ms, int *next_ms) {
         if (now_ms >= s->look_ms) {
             s->look_ms = dsy_next_look(now_ms);
             if (dsy_frozen(s, now_ms) && dsy_froze(s) != SEND_OK) {
-                *next_ms = -2;
+                *next_ms = -1;
                 return SEND_FATAL;
             }
         }
@@ -1607,7 +1608,7 @@ static int dsy_due(void *sess, uint64_t now_ms, int *next_ms) {
     if (s->out_off < s->out_end) {
         int fr = dsy_flush_out(s);
         if (fr < 0) {
-            *next_ms = -2;
+            *next_ms = -1;
             if (s->phase == PH_PLAYED && s->path == DP_FALLBACK) return dsy_fallback_lost(s, "send");
             if (s->phase == PH_PLAYED && (s->path == DP_LEARNED || s->path == DP_PINNED)) {
                 dsy_cat_fail(s, "play");
@@ -1623,7 +1624,7 @@ static int dsy_due(void *sess, uint64_t now_ms, int *next_ms) {
     if ((s->phase == PH_RELAY || s->phase == PH_SEAL) && s->post_off < s->post_n) {
         int fr = dsy_flush_post(s);
         if (fr < 0) {
-            *next_ms = -2;
+            *next_ms = -1;
             return SEND_FATAL;
         }
         if (fr == 1) {
@@ -1634,7 +1635,7 @@ static int dsy_due(void *sess, uint64_t now_ms, int *next_ms) {
     if (s->tail_off < s->tail_n) {
         int fr = dsy_flush_tail(s);
         if (fr < 0) {
-            *next_ms = -2;
+            *next_ms = -1;
             s->phase = PH_DEAD;
             return SEND_FATAL;
         }
@@ -1643,7 +1644,7 @@ static int dsy_due(void *sess, uint64_t now_ms, int *next_ms) {
     }
     if (s->phase == PH_PLAYED) {
         if (now_ms >= s->trial_due_ms) {
-            *next_ms = -2;
+            *next_ms = -1;
             if (s->path == DP_FALLBACK) return dsy_fallback_lost(s, "deadline");
             dsy_cat_fail(s, "deadline");
             return dsy_after_loss(s, DSY_EV_DEADLINE);
@@ -1655,7 +1656,7 @@ static int dsy_due(void *sess, uint64_t now_ms, int *next_ms) {
         *next_ms = s->look_ms > now_ms ? (int)(s->look_ms - now_ms) : 0;
         return SEND_OK;
     }
-    *next_ms = s->phase == PH_DEAD ? -2 : -1;
+    *next_ms = -1;
     return SEND_OK;
 }
 
@@ -1846,6 +1847,14 @@ static int dsy_deliver(const void *ctx, void *sess, int udp, const unsigned char
     return n ? emit(arg, d, n) : 0;
 }
 
+static void dsy_plays(const void *ctx, const void *sess, struct dial_play *out) {
+    (void)ctx;
+    const struct dsy_sess *s = sess;
+    if (s->path == DP_FALLBACK) out->fallback = 1;
+    else if (s->cat.n > 0)
+        dsystrat_id(s->cat.proto, s->path == DP_PINNED ? s->cat.order[0] : dsy_cur_id(s), out->id, sizeof out->id);
+}
+
 const struct dialer_ops desync_dialer = {
     .name = "desync",
     .caps = DC_NO_UDP6,
@@ -1868,6 +1877,7 @@ const struct dialer_ops desync_dialer = {
     .dgram_frame = dsy_dgram_frame,
     .read = dsy_read,
     .deliver = dsy_deliver,
+    .plays = dsy_plays,
 };
 
 static void dsy_save(int force) {
@@ -1912,15 +1922,16 @@ void desync_tunnel_epoch(const char *token) {
 }
 
 void desync_tunnel_clear(void) {
-    if (!g_mem) return;
+    struct dsy_mem *m = __atomic_load_n(&g_mem, __ATOMIC_ACQUIRE);
+    if (!m) return;
     __atomic_fetch_add(&g_line, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_emit_mu);
     if (g_fallback_mark)
-        dsylearn_clear(g_mem);
+        dsylearn_clear(m);
     else
-        dsymem_clear(g_mem);
+        dsymem_clear(m);
     __atomic_store_n(&g_mem_keep, 0, __ATOMIC_SEQ_CST);
-    ctl_emit_dsy_reset(dsymem_keys(g_mem, dsy_now_s()));
+    ctl_emit_dsy_reset(dsymem_keys(m, dsy_now_s()));
     dsy_emit_own(1);
     pthread_mutex_unlock(&g_emit_mu);
     desync_tunnel_save();
@@ -1969,6 +1980,22 @@ void desync_tunnel_pins_changed(void) {
     __atomic_store_n(&g_pins_new, 1, __ATOMIC_SEQ_CST);
 }
 
+void desync_tunnel_order(void) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    uint8_t key[DSY_USER_MAX];
+    struct dsy_mem *m = __atomic_load_n(&g_mem, __ATOMIC_ACQUIRE);
+    pthread_mutex_lock(&mu);
+    if (m) {
+        int r = dsystrat_order(g_strat_dir[0] ? g_strat_dir : NULL, key);
+        if (r < 0)
+            fprintf(stderr, "tunvless[warn]: desync strategy order not read from %s/" DSY_ORDER_FILE ": %s; the order is automatic\n",
+                    g_strat_dir, strerror(errno));
+        dsymem_set_order(m, r > 0 ? key : NULL);
+        fprintf(stderr, "tunvless[debug]: desync strategy order %s\n", r > 0 ? "set" : "automatic");
+    }
+    pthread_mutex_unlock(&mu);
+}
+
 void desync_tunnel_fallback(int up) {
     if (!g_fallback_mark) return;
     up = up != 0;
@@ -2011,8 +2038,10 @@ int desync_tunnel_run(const struct tun_cfg *tc, uint32_t mark, uint32_t fallback
     }
     g_mark = mark;
     g_fallback_mark = fallback_mark;
-    g_mem = dsymem_new(DSY_MEM_ENTRIES);
+    snprintf(g_strat_dir, sizeof g_strat_dir, "%s", strategies ? strategies : "");
+    __atomic_store_n(&g_mem, dsymem_new(DSY_MEM_ENTRIES), __ATOMIC_RELEASE);
     if (!g_mem) return 1;
+    desync_tunnel_order();
     uint64_t ident[DSY_MEM_MAX];
     int nident = dsystrat_count();
     for (int i = 0; i < nident; i++) ident[i] = dsystrat_ident(i);

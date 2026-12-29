@@ -153,7 +153,6 @@ static uint64_t g_due_sent;
 static uint64_t g_due_calls[256];
 static int g_due_n;
 static long g_mask_room = -1;
-static int g_idle;
 static char g_fm_dummy;
 static int g_due_block;
 
@@ -255,7 +254,12 @@ void transport_close(struct transport *c) {
 }
 void transport_moved(struct transport *c) { (void)c; }
 void transport_set_loop(struct transport *c) { (void)c; }
-int transport_idle(const struct transport *c) { (void)c; return g_idle; }
+static int g_up_fd = -1;
+int transport_up_fd(const struct transport *t) { (void)t; return g_up_fd; }
+static int g_full, g_mask = 1, g_tail;
+int transport_full(const struct transport *c, int udp) { (void)c; return g_full >> !!udp & 1; }
+int fm_masked(const struct fm_link *l) { return l && g_mask; }
+int fm_waits(const struct fm_link *l) { return l && g_tail; }
 int transport_due(struct transport *c, uint64_t now_ms, int *next_ms) {
     *next_ms = -1;
     if (g_due_n < 256) g_due_calls[g_due_n++] = now_ms;
@@ -813,11 +817,19 @@ static int t_send_take(const void *ctx, void *sess, const struct flow_key *k, in
     return SEND_OK;
 }
 
+static int t_due_later(void *sess, uint64_t now_ms, int *next_ms) {
+    (void)sess, (void)now_ms;
+    *next_ms = 50;
+    return SEND_OK;
+}
+
+static int (*g_half_due)(void *, uint64_t, int *);
 static int half_closed_after(const char *req, const char *resp, const char *more, int silent_s, int full) {
     static struct dialer_ops fo;
     fo = vless_dialer;
     fo.finish = t_fin_count;
     fo.send = t_send_take;
+    if (g_half_due) fo.due = g_half_due, fo.fd_up = NULL;
     static struct dialer fd = { .ops = &fo, .ctx = &g_node };
     stack_setup(&fd);
     g_fin_rc = SEND_OK;
@@ -850,6 +862,10 @@ static void t_a_half_closed_client_waits_for_its_answer(void) {
     check(half_closed_after(NULL, NULL, NULL, 6, 0) == 1, "  nothing asked: 5 s");
     check(half_closed_after("\x16\x03\x01", "b", "\x17\x03\x03", 6, 0) == 1, "  TLS, its closing alert last: 5 s");
     check(half_closed_after("a", NULL, NULL, 6, 1) == 1, "  half of the slots taken: 5 s");
+    g_half_due = t_due_later;
+    check(half_closed_after("a", "b", NULL, 5, 0) == 0 && half_closed_after("a", "b", NULL, 6, 0) == 1,
+          "  a dialer that asks for time with nothing to send: 5 s");
+    g_half_due = NULL;
 }
 
 /* Consecutive data segments of one flow in one TUN batch go to the node as ONE send (g_up in
@@ -1485,7 +1501,7 @@ static void t_kernel_tcp_pair(void) {
     g_dl = &dial;
     struct conn *c = conn_take();
     memset(c, 0, sizeof *c);
-    c->used = c->sock = c->sent_any = c->no_due = 1;
+    c->used = c->sock = c->sent_any = 1;
     c->fd = -1;
     c->cfd = fd[0];
     live_put(c);
@@ -1500,10 +1516,21 @@ static void t_kernel_tcp_pair(void) {
     size_t n = g_recv_n;
     g_held_on = 1;
     g_recv_n = 2;
+    g_due_n = 0;
     drain_conn_reads(c, &g_tun);
     char out[8];
     check(!g_recv_n && recv(fd[1], out, sizeof out, MSG_DONTWAIT) == 6 && !memcmp(out, "abcdef", 6),
           "kernel TCP pair: two buffered records in one write");
+    check(g_due_n == 2, "kernel TCP pair: an answer a record left behind is asked for after each");
+    s->t.link.tls.rbuf_off = 0;
+    g_recv_n = 2;
+    g_due_at = 1;
+    g_due_rc = TR_EIO;
+    c->srv_closed = c->aborted = 0;
+    drain_conn_reads(c, &g_tun);
+    check(c->srv_closed && c->aborted && recv(fd[1], out, sizeof out, MSG_DONTWAIT) == 3,
+          "kernel TCP pair: one that cannot leave cuts the flow, what was read goes to the client");
+    g_due_at = g_due_rc = 0;
     g_recv_n = n;
     g_held_on = held;
     c->cfd = -1;
@@ -1563,6 +1590,13 @@ static void t_vision_pair_ready(void) {
     g_held_on = 1;
     g_recv_n = 4;
     check(vless_dialer.pair_ready(&node, &sess, tls->rbuf, 16), "pair: ready");
+    int marker;
+    tls->fm = (void *)&marker;
+    check(!vless_dialer.pair_ready(&node, &sess, tls->rbuf, 16), "pair: finalmask excluded");
+    g_mask = 0;
+    check(vless_dialer.pair_ready(&node, &sess, tls->rbuf, 16), "pair: a send tail is no mask");
+    g_mask = 1;
+    tls->fm = NULL;
     check(!vless_dialer.pair_ready(&node, &sess, data, 4), "pair: foreign buffer");
     check(!vless_dialer.pair_ready(&node, &sess, tls->rbuf + 30, 4), "pair: crossing buffer boundary");
     sess.vis.recv_direct = 1;
@@ -1623,6 +1657,12 @@ static void t_vision_raw_ready(void) {
     sess.t.enc = NULL;
     link->tls.fm = (void *)&marker;
     check(!vless_dialer.raw_ready(&node, &sess), "raw Vision: no finalmask");
+    g_mask = 0;
+    check(vless_dialer.raw_ready(&node, &sess) == (DIAL_RAW_TX | DIAL_RAW_RX), "raw Vision: an empty tail is no mask");
+    g_tail = 1;
+    check(vless_dialer.raw_ready(&node, &sess) == DIAL_RAW_RX, "raw Vision: TX waits for the tail, RX does not");
+    g_tail = 0;
+    g_mask = 1;
 }
 
 static void t_vision_raw_half_close(int rx_first) {
@@ -1692,6 +1732,14 @@ static void t_vision_raw_half_close(int rx_first) {
         c->fm_wait = 2;
         check(conn_deadlines(c, &g_tun, g_now_ns) == 0 && !c->fin_up,
               "raw Vision: upload FIN waits for queued transport bytes");
+        if (rx_first == 2) {
+            check(recv(node[0], b, sizeof b, MSG_DONTWAIT) < 0 && sock_again(),
+                  "raw Vision: no FIN at the node before the queued bytes");
+            c->fm_wait = 0;
+            conn_deadlines(c, &g_tun, g_now_ns);
+            check(recv(node[0], b, sizeof b, MSG_DONTWAIT) == 0, "raw Vision: the FIN follows the queued bytes");
+            goto done;
+        }
         c->client_fin = c->fm_wait = 0;
         s->t.link.tx_direct = 1;
         c->early = (void *)b;
@@ -1723,10 +1771,131 @@ static void t_vision_raw_half_close(int rx_first) {
         check(getsockopt(node[1], SOL_SOCKET, SO_LINGER, &linger, &len) == 0 && linger.l_onoff &&
               !linger.l_linger, "raw Vision: retirement aborts an incomplete upstream leg");
     }
+done:
+    if (rx_first == 2 && c->used) {
+        s->t.link.fd = -1;
+        conn_drop(c);
+    }
     close(client[0]);
     close(node[0]);
     close(node[1]);
     g_dl = prev;
+}
+
+static struct conn *rf_conn(int pending);
+
+static void t_send_refused_whole(void) {
+    static unsigned char d[2048];
+    struct conn *c = first_open("xtls-rprx-vision");
+    if (!c) { check(0, "refused whole: test connection did not open"); up_close(NULL); return; }
+    struct vl_sess *s = SESS(c);
+    struct vision before = s->vis;
+    size_t n = up_ch(d);
+    int calls = g_send_calls;
+    g_full = 1;
+    check(upstream_send(c, d, n) == SEND_AGAIN && g_send_calls == calls && !s->header_sent &&
+              !memcmp(&before, &s->vis, sizeof before),
+          "refused whole: nothing written, the header still to go, Vision as it was");
+    g_full = 2;
+    unsigned char h[64];
+    size_t hn = first_header(1, h);
+    check(upstream_send(c, d, n) == SEND_OK && s->header_sent && g_wire_n > hn && !memcmp(g_wire, h, hn),
+          "refused whole: the same data goes with the header once there is room");
+    g_full = 0;
+    up_close(c);
+
+    struct conn *u = rf_conn(0);
+    struct vl_sess *us = SESS(u);
+    memset(us, 0, offsetof(struct vl_sess, dg));
+    us->t.link.fd = -1;
+    vless_dialer.clear(us);
+    vless_dialer.flow_open(&g_node, us, &u->key, 1, 0);
+    g_wire_on = 1;
+    g_wire_n = 0;
+    calls = g_send_calls;
+    g_full = 2;
+    unsigned char dg[102] = { 0, 100 };
+    check(upstream_send(u, dg, sizeof dg) == SEND_AGAIN && g_send_calls == calls && !us->header_sent && u->used,
+          "refused whole: a datagram past the queue is dropped, the flow lives");
+    g_full = 1;
+    check(upstream_send(u, dg, sizeof dg) == SEND_OK && g_wire_n > sizeof dg &&
+              !memcmp(g_wire + g_wire_n - 100, dg + 2, 100),
+          "refused whole: the next one passes whole");
+    g_full = g_wire_on = 0;
+    conn_drop(u);
+}
+
+static void t_wait_for_the_socket(void) {
+    int client[2], node[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, client) ||
+        socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, node)) {
+        check(0, "socket wait: two socket pairs");
+        return;
+    }
+    struct loop L;
+    if (loop_open(&L, &g_tun, 0)) { check(0, "socket wait: a loop"); return; }
+    struct conn *c = conn_take();
+    memset(c, 0, sizeof *c);
+    c->used = c->sock = c->sent_any = 1;
+    c->fd = node[1];
+    c->cfd = client[1];
+    c->client_win = 65535;
+    live_put(c);
+    struct vl_sess *s = SESS(c);
+    s->t = (struct transport){0};
+    s->t.fr = &tr_tcp;
+    s->t.link.fd = c->fd;
+    s->established = s->header_sent = 1;
+
+    char b[16];
+    int calls = g_send_calls;
+    check(write(client[0], "up", 2) == 2, "socket wait: the client wrote");
+    c->fm_wait = 2;
+    sock_arm(&L, c);
+    check(!(c->carmed & ARM_IN), "socket wait: the client is not watched");
+    sock_read(c, &g_tun);
+    check(g_send_calls == calls && recv(client[1], b, sizeof b, MSG_PEEK | MSG_DONTWAIT) == 2,
+          "socket wait: nor read");
+    c->fm_wait = 0;
+    sock_arm(&L, c);
+    check(c->carmed & ARM_IN, "socket wait: watched again after it");
+    sock_read(c, &g_tun);
+    check(g_send_calls == calls + 1 && recv(client[1], b, sizeof b, MSG_PEEK | MSG_DONTWAIT) < 0,
+          "socket wait: and read");
+
+    int reads = g_recv_calls;
+    check(write(node[0], "dn", 2) == 2, "socket wait: the node wrote");
+    g_full = 1;
+    c->fm_wait = 2;
+    check(send_or_wait(c, &g_tun, (const unsigned char *)"x", 1) == SEND_AGAIN && g_recv_calls == reads,
+          "socket wait: a refusal comes back at once");
+    c->fm_wait = 0;
+    check(send_or_wait(c, &g_tun, (const unsigned char *)"x", 1) == SEND_AGAIN && g_recv_calls > reads,
+          "socket wait: without it the node is read first");
+    g_full = 0;
+
+    c->client_fin = c->fin_up = 1;
+    c->last = g_now_s - 100;
+    c->fm_wait = 2;
+    check(conn_deadlines(c, &g_tun, g_now_ns) == 0 && !c->srv_closed,
+          "socket wait: a half-closed flow with bytes to send is not idle");
+    c->fm_wait = 1;
+    check(conn_deadlines(c, &g_tun, g_now_ns) == 0 && !c->srv_closed,
+          "socket wait: nor with bytes on a link that is asked by time");
+    int next;
+    check(!conn_due(c, g_now_ns / 1000000, &next) && !c->fm_wait && c->last == g_now_s,
+          "socket wait: its wait for the answer starts when the last byte left");
+    c->last = g_now_s - 100;
+    check(!conn_due(c, g_now_ns / 1000000, &next) && c->last == g_now_s - 100,
+          "socket wait: with nothing sent it does not start again");
+    conn_deadlines(c, &g_tun, g_now_ns);
+    check(!c->used || c->srv_closed, "socket wait: without them it is");
+    s->t.link.fd = -1;
+    if (c->used) conn_drop(c);
+    loop_close(&L);
+    close(client[0]);
+    close(node[0]);
+    close(node[1]);
 }
 
 /* catches: the uplink filter stopped with the padding, so a later upload is never filtered */
@@ -2937,6 +3106,69 @@ static void t_dns_evict(void) {
 /* Spare pool: a ready session is handed to a connection, and its slot is empty afterwards. The
  * move is the dialer's take, checked in tests/takematch.c on the real transport; the pool slot is
  * the stack's job, checked here. */
+static const void *g_fdup_sess;
+static int f_fd_up(const void *sess) {
+    g_fdup_sess = sess;
+    return g_up_fd;
+}
+
+static unsigned silence_of(int fd) {
+    unsigned ms = 0;
+    socklen_t l = sizeof ms;
+    getsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, &l);
+    return ms;
+}
+
+static void t_silence_on_both_links(void) {
+    static struct dialer_ops ops;
+    ops = vless_dialer;
+    ops.fd_up = f_fd_up;
+    static struct dialer d = { .ops = &ops, .ctx = &g_node, .silence_s = 20 };
+    const struct dialer *prev = g_dl;
+    int l = socket(AF_INET, SOCK_STREAM, 0), down = socket(AF_INET, SOCK_STREAM, 0);
+    int a = socket(AF_INET, SOCK_STREAM, 0), b = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in la = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t ln = sizeof la;
+    check(!bind(l, (struct sockaddr *)&la, ln) && !listen(l, 1) && !getsockname(l, (struct sockaddr *)&la, &ln) &&
+              !connect(down, (struct sockaddr *)&la, ln), "fixture: a connected link");
+    check(vless_dialer.fd_up != NULL, "silence: vless names its POST link");
+    g_dl = &d;
+    struct conn *c = conn_take();
+    memset(c, 0, sizeof *c);
+    c->used = c->is_udp = c->pending = c->answered = 1;
+    c->fd = c->cfd = -1;
+    live_put(c);
+    struct vl_sess *s = SESS(c);
+    memset(s, 0, offsetof(struct vl_sess, dg));
+    s->t.link.fd = down;
+    g_up_fd = a;
+    conn_ready(c, &g_tun);
+    check(silence_of(down) == 20000 && silence_of(a) == 20000, "silence: set on the POST link of a split download too");
+    static struct vl_sess spare;
+    memset(&spare, 0, sizeof spare);
+    spare.t.link.fd = down;
+    struct spare *sp = &g_spares[0], save = *sp;
+    int want = g_spare_want;
+    sp->sess = &spare;
+    sp->state = SPARE_READY;
+    sp->born_ns = now_ns();
+    g_spare_want = 1;
+    g_up_fd = b;
+    int fl = flow_link(c, 1);
+    check(fl == 0 && silence_of(b) == 20000, "silence: and on a link taken from the spares");
+    *sp = save;
+    g_spare_want = want;
+    g_up_fd = -1;
+    s->t.link.fd = -1;
+    c->fd = -1;
+    if (c->used) conn_drop(c);
+    close(l);
+    close(down);
+    close(a);
+    close(b);
+    g_dl = prev;
+}
+
 static void t_spare_slot(void) {
     static struct vl_sess spare;
     memset(&spare, 0, sizeof(spare));
@@ -3540,6 +3772,7 @@ static void t_pool_up_write(void) {
     up_ops = f_ops;
     up_ops.pair_ready = f_pair_ready;
     up_ops.up_write = f_up_write;
+    up_ops.fd_up = f_fd_up;
     up_proto = f_proto;
     up_proto.ops = &up_ops;
     g_pproto = &up_proto;
@@ -3554,6 +3787,10 @@ static void t_pool_up_write(void) {
     size_t w = g_pl_ops.up_write ? g_pl_ops.up_write(&g_pl, s) : 0;
     check(w == 4321 && s->node && g_upw_ctx == s->node && g_upw_sess == INNER(s),
           "pool: the piece size is the inner dialer's, asked for the inner session");
+    g_up_fd = 91;
+    check(g_pl_ops.fd_up && g_pl_ops.fd_up(s) == 91 && g_fdup_sess == INNER(s),
+          "pool: the POST link is the inner dialer's");
+    g_up_fd = -1;
     unsigned char data = 42;
     check(g_pl_ops.pair_ready && g_pl_ops.pair_ready(&g_pl, s, &data, 1),
           "pair: pool forwards inner session and payload");
@@ -3895,7 +4132,8 @@ static void t_pool_unproven(void) {
     char upev[4096];
     ev_cap(unproven_streak, NULL, upev, sizeof upev);
     check(strstr(upev, "{\"type\":\"node_down\",\"node\":\"n0\",\"index\":0,\"why\":\"the check passes but "
-                       "connections do not open (6 failed connects in a row)\"}") != NULL,
+                       "connections do not open (6 failed connects in a row)\",\"code\":\"unproven\",\"arg\":\"6\"}") !=
+              NULL,
           "unproven: a second streak whose check passes drops the node with that reason");
     const char *upok = strstr(upev, "{\"type\":\"check\",\"node\":\"n0\",\"index\":0,\"ok\":true,");
     const char *upfail = strstr(upev, "{\"type\":\"check\",\"node\":\"n0\",\"index\":0,\"ok\":false,\"handshake_ms\":-1,"
@@ -4549,6 +4787,47 @@ static void t_pool_v6_spare_on_v4_node_kept(void) {
     g_pl_ops.clear(sess);
 }
 
+
+static void t_pool_plays_the_node_of_the_flow(void) {
+    all_alive();
+    pool_new(2, POOL_BY_CONNECTION, 3);
+    pl_check(1);
+    pl_check(0);
+    static _Alignas(64) unsigned char spare[PL_HDR + sizeof(struct fsess)];
+    static _Alignas(64) unsigned char sess[PL_HDR + sizeof(struct fsess)];
+    struct pl_sess *ps = (struct pl_sess *)spare, *s = (struct pl_sess *)sess;
+    struct spare *sp = &g_spares[0];
+    struct spare save = *sp;
+    struct dial_play p = { .index = -1 };
+    g_pl_ops.clear(sess);
+    g_pl_ops.plays(&g_pl, sess, &p);
+    int none = p.index == -1;
+    struct flow_key k = pm_key(3101, htonl(0x5db80011u));
+    g_pl_ops.flow_open(&g_pl, sess, &k, 0, 0);
+    g_pl_ops.plays(&g_pl, sess, &p);
+    int bound = s->slot >= 0 && p.index == g_pl.slot[s->slot].node;
+    g_pl_ops.clear(spare);
+    pthread_mutex_lock(&g_pl.mu);
+    pl_bind(ps, 1 - s->slot);
+    pthread_mutex_unlock(&g_pl.mu);
+    int other = g_pl.slot[1 - s->slot].node;
+    sp->sess = spare;
+    sp->state = SPARE_READY;
+    sp->born_ns = now_ns();
+    int took = spare_checkout(sess);
+    p.index = -1;
+    g_pl_ops.plays(&g_pl, sess, &p);
+    int moved = took == 0 && p.index == other;
+    g_pl_ops.clear(sess);
+    pool_flow_open_on(sess, 2, &k, 0, 0, NULL);
+    p.index = -1;
+    g_pl_ops.plays(&g_pl, sess, &p);
+    check(none && bound && moved && p.index == 2 && g_pl.slot[0].node != 2 && g_pl.slot[1].node != 2,
+          "pool: a flow plays the index of its node, through a spare's move and a pinned node; a cleared one none");
+    *sp = save;
+    g_pl_ops.clear(sess);
+}
+
 static void t_pool_v6_null_hooks(void) {
     all_alive();
     memset(g_v6ok, 0, sizeof g_v6ok);
@@ -4672,6 +4951,7 @@ static void pool_v6_part(void) {
     t_pool_v6_replacement_starts_v4_only();
     t_pool_v6_stale_result_dropped();
     t_pool_v6_spare_on_v4_node_kept();
+    t_pool_plays_the_node_of_the_flow();
     t_pool_v6_null_hooks();
     t_pool_v6_checked_first_node();
     t_pool_v6_flag_publishes();
@@ -6678,6 +6958,311 @@ static void svc_bits(int c, unsigned known, unsigned pass) {
     r->svc_known = (uint16_t)known;
     r->svc_pass = (uint16_t)pass;
     pthread_mutex_unlock(&g_pl.mu);
+}
+
+static const int g_hsel_102[] = { 1, 0, 2 };
+static const int g_hsel_201[] = { 2, 0, 1 };
+static const int g_hsel_3012[] = { 3, 0, 1, 2 };
+
+static int hand_due(void) {
+    pthread_mutex_lock(&g_pl.mu);
+    int c = pl_hand_due_locked();
+    pthread_mutex_unlock(&g_pl.mu);
+    return c;
+}
+
+static void hand_take1(void *arg) {
+    (void)arg;
+    pl_hand_take(1);
+}
+
+static int g_hand_logged;
+
+static void hand_take1_logged(void *arg) {
+    g_hand_logged = stderr_has(hand_take1, arg, "node n1 chosen by hand — new connections go through it instead of n0");
+}
+
+static void hand_end(void) {
+    pool_first(-1);
+    g_f_probe_cb = NULL;
+    g_pl.cf.select = POOL_SELECT_ORDER;
+    fb_done();
+}
+
+static void t_pool_hand_waits_until_ranked_first(void) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    pool_first(1);
+    check(hand_due() == -1, "hand: node 1 behind node 0 in the order is not due");
+    pool_select(g_hsel_102, 3);
+    check(hand_due() == 1, "hand: once the order puts node 1 first it is due");
+    pthread_mutex_lock(&g_pl.mu);
+    int c = -1, r = pl_next(&c);
+    pthread_mutex_unlock(&g_pl.mu);
+    check(r == PL_NEXT_HAND && c == 1, "hand: the pool loop takes it next");
+    pool_first(-1);
+    check(hand_due() == -1 && g_pl.hand == 0, "hand: a drop forgets it");
+    hand_end();
+}
+
+static void t_pool_hand_moves_at_once(void) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    g_pl_clock_ms = CT;
+    pool_select(g_hsel_102, 3);
+    pool_first(1);
+    unsigned g = g_pl.slot[0].gen;
+    memset(g_probes, 0, sizeof g_probes);
+    char ev[1024];
+    ev_cap(hand_take1_logged, NULL, ev, sizeof ev);
+    check(strstr(ev, "\"node\":\"n1\",\"index\":1,\"ok\":true,") && strstr(ev, ",\"hand\":true}\n"),
+          "hand: the probe sends its check event, marked hand");
+    check(g_hand_logged, "hand: the move is logged with both nodes");
+    const struct pl_slot *sl = &g_pl.slot[0];
+    check(sl->node == 1 && sl->up && sl->gen == g + 1 && fb_drained_has(sl, g + 1),
+          "hand: the slot moves to node 1 in one generation, node 0 drained");
+    check(g_probes[1] == 1 && g_probes[0] == 0, "hand: one probe of node 1, none of node 0");
+    check(sl->by_move && sl->took_at == CT && sl->due == CT + 60000 && g_pl.hand == 0,
+          "hand: taken by a move now, the next check a full interval away, nothing pending");
+    uint64_t when = 0;
+    check(fb_pick(&when) == -1, "hand: failback off, nothing else is picked");
+    hand_end();
+}
+
+static void t_pool_hand_dead_node_moves_nothing(void) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    g_pl_clock_ms = CT;
+    pool_select(g_hsel_102, 3);
+    pool_first(1);
+    g_fn[1].alive = 0;
+    unsigned g = g_pl.slot[0].gen;
+    char ev[1024];
+    ev_cap(hand_take1, NULL, ev, sizeof ev);
+    check(strstr(ev, "\"node\":\"n1\",\"index\":1,\"ok\":false,") && strstr(ev, ",\"hand\":true}\n"),
+          "hand: a failed probe sends its check event, marked hand");
+    check(g_pl.slot[0].node == 0 && g_pl.slot[0].up && g_pl.slot[0].gen == g, "hand: the slot stays on node 0");
+    check(g_pl.cand[1].fails == 1 && g_pl.cand[1].next == CT + 300000, "hand: the failure is noted like any probe");
+    g_fn[1].alive = 1;
+    check(g_pl.hand == 0 && hand_due() == -1, "hand: a failed choice is not tried again");
+    hand_end();
+}
+
+static void t_pool_hand_active_node_is_left(void) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    pool_first(0);
+    check(hand_due() == 0, "hand: the active node first in the order is due");
+    unsigned g = g_pl.slot[0].gen;
+    memset(g_probes, 0, sizeof g_probes);
+    pl_hand_take(0);
+    check(g_probes[0] == 0 && g_pl.slot[0].gen == g && g_pl.hand == 0, "hand: an active node is not probed or moved");
+    hand_end();
+}
+
+static void t_pool_hand_passes_the_bar(void) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    g_pl_clock_ms = CT;
+    pl_rec(1)->strikes = 2;
+    pl_rec(1)->bar_until = CT + 900000;
+    pool_select(g_hsel_102, 3);
+    pool_first(1);
+    pl_hand_take(1);
+    check(g_pl.slot[0].node == 1 && g_pl.cand[1].strikes == 2 && g_pl.cand[1].bar_until == CT + 900000,
+          "hand: a barred node is taken, its strikes and bar kept");
+    g_pl_clock_ms = CT + 600000;
+    g_fn[1].alive = 0;
+    pl_check(0);
+    pl_check(0);
+    g_fn[1].alive = 1;
+    check(g_pl.slot[0].node != 1 && g_pl.cand[1].strikes == 3 && g_pl.cand[1].bar_until == CT + 600000 + 1200000,
+          "hand: its death 10 min later is a third strike, barred 20 min");
+    hand_end();
+}
+
+static void t_pool_hand_hold_clears_strikes(void) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    g_pl_clock_ms = CT;
+    pl_rec(1)->strikes = 1;
+    pool_select(g_hsel_102, 3);
+    pool_first(1);
+    pl_hand_take(1);
+    g_pl_clock_ms = CT + 1799999;
+    pl_check(0);
+    check(g_pl.slot[0].node == 1 && g_pl.cand[1].strikes == 1, "hand: held just under 30 min, the strike stays");
+    g_pl_clock_ms = CT + 1800000;
+    pl_check(0);
+    check(g_pl.slot[0].node == 1 && g_pl.cand[1].strikes == 0, "hand: held 30 min since the hand move, it clears");
+    hand_end();
+}
+
+static void t_pool_hand_takes_the_worst_slot(void) {
+    all_alive();
+    pool_new(2, POOL_BY_CONNECTION, 4);
+    pl_check(1);
+    unsigned g0 = g_pl.slot[0].gen;
+    int fixture = g_pl.slot[1].node == 1 && g_pl.slot[1].up;
+    pool_select(g_hsel_3012, 4);
+    pool_first(3);
+    pl_hand_take(3);
+    check(fixture && g_pl.slot[1].node == 3 && g_pl.slot[1].up && g_pl.slot[0].node == 0 && g_pl.slot[0].gen == g0,
+          "hand: slots on nodes 0 and 1, node 3 replaces node 1, the lower one");
+    hand_end();
+}
+
+static void t_pool_hand_fills_a_dead_slot(void) {
+    all_alive();
+    pool_new(2, POOL_BY_CONNECTION, 4);
+    pl_check(1);
+    g_pl.slot[1].up = 0;
+    unsigned g0 = g_pl.slot[0].gen;
+    pool_select(g_hsel_3012, 4);
+    pool_first(3);
+    pl_hand_take(3);
+    check(g_pl.slot[1].node == 3 && g_pl.slot[1].up && g_pl.slot[0].node == 0 && g_pl.slot[0].gen == g0,
+          "hand: a dead slot is filled before a live one is taken");
+    hand_end();
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    g_pl.slot[0].up = 0;
+    pool_select(g_hsel_102, 3);
+    pool_first(1);
+    check(stderr_has(hand_take1, NULL, "node n1 chosen by hand — active node 1 of 1") && g_pl.slot[0].node == 1 &&
+              g_pl.slot[0].up,
+          "hand: with no node up the choice becomes the active node");
+    hand_end();
+}
+
+static int g_hand_next = -1;
+static void hand_cmd_cb(int idx) {
+    if (idx == 1 && g_hand_next >= 0) {
+        pool_first(g_hand_next);
+        g_hand_next = -1;
+    }
+}
+
+static void t_pool_hand_newer_choice_wins(void) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    pool_select(g_hsel_102, 3);
+    pool_first(2);
+    pool_first(1);
+    check(hand_due() == 1, "hand: the later of two choices is the one pending");
+    g_hand_next = 2;
+    g_f_probe_cb = hand_cmd_cb;
+    pl_hand_take(1);
+    check(g_pl.slot[0].node == 0 && g_pl.hand == 3, "hand: a choice made during the probe stops the move and stays");
+    pool_select(g_hsel_201, 3);
+    check(hand_due() == 2, "hand: and is due once its order arrives");
+    hand_end();
+}
+
+static void t_pool_hand_survives_a_held_candidate(void) {
+    uint64_t t = fb_first_pass(CT);
+    int fixture = g_pl.fb_cand == 0 && g_pl.slot[0].node == 1;
+    pool_first(2);
+    pool_select(g_hsel_201, 3);
+    check(fixture && g_pl.fb_cand == -1 && hand_due() == 2, "hand: a swap drops the held candidate, not the hand");
+    g_pl_clock_ms = t + 1000;
+    pl_hand_take(2);
+    g_pl_clock_ms = t + 3000;
+    uint64_t when = 0;
+    check(g_pl.slot[0].node == 2 && fb_pick(&when) == -1 && when == UINT64_MAX,
+          "hand: failback on, node 2 first: nothing moves the slot back");
+    hand_end();
+}
+
+static void t_pool_hand_rechecks_a_failed_url(void) {
+    svc_start(1, 3);
+    svc_urls(1);
+    svc_bits(1, 1, 0);
+    pool_select(g_hsel_102, 3);
+    pool_first(1);
+    g_svc_v[1][0] = SV_FAIL;
+    char ev[1024];
+    ev_cap(hand_take1, NULL, ev, sizeof ev);
+    check(g_svc_gets[1][0] == 1 && g_pl.slot[0].node == 0 && g_pl.hand == 0 &&
+              strstr(ev, "\"node\":\"n1\",\"index\":1,\"ok\":false,") && strstr(ev, ",\"code\":\"service\"") &&
+              strstr(ev, ",\"hand\":true}\n"),
+          "hand: a URL the node failed is asked again, a second failure is a service check and nothing moves");
+    g_svc_v[1][0] = SV_PASS;
+    pool_first(1);
+    pl_hand_take(1);
+    check(g_svc_gets[1][0] == 2 && g_pl.slot[0].node == 1 && pl_peek(1) && pl_peek(1)->svc_pass == 1,
+          "hand: a pass on the second ask takes the node");
+    svc_end();
+    hand_end();
+}
+
+static void hand_lost1(void *arg) {
+    (void)arg;
+    pool_first_lost(1);
+}
+
+static void t_pool_hand_lost_name_is_a_dns_check(void) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    pool_select(g_hsel_102, 3);
+    pool_first(1);
+    char ev[1024];
+    ev_cap(hand_lost1, NULL, ev, sizeof ev);
+    check(strstr(ev, "\"node\":\"n1\",\"index\":1,\"ok\":false,") && strstr(ev, ",\"code\":\"dns\"") &&
+              strstr(ev, ",\"hand\":true}\n") && g_pl.hand == 0 && g_pl.slot[0].node == 0,
+          "hand: a name that never resolved ends the choice with a dns check");
+    hand_end();
+}
+
+static void hand_on_probe1(int idx) {
+    if (idx == 1) pool_first(0);
+}
+
+static void t_pool_hand_cuts_an_outage_search(void) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 4);
+    g_fn[0].alive = g_fn[1].alive = g_fn[2].alive = g_fn[3].alive = 0;
+    g_pl.slot[0].up = 0;
+    memset(g_probes, 0, sizeof g_probes);
+    g_f_probe_cb = hand_on_probe1;
+    int r = pl_refill(0, 1, 0);
+    check(r == 0 && g_probes[1] == 1 && g_probes[2] == 0 && g_probes[3] == 0 && hand_due() == 0,
+          "hand: a choice made during an outage search stops the walk after the probe in hand");
+    all_alive();
+    hand_end();
+}
+
+static int hand_v6(int ok1) {
+    all_alive();
+    memset(g_v6ok, 0, sizeof g_v6ok);
+    g_v6ok[0] = 1;
+    g_v6ok[1] = ok1;
+    pool_new6(1, POOL_BY_CONNECTION, 2, 1);
+    pl_probe6(0, 0, g_pl.slot[0].gen);
+    int fixture = g_pl.slot[0].v6 == 1;
+    memset(g_probes6, 0, sizeof g_probes6);
+    g_v6cb_last = -1;
+    pool_select(g_hsel_102, 2);
+    pool_first(1);
+    pl_hand_take(1);
+    int r = fixture && g_pl.slot[0].node == 1 && g_probes6[1] == 1 && g_pl.slot[0].v6 == ok1 &&
+            g_pl.slot[0].skip6 == PL_GAP6 - 1 && g_v6cb_last == (ok1 ? -1 : 0);
+    memset(g_v6ok, 0, sizeof g_v6ok);
+    hand_end();
+    return r;
+}
+
+static void t_pool_hand_v6_from_its_probe(void) {
+    check(hand_v6(0), "hand v6: a node without IPv6 turns IPv6 off");
+    check(hand_v6(1), "hand v6: a node with IPv6 carries it");
+}
+
+static void t_pool_hand_off_in_latency_mode(void) {
+    all_alive();
+    pool_new(1, POOL_BY_CONNECTION, 3);
+    g_pl.cf.select = POOL_SELECT_LATENCY;
+    pool_first(0);
+    check(g_pl.hand == 0, "hand: latency mode keeps no hand choice");
+    hand_end();
 }
 
 static unsigned svc_known_of(int c) { return pl_peek(c) ? pl_peek(c)->svc_known : 0; }
@@ -12295,6 +12880,21 @@ static void pool_part(void) {
     t_pool_fb_clear_refill();
     t_pool_fb_wake();
     t_pool_fb_wake_barred();
+    t_pool_hand_waits_until_ranked_first();
+    t_pool_hand_moves_at_once();
+    t_pool_hand_dead_node_moves_nothing();
+    t_pool_hand_active_node_is_left();
+    t_pool_hand_passes_the_bar();
+    t_pool_hand_hold_clears_strikes();
+    t_pool_hand_takes_the_worst_slot();
+    t_pool_hand_fills_a_dead_slot();
+    t_pool_hand_newer_choice_wins();
+    t_pool_hand_survives_a_held_candidate();
+    t_pool_hand_rechecks_a_failed_url();
+    t_pool_hand_lost_name_is_a_dns_check();
+    t_pool_hand_cuts_an_outage_search();
+    t_pool_hand_v6_from_its_probe();
+    t_pool_hand_off_in_latency_mode();
     t_pool_dead_slot_refuses();
     t_pool_up_write();
     t_connq_full_cause();
@@ -12527,29 +13127,6 @@ static void t_due_wakes_loop(void) {
     due_close(&g_L_due);
 }
 
-/* catches: an unmasked connection asking the dialer for a deadline after every send */
-static void t_due_idle_latched(void) {
-    g_idle = 1;
-    struct conn *c = due_open(&g_L_due);
-    if (!c) {
-        g_idle = 0;
-        check(0, "due idle: fixture connection");
-        return;
-    }
-    unsigned char d[100];
-    memset(d, 'u', sizeof d);
-    g_due_n = 0;
-    for (int i = 0; i < 4; i++) {
-        cli_send(1001 + (uint32_t)i * 100, 1002, TCP_ACK | TCP_PSH, 65535, d, sizeof d);
-        flush_acks(&g_tun);
-        dev_drain(NULL);
-    }
-    check(c->no_due, "due idle: a session that can never be due is latched");
-    check(g_due_n == 0, "due idle: and never asked");
-    due_close(&g_L_due);
-    g_idle = 0;
-}
-
 /* catches: the delay flag set only after sends, so a read-path write behind a gap never leaves */
 static void t_due_after_read(void) {
     struct conn *c = due_open(&g_L_due);
@@ -12609,6 +13186,19 @@ static void t_due_writable(void) {
     loop_turn(&g_L_due, 200);
     check(due_mono() - t1 >= 150, "due writable: the loop sleeps while the socket is full");
     check(!g_due_sent && (c->armed & ARM_OUT), "due writable: not kicked while full, writability watched");
+    g_asked_s = g_now_s + 1000;
+    loop_turn(&g_L_due, 0);
+    int asked = g_due_n;
+    for (int i = 0; i < 10; i++) {
+        g_asked_s = now_ns() / 1000000000ull;
+        cli_send(1001 + sizeof d, 1002, TCP_ACK | TCP_PSH, 65535, d, sizeof d);
+        loop_turn(&g_L_due, 0);
+    }
+    check(g_due_n <= asked + 1, "due writable: other traffic does not make it ask");
+    asked = g_due_n;
+    g_asked_s = 0;
+    loop_turn(&g_L_due, 0);
+    check(g_due_n == asked + 1, "due writable: a new second does");
     unsigned char b[65536];
     while (recv(sp[1], b, sizeof b, MSG_DONTWAIT) > 0) {}
     uint64_t drained = due_mono();
@@ -12617,7 +13207,14 @@ static void t_due_writable(void) {
     for (int i = 0; i < n; i++)
         if (ev[i].data.u32 == (uint32_t)(c - g_conns) && (ev[i].events & EPOLLOUT)) out = 1;
     check(out, "due writable: the drained socket wakes the loop");
-    while (!g_due_sent && due_mono() < drained + 5000 && g_live_n) loop_turn(&g_L_due, 100);
+    g_asked_s = (time_t)(now_ns() / 1000000000ull);
+    c->last = g_asked_s - IDLE_EVICT_S - 5;
+    loop_turn(&g_L_due, 0);
+    check(g_live_n == 1, "due writable: a link that drains slowly is not idle");
+    while (!g_due_sent && due_mono() < drained + 3000 && g_live_n) {
+        g_asked_s = now_ns() / 1000000000ull;
+        loop_turn(&g_L_due, 100);
+    }
     check(g_due_sent && g_due_sent >= drained, "due writable: kicked once the socket drains, not before");
     due_close(&g_L_due);
     close(sp[1]);
@@ -16760,6 +17357,17 @@ static void t_k_park_cap(void) {
         if (fds[i] >= 0) close(fds[i]);
 }
 
+static uint64_t longer_of_two_turns(int max_ms) {
+    uint64_t best = 0;
+    for (int i = 0; i < 2; i++) {
+        uint64_t t0 = now_ns();
+        loop_turn(&g_L, max_ms);
+        uint64_t ms = (now_ns() - t0) / 1000000;
+        if (ms > best) best = ms;
+    }
+    return best;
+}
+
 /* Catches a read past EARLY_CAP - early_n (bytes lost) and a read while early holds a byte (bytes swapped). */
 static void t_k_send_again(void) {
     static unsigned char buf[40960], w[64 * 1024];
@@ -16796,9 +17404,7 @@ static void t_k_send_again(void) {
     spin(5);
     unread = -1;
     if (c) ioctl(c->cfd, FIONREAD, &unread);
-    uint64_t t0 = now_ns();
-    loop_turn(&g_L, 50);
-    uint64_t ms = (now_ns() - t0) / 1000000;
+    uint64_t ms = longer_of_two_turns(50);
     check(held && unread == (int)sizeof buf - 3000 && ms >= 40,
           "SEND_AGAIN: no read while early holds a byte, and no wake for the waiting bytes");
     g_send_hold = 0;
@@ -16829,19 +17435,17 @@ static void t_k_fd_table(void) {
     static int fill[256];
     int nf = 0;
     rl = save;
-    rl.rlim_cur = (rlim_t)top + 8;
+    rl.rlim_cur = (rlim_t)top + 32;
     setrlimit(RLIMIT_NOFILE, &rl);
     int x;
     while (nf < 256 && (x = open("/dev/null", O_RDONLY)) >= 0) fill[nf++] = x;
     k_connect(fd);
     for (int i = 0; i < 3; i++) loop_turn(&g_L, 0);
     int off = g_L.lst_off;
-    uint64_t t0 = now_ns();
-    loop_turn(&g_L, 1000);
-    uint64_t ms = (now_ns() - t0) / 1000000;
+    uint64_t ms = longer_of_two_turns(1000);
     check(off && g_L.lst_off && ms >= 5 && !k_conn_of(fd), "EMFILE disarms the listener, the loop does not spin");
-    for (int i = 0; i < 4 && nf; i++) close(fill[--nf]);
-    t0 = now_ns();
+    for (int i = 0; i < 24 && nf; i++) close(fill[--nf]);
+    uint64_t t0 = now_ns();
     loop_turn(&g_L, 1000);
     ms = (now_ns() - t0) / 1000000;
     check(k_conn_of(fd) != NULL && !g_L.lst_off && ms < 100,
@@ -21117,9 +21721,7 @@ static void t_k6_off_for_fds_with_the_other(void) {
     k_connect(six);
     for (int i = 0; i < 3; i++) loop_turn(&g_L, 0);
     k_connect(four);
-    uint64_t t0 = now_ns();
-    loop_turn(&g_L, 1000);
-    uint64_t ms = (now_ns() - t0) / 1000000;
+    uint64_t ms = longer_of_two_turns(1000);
     check(g_L.lst_off && !lst_armed(0) && !lst_armed(1) && ms >= 5 && k6_both_wait(four, six), "no fds for an IPv6 client takes both listeners off");
     setrlimit(RLIMIT_NOFILE, &save);
     while (nf) close(fill[--nf]);
@@ -21218,6 +21820,151 @@ static void t_k6_a_taken_port_is_retried(void) {
     close(four);
 }
 
+
+static struct dial_play g_play;
+static const void *g_play_none;
+static void play_stub(const void *ctx, const void *sess, struct dial_play *out) {
+    (void)ctx;
+    if (sess != g_play_none) *out = g_play;
+}
+
+static void flows_ask(uint32_t req, char *out, size_t cap) {
+    out_start();
+    stack_flows(req);
+    for (int i = 0; i < 100 && __atomic_load_n(&g_flow_busy, __ATOMIC_ACQUIRE); i++) loop_turn(&g_L, 10);
+    out_end(out, cap);
+}
+
+static uint16_t sock_port(int fd) {
+    struct sockaddr_in6 me;
+    socklen_t ml = sizeof me;
+    return fd >= 0 && getsockname(fd, (struct sockaddr *)&me, &ml) == 0 ? ntohs(me.sin6_port) : 0;
+}
+
+static struct conn *flow_fake(int udp, int v6, const char *src, uint16_t port, const char *dst, uint16_t dport) {
+    struct conn *c = ib_fake(0);
+    c->pending = 0;
+    c->is_udp = (uint8_t)udp;
+    c->key.v6 = (uint8_t)v6;
+    c->key.sport = port;
+    c->key.dport = dport;
+    inet_pton(v6 ? AF_INET6 : AF_INET, src, c->key.src.b);
+    inet_pton(v6 ? AF_INET6 : AF_INET, dst, c->key.dst.b);
+    c->last = g_now_s;
+    return c;
+}
+
+static void t_k_flows_name_what_each_flow_plays(void) {
+    k_vless();
+    static struct dialer_ops ops;
+    static struct dialer d;
+    ops = *g_dial.ops;
+    ops.plays = play_stub;
+    d = g_dial;
+    d.ops = &ops;
+    stack_setup(&d);
+    v6_wish(1);
+    k_cmd("2001:db8::61 ::ffff:10.6.1.1\n\n", 0);
+    struct cm_addr fake6 = db8(0x61);
+    int a = k_dial(ip4(10, 0, 0, 41), 443, 1), b = k_dial(ip4(10, 0, 0, 42), 443, 1), e = k6_dial(&fake6, 443, 1);
+    struct conn *ca = k_ready(a, 200), *cb = k_ready(b, 200), *ce = k_ready(e, 200);
+    struct conn *u4 = flow_fake(1, 0, "10.9.9.9", 5353, "198.18.0.9", 3478),
+                *u6 = flow_fake(1, 1, "2001:db8::9", 4433, "2001:db8::77", 443);
+    struct conn *ib = ib_fake(1), *pend = ib_fake(0);
+    ib->pending = 0;
+    pend->key.sport = 7;
+    g_play = (struct dial_play){ .index = 3 };
+    g_play_none = cb ? SESS(cb) : NULL;
+    char out[4096], want[5][160];
+    flows_ask(9, out, sizeof out);
+    snprintf(want[0], sizeof want[0], "flow 9 tcp 127.0.0.1 %u 10.0.0.41 443 node 3\n", sock_port(a));
+    snprintf(want[1], sizeof want[1], "flow 9 tcp ::1 %u 2001:db8::61 443 node 3\n", sock_port(e));
+    snprintf(want[2], sizeof want[2], "flow 9 udp 10.9.9.9 5353 198.18.0.9 3478 node 3\n");
+    snprintf(want[3], sizeof want[3], "flow 9 udp 2001:db8::9 4433 2001:db8::77 443 node 3\n");
+    snprintf(want[4], sizeof want[4], "{\"type\":\"flowend\",\"req\":9,\"count\":4}\n");
+    check(ca && cb && ce && strstr(out, want[0]) && strstr(out, want[1]) && strstr(out, want[2]) && strstr(out, want[3]) &&
+              strstr(out, want[4]) && count_of(out, "flow 9 ") == 4,
+          "flows: a line per flow that plays something, IPv6 clients and TUN UDP too; inbound, pending and silent ones left out");
+    g_play = (struct dial_play){ .index = -1, .fallback = 1 };
+    g_play_none = NULL;
+    flows_ask(10, out, sizeof out);
+    snprintf(want[0], sizeof want[0], "flow 10 udp 10.9.9.9 5353 198.18.0.9 3478 fallback\n");
+    int fb = strstr(out, want[0]) != NULL;
+    g_play = (struct dial_play){ .index = -1, .id = "golden:7" };
+    flows_ask(11, out, sizeof out);
+    snprintf(want[0], sizeof want[0], "flow 11 udp 10.9.9.9 5353 198.18.0.9 3478 strategy golden:7\n");
+    check(fb && strstr(out, want[0]) && strstr(out, "{\"type\":\"flowend\",\"req\":11,\"count\":5}\n"),
+          "  a fallback flow says via fallback, a desync one its strategy");
+    u4->pending = u6->pending = ib->pending = pend->pending = 0;
+    conn_drop(u4);
+    conn_drop(u6);
+    conn_drop(ib);
+    conn_drop(pend);
+    close(a); close(b); close(e);
+    v6_wish(0);
+    stack_setup(&g_dial);
+}
+
+static int flow_dummy(uint32_t done, size_t n) {
+    pthread_mutex_lock(&g_flow_mu);
+    int at = -1;
+    for (int i = 0; i < FLOW_LOOPS && at < 0; i++)
+        if (!g_flow[i].L) at = i;
+    if (at >= 0) {
+        g_flow[at] = (struct flow_slot){ .L = &g_L, .efd = -1, .done = done, .n = n };
+        g_flow[at].rows = n ? calloc(n, sizeof(struct flow_row)) : NULL;
+        for (size_t i = 0; i < n && g_flow[at].rows; i++) {
+            g_flow[at].rows[i].port = (uint16_t)(i + 1);
+            g_flow[at].rows[i].play.index = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_flow_mu);
+    return at;
+}
+
+static void flow_dummy_end(int at) {
+    pthread_mutex_lock(&g_flow_mu);
+    free(g_flow[at].rows);
+    g_flow[at] = (struct flow_slot){ 0 };
+    pthread_mutex_unlock(&g_flow_mu);
+}
+
+static void t_k_flows_bounded(void) {
+    k_vless();
+    static char out[FLOW_ROWS * 96 + 4096];
+    int at = flow_dummy(0, 0);
+    uint64_t t0 = now_ns();
+    flows_ask(21, out, sizeof out);
+    uint64_t ms = (now_ns() - t0) / 1000000;
+    check(at >= 0 && strstr(out, "{\"type\":\"flowend\",\"req\":21,\"count\":0}\n") && ms >= 180 && ms < 1000,
+          "flows: a loop that does not answer is waited for 200 ms, then the answer goes without it");
+    if (at >= 0) flow_dummy_end(at);
+    struct loop late = { 0 };
+    __atomic_store_n(&g_flow_req, 30, __ATOMIC_RELEASE);
+    flow_join(&late);
+    int joined = late.flow_slot >= 0 && g_flow[late.flow_slot].done == 30;
+    flow_leave(&late);
+    check(joined, "  a loop that joins during a request is not waited for");
+    at = flow_dummy(22, 4101);
+    int n = 0;
+    out_start();
+    fcntl(g_out_pipe[0], F_SETFL, O_NONBLOCK);
+    stack_flows(22);
+    stack_flows(23);
+    for (int i = 0; i < 100 && __atomic_load_n(&g_flow_busy, __ATOMIC_ACQUIRE); i++) {
+        loop_turn(&g_L, 10);
+        char sink[65536];
+        ssize_t r = read(g_out_pipe[0], sink, sizeof sink);
+        for (ssize_t j = 0; j < r; j++) n += sink[j] == '\n';
+    }
+    out_end(out, sizeof out);
+    n += count_of(out, "\n");
+    flows_ask(24, out, sizeof out);
+    check(at >= 0 && n == 4097 && strstr(out, "\"req\":24,\"count\":0}") && !strstr(out, "\"req\":23"),
+          "  at most 4096 lines and its end; a request while one runs gets nothing");
+    if (at >= 0) flow_dummy_end(at);
+}
+
 static void sock_part(int workers_only) {
     int fl = fcntl(g_tun.fd, F_GETFL, 0);
     fcntl(g_tun.fd, F_SETFL, fl | O_NONBLOCK);
@@ -21304,6 +22051,8 @@ static void sock_part(int workers_only) {
     t_k6_listener_follows_the_wish();
     t_k6_wish_wakes_the_loop();
     t_k6_flow();
+    t_k_flows_name_what_each_flow_plays();
+    t_k_flows_bounded();
     t_k6_direct_and_itself();
     t_k6_paused_with_the_other();
     t_k6_off_for_fds_with_the_other();
@@ -21739,7 +22488,7 @@ static void t_flows_follow_their_nodes_protocol(void) {
     pm_send(52002, 0x0971cbcbu, 1001, 2, TCP_ACK | TCP_PSH, (const unsigned char *)"hello", 5);
     int fb = pm_srv_of(b);
     ssize_t rb = fb >= 0 ? recv(fb, got, sizeof got, 0) : -1;
-    check(rb == 5 && !memcmp(got, "hello", 5) && b->no_due && g_d1.send == 1 && g_d0.send == 0 &&
+    check(rb == 5 && !memcmp(got, "hello", 5) && !b->fm_wait && g_d1.send == 1 && g_d0.send == 0 &&
               g_d0.due == 0 && g_d0.up_write == 0,
           "  a kind-1 table without due or a piece size: the send goes whole, nothing is ever held back");
     if (fb >= 0 && send(fb, "world", 5, 0) != 5) rb = -1;
@@ -22492,6 +23241,7 @@ int main(int argc, char **argv) {
     t_from_key_quotes_addresses_and_ports();
     t_dns_evict();
     t_spare_slot();
+    t_silence_on_both_links();
     t_spare_churn();
     t_host_is_atyp_domain();
     t_no_host_stays_ipv4();
@@ -22548,8 +23298,11 @@ int main(int argc, char **argv) {
     t_vision_pair_ready();
     t_vision_raw_ready();
     t_vision_raw_half_close(1);
+    t_vision_raw_half_close(2);
     t_vision_raw_half_close(0);
     t_vision_filter_up_after_padding();
+    t_send_refused_whole();
+    t_wait_for_the_socket();
     t_vision_filter_down_slices();
     t_vision_filter_down_xudp();
     t_vision_xudp_up();
@@ -22558,7 +23311,6 @@ int main(int argc, char **argv) {
     t_stop_wakes_the_loop();
     t_due_wakes_loop();
     t_due_after_read();
-    t_due_idle_latched();
     t_due_writable();
     t_due_fatal();
     t_server_first_wakes_loop();

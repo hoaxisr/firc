@@ -1,6 +1,7 @@
 #include "dsystrat.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "dsyqgold.h"
@@ -96,4 +97,17 @@ uint64_t dsystrat_ident(int slot) {
     if (slot >= USER_BASE && slot < USER_BASE + g_n) return g_user[slot - USER_BASE].ident;
     if (slot < 1 || slot >= USER_BASE || dsy_golden(slot, &g) != 0) return 0;
     return dsy_profile_ident(&g);
+}
+
+int dsystrat_order(const char *dir, uint8_t key[DSY_USER_MAX]) {
+    struct dsy_order *o = malloc(sizeof *o);
+    uint8_t above = 1, below = DSY_ORDER_BELOW;
+    memset(key, 0, DSY_USER_MAX);
+    if (!o) return -1;
+    int r = dsy_order_read(dir, o);
+    for (size_t i = 0; r > 0 && i < o->n; i++)
+        for (int k = 0; k < g_n; k++)
+            if (!strcmp(g_name[k], o->names[i])) key[k] = i < o->above ? above++ : below++;
+    free(o);
+    return r;
 }

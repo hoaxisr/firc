@@ -17,6 +17,7 @@
 #include "firc/log.h"
 #include "firc/mark.h"
 #include "firc/nlattr_iter.h"
+#include "firc/runsort.h"
 
 /* Fits one dump datagram: up to ~4 KB on 3.10, 16 KB on 4.9. */
 #define FIRC_CT_RECVBUF 32768
@@ -300,7 +301,7 @@ static firc_err_t index_build(ct_index_t *x, const firc_ct_chunk_t *chunks, size
         e->key.order = (uint32_t)i;
         e->key.inexact = c->inexact;
     }
-    qsort(t, k, sizeof(*t), sort_cmp);
+    firc_runsort(t, k, sizeof(*t), sort_cmp);
     for (size_t i = 0; i < k; i++) {
         x->v[i] = t[i].key;
         if (x->count[t[i].subnet][t[i].fam][t[i].prefix]++ == 0) {
@@ -519,6 +520,7 @@ static firc_err_t ct_execute(firc_ct_t *ct, struct nlmsghdr *nlh, int *out_code,
                     FIRC_WARN("the conntrack table overran this socket; some flows were not looked at");
                 }
                 if (dump) { drain_dump(ct, seq); }
+                *out_code = ENOBUFS;
                 return FIRC_ERR_AGAIN;
             }
             return firc_err_from_errno(errno);
@@ -840,4 +842,162 @@ firc_err_t firc_ct_flush_stale_field(firc_ct_t *ct, const uint8_t v4[4], uint8_t
         return FIRC_OK;
     }
     return flush_stale(ct, v4, v4_len, v6, v6_len, chunks, n_chunks, mask, false, NULL, field, deleted);
+}
+
+#define FIRC_CT_LIST_MAX 65536
+
+typedef struct {
+    firc_ct_conn_t *v;
+    size_t n, cap;
+    bool full;
+} list_t;
+
+static void tuple_ports(const struct nlattr *tuple, uint16_t *sport, uint16_t *dport) {
+    firc_nlattr_iter_t it;
+    const struct nlattr *a;
+    if (!firc_nlattr_iter_init_nested(&it, tuple)) { return; }
+    while (firc_nlattr_iter_next(&it, &a)) {
+        if (mnl_attr_get_type(a) != CTA_TUPLE_PROTO) { continue; }
+        firc_nlattr_iter_t in;
+        const struct nlattr *b;
+        if (!firc_nlattr_iter_init_nested(&in, a)) { continue; }
+        while (firc_nlattr_iter_next(&in, &b)) {
+            uint16_t t = mnl_attr_get_type(b);
+            if (mnl_attr_get_payload_len(b) != 2) { continue; }
+            if (t == CTA_PROTO_SRC_PORT) { *sport = ntohs(mnl_attr_get_u16(b)); }
+            if (t == CTA_PROTO_DST_PORT) { *dport = ntohs(mnl_attr_get_u16(b)); }
+        }
+    }
+}
+
+static uint8_t tcp_state_of(const struct nlattr *info) {
+    firc_nlattr_iter_t it, in;
+    const struct nlattr *a, *b;
+    if (!firc_nlattr_iter_init_nested(&it, info)) { return 0; }
+    while (firc_nlattr_iter_next(&it, &a)) {
+        if (mnl_attr_get_type(a) != CTA_PROTOINFO_TCP || !firc_nlattr_iter_init_nested(&in, a)) { continue; }
+        while (firc_nlattr_iter_next(&in, &b)) {
+            if (mnl_attr_get_type(b) == CTA_PROTOINFO_TCP_STATE && mnl_attr_get_payload_len(b) == 1) {
+                return mnl_attr_get_u8(b);
+            }
+        }
+    }
+    return 0;
+}
+
+static bool bytes_of(const struct nlattr *counters, uint64_t *out) {
+    firc_nlattr_iter_t it;
+    const struct nlattr *a;
+    if (!firc_nlattr_iter_init_nested(&it, counters)) { return false; }
+    while (firc_nlattr_iter_next(&it, &a)) {
+        if (mnl_attr_get_type(a) == CTA_COUNTERS_BYTES && mnl_attr_get_payload_len(a) == 8) {
+            const uint8_t *p = mnl_attr_get_payload(a);
+            *out = 0;
+            for (int i = 0; i < 8; i++) { *out = *out << 8 | p[i]; }
+            return true;
+        }
+    }
+    return false;
+}
+
+static void list_cb(const struct nlmsghdr *h, void *ud) {
+    list_t *l = ud;
+    if (NFNL_SUBSYS_ID(h->nlmsg_type) != NFNL_SUBSYS_CTNETLINK || (h->nlmsg_type & 0xff) != IPCTNL_MSG_CT_NEW) {
+        return;
+    }
+    if (mnl_nlmsg_get_payload_len(h) < sizeof(struct nfgenmsg)) { return; }
+    int family = ((const struct nfgenmsg *)mnl_nlmsg_get_payload(h))->nfgen_family;
+    firc_ct_conn_t c = {.family = (uint8_t)family};
+    const struct nlattr *orig = NULL, *reply = NULL, *info = NULL, *a;
+    uint32_t status = 0;
+    bool up = false, down = false;
+    firc_nlattr_iter_t it;
+    if (!firc_nlattr_iter_init_nlmsg(&it, h, sizeof(struct nfgenmsg))) { return; }
+    while (firc_nlattr_iter_next(&it, &a)) {
+        uint16_t t = mnl_attr_get_type(a), len = mnl_attr_get_payload_len(a);
+        if (t == CTA_TUPLE_ORIG) { orig = a; }
+        if (t == CTA_TUPLE_REPLY) { reply = a; }
+        if (t == CTA_PROTOINFO) { info = a; }
+        if (t == CTA_STATUS && len == 4) { status = ntohl(mnl_attr_get_u32(a)); }
+        if (t == CTA_MARK && len == 4) { c.mark = ntohl(mnl_attr_get_u32(a)); }
+        if (t == CTA_ID && len == 4) { c.id = ntohl(mnl_attr_get_u32(a)); }
+        if (t == CTA_COUNTERS_ORIG) { up = bytes_of(a, &c.up); }
+        if (t == CTA_COUNTERS_REPLY) { down = bytes_of(a, &c.down); }
+    }
+    if (orig == NULL || reply == NULL || (family != AF_INET && family != AF_INET6)) { return; }
+    tuple_proto(orig, &c.proto, &c.dport);
+    if (c.proto == IPPROTO_TCP) {
+        if (info == NULL || tcp_state_of(info) != 3) { return; }
+    } else if (c.proto != IPPROTO_UDP || (status & 2u) == 0) {
+        return;
+    }
+    if (!tuple_addr(orig, family, false, c.src) || !tuple_addr(orig, family, true, c.dst) ||
+        !tuple_addr(reply, family, false, c.reply_src) || !tuple_addr(reply, family, true, c.reply_dst)) {
+        return;
+    }
+    tuple_ports(orig, &c.sport, &c.dport);
+    tuple_ports(reply, &c.reply_sport, &c.reply_dport);
+    c.counted = up && down;
+    if (l->n == l->cap) {
+        size_t cap = l->cap ? l->cap * 2 : 256;
+        firc_ct_conn_t *v = l->cap < FIRC_CT_LIST_MAX ? realloc(l->v, cap * sizeof(*v)) : NULL;
+        if (v == NULL) {
+            l->full = true;
+            return;
+        }
+        l->v = v;
+        l->cap = cap;
+    }
+    l->v[l->n++] = c;
+}
+
+static int by_id(const void *pa, const void *pb) {
+    uint32_t a = ((const firc_ct_conn_t *)pa)->id, b = ((const firc_ct_conn_t *)pb)->id;
+    return (a > b) - (a < b);
+}
+
+firc_err_t firc_ct_list_open(firc_ct_t *ct, firc_ct_conn_t **out, size_t *n, int *code, bool *partial) {
+    *out = NULL;
+    *n = 0;
+    *code = 0;
+    *partial = false;
+    if (ct == NULL) { return FIRC_ERR_INVAL; }
+    const int64_t deadline = now_ms(ct) + FIRC_CT_FLUSH_BUDGET_MS;
+    list_t l = {0};
+    const int families[2] = {AF_INET, AF_INET6};
+    firc_err_t first = FIRC_OK;
+    int read = 0;
+    for (int fi = 0; fi < 2; fi++) {
+        uint8_t buf[FIRC_CT_REQBUF];
+        memset(buf, 0, sizeof(buf));
+        struct nlmsghdr *nlh = mnl_nlmsg_put_header(buf);
+        nlh->nlmsg_type = (uint16_t)((NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_GET);
+        nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+        nlh->nlmsg_seq = ++ct->seq;
+        struct nfgenmsg *nfg = mnl_nlmsg_put_extra_header(nlh, sizeof(*nfg));
+        nfg->nfgen_family = (uint8_t)families[fi];
+        nfg->version = NFNETLINK_V0;
+        int c = 0;
+        firc_err_t err = ct_execute(ct, nlh, &c, list_cb, &l, deadline, true);
+        if (err == FIRC_OK && c != 0) { err = firc_err_from_errno(c); }
+        if (err == FIRC_OK) {
+            read++;
+        } else if (first == FIRC_OK) {
+            first = err;
+            *code = c;
+        }
+    }
+    if (read == 0 && l.n == 0) {
+        free(l.v);
+        return first;
+    }
+    *partial = first != FIRC_OK || l.full;
+    if (l.n > 0) { qsort(l.v, l.n, sizeof(*l.v), by_id); }
+    size_t k = 0;
+    for (size_t i = 0; i < l.n; i++) {
+        if (k == 0 || l.v[i].id == 0 || l.v[i].id != l.v[k - 1].id) { l.v[k++] = l.v[i]; }
+    }
+    *out = l.v;
+    *n = k;
+    return FIRC_OK;
 }

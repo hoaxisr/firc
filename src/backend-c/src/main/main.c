@@ -1,6 +1,9 @@
 #include <cjson/cJSON.h>
 #include <errno.h>
+#include <malloc.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <ifaddrs.h>
@@ -52,6 +55,7 @@
 #include "firc/netfilter_cleaner.h"
 #include "firc/netlink_watcher.h"
 #include "firc/opkgtun.h"
+#include "firc/ownnets.h"
 #include "firc/settings.h"
 #include "firc/speedtest.h"
 
@@ -125,6 +129,9 @@ struct daemon {
     bool refresh_all;
     int refresh_timer;
     int wan_timer;
+    struct levels_read *levels;
+    firc_ownnets_t ownnets;
+    int levels_timer;
     int dns_retry_timer;
     firc_port_remap_t *port_remap;
     firc_app_t *app;
@@ -151,6 +158,7 @@ struct daemon {
     firc_system_ctx_t *system_ctx;
     firc_tunnels_ctx_t *tunnels_ctx;
     firc_update_api_ctx_t *update_ctx;
+    firc_changes_ctx_t *changes_ctx;
 };
 
 static int64_t now_unix(void)
@@ -451,6 +459,9 @@ static void guard_groups(firc_rtnl_t *r) {
     }
 }
 
+static void levels_stop(struct daemon *d);
+static void levels_check(struct daemon *d, bool retry);
+
 static void daemon_teardown(struct daemon *d)
 {
     if (d->ready != NULL) {
@@ -458,6 +469,7 @@ static void daemon_teardown(struct daemon *d)
         d->ready = NULL;
     }
     d->tearing_down = true;
+    firc_changes_close(d->changes_ctx);
     firc_update_cancel(d->update);
     firc_app_set_ktcp_sink(d->app, NULL);
     firc_app_cut_target_fetches(d->app);
@@ -516,6 +528,7 @@ static void daemon_teardown(struct daemon *d)
         (void)firc_loop_del_timer(d->loop, d->wan_timer);
         d->wan_timer = 0;
     }
+    levels_stop(d);
     firc_app_stop_netfilter_committer(d->app);
     if (d->update_timer != 0 && d->loop != NULL) {
         (void)firc_loop_del_timer(d->loop, d->update_timer);
@@ -708,6 +721,7 @@ static void reload_config(struct daemon *d)
     }
 
     firc_config_clear(&reload_cfg);
+    malloc_trim(0);
     FIRC_INFO("config reloaded from %s", d->config_path);
 }
 
@@ -943,7 +957,7 @@ static firc_dns_verdict_t on_response(firc_dns_msg_t *msg, const firc_ip_t *clie
     bool pool_changed = false;
     firc_dns_verdict_t v = firc_dns_pipeline_handle_message_from(d->pipeline, msg, now_unix(), client,
                                                                  resolver, answered, &pool_changed);
-    if (pool_changed) { firc_app_pool_changed(d->app); }
+    if (pool_changed) { firc_app_pool_grew(d->app); }
     return v;
 }
 
@@ -954,7 +968,7 @@ static firc_dns_verdict_t on_cross(firc_dns_msg_t *a_msg, const firc_dns_msg_t *
     bool pool_changed = false;
     firc_dns_verdict_t v = firc_dns_pipeline_cross_answer(d->pipeline, a_msg, aaaa_msg, now_unix(), client, resolver,
                                                           answered, &pool_changed);
-    if (pool_changed) { firc_app_pool_changed(d->app); }
+    if (pool_changed) { firc_app_pool_grew(d->app); }
     return v;
 }
 
@@ -1024,6 +1038,125 @@ static void resync(struct daemon *d, const char *iface_name)
 
 static void refresh_wans(struct daemon *d);
 
+#ifdef FIRC_ENTWARE_KN
+typedef struct levels_read {
+    struct daemon *d;
+    firc_loop_t *loop;
+    pthread_t thread;
+    firc_kn_aliases_t levels;
+    firc_err_t err;
+    atomic_bool stopping;
+    bool posted;
+    bool joined;
+} levels_read_t;
+
+static void levels_free(levels_read_t *r)
+{
+    if (!r->joined) { pthread_join(r->thread, NULL); }
+    firc_kn_aliases_free(&r->levels);
+    free(r);
+}
+
+static void levels_drop(void *ud) { levels_free(ud); }
+
+static void on_levels_retry(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    struct daemon *d = ud;
+    d->levels_timer = 0;
+    levels_check(d, true);
+}
+
+static void levels_done(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    levels_read_t *r = ud;
+    struct daemon *d = r->d;
+    if (d == NULL) {
+        levels_free(r);
+        return;
+    }
+    d->levels = NULL;
+    if (firc_ownnets_done(&d->ownnets, r->err, r->levels.n, firc_logrep_now_ms())) {
+        firc_app_take_levels(d->app, &r->levels);
+        refresh_wans(d);
+        levels_check(d, false);
+    } else if (d->levels_timer == 0 &&
+               firc_loop_add_timer(d->loop, FIRC_WAN_RETRY_MS, 0, on_levels_retry, d, &d->levels_timer) != FIRC_OK) {
+        d->levels_timer = 0;
+    }
+    levels_free(r);
+}
+
+static void *levels_thread(void *arg)
+{
+    levels_read_t *r = arg;
+    r->err = firc_kn_get_iface_aliases_until(FIRC_KN_RCI_BASE_URL, &r->stopping, &r->levels);
+    r->posted = true;
+    while (firc_loop_post_with_drop(r->loop, levels_done, r, levels_drop) != FIRC_OK) {
+        if (atomic_load(&r->stopping)) {
+            r->posted = false;
+            return NULL;
+        }
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 20 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+static void levels_check(struct daemon *d, bool retry)
+{
+    firc_ifaddr_t *addrs = NULL;
+    size_t n = 0;
+    uint64_t names = firc_ifaddr_list(&addrs, &n) == FIRC_OK ? firc_ownnets_names(addrs, n) : 0;
+    free(addrs);
+    if (!firc_ownnets_due(&d->ownnets, names, firc_logrep_now_ms(), retry)) { return; }
+    levels_read_t *r = calloc(1, sizeof(*r));
+    if (r != NULL) {
+        r->d = d;
+        r->loop = d->loop;
+        atomic_init(&r->stopping, false);
+    }
+    if (r == NULL || pthread_create(&r->thread, NULL, levels_thread, r) != 0) {
+        free(r);
+        (void)firc_ownnets_done(&d->ownnets, FIRC_ERR_NOMEM, 0, firc_logrep_now_ms());
+        if (d->levels_timer == 0 &&
+            firc_loop_add_timer(d->loop, FIRC_WAN_RETRY_MS, 0, on_levels_retry, d, &d->levels_timer) != FIRC_OK) {
+            d->levels_timer = 0;
+        }
+        return;
+    }
+    d->levels = r;
+}
+
+static void levels_stop(struct daemon *d)
+{
+    if (d->levels_timer != 0 && d->loop != NULL) {
+        (void)firc_loop_del_timer(d->loop, d->levels_timer);
+        d->levels_timer = 0;
+    }
+    levels_read_t *r = d->levels;
+    if (r == NULL) { return; }
+    d->levels = NULL;
+    atomic_store(&r->stopping, true);
+    pthread_join(r->thread, NULL);
+    r->joined = true;
+    if (r->posted) {
+        r->d = NULL;
+    } else {
+        levels_free(r);
+    }
+}
+#else
+static void levels_check(struct daemon *d, bool retry)
+{
+    (void)d;
+    (void)retry;
+}
+
+static void levels_stop(struct daemon *d) { (void)d; }
+#endif
+
 static void on_wan_retry(firc_loop_t *loop, void *ud)
 {
     (void)loop;
@@ -1059,6 +1192,7 @@ static void on_refresh_due(firc_loop_t *loop, void *ud)
     firc_tunrun_refresh_inbounds(d->tunrun);
     firc_app_republish_resolve_routes(d->app);
     refresh_wans(d);
+    levels_check(d, false);
 }
 
 static void schedule_refresh(struct daemon *d, const char *iface_name)
@@ -1150,6 +1284,7 @@ static void on_link_up(const char *iface_name, bool up, void *ud)
     if (d->ifwatch != NULL) { firc_ifwatch_link(d->ifwatch, iface_name, up); }
     firc_app_refresh_remap(d->app, iface_name);
     firc_tunrun_link(d->tunrun, iface_name, up);
+    refresh_wans(d);
     if (!up) { return; }
     for (size_t i = 0; i < firc_app_user_group_count(d->app); i++) {
         firc_ruleset_t *rs = firc_app_user_group_at(d->app, i);
@@ -1484,6 +1619,7 @@ int main(int argc, char **argv)
         firc_config_clear(&cfg);
         return 1;
     }
+    malloc_trim(0);
     (void)firc_event_boot();
 
     /* Before any thread exists (refresher, committer, curl): an unblocked thread takes the signal's default action. */
@@ -2009,6 +2145,7 @@ int main(int argc, char **argv)
     firc_tunnels_t tunnels = {0};
     bool tunnels_ok = load_tunnels(&tunnels, "starting with no tunnels");
     refresh_wans(&d);
+    levels_check(&d, false);
     err = firc_app_start_groups(d.app, tunnels_ok ? &tunnels : NULL);
     if (err != FIRC_OK) {
         firc_tunnels_free(&tunnels);
@@ -2151,6 +2288,7 @@ int main(int argc, char **argv)
         .config_version = FIRC_VERSION,
         .self_restart_disabled = disabled_at_start,
         .tunnels = firc_tunrun_config(d.tunrun),
+        .tunrun = d.tunrun,
         .dnsproxy = d.proxy,
         .iface_event = on_iface_event,
         .iface_event_ud = &d,
@@ -2173,6 +2311,8 @@ int main(int argc, char **argv)
         .doh = d.doh,
     };
     d.tunnels_ctx = &tunnels_ctx;
+    firc_changes_ctx_t changes_ctx = {.app = d.app, .tunnels = &tunnels_ctx, .dnsproxy = d.proxy};
+    d.changes_ctx = &changes_ctx;
     firc_capture_ctx_t capture_ctx = {
         .app = d.app,
     };
@@ -2217,7 +2357,8 @@ int main(int argc, char **argv)
         firc_config_clear(&cfg);
         return 1;
     }
-    const firc_api_ctxs_t api_ctxs = {&system_ctx, &groups_ctx, &tunnels_ctx, &capture_ctx, &update_ctx, &auth_ctx};
+    const firc_api_ctxs_t api_ctxs = {&system_ctx, &groups_ctx, &tunnels_ctx, &capture_ctx,
+                                     &update_ctx, &auth_ctx,  &changes_ctx};
     if (!firc_api_register_routes(d.http_unix, &api_ctxs)) {
         FIRC_ERROR("the Unix socket API could not register every route");
         daemon_teardown(&d);

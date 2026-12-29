@@ -80,7 +80,7 @@ ssize_t tr_lk_recv(struct tr_link *l, void *d, size_t cap, int flags) {
 
 int tr_lk_err(const struct tr_link *l, ssize_t r) {
     if (!r) return TR_ECLOSED;
-    return r == -1 && l->tls.fm && errno == EPROTO ? TR_EMASK : TR_EIO;
+    return r == -1 && fm_masked(l->tls.fm) && errno == EPROTO ? TR_EMASK : TR_EIO;
 }
 
 void tr_link_close(struct tr_link *l) {
@@ -182,12 +182,21 @@ int transport_open(struct transport *t, const struct tr_node *n, int timeout_s) 
 }
 
 void transport_set_loop(struct transport *t) {
-    if (!own_links(t) && t->link.tls.fm) fm_set_loop(t->link.tls.fm, 1);
+    if (own_links(t)) {
+        t->xh.loop = 1;
+        return;
+    }
+    if (!t->link.tls.fm && !(t->link.tls.fm = fm_link_tail())) return;
+    fm_set_loop(t->link.tls.fm, 1);
 }
 
-int transport_idle(const struct transport *t) {
-    return !t->fr || (!t->fr->due && (own_links(t) || !t->link.tls.fm));
+int transport_full(const struct transport *t, int udp) {
+    if (!own_links(t)) return fm_full(t->link.tls.fm, udp);
+    const struct xconn *x = t->xh.loop ? t->xh.priv[0] : NULL;
+    return x && x->q_pay >= XC_OUT_LOW && (udp || xc_queued() >= 2 * XC_LOOP_CAP);
 }
+
+int transport_up_fd(const struct transport *t) { return own_links(t) && t->xh.priv[1] ? t->xh.priv[0]->link.fd : -1; }
 
 int transport_due(struct transport *t, uint64_t now_ms, int *next_ms) {
     *next_ms = -1;

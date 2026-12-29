@@ -21,7 +21,7 @@ TEST budget_spent_queues_not_runs(void) {
     bool re;
     for (int i = 0; i < 31; i++) {
         snprintf(n, sizeof(n), "h%d.example", i);
-        firc_al_probes_nominate(p, n, false, 1000);
+        firc_al_probes_nominate(p, n, false, 1000, NULL);
     }
     firc_autolist_result_t r = res(FIRC_AUTOLIST_BLOCKED, false);
     for (int i = 0; i < 30; i++) {
@@ -43,11 +43,11 @@ TEST user_request_jumps_queue(void) {
     firc_al_probes_t *p = firc_al_probes_new();
     char h[256];
     bool re = true;
-    firc_al_probes_nominate(p, "a.example", false, 10);
-    firc_al_probes_nominate(p, "a.example", false, 10);
-    firc_al_probes_nominate(p, "b.example", false, 10);
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "c.example", 10));
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "d.example", 11));
+    firc_al_probes_nominate(p, "a.example", false, 10, NULL);
+    firc_al_probes_nominate(p, "a.example", false, 10, NULL);
+    firc_al_probes_nominate(p, "b.example", false, 10, NULL);
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "c.example", 10, NULL));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "d.example", 11, NULL));
     ASSERT(take(p, 20, h, &re));
     ASSERT_STR_EQ("c.example", h);
     ASSERT_FALSE(re);
@@ -66,9 +66,9 @@ TEST most_noted_goes_before_fewer(void) {
     firc_al_probes_t *p = firc_al_probes_new();
     char h[256];
     bool re;
-    firc_al_probes_nominate(p, "few.example", false, 1);
-    firc_al_probes_nominate(p, "many.example", false, 1);
-    firc_al_probes_nominate(p, "many.example", false, 2);
+    firc_al_probes_nominate(p, "few.example", false, 1, NULL);
+    firc_al_probes_nominate(p, "many.example", false, 1, NULL);
+    firc_al_probes_nominate(p, "many.example", false, 2, NULL);
     ASSERT(take(p, 3, h, &re));
     ASSERT_STR_EQ("many.example", h);
     firc_al_probes_free(p);
@@ -79,12 +79,12 @@ TEST open_is_cached_a_day(void) {
     firc_al_probes_t *p = firc_al_probes_new();
     char h[256];
     bool re;
-    firc_al_probes_nominate(p, "a.example", false, 100);
+    firc_al_probes_nominate(p, "a.example", false, 100, NULL);
     ASSERT(take(p, 100, h, &re));
     firc_autolist_result_t r = res(FIRC_AUTOLIST_REACHABLE, true);
     firc_al_probes_done(p, "a.example", &r, 100);
-    ASSERT_EQ(FIRC_AL_ASK_CACHED, firc_al_probes_nominate(p, "a.example", false, 100 + 86399));
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "a.example", false, 100 + 86400));
+    ASSERT_EQ(FIRC_AL_ASK_CACHED, firc_al_probes_nominate(p, "a.example", false, 100 + 86399, NULL));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "a.example", false, 100 + 86400, NULL));
     int64_t at = 0;
     ASSERT_EQ(NULL, firc_al_probes_result(p, "a.example", 100 + 86400, &at));
     const firc_autolist_result_t *got = firc_al_probes_result(p, "a.example", 100 + 86399, &at);
@@ -99,12 +99,12 @@ TEST unknown_cached_an_hour(void) {
     firc_al_probes_t *p = firc_al_probes_new();
     char h[256];
     bool re;
-    firc_al_probes_nominate(p, "a.example", false, 5);
+    firc_al_probes_nominate(p, "a.example", false, 5, NULL);
     ASSERT(take(p, 5, h, &re));
     firc_autolist_result_t r = res(FIRC_AUTOLIST_UNKNOWN, false);
     firc_al_probes_done(p, "a.example", &r, 5);
-    ASSERT_EQ(FIRC_AL_ASK_CACHED, firc_al_probes_nominate(p, "a.example", false, 5 + 3599));
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "a.example", false, 5 + 3600));
+    ASSERT_EQ(FIRC_AL_ASK_CACHED, firc_al_probes_nominate(p, "a.example", false, 5 + 3599, NULL));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "a.example", false, 5 + 3600, NULL));
     firc_al_probes_free(p);
     PASS();
 }
@@ -113,7 +113,7 @@ TEST blocked_not_cached(void) {
     firc_al_probes_t *p = firc_al_probes_new();
     char h[256];
     bool re;
-    firc_al_probes_nominate(p, "a.example", false, 5);
+    firc_al_probes_nominate(p, "a.example", false, 5, NULL);
     ASSERT(take(p, 5, h, &re));
     firc_autolist_result_t r = res(FIRC_AUTOLIST_BLOCKED, false);
     firc_al_probes_done(p, "a.example", &r, 5);
@@ -123,7 +123,7 @@ TEST blocked_not_cached(void) {
     ASSERT_EQ(FIRC_AUTOLIST_BLOCKED, got->verdict);
     ASSERT_EQ(5, at);
     ASSERT_EQ(NULL, firc_al_probes_result(p, "a.example", 5 + 3600, NULL));
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "a.example", false, 6));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "a.example", false, 6, NULL));
     firc_al_probes_free(p);
     PASS();
 }
@@ -134,7 +134,7 @@ TEST queue_drops_oldest_at_65(void) {
     bool re;
     for (int i = 0; i < 65; i++) {
         snprintf(n, sizeof(n), "h%d.example", i);
-        firc_al_probes_nominate(p, n, false, 1);
+        firc_al_probes_nominate(p, n, false, 1, NULL);
     }
     uint32_t used, queued;
     firc_al_probes_counts(p, 1, &used, &queued);
@@ -149,14 +149,14 @@ TEST recheck_ignores_cache_and_counts(void) {
     firc_al_probes_t *p = firc_al_probes_new();
     char h[256];
     bool re = false;
-    firc_al_probes_nominate(p, "a.example", false, 10);
+    firc_al_probes_nominate(p, "a.example", false, 10, NULL);
     ASSERT(take(p, 10, h, &re));
     firc_autolist_result_t r = res(FIRC_AUTOLIST_REACHABLE, false);
     firc_al_probes_done(p, "a.example", &r, 10);
-    ASSERT_EQ(FIRC_AL_ASK_CACHED, firc_al_probes_nominate(p, "a.example", false, 11));
-    firc_al_probes_nominate(p, "n.example", false, 11);
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_recheck(p, "a.example", 12));
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "u.example", 12));
+    ASSERT_EQ(FIRC_AL_ASK_CACHED, firc_al_probes_nominate(p, "a.example", false, 11, NULL));
+    firc_al_probes_nominate(p, "n.example", false, 11, NULL);
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_recheck(p, "a.example", 12, NULL));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "u.example", 12, NULL));
     ASSERT(take(p, 13, h, &re));
     ASSERT_STR_EQ("u.example", h);
     ASSERT_FALSE(re);
@@ -175,12 +175,12 @@ TEST same_host_within_ten_minutes_busy(void) {
     firc_al_probes_t *p = firc_al_probes_new();
     char h[256];
     bool re;
-    firc_al_probes_nominate(p, "a.example", false, 1000);
+    firc_al_probes_nominate(p, "a.example", false, 1000, NULL);
     ASSERT(take(p, 1000, h, &re));
     firc_autolist_result_t r = res(FIRC_AUTOLIST_BLOCKED, false);
     firc_al_probes_done(p, "a.example", &r, 1000);
-    ASSERT_EQ(FIRC_AL_ASK_BUSY, firc_al_probes_request(p, "a.example", 1599));
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "a.example", 1600));
+    ASSERT_EQ(FIRC_AL_ASK_BUSY, firc_al_probes_request(p, "a.example", 1599, NULL));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "a.example", 1600, NULL));
     firc_al_probes_free(p);
     PASS();
 }
@@ -192,12 +192,12 @@ TEST request_is_full_when_hour_spent(void) {
     firc_autolist_result_t r = res(FIRC_AUTOLIST_BLOCKED, false);
     for (int i = 0; i < 30; i++) {
         snprintf(n, sizeof(n), "h%d.example", i);
-        firc_al_probes_nominate(p, n, false, 100);
+        firc_al_probes_nominate(p, n, false, 100, NULL);
         ASSERT(take(p, 100, h, &re));
         firc_al_probes_done(p, h, &r, 100);
     }
-    ASSERT_EQ(FIRC_AL_ASK_FULL, firc_al_probes_request(p, "x.example", 200));
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "x.example", 100 + 3600));
+    ASSERT_EQ(FIRC_AL_ASK_FULL, firc_al_probes_request(p, "x.example", 200, NULL));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "x.example", 100 + 3600, NULL));
     firc_al_probes_free(p);
     PASS();
 }
@@ -206,15 +206,15 @@ TEST handed_out_host_is_not_issued_twice(void) {
     firc_al_probes_t *p = firc_al_probes_new();
     char h[256];
     bool re;
-    firc_al_probes_nominate(p, "a.example", false, 1);
+    firc_al_probes_nominate(p, "a.example", false, 1, NULL);
     ASSERT(take(p, 1, h, &re));
-    firc_al_probes_nominate(p, "a.example", false, 2);
-    ASSERT_EQ(FIRC_AL_ASK_BUSY, firc_al_probes_recheck(p, "a.example", 2));
+    firc_al_probes_nominate(p, "a.example", false, 2, NULL);
+    ASSERT_EQ(FIRC_AL_ASK_BUSY, firc_al_probes_recheck(p, "a.example", 2, NULL));
     ASSERT_FALSE(take(p, 3, h, &re));
-    ASSERT_EQ(FIRC_AL_ASK_BUSY, firc_al_probes_request(p, "a.example", 3));
+    ASSERT_EQ(FIRC_AL_ASK_BUSY, firc_al_probes_request(p, "a.example", 3, NULL));
     firc_autolist_result_t r = res(FIRC_AUTOLIST_BLOCKED, false);
     firc_al_probes_done(p, "a.example", &r, 4);
-    firc_al_probes_nominate(p, "a.example", false, 5);
+    firc_al_probes_nominate(p, "a.example", false, 5, NULL);
     ASSERT(take(p, 5, h, &re));
     firc_al_probes_free(p);
     PASS();
@@ -227,7 +227,7 @@ TEST cache_evicts_least_recently_stored(void) {
     firc_autolist_result_t r = res(FIRC_AUTOLIST_REACHABLE, false);
     for (int i = 0; i < 257; i++) {
         snprintf(n, sizeof(n), "h%d.example", i);
-        firc_al_probes_nominate(p, n, false, 10 + i * 200);
+        firc_al_probes_nominate(p, n, false, 10 + i * 200, NULL);
         ASSERT(firc_al_probes_next(p, 10 + i * 200, h, 256, true, &re, NULL));
         firc_al_probes_done(p, h, &r, 10 + i * 200);
     }
@@ -242,13 +242,13 @@ TEST small_buffer_keeps_the_host_queued(void) {
     firc_al_probes_t *p = firc_al_probes_new();
     char h[4];
     bool re;
-    firc_al_probes_nominate(p, "a.example", false, 1);
+    firc_al_probes_nominate(p, "a.example", false, 1, NULL);
     ASSERT_FALSE(firc_al_probes_next(p, 1, h, sizeof(h), true, &re, NULL));
     uint32_t used, queued;
     firc_al_probes_counts(p, 1, &used, &queued);
     ASSERT_EQ(0, used);
     ASSERT_EQ(1, queued);
-    ASSERT_EQ(FIRC_AL_ASK_BUSY, firc_al_probes_nominate(p, "", false, 1));
+    ASSERT_EQ(FIRC_AL_ASK_BUSY, firc_al_probes_nominate(p, "", false, 1, NULL));
     firc_al_probes_free(p);
     PASS();
 }
@@ -257,12 +257,12 @@ TEST queue_never_evicts_a_user_request(void) {
     firc_al_probes_t *p = firc_al_probes_new();
     char n[32], h[256];
     bool re;
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "user.example", 1));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "user.example", 1, NULL));
     for (int i = 0; i < 63; i++) {
         snprintf(n, sizeof(n), "h%d.example", i);
-        ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, n, false, 1));
+        ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, n, false, 1, NULL));
     }
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "late.example", false, 1));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "late.example", false, 1, NULL));
     uint32_t used, queued;
     firc_al_probes_counts(p, 1, &used, &queued);
     ASSERT_EQ(64, queued);
@@ -279,13 +279,13 @@ TEST full_queue_of_rechecks_takes_only_a_request(void) {
     char n[32];
     for (int i = 0; i < 64; i++) {
         snprintf(n, sizeof(n), "u%d.example", i);
-        ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_recheck(p, n, 1));
+        ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_recheck(p, n, 1, NULL));
     }
-    ASSERT_EQ(FIRC_AL_ASK_FULL, firc_al_probes_nominate(p, "n.example", false, 1));
-    ASSERT_EQ(FIRC_AL_ASK_FULL, firc_al_probes_recheck(p, "c.example", 1));
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "r.example", 1));
-    ASSERT_EQ(FIRC_AL_ASK_FULL, firc_al_probes_nominate(p, "n.example", false, 1));
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "u0.example", 1));
+    ASSERT_EQ(FIRC_AL_ASK_FULL, firc_al_probes_nominate(p, "n.example", false, 1, NULL));
+    ASSERT_EQ(FIRC_AL_ASK_FULL, firc_al_probes_recheck(p, "c.example", 1, NULL));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "r.example", 1, NULL));
+    ASSERT_EQ(FIRC_AL_ASK_FULL, firc_al_probes_nominate(p, "n.example", false, 1, NULL));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "u0.example", 1, NULL));
     firc_al_probes_free(p);
     PASS();
 }
@@ -294,13 +294,13 @@ TEST inflight_slot_expires_after_two_minutes(void) {
     firc_al_probes_t *p = firc_al_probes_new();
     char h[256];
     bool re;
-    firc_al_probes_nominate(p, "a.example", false, 1000);
+    firc_al_probes_nominate(p, "a.example", false, 1000, NULL);
     ASSERT(take(p, 1000, h, &re));
-    firc_al_probes_nominate(p, "a.example", false, 1119);
-    ASSERT_EQ(FIRC_AL_ASK_BUSY, firc_al_probes_request(p, "a.example", 1119));
+    firc_al_probes_nominate(p, "a.example", false, 1119, NULL);
+    ASSERT_EQ(FIRC_AL_ASK_BUSY, firc_al_probes_request(p, "a.example", 1119, NULL));
     ASSERT_FALSE(take(p, 1119, h, &re));
     ASSERT_FALSE(take(p, 1120, h, &re));
-    firc_al_probes_nominate(p, "a.example", false, 1120);
+    firc_al_probes_nominate(p, "a.example", false, 1120, NULL);
     ASSERT(take(p, 1120, h, &re));
     ASSERT_STR_EQ("a.example", h);
     firc_al_probes_free(p);
@@ -341,8 +341,8 @@ TEST next_without_notes_skips_nominations(void) {
     firc_al_probes_t *p = firc_al_probes_new();
     char h[256];
     bool re = false;
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "note.example", false, 1000));
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_recheck(p, "re.example", 1000));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "note.example", false, 1000, NULL));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_recheck(p, "re.example", 1000, NULL));
     ASSERT(firc_al_probes_next(p, 1000, h, sizeof(h), false, &re, NULL));
     ASSERT_STR_EQ("re.example", h);
     ASSERT(re);
@@ -364,11 +364,11 @@ TEST request_evicts_a_recheck_when_full(void) {
     bool re = false;
     for (int i = 0; i < FIRC_AUTOLIST_PROBES_QUEUE - 1; i++) {
         snprintf(n, sizeof(n), "r%d.example", i);
-        ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_recheck(p, n, 1000));
+        ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_recheck(p, n, 1000, NULL));
     }
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "note.example", false, 1000));
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "u1.example", 1000));
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "u2.example", 1000));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "note.example", false, 1000, NULL));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "u1.example", 1000, NULL));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "u2.example", 1000, NULL));
     uint32_t used, queued;
     firc_al_probes_counts(p, 1000, &used, &queued);
     ASSERT_EQ(FIRC_AUTOLIST_PROBES_QUEUE, queued);
@@ -390,10 +390,10 @@ TEST request_evicts_a_recheck_when_full(void) {
     p = firc_al_probes_new();
     for (int i = 0; i < FIRC_AUTOLIST_PROBES_QUEUE; i++) {
         snprintf(n, sizeof(n), "u%d.example", i);
-        ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, n, 1000));
+        ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, n, 1000, NULL));
     }
-    ASSERT_EQ(FIRC_AL_ASK_FULL, firc_al_probes_request(p, "more.example", 1000));
-    ASSERT_EQ(FIRC_AL_ASK_FULL, firc_al_probes_recheck(p, "re.example", 1000));
+    ASSERT_EQ(FIRC_AL_ASK_FULL, firc_al_probes_request(p, "more.example", 1000, NULL));
+    ASSERT_EQ(FIRC_AL_ASK_FULL, firc_al_probes_recheck(p, "re.example", 1000, NULL));
     firc_al_probes_free(p);
     PASS();
 }
@@ -404,10 +404,10 @@ TEST rechecking_is_true_only_while_a_recheck_is_queued(void) {
     bool re = false;
     ASSERT_FALSE(firc_al_probes_rechecking(p));
     ASSERT_FALSE(firc_al_probes_rechecking(NULL));
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "note.example", false, 1000));
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "user.example", 1000));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "note.example", false, 1000, NULL));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "user.example", 1000, NULL));
     ASSERT_FALSE(firc_al_probes_rechecking(p));
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_recheck(p, "re.example", 1000));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_recheck(p, "re.example", 1000, NULL));
     ASSERT(firc_al_probes_rechecking(p));
     ASSERT(take(p, 1000, h, &re));
     ASSERT_STR_EQ("user.example", h);
@@ -419,14 +419,14 @@ TEST rechecking_is_true_only_while_a_recheck_is_queued(void) {
     p = firc_al_probes_new();
     for (int i = 0; i < FIRC_AUTOLIST_PROBES_QUEUE; i++) {
         snprintf(n, sizeof(n), "r%d.example", i);
-        ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_recheck(p, n, 1000));
+        ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_recheck(p, n, 1000, NULL));
     }
     for (int i = 0; i < FIRC_AUTOLIST_PROBES_QUEUE - 1; i++) {
         snprintf(n, sizeof(n), "u%d.example", i);
-        ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, n, 1000));
+        ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, n, 1000, NULL));
         ASSERT(firc_al_probes_rechecking(p));
     }
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "last.example", 1000));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "last.example", 1000, NULL));
     ASSERT_FALSE(firc_al_probes_rechecking(p));
     firc_al_probes_free(p);
     PASS();
@@ -436,17 +436,17 @@ TEST next_hands_out_the_latest_nominations_domain_flag(void) {
     firc_al_probes_t *p = firc_al_probes_new();
     char h[256];
     bool re = false, dom = false;
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "many.example", true, 1000));
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "many.example", 1000));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "many.example", true, 1000, NULL));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "many.example", 1000, NULL));
     ASSERT(firc_al_probes_next(p, 1000, h, sizeof(h), true, &re, &dom));
     ASSERT_STR_EQ("many.example", h);
     ASSERTm("a request on a domain nomination keeps the flag", dom);
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "a.two.example", true, 1000));
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "a.two.example", false, 1001));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "a.two.example", true, 1000, NULL));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "a.two.example", false, 1001, NULL));
     ASSERT(firc_al_probes_next(p, 1001, h, sizeof(h), true, &re, &dom));
     ASSERT_STR_EQ("a.two.example", h);
     ASSERTm("the latest nomination wins", !dom);
-    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "user.example", 1002));
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "user.example", 1002, NULL));
     dom = true;
     ASSERT(firc_al_probes_next(p, 1002, h, sizeof(h), true, &re, &dom));
     ASSERT_FALSE(dom);
@@ -478,10 +478,87 @@ SUITE(autolist_probes_suite) {
     RUN_TEST(next_hands_out_the_latest_nominations_domain_flag);
 }
 
+static void fill_with_notes(firc_al_probes_t *p, int n) {
+    char h[32];
+    for (int i = 0; i < n; i++) {
+        snprintf(h, sizeof(h), "h%d.example", i);
+        (void)firc_al_probes_nominate(p, h, false, 1, NULL);
+    }
+}
+
+TEST every_ask_names_the_note_it_pushed_out(void) {
+    firc_al_probes_t *p = firc_al_probes_new();
+    char out[FIRC_AUTOLIST_NAME_MAX] = "stale";
+    fill_with_notes(p, 63);
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "h63.example", false, 1, out));
+    ASSERT_STR_EQm("a free place pushes nobody out", "", out);
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "n.example", false, 1, out));
+    ASSERT_STR_EQ("h0.example", out);
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_recheck(p, "r.example", 1, out));
+    ASSERT_STR_EQ("h1.example", out);
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "u.example", 1, out));
+    ASSERT_STR_EQ("h2.example", out);
+    ASSERT_FALSE(firc_al_probes_queued(p, "h2.example"));
+    ASSERT(firc_al_probes_queued(p, "h3.example"));
+    firc_al_probes_free(p);
+    PASS();
+}
+
+TEST a_request_names_the_recheck_it_pushed_out(void) {
+    firc_al_probes_t *p = firc_al_probes_new();
+    char n[32], out[FIRC_AUTOLIST_NAME_MAX] = "stale";
+    for (int i = 0; i < 64; i++) {
+        snprintf(n, sizeof(n), "r%d.example", i);
+        ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_recheck(p, n, 1, NULL));
+    }
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "u.example", 1, out));
+    ASSERT_STR_EQ("r0.example", out);
+    firc_al_probes_free(p);
+    PASS();
+}
+
+TEST an_ask_that_pushes_nobody_out_names_nobody(void) {
+    firc_al_probes_t *p = firc_al_probes_new();
+    char h[256], out[FIRC_AUTOLIST_NAME_MAX];
+    bool re;
+    fill_with_notes(p, 64);
+    strcpy(out, "stale");
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "h5.example", false, 1, out));
+    ASSERT_STR_EQm("a second note of a queued host", "", out);
+    strcpy(out, "stale");
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, "h5.example", 1, out));
+    ASSERT_STR_EQm("a queued host moved up", "", out);
+    ASSERT(take(p, 1, h, &re));
+    ASSERT_STR_EQ("h5.example", h);
+    strcpy(out, "stale");
+    ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_nominate(p, "h5.example", false, 2, out));
+    ASSERT_STR_EQm("a note of the running host", "", out);
+    strcpy(out, "stale");
+    ASSERT_EQ(FIRC_AL_ASK_BUSY, firc_al_probes_request(p, "h5.example", 2, out));
+    ASSERT_STR_EQ("", out);
+    strcpy(out, "stale");
+    ASSERT_EQ(FIRC_AL_ASK_BUSY, firc_al_probes_recheck(p, "h5.example", 2, out));
+    ASSERT_STR_EQ("", out);
+    firc_al_probes_free(p);
+    p = firc_al_probes_new();
+    for (int i = 0; i < 64; i++) {
+        snprintf(h, sizeof(h), "u%d.example", i);
+        ASSERT_EQ(FIRC_AL_ASK_QUEUED, firc_al_probes_request(p, h, 1, NULL));
+    }
+    strcpy(out, "stale");
+    ASSERT_EQ(FIRC_AL_ASK_FULL, firc_al_probes_nominate(p, "n.example", false, 1, out));
+    ASSERT_STR_EQm("a queue of requests gives no place", "", out);
+    firc_al_probes_free(p);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_SUITE(autolist_probes_suite);
+    RUN_TEST(every_ask_names_the_note_it_pushed_out);
+    RUN_TEST(a_request_names_the_recheck_it_pushed_out);
+    RUN_TEST(an_ask_that_pushes_nobody_out_names_nobody);
     GREATEST_MAIN_END();
 }

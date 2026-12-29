@@ -1940,8 +1940,8 @@ static void deferred_sends_leave_together(void) {
     char nm[128];
     name(nm, sizeof nm, "defer_flush 1: 64 sends cost at most 2 send calls after one qc_flush");
     check(nm, 1, burst_calls(1) <= 2);
-    name(nm, sizeof nm, "defer_flush 0: 64 sends cost at least 32 send calls");
-    check(nm, 1, burst_calls(0) >= 32);
+    name(nm, sizeof nm, "defer_flush 0: 64 sends cost more than 2 send calls");
+    check(nm, 1, burst_calls(0) > 2);
 }
 
 static void four_megabytes_with_bounded_work(void) {

@@ -296,7 +296,9 @@
           {@const locked = busy.has(c.domain)}
           <div class="row" data-domain={c.domain} data-state={c.state}>
             <span class="dom"
-              ><span class="name">{c.domain}</span><span class="host">{c.host}</span></span
+              ><span class="name">{c.domain}</span>{#if c.host !== c.domain}<span class="host"
+                  >{c.host}</span
+                >{/if}</span
             >
             <span class="why">
               {#if c.state === "checking"}

@@ -86,7 +86,9 @@ export type StrategyRow = {
   stats?: StrategyStats;
 };
 
-export type StrategiesRes = { strategies: StrategyRow[]; running: boolean };
+export type StrategyOrder = { above: string[]; below: string[] };
+
+export type StrategiesRes = { strategies: StrategyRow[]; running: boolean; order?: StrategyOrder };
 
 export type StrategyFile = { name: string; size: number; at: number; usedBy: string[] };
 
@@ -505,6 +507,7 @@ export type TunnelNodeState = {
   since: number;
   skipReason?: string;
   check?: TunnelNodeCheck | null;
+  hand?: TunnelNodeCheck;
   v6?: boolean;
   speed?: TunnelNodeSpeed;
 };
@@ -560,7 +563,29 @@ export type TunnelPreviewRow = {
   overCap: boolean;
   skipReason?: string;
   speed?: TunnelSpeed;
+  info?: TunnelNodeInfo;
 };
+
+export type TunnelNodeInfo = {
+  host: string;
+  port: number;
+  proto: "vless" | "hysteria2" | "trusttunnel";
+  transport?: string;
+  mode?: string;
+  path?: string;
+  hostHeader?: string;
+  service?: string;
+  security?: "none" | "tls" | "reality";
+  sni?: string;
+  alpn?: string;
+  fp?: string;
+  flow?: string;
+  obfs?: string;
+  ports?: string;
+  insecure?: true;
+};
+
+export type TunnelNodeFirst = { order: string[]; active: boolean };
 
 export type TunnelSpeed = {
   down: number | null;

@@ -258,6 +258,52 @@ static bool add_row(cJSON *a, const firc_strat_t *r, const firc_app_t *app, cons
            (!own || (add_groups(o, app, r->name) && add_stats(o, tun, n_tun, r->id)));
 }
 
+static bool own_row(const firc_strat_t *r)
+{
+    return r->kind == FIRC_STRAT_USER && r->id[0] != 0;
+}
+
+static bool named_in(const struct dsy_order *o, size_t from, size_t to, const char *name)
+{
+    for (size_t i = from; i < to; i++) {
+        if (strcmp(o->names[i], name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool add_side(cJSON *a, const struct dsy_order *o, size_t from, size_t to, const firc_strat_t *rows, size_t n,
+                     bool unnamed)
+{
+    bool ok = a != NULL;
+    for (size_t i = 0; ok && unnamed && i < n; i++) {
+        ok = !own_row(&rows[i]) || named_in(o, 0, o->n, rows[i].name) || add_string(a, rows[i].name);
+    }
+    for (size_t k = from; ok && k < to; k++) {
+        for (size_t i = 0; ok && i < n; i++) {
+            ok = !own_row(&rows[i]) || strcmp(rows[i].name, o->names[k]) != 0 || add_string(a, rows[i].name);
+        }
+    }
+    return ok;
+}
+
+static bool add_order(cJSON *o, const firc_strat_t *rows, size_t n)
+{
+    struct dsy_order *ord = malloc(sizeof *ord);
+    if (ord == NULL) {
+        return false;
+    }
+    bool ok = true;
+    if (dsy_order_read(firc_strat_dir(), ord) == 1) {
+        cJSON *v = cJSON_AddObjectToObject(o, "order");
+        ok = v != NULL && add_side(cJSON_AddArrayToObject(v, "above"), ord, 0, ord->above, rows, n, true) &&
+             add_side(cJSON_AddArrayToObject(v, "below"), ord, ord->above, ord->n, rows, n, false);
+    }
+    free(ord);
+    return ok;
+}
+
 static void handle_list(firc_http_req_t *req, firc_http_res_t *res, void *ud)
 {
     (void)req;
@@ -278,6 +324,7 @@ static void handle_list(firc_http_req_t *req, firc_http_res_t *res, void *ud)
     for (size_t i = 0; ok && i < n; i++) {
         ok = add_row(a, &rows[i], ctx->app, tun, n_tun);
     }
+    ok = ok && add_order(o, rows, n);
     firc_strat_free(rows, n);
     free(rows);
     if (!ok) {
@@ -499,6 +546,54 @@ static void handle_remove(firc_http_req_t *req, firc_http_res_t *res, void *ud)
     }
 }
 
+static bool read_names(const cJSON *list, const char **v, size_t *n)
+{
+    const cJSON *one = NULL;
+    if (!cJSON_IsArray(list)) {
+        return false;
+    }
+    cJSON_ArrayForEach(one, list) {
+        if (!cJSON_IsString(one)) {
+            return false;
+        }
+        v[(*n)++] = one->valuestring;
+    }
+    return true;
+}
+
+static void handle_order(firc_http_req_t *req, firc_http_res_t *res, void *ud)
+{
+    firc_tunnels_ctx_t *ctx = ud;
+    cJSON *body = read_body(req, res, "order");
+    if (body == NULL) {
+        return;
+    }
+    const cJSON *above = cJSON_GetObjectItemCaseSensitive(body, "above");
+    const cJSON *below = cJSON_GetObjectItemCaseSensitive(body, "below");
+    size_t na = 0, nb = 0;
+    size_t cap = (cJSON_IsArray(above) ? (size_t)cJSON_GetArraySize(above) : 0) +
+                 (cJSON_IsArray(below) ? (size_t)cJSON_GetArraySize(below) : 0);
+    const char **v = malloc((cap + 1) * sizeof *v);
+    if (v == NULL) {
+        write_refusal(res, 500, "out of memory", "io", "", NULL);
+    } else if (!read_names(above, v, &na) || !read_names(below, v + na, &nb)) {
+        write_refusal(res, 400, "order is above and below, lists of names", "value", "order", NULL);
+    } else {
+        firc_strat_no_t no;
+        int status = firc_strat_order_put(firc_strat_dir(), v, na + nb, na, &no);
+        if (status == 204) {
+            firc_http_res_write(res, 204, NULL, NULL, 0);
+            if (ctx->run != NULL) {
+                firc_tunrun_desync_order(ctx->run);
+            }
+        } else {
+            write_refusal(res, status, no.why, no.code, no.arg, NULL);
+        }
+    }
+    free(v);
+    cJSON_Delete(body);
+}
+
 static void handle_files(firc_http_req_t *req, firc_http_res_t *res, void *ud)
 {
     (void)req;
@@ -611,6 +706,7 @@ void firc_strategies_register_routes(firc_httpd_t *h, firc_tunnels_ctx_t *ctx)
     must_route(h, "GET", "/api/v1/strategies", handle_list, ctx);
     must_route(h, "POST", "/api/v1/strategies/parse", handle_parse, ctx);
     must_route(h, "POST", "/api/v1/strategies", handle_add, ctx);
+    must_route(h, "PUT", "/api/v1/strategies/order", handle_order, ctx);
     must_route(h, "DELETE", "/api/v1/strategies/{name}", handle_remove, ctx);
     must_route(h, "GET", "/api/v1/strategy-files", handle_files, ctx);
     must_route(h, "PUT", "/api/v1/strategy-files/{name}", handle_put_file, ctx);

@@ -10,6 +10,7 @@
 #define DSYMEM_MAX_CONCURRENT 2
 #define DSYMEM_TTL_S (24 * 3600)
 #define DSYMEM_FROZEN_MAX 5
+#define DSY_ORDER_BELOW 128
 
 #define DSYMEM_TOKEN_MAX 15
 #define DSYMEM_HOST_MAX 253
@@ -71,6 +72,7 @@ int dsymem_sweep(struct dsy_mem *m, enum dsy_proto p, const char *sni, int ncat,
 int dsymem_peek(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t id, double *score, uint64_t now_s);
 size_t dsymem_count(struct dsy_mem *m);
 void dsymem_set_idents(struct dsy_mem *m, const uint64_t *ident, int n);
+void dsymem_set_order(struct dsy_mem *m, const uint8_t *key);
 int dsymem_load(struct dsy_mem *m, const char *path, uint64_t now_s);
 int dsymem_save_due(struct dsy_mem *m, const char *path, uint64_t now_monotonic_s, uint64_t now_wall_s,
                     int force);

@@ -162,7 +162,7 @@ int main(void) {
     check("17 lines: 16 published", 16, (int)ctlinb_take(c, 20, &gen));
     check("17 lines: the 17th is the one left out", 2015, c[15].port);
 
-    feed("192.168.1.1:1081 %2D - " LA "\n\n");
+    feed("192.168.1.1:1081 %2D pw " LA "\n\n");
     ctlinb_take(c, 20, &gen);
     /* catches: an encoded dash read as the no-user marker */
     check_str("a lone %2D is a dash user", "-", c[0].user);
@@ -172,6 +172,12 @@ int main(void) {
     check("a bad escape is skipped", 1, refusals());
     check("the refusal names the line number", 1, strstr(g_out, "\"line\":1,") != NULL);
     check("the password is not in the refusal", 1, strstr(g_out, "hunter2") == NULL && strstr(g_err, "hunter2") == NULL);
+
+    n = feed("192.168.1.1:1081 bob - " LA "\n192.168.1.1:1082 - pw " LA "\n\n");
+    check("a user without a password, or the reverse: neither is taken", 0, n);
+    check("a user without a password, or the reverse: both are malformed", 2,
+          (strstr(g_out, "{\"type\":\"refused\",\"line\":1,\"code\":\"malformed\"") != NULL) +
+          (strstr(g_out, "{\"type\":\"refused\",\"line\":2,\"code\":\"malformed\"") != NULL));
 
     int n0 = nodes_count();
     n = feed("malformed\n1.2.3.4:5 - - garbage\n1.2.3.4:6 - - -\n1.2.3.4:7 - - *\n1.2.3.4:8 - - "

@@ -32,7 +32,7 @@ static void add_group(firc_config_t *cfg, uint8_t id, const char *name, const ch
     g->enable = true;
     firc_rule_t *r = firc_rule_new();
     r->id = (firc_id_t){{id, 1, 0, 0}};
-    firc_strset(&r->type, type);
+    firc_rule_set_type(r, type);
     firc_strset(&r->rule, rule);
     r->enable = true;
     firc_group_add_rule(g, r);
@@ -1098,6 +1098,28 @@ TEST the_chains_real_address_is_recorded_and_a_change_asks_for_a_commit(void) {
     PASS();
 }
 
+TEST a_chain_is_followed_whatever_the_case_of_its_names(void) {
+    rw_fixture_t f;
+    rw_up(&f, 0);
+    static const char *q[] = {"shop", "example", "com"};
+    static const char *t[] = {"cdn", "example", "net"};
+    uint8_t buf[512];
+    size_t len = build_response(buf, q, 3, t, 3);
+    const size_t cname_owner = 34, a_owner = 79;
+    ASSERT_EQ('s', buf[cname_owner + 1]);
+    ASSERT_EQ('c', buf[a_owner + 1]);
+    buf[cname_owner + 1] = 'S';
+    buf[a_owner + 1] = 'C';
+    firc_dns_msg_t *msg = NULL;
+    ASSERT_EQ(FIRC_OK, firc_dns_msg_parse(buf, len, &msg));
+    ASSERT_EQ(FIRC_DNS_HOLD, firc_dns_pipeline_handle_message(f.p, msg, 1000, NULL, NULL));
+    seen_from(f.pool, &f.seen);
+    ASSERT(saw_real(&f.seen, "93.184.216.34"));
+    firc_dns_msg_free(msg);
+    rw_down(&f);
+    PASS();
+}
+
 TEST a_rule_on_the_queried_name_fires_through_a_chain(void) {
     firc_config_t cfg = make_cfg();
     add_group(&cfg, 1, "shoprule", FIRC_RULE_DOMAIN, "shop.example.com");
@@ -1550,6 +1572,20 @@ static size_t dns_events(firc_event_t *all, size_t n, firc_event_t *out) {
     return k;
 }
 
+static firc_ip_t fake_at(const firc_event_dns_t *d, size_t i) {
+    firc_ip_t fake, real;
+    (void)firc_event_dns_at(d, i, &fake, &real);
+    return fake;
+}
+
+static firc_ip_t real_at(const firc_event_dns_t *d, size_t i) {
+    firc_ip_t fake, real;
+    (void)firc_event_dns_at(d, i, &fake, &real);
+    return real;
+}
+
+static size_t n_reals(const firc_event_dns_t *d) { return d->real_len != 0 ? d->n_addrs : 0; }
+
 /* One question, one A record, no chain: the name answered with 93.184.216.34. */
 static firc_dns_msg_t *plain_answer(const char *const *labels, size_t n, uint8_t rcode) {
     uint8_t buf[1024];
@@ -1673,6 +1709,69 @@ TEST twelve_reals_leave_eight_records(void) {
         ASSERT(firc_fakeip_pair_of(f.pool, &fake, &gid, &real));
         ASSERT_EQ_FMTm("the first eight of the answer are kept, in order", (unsigned)(i + 1), (unsigned)real.b[3], "%u");
     }
+    firc_dns_msg_free(msg);
+    rw_down(&f);
+    PASS();
+}
+
+static firc_ip_t v4_of(uint8_t a, uint8_t b, uint8_t c, uint8_t d) { return (firc_ip_t){{a, b, c, d}, 4}; }
+
+static bool journalled(firc_event_t *out) {
+    firc_event_t all[16];
+    size_t n = journal(all, 16), k = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (all[i].kind == FIRC_EVENT_DNS) {
+            *out = all[i];
+            k++;
+        }
+    }
+    return k > 0;
+}
+
+TEST the_journal_pairs_every_fake_with_its_real(void) {
+    static const struct { size_t reals, pairs; unsigned more; } c[] = {{1, 1, 0}, {3, 3, 0}, {8, 8, 0}, {12, 8, 4}};
+    for (size_t k = 0; k < sizeof(c) / sizeof(c[0]); k++) {
+        firc_event_reset_for_test();
+        rw_fixture_t f;
+        rw_up(&f, 64);
+        firc_ip_t client = v4_of(192, 168, 1, 42);
+        firc_dns_msg_t *msg = a_answer_of(c[k].reals);
+        (void)firc_dns_pipeline_handle_message(f.p, msg, 1000, &client, NULL);
+        firc_event_t ev;
+        ASSERT(journalled(&ev));
+        const firc_event_dns_t *d = &ev.u.dns;
+        ASSERT_EQ_FMT(c[k].pairs, (size_t)d->n_addrs, "%zu");
+        ASSERT_EQ_FMT(c[k].more, (unsigned)d->more, "%u");
+        for (size_t i = 0; i < c[k].pairs; i++) {
+            ASSERT_MEM_EQ(msg->answers[i].rdata, fake_at(d, i).b, 4);
+            const firc_ip_t want = v4_of(203, 0, 113, (uint8_t)(i + 1));
+            ASSERT_EQ_FMT(4u, (unsigned)real_at(d, i).len, "%u");
+            ASSERT_MEM_EQ(want.b, real_at(d, i).b, 4);
+        }
+        firc_dns_msg_free(msg);
+        rw_down(&f);
+    }
+    PASS();
+}
+
+TEST the_journal_does_not_pair_a_fake_with_a_real_it_does_not_lead_to(void) {
+    firc_event_reset_for_test();
+    rw_fixture_t f;
+    rw_up(&f, 64);
+    firc_ip_t client = v4_of(192, 168, 1, 42);
+    firc_dns_msg_t *first = a_answer_of(8);
+    (void)firc_dns_pipeline_handle_message(f.p, first, 1000, &client, NULL);
+    firc_dns_msg_free(first);
+    firc_dns_msg_t *msg = a_answer_of(1);
+    const uint8_t fresh[4] = {203, 0, 113, 99};
+    set_rdata(&msg->answers[0], fresh, 4);
+    (void)firc_dns_pipeline_handle_message(f.p, msg, 1001, &client, NULL);
+    firc_event_t ev;
+    ASSERT(journalled(&ev));
+    ASSERT_EQ_FMT(1u, (unsigned)ev.u.dns.n_addrs, "%u");
+    ASSERT_MEM_EQ(msg->answers[0].rdata, fake_at(&ev.u.dns, 0).b, 4);
+    ASSERT_EQ_FMT(0u, (unsigned)real_at(&ev.u.dns, 0).len, "%u");
+    ASSERT_EQ_FMT(1u, (unsigned)ev.u.dns.more, "%u");
     firc_dns_msg_free(msg);
     rw_down(&f);
     PASS();
@@ -1940,10 +2039,10 @@ TEST the_aaaa_follow_up_answers_the_v4_fake(void) {
     ASSERT_EQ_FMT((unsigned)FIRC_DNS_ISSUED, (unsigned)d->decision, "%u");
     ASSERT_EQ_FMT((unsigned)FIRC_DNS_TYPE_A, (unsigned)d->qtype, "%u");
     ASSERT_EQ_FMT((unsigned)FIRC_DNS_RESOLVER_GROUP, (unsigned)d->resolver, "%u");
-    ASSERT_EQ_FMT(4u, (unsigned)d->fake.len, "%u");
-    ASSERT_MEM_EQ(fake.b, d->fake.b, 4);
-    ASSERT_EQ_FMT(1u, (unsigned)d->n_reals, "%u");
-    ASSERT_MEM_EQ(k_ntc_v6, d->reals[0].b, 16);
+    ASSERT_EQ_FMT(4u, (unsigned)fake_at(d, 0).len, "%u");
+    ASSERT_MEM_EQ(fake.b, fake_at(d, 0).b, 4);
+    ASSERT_EQ_FMT(1u, (unsigned)n_reals(d), "%u");
+    ASSERT_MEM_EQ(k_ntc_v6, real_at(d, 0).b, 16);
     firc_dns_msg_free(aaaa);
     firc_dns_msg_free(msg);
     rw_down(&f);
@@ -2067,8 +2166,8 @@ TEST a_failed_follow_up_is_journalled_as_the_nodata(void) {
     ASSERT_EQ_FMT((unsigned)FIRC_DNS_TYPE_A, (unsigned)d->qtype, "%u");
     ASSERT_EQ_FMT((unsigned)want.rcode, (unsigned)d->rcode, "%u");
     ASSERT_EQ_FMT((unsigned)want.resolver, (unsigned)d->resolver, "%u");
-    ASSERT_EQ_FMT(0u, (unsigned)d->fake.len, "%u");
-    ASSERT_EQ_FMT(0u, (unsigned)d->n_reals, "%u");
+    ASSERT_EQ_FMT(0u, (unsigned)fake_at(d, 0).len, "%u");
+    ASSERT_EQ_FMT(0u, (unsigned)n_reals(d), "%u");
     ASSERT_STR_EQ(want.name, d->name);
     ASSERT_STR_EQ(want.group_id, d->group_id);
     ASSERT_STR_EQ(want.group_name, d->group_name);
@@ -2149,8 +2248,8 @@ TEST a_failed_follow_up_drops_a_held_v4_real(void) {
     const firc_event_dns_t *d = &ev[0].u.dns;
     ASSERT_EQ_FMT((unsigned)want.decision, (unsigned)d->decision, "%u");
     ASSERT_EQ_FMT((unsigned)want.rcode, (unsigned)d->rcode, "%u");
-    ASSERT_EQ_FMT((unsigned)want.fake.len, (unsigned)d->fake.len, "%u");
-    ASSERT_EQ_FMT((unsigned)want.n_reals, (unsigned)d->n_reals, "%u");
+    ASSERT_EQ_FMT((unsigned)fake_at(&want, 0).len, (unsigned)fake_at(d, 0).len, "%u");
+    ASSERT_EQ_FMT((unsigned)n_reals(&want), (unsigned)n_reals(d), "%u");
     ASSERT_STR_EQ(want.group_id, d->group_id);
     firc_dns_msg_free(msg);
     rw_down(&f);
@@ -2205,11 +2304,11 @@ TEST an_issued_answer_is_journalled_with_both_addresses(void) {
     firc_id_format(f.cfg.groups[0]->id, gid);
     ASSERT_STR_EQ(gid, d->group_id);
     ASSERT_STR_EQ("g", d->group_name);
-    ASSERT_EQ_FMT(4u, (unsigned)d->fake.len, "%u");
-    ASSERT_MEM_EQ(msg->answers[0].rdata, d->fake.b, 4);
-    ASSERT_EQ_FMT(1u, (unsigned)d->n_reals, "%u");
+    ASSERT_EQ_FMT(4u, (unsigned)fake_at(d, 0).len, "%u");
+    ASSERT_MEM_EQ(msg->answers[0].rdata, fake_at(d, 0).b, 4);
+    ASSERT_EQ_FMT(1u, (unsigned)n_reals(d), "%u");
     static const uint8_t real[4] = {93, 184, 216, 34};
-    ASSERT_MEM_EQ(real, d->reals[0].b, 4);
+    ASSERT_MEM_EQ(real, real_at(d, 0).b, 4);
     ASSERTm("the event has a time", ev[0].at == 1000);
     firc_dns_msg_free(msg);
     rw_down(&f);
@@ -2257,7 +2356,7 @@ TEST an_unmatched_name_from_a_covered_client_is_journalled(void) {
     ASSERT_STR_EQ("ya.ru", ev[0].u.dns.name);
     ASSERT_EQ_FMT((unsigned)FIRC_DNS_NO_MATCH, (unsigned)ev[0].u.dns.decision, "%u");
     ASSERT_STR_EQ("", ev[0].u.dns.group_id);
-    ASSERT_EQ_FMT(0u, (unsigned)ev[0].u.dns.fake.len, "%u");
+    ASSERT_EQ_FMT(0u, (unsigned)fake_at(&ev[0].u.dns, 0).len, "%u");
     firc_dns_msg_free(msg);
     rw_down(&f);
     PASS();
@@ -2337,7 +2436,7 @@ TEST a_blocked_answer_is_journalled_with_its_rcode(void) {
     ASSERT_EQ_FMT(3u, (unsigned)d->rcode, "%u");
     ASSERT_EQ_FMT((unsigned)FIRC_DNS_RESOLVER_LOCAL, (unsigned)d->resolver, "%u");
     ASSERT_STR_EQ("ads", d->group_name);
-    ASSERT_EQ_FMT(0u, (unsigned)d->fake.len, "%u");
+    ASSERT_EQ_FMT(0u, (unsigned)fake_at(d, 0).len, "%u");
     ASSERT(ev[0].at >= before);
     const firc_event_dns_t *n = &ev[1].u.dns;
     ASSERT_EQ_FMT(0u, (unsigned)n->client.len, "%u");
@@ -2586,8 +2685,8 @@ TEST a_refused_issue_is_journalled_as_refused(void) {
     firc_event_t all[8], ev[8];
     ASSERT_EQ_FMT((size_t)2, dns_events(all, journal(all, 8), ev), "%zu");
     ASSERT_EQ_FMT((unsigned)FIRC_DNS_POOL_REFUSED, (unsigned)ev[1].u.dns.decision, "%u");
-    ASSERT_EQ_FMT(4u, (unsigned)ev[1].u.dns.fake.len, "%u");
-    ASSERT_MEM_EQ(msg->answers[0].rdata, ev[1].u.dns.fake.b, 4);
+    ASSERT_EQ_FMT(4u, (unsigned)fake_at(&ev[1].u.dns, 0).len, "%u");
+    ASSERT_MEM_EQ(msg->answers[0].rdata, fake_at(&ev[1].u.dns, 0).b, 4);
     firc_dns_msg_free(msg);
     rw_down(&f);
     PASS();
@@ -2784,7 +2883,6 @@ static firc_dns_msg_t *six_answer(void) {
     return msg;
 }
 
-/* Catches: the recall fed from the four-address event instead of all six answers, or not fed. */
 TEST an_issued_answer_feeds_every_real_address(void) {
     firc_event_reset_for_test();
     rw_fixture_t f;
@@ -2796,7 +2894,7 @@ TEST an_issued_answer_feeds_every_real_address(void) {
 
     firc_event_t all[8], ev[8];
     ASSERT_EQ_FMT((size_t)1, dns_events(all, journal(all, 8), ev), "%zu");
-    ASSERT_EQ_FMTm("the event keeps four", 4u, (unsigned)ev[0].u.dns.n_reals, "%u");
+    ASSERT_EQ_FMT(6u, (unsigned)n_reals(&ev[0].u.dns), "%u");
 
     firc_recall_t *r = firc_dns_pipeline_recall(f.p);
     ASSERT(r != NULL);
@@ -2845,6 +2943,51 @@ TEST a_covered_answer_is_recalled_and_an_uncovered_one_is_not(void) {
     ASSERT_MEM_EQ(told, out.fake.b, 4);
     ASSERTm("the stranger is nobody the journal is for",
             !firc_recall_last_answer(r, &stranger, "shop.example.com", FIRC_RECALL_V4, 1010, &out));
+    rw_down(&f);
+    PASS();
+}
+
+TEST an_answer_left_as_it_came_is_seen_apart_from_the_recall(void) {
+    firc_event_reset_for_test();
+    firc_config_t cfg = make_cfg();
+    add_group(&cfg, 1, "kids", FIRC_RULE_NAMESPACE, "example.com");
+    cfg.groups[0]->devices.allow = calloc(1, sizeof(char *));
+    cfg.groups[0]->devices.allow[0] = strdup("192.168.1.0/24");
+    cfg.groups[0]->devices.n_allow = 1;
+    rw_fixture_t f;
+    rw_up_cfg(&f, cfg, 64);
+    firc_ip_t kid = {{192, 168, 1, 42}, 4}, stranger = {{172, 16, 0, 1}, 4}, real = {{93, 184, 216, 6}, 4};
+    char name[256];
+    firc_dns_msg_t *msg = six_answer();
+    (void)firc_dns_pipeline_handle_message(f.p, msg, 1000, &kid, NULL);
+    firc_dns_msg_free(msg);
+    ASSERTm("a name given a fake is the recall's", !firc_recall_by_real(firc_dns_pipeline_seen(f.p), &real, name, sizeof name, NULL));
+
+    msg = six_answer();
+    (void)firc_dns_pipeline_handle_message(f.p, msg, 1000, &stranger, NULL);
+    firc_dns_msg_free(msg);
+    ASSERT_EQ_FMT((size_t)6, firc_recall_real_count(firc_dns_pipeline_seen(f.p)), "%zu");
+    ASSERT(firc_recall_by_real(firc_dns_pipeline_seen(f.p), &real, name, sizeof name, NULL));
+    ASSERT_STR_EQ("shop.example.com", name);
+    rw_down(&f);
+    PASS();
+}
+
+TEST an_unmatched_name_is_seen_and_never_recalled(void) {
+    firc_event_reset_for_test();
+    firc_config_t cfg = make_cfg();
+    add_group(&cfg, 1, "other", FIRC_RULE_NAMESPACE, "example.org");
+    rw_fixture_t f;
+    rw_up_cfg(&f, cfg, 64);
+    firc_ip_t client = {{192, 168, 1, 42}, 4}, real = {{93, 184, 216, 1}, 4};
+    char name[256];
+    firc_dns_msg_t *msg = six_answer();
+    (void)firc_dns_pipeline_handle_message(f.p, msg, 1000, &client, NULL);
+    firc_dns_msg_free(msg);
+    ASSERT(firc_recall_by_real(firc_dns_pipeline_seen(f.p), &real, name, sizeof name, NULL));
+    ASSERT_STR_EQ("shop.example.com", name);
+    ASSERT_EQ_FMTm("the capture must not take it for a bypass", (size_t)0,
+                   firc_recall_real_count(firc_dns_pipeline_recall(f.p)), "%zu");
     rw_down(&f);
     PASS();
 }
@@ -3224,7 +3367,7 @@ TEST a_dns_owners_answer_is_journalled_dns_only(void) {
     ASSERT_EQ_FMT((unsigned)FIRC_DNS_DNS_ONLY, (unsigned)d->decision, "%u");
     ASSERT_EQ_FMT((unsigned)FIRC_DNS_RESOLVER_FALLBACK_TIMEOUT, (unsigned)d->resolver, "%u");
     ASSERT_STR_EQ("dns", d->group_name);
-    ASSERT_EQ_FMT(0u, (unsigned)d->fake.len, "%u");
+    ASSERT_EQ_FMT(0u, (unsigned)fake_at(d, 0).len, "%u");
     firc_recall_answer_t last;
     ASSERT(firc_recall_last_answer(firc_dns_pipeline_recall(f.p), &client, "ntc.example.com", FIRC_RECALL_V4,
                                    (int64_t)time(NULL), &last));
@@ -3386,18 +3529,18 @@ TEST a_hosts_answer_is_journalled_local(void) {
     ASSERT_EQ_FMT((unsigned)FIRC_DNS_RESOLVER_LOCAL, (unsigned)d->resolver, "%u");
     ASSERT_STR_EQ("hosts", d->group_name);
     ASSERT(d->group_id[0] != '\0');
-    ASSERT_EQ_FMT(0u, (unsigned)d->fake.len, "%u");
-    ASSERT_EQ_FMT(2u, (unsigned)d->n_reals, "%u");
-    ASSERT_EQ_FMT(4u, (unsigned)d->reals[0].len, "%u");
-    ASSERT_MEM_EQ(two, d->reals[0].b, 4);
-    ASSERT_MEM_EQ(two + 4, d->reals[1].b, 4);
+    ASSERT_EQ_FMT(0u, (unsigned)fake_at(d, 0).len, "%u");
+    ASSERT_EQ_FMT(2u, (unsigned)n_reals(d), "%u");
+    ASSERT_EQ_FMT(4u, (unsigned)real_at(d, 0).len, "%u");
+    ASSERT_MEM_EQ(two, real_at(d, 0).b, 4);
+    ASSERT_MEM_EQ(two + 4, real_at(d, 1).b, 4);
     ASSERT(ev[0].at >= before);
     const firc_event_dns_t *n = &ev[1].u.dns;
     ASSERT_STR_EQ("y.example.com", n->name);
     ASSERT_EQ_FMT(0u, (unsigned)n->client.len, "%u");
     ASSERT_EQ_FMT(2u, (unsigned)n->rcode, "%u");
     ASSERT_EQ_FMT((unsigned)FIRC_DNS_RESOLVER_UPSTREAM, (unsigned)n->resolver, "%u");
-    ASSERT_EQ_FMT(0u, (unsigned)n->n_reals, "%u");
+    ASSERT_EQ_FMT(0u, (unsigned)n_reals(n), "%u");
     ASSERT_EQ_FMT((unsigned)FIRC_DNS_HOSTS, (unsigned)n->decision, "%u");
     ASSERT_STR_EQ("hosts", n->group_name);
     rw_down(&f);
@@ -3728,6 +3871,8 @@ int main(int argc, char **argv)
     RUN_TEST(an_answer_with_a_real_address_beside_0_0_0_0_still_gets_a_fake);
     RUN_TEST(four_reals_give_four_fakes_each_behind_its_own_real);
     RUN_TEST(twelve_reals_leave_eight_records);
+    RUN_TEST(the_journal_pairs_every_fake_with_its_real);
+    RUN_TEST(the_journal_does_not_pair_a_fake_with_a_real_it_does_not_lead_to);
     RUN_TEST(the_answer_waits_while_any_one_of_its_fakes_has_no_rule);
     RUN_TEST(an_answer_of_only_unplaceable_reals_still_carries_one_fake_of_the_name);
     RUN_TEST(addresses_of_a_family_that_is_not_answered_make_no_entries);
@@ -3767,6 +3912,7 @@ int main(int argc, char **argv)
     RUN_TEST(an_aaaa_question_where_v6_cannot_be_routed_is_nodata_not_dropped);
     RUN_TEST(an_owner_whose_table_routes_no_v6_answers_nodata_and_its_neighbour_a_fake);
     RUN_TEST(the_chains_real_address_is_recorded_and_a_change_asks_for_a_commit);
+    RUN_TEST(a_chain_is_followed_whatever_the_case_of_its_names);
     RUN_TEST(a_rule_on_the_queried_name_fires_through_a_chain);
     RUN_TEST(an_upstream_that_fails_intermittently_is_not_an_outage);
     RUN_TEST(an_upstream_alternating_failures_is_one_outage);
@@ -3816,6 +3962,8 @@ int main(int argc, char **argv)
     RUN_TEST(a_scoped_list_group_does_not_cover_a_stranger);
     RUN_TEST(an_issued_answer_feeds_every_real_address);
     RUN_TEST(a_covered_answer_is_recalled_and_an_uncovered_one_is_not);
+    RUN_TEST(an_answer_left_as_it_came_is_seen_apart_from_the_recall);
+    RUN_TEST(an_unmatched_name_is_seen_and_never_recalled);
     RUN_TEST(a_servfail_after_an_issued_answer_does_not_overwrite_the_recall);
     RUN_TEST(each_address_answer_is_recalled_under_its_family_and_nothing_else_is);
     RUN_TEST(an_unowned_name_and_a_non_address_question_are_not_recalled);

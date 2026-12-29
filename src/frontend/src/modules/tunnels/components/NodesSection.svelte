@@ -8,6 +8,7 @@
   import { persistedState } from "../../../utils/persisted-state.svelte";
   import { busyText, noIperf3, speedtest } from "../speedtest.svelte";
   import type { TunnelsStore } from "../tunnels.svelte";
+  import NodeCard from "./NodeCard.svelte";
   import NodeRow from "./NodeRow.svelte";
 
   import {
@@ -51,6 +52,7 @@
   let probing = $state(false);
   let now = $state(Math.floor(Date.now() / 1000));
   let stateAge = $state(0);
+  let card = $state<string | null>(null);
 
   const live = $derived(store.stateOf(tunnel.id));
   const draft = $derived(JSON.stringify(plain([$state.snapshot(tunnel) as Tunnel])[0]));
@@ -77,6 +79,13 @@
   const folded = $derived(folds.current[foldKey] ?? rows.length > FOLD_FROM);
   const activeNames = $derived(live?.active ?? []);
   const savedOn = $derived(store.savedOf(tunnel.id)?.enable ?? false);
+  const cardRow = $derived(card === null ? undefined : rows.find((r) => r.key === card));
+
+  $effect(() => {
+    if (card === null || !preview || cardRow) return;
+    card = null;
+    toast.info(t("The node is gone from the tunnel"));
+  });
 
   function noMeasure(row: TunnelPreviewRow): string {
     if (tunnel.exclude.includes(row.key)) return t("Excluded nodes are not measured");
@@ -409,6 +418,7 @@
             {minimum}
             ports={ports.get(row.key) ?? []}
             onToggle={() => (tunnel.exclude = toggleExclude(tunnel.exclude, row.key))}
+            onOpen={() => (card = row.key)}
             onDrop={drop}
           />
         {/each}
@@ -422,6 +432,18 @@
         )}
       </div>
     {/if}
+  {/if}
+  {#if cardRow}
+    <NodeCard
+      {store}
+      {tunnel}
+      row={cardRow}
+      live={live?.nodes.find((n) => n.key === cardRow.key)}
+      probe={probes[cardRow.key]}
+      {now}
+      {stateAge}
+      onclose={() => (card = null)}
+    />
   {/if}
 </section>
 
@@ -520,7 +542,7 @@
   }
   .head {
     display: grid;
-    grid-template-columns: 1.5rem minmax(0, 3fr) minmax(0, 1.1fr) minmax(0, 1.3fr) 18rem 7rem 4rem;
+    grid-template-columns: 1.5rem minmax(0, 3.6fr) minmax(0, 1.1fr) minmax(0, 1.3fr) 18rem 7rem 4rem;
     gap: 0.5rem;
     padding: 0.35rem 0.6rem;
     color: var(--text-2);

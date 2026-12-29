@@ -82,7 +82,7 @@ static firc_group_t *pin_group(uint8_t id, const char *name, const char *type, c
     g->enable = true;
     firc_rule_t *r = firc_rule_new();
     r->id = (firc_id_t){{id, 1, 0, 0}};
-    firc_strset(&r->type, type);
+    firc_rule_set_type(r, type);
     firc_strset(&r->rule, text);
     r->enable = true;
     if (tcp != NULL) { r->strategy_tcp = strdup(tcp); }

@@ -50,8 +50,10 @@ extern char **environ;
 
 static const char k_inb_verb[] = "inbounds\n";
 static const char k_wake_verb[] = "wake\n";
+static const char k_first_verb[] = "first\n";
 static const char k_epoch_verb[] = "epoch ";
 static const char k_clear_verb[] = "clear\n";
+static const char k_order_verb[] = "order\n";
 static const char k_fallback_verb[] = "fallback ";
 static const char k_svc_verb[] = "svc ";
 static const char k_net_verb[] = "net\n";
@@ -78,6 +80,11 @@ typedef struct ask {
     firc_dsy_entry_t *rows;
     size_t n;
     firc_dsy_ask_fn fn;
+    firc_tun_flow_t *flows;
+    size_t n_flows;
+    int *pos;
+    size_t n_pos;
+    firc_tun_flows_fn flows_fn;
     void *ud;
 } ask_t;
 
@@ -144,6 +151,7 @@ typedef struct slot {
     bool demand;
     bool owed;
     bool net_owed;
+    bool order_owed;
     firc_dsy_entry_t dsy[FIRC_TUN_DSY_KEEP];
     size_t n_dsy;
     uint32_t n_keys;
@@ -364,7 +372,14 @@ static void ask_done(ask_t *a, firc_err_t err)
     }
     *at = a->next;
     drop_timer(a->sl->s, &a->timer);
-    a->fn(err, a->rows, a->n, a->ud);
+    if (a->flows_fn != NULL) {
+        a->flows_fn(err, a->flows, a->n_flows, a->ud);
+        a->flows = NULL;
+    } else {
+        a->fn(err, a->rows, a->n, a->ud);
+    }
+    free(a->flows);
+    free(a->pos);
     free(a->rows);
     free(a);
 }
@@ -896,11 +911,19 @@ static bool known_index(const slot_t *sl, int index)
     return !sl->drift && index >= 0 && (size_t)index < sl->n_ix;
 }
 
+static size_t g_node_walks;
+
+size_t firc_tunsup_node_walks_for_test(void)
+{
+    return g_node_walks;
+}
+
 static int pos_of(const slot_t *sl, int index)
 {
     if (!known_index(sl, index)) {
         return -1;
     }
+    g_node_walks++;
     for (size_t i = 0; i < sl->cfg.n_src; i++) {
         if (sl->cfg.src[i].kind == FIRC_TUN_SRC_LINK && link_hash(sl->cfg.src[i].link) == sl->ix[index]) {
             return (int)i;
@@ -1090,10 +1113,12 @@ static void keep_dsy(slot_t *sl, const firc_tev_t *ev)
 static void on_ask_line(slot_t *sl, const firc_tev_t *ev)
 {
     ask_t *a = ask_find(sl, ev->req);
-    if (a == NULL) {
+    if (a == NULL || (a->flows_fn != NULL) != (ev->kind == FIRC_TEV_FLOWEND)) {
         return;
     }
-    if (ev->kind == FIRC_TEV_DSYEND) {
+    if (ev->kind == FIRC_TEV_FLOWEND) {
+        ask_done(a, FIRC_OK);
+    } else if (ev->kind == FIRC_TEV_DSYEND) {
         if (a->rows != NULL && a->n != (size_t)ev->count) {
             firc_log_from(FIRC_LOG_WARN, sl->cfg.device, "strategy memory: %zu of %d names were readable", a->n, ev->count);
         }
@@ -1140,9 +1165,53 @@ static void keep_own(slot_t *sl, const firc_tev_t *ev)
     o->n_names = ev->n_own_names;
 }
 
+static int flow_pos(const slot_t *sl, ask_t *a, int index)
+{
+    if (!known_index(sl, index)) {
+        return -1;
+    }
+    if (a->pos == NULL) {
+        a->pos = calloc(sl->n_ix, sizeof *a->pos);
+        a->n_pos = a->pos != NULL ? sl->n_ix : 0;
+    }
+    if ((size_t)index >= a->n_pos) {
+        return pos_of(sl, index);
+    }
+    if (a->pos[index] == 0) {
+        a->pos[index] = pos_of(sl, index) + 2;
+    }
+    return a->pos[index] - 2;
+}
+
+static void on_flow_line(slot_t *sl, const char *line, size_t len)
+{
+    uint32_t req = 0;
+    firc_tun_flow_t f;
+    if (!firc_tun_flow_parse(line, len, &req, &f)) {
+        return;
+    }
+    ask_t *a = ask_find(sl, req);
+    if (a == NULL || a->flows_fn == NULL || a->n_flows >= FIRC_TUN_FLOWS_MAX) {
+        return;
+    }
+    if (a->n_flows % 256 == 0) {
+        firc_tun_flow_t *v = realloc(a->flows, (a->n_flows + 256) * sizeof *v);
+        if (v == NULL) {
+            return;
+        }
+        a->flows = v;
+    }
+    f.pos = flow_pos(sl, a, f.index);
+    a->flows[a->n_flows++] = f;
+}
+
 static void on_out_line(const char *line, size_t len, void *ud)
 {
     slot_t *sl = ud;
+    if (len > 5 && memcmp(line, "flow ", 5) == 0) {
+        on_flow_line(sl, line, len);
+        return;
+    }
     firc_tev_t ev;
     firc_tun_event_parse(line, len, &ev);
     if (sl->terminating && (ev.kind == FIRC_TEV_READY || ev.kind == FIRC_TEV_ACTIVE || ev.kind == FIRC_TEV_NO_NODE ||
@@ -1164,6 +1233,10 @@ static void on_out_line(const char *line, size_t len, void *ud)
         if (sl->net_owed) {
             sl->net_owed = false;
             send_net(sl);
+        }
+        if (sl->order_owed) {
+            sl->order_owed = false;
+            (void)firc_tunsup_command(sl->s, sl->cfg.id, FIRC_TUN_CMD_ORDER, NULL, 0, NULL, 0);
         }
         break;
     case FIRC_TEV_NODES:
@@ -1220,6 +1293,7 @@ static void on_out_line(const char *line, size_t len, void *ud)
         return;
     case FIRC_TEV_DSYROW:
     case FIRC_TEV_DSYEND:
+    case FIRC_TEV_FLOWEND:
         on_ask_line(sl, &ev);
         return;
     case FIRC_TEV_DSYOWN:
@@ -1588,6 +1662,7 @@ static void spawn_past(slot_t *sl, bool open)
     firc_tunsup_t *s = sl->s;
     const firc_tunnel_t *t = &sl->cfg;
     sl->net_owed = false;
+    sl->order_owed = false;
     sl->deferred = must_wait(sl);
     if (sl->deferred) {
         firc_log_from(FIRC_LOG_INFO, t->device, "waiting for the previous process to exit");
@@ -2616,9 +2691,10 @@ static firc_err_t desync_line(const slot_t *sl, firc_tun_cmd_t kind, const char 
     if (!sl->cfg.desync) {
         return FIRC_ERR_STATE;
     }
-    if (kind == FIRC_TUN_CMD_CLEAR) {
-        *n = sizeof k_clear_verb - 1;
-        memcpy(line, k_clear_verb, *n);
+    if (kind == FIRC_TUN_CMD_CLEAR || kind == FIRC_TUN_CMD_ORDER) {
+        const char *verb = kind == FIRC_TUN_CMD_CLEAR ? k_clear_verb : k_order_verb;
+        *n = strlen(verb);
+        memcpy(line, verb, *n);
         return FIRC_OK;
     }
     if (kind == FIRC_TUN_CMD_FALLBACK) {
@@ -2653,11 +2729,16 @@ firc_err_t firc_tunsup_command(firc_tunsup_t *s, const char *id, firc_tun_cmd_t 
 {
     assert(pthread_equal(s->loop_thread, pthread_self()));
     slot_t *sl = find_slot(s, id);
+    if (kind == FIRC_TUN_CMD_ORDER && sl != NULL && sl->cfg.desync && sl->pid > 0 && !sl->ready && !sl->terminating) {
+        sl->order_owed = true;
+        return FIRC_OK;
+    }
     if (!live(sl)) {
         return FIRC_ERR_STATE;
     }
     char verb_line[sizeof k_epoch_verb + 16];
-    if (kind == FIRC_TUN_CMD_EPOCH || kind == FIRC_TUN_CMD_CLEAR || kind == FIRC_TUN_CMD_FALLBACK) {
+    if (kind == FIRC_TUN_CMD_EPOCH || kind == FIRC_TUN_CMD_CLEAR || kind == FIRC_TUN_CMD_ORDER ||
+        kind == FIRC_TUN_CMD_FALLBACK) {
         size_t vn = 0;
         firc_err_t verr = desync_line(sl, kind, text, len, verb_line, &vn);
         if (verr != FIRC_OK) {
@@ -2686,8 +2767,8 @@ firc_err_t firc_tunsup_command(firc_tunsup_t *s, const char *id, firc_tun_cmd_t 
         }
     }
     char *framed = NULL;
-    if (kind == FIRC_TUN_CMD_INBOUNDS || kind == FIRC_TUN_CMD_WAKE) {
-        const char *verb = kind == FIRC_TUN_CMD_WAKE ? k_wake_verb : k_inb_verb;
+    if (kind == FIRC_TUN_CMD_INBOUNDS || kind == FIRC_TUN_CMD_WAKE || kind == FIRC_TUN_CMD_FIRST) {
+        const char *verb = kind == FIRC_TUN_CMD_WAKE ? k_wake_verb : kind == FIRC_TUN_CMD_FIRST ? k_first_verb : k_inb_verb;
         size_t vl = strlen(verb);
         framed = malloc(vl + len + 1);
         if (framed == NULL) {
@@ -2754,6 +2835,36 @@ firc_err_t firc_tunsup_desync_ask(firc_tunsup_t *s, const char *id, const char *
     if (err != FIRC_OK) {
         drop_timer(s, &a->timer);
         free(a->rows);
+        free(a);
+        return err;
+    }
+    a->next = sl->asks;
+    sl->asks = a;
+    return FIRC_OK;
+}
+
+firc_err_t firc_tunsup_flows_ask(firc_tunsup_t *s, const char *id, int wait_ms, firc_tun_flows_fn fn, void *ud)
+{
+    assert(pthread_equal(s->loop_thread, pthread_self()));
+    slot_t *sl = find_slot(s, id);
+    if (!live(sl)) {
+        return FIRC_ERR_STATE;
+    }
+    ask_t *a = calloc(1, sizeof *a);
+    if (a == NULL) {
+        return FIRC_ERR_NOMEM;
+    }
+    *a = (ask_t){.sl = sl, .flows_fn = fn, .ud = ud};
+    s->ask_seq = s->ask_seq == UINT32_MAX ? 1 : s->ask_seq + 1;
+    a->req = s->ask_seq;
+    char line[32];
+    int len = snprintf(line, sizeof line, "flows %" PRIu32 "\n", a->req);
+    firc_err_t err = firc_loop_add_timer(s->loop, (uint64_t)wait_ms, 0, ask_late, a, &a->timer);
+    if (err == FIRC_OK) {
+        err = send_text(sl, line, (size_t)len);
+    }
+    if (err != FIRC_OK) {
+        drop_timer(s, &a->timer);
         free(a);
         return err;
     }

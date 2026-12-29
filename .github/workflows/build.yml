@@ -276,6 +276,8 @@ jobs:
       - name: Collect and verify package
         id: package_outputs
         if: steps.toolchain.outputs.ready == 'true'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
         run: |
           set -eu
           if [ -n "${{ steps.toolchain.outputs.entware_config }}" ]; then
@@ -319,6 +321,7 @@ jobs:
                 exit 1
               fi
               tar -xzOf "$data_archive" "$binary_member" > "$binary"
+              [ "$bin_name" = tunvless ] && cp "$binary" .build/tunvless.bin
 
               readelf -h "$binary"
               readelf -l "$binary"
@@ -386,13 +389,41 @@ jobs:
             done
             # the payload must carry the init script, the hook and the configs
             payload_list=$(tar -tzf "$data_archive")
+            licenses="LICENSE desync.NOTICE go.LICENSE wolfssl.COPYING wolfssl.LICENSING ngtcp2.COPYING brotli.LICENSE zlib.LICENSE zstd.LICENSE"
             for f in opt/etc/init.d/S99firc opt/etc/ndm/netfilter.d/100-firc opt/etc/ndm/iflayerchanged.d/100-firc \
-                     opt/etc/firc/firc.conf opt/etc/firc/groups.yaml; do
+                     opt/etc/firc/firc.conf opt/etc/firc/groups.yaml $(printf 'opt/share/licenses/firc/%s ' $licenses libatomic.NOTICE); do
               echo "$payload_list" | grep -Eq "^(\./)?$f\$" || { echo "data.tar.gz has no $f" >&2; exit 1; }
             done
 
+            top="tunvless-${PKG_VERSION}-${{ matrix.name }}"
+            stage=".build/stage/$top"
+            mkdir -p "$stage/licenses"
+            install -m 0755 .build/tunvless.bin "$stage/tunvless"
+            cp docs/control.md "$stage/control.md"
+            for l in $licenses; do
+              tar -xzOf "$data_archive" "$(echo "$payload_list" | grep -E "^(\./)?opt/share/licenses/firc/$l\$")" > "$stage/licenses/$l"
+              [ -s "$stage/licenses/$l" ] || { echo "licenses/$l is empty" >&2; exit 1; }
+            done
+            {
+              echo "repository ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+              [ -z "$RELEASE_TAG" ] || echo "tag $RELEASE_TAG"
+              echo "commit $(git rev-parse HEAD)"
+              echo "sources src/tunvless/build/<name>/fetch.sh at that commit: each library's URL and SHA-256"
+              for l in wolfssl zlib brotli zstd ngtcp2; do
+                v=$(sed -n 's/^[A-Z0-9]*_VERSION=//p' "src/tunvless/build/$l/fetch.sh")
+                [ -n "$v" ] || { echo "no pinned version of $l" >&2; exit 1; }
+                echo "$l $v"
+              done
+            } > "$stage/SOURCE"
+            cat "$stage/SOURCE"
+            archive=".build/tunvless_${PKG_VERSION}-${PKG_REVISION}_${{ matrix.name }}.tar.gz"
+            tar -C .build/stage -czf "$archive" --owner=0 --group=0 "$top"
+            tar -tzvf "$archive"
+
             echo "package_1_path=$package" >> "$GITHUB_OUTPUT"
             echo "package_1_name=$(basename "$package")" >> "$GITHUB_OUTPUT"
+            echo "package_2_path=$archive" >> "$GITHUB_OUTPUT"
+            echo "package_2_name=$(basename "$archive")" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Upload package artifact 1
@@ -404,14 +435,24 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+      - name: Upload package artifact 2
+        if: ${{ github.event.release.tag_name == '' && inputs.release_tag == '' && steps.package_outputs.outputs.package_2_path != '' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.package_outputs.outputs.package_2_name }}
+          path: ${{ steps.package_outputs.outputs.package_2_path }}
+          if-no-files-found: error
+          compression-level: 0
+
       - name: Upload package assets to release
         if: ${{ github.event.release.tag_name != '' || inputs.release_tag != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
           PACKAGE_1: ${{ steps.package_outputs.outputs.package_1_path }}
+          PACKAGE_2: ${{ steps.package_outputs.outputs.package_2_path }}
         run: |
-          for package in "$PACKAGE_1"; do
+          for package in "$PACKAGE_1" "$PACKAGE_2"; do
             if [ -n "$package" ]; then
               gh release upload "$RELEASE_TAG" "$package" \
                 --repo "$GITHUB_REPOSITORY" \

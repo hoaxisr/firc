@@ -10,6 +10,7 @@ const AUTOLIST = {
   "app.autolist.enabled": true,
   "app.autolist.mode": "candidates",
   "app.autolist.group": "",
+  "app.autolist.keepSubdomains": false,
   "app.autolist.failThreshold": 3,
   "app.autolist.failTime": 60,
   "app.autolist.retransThreshold": 3,
@@ -157,6 +158,38 @@ test("the recheck interval is shown in hours and saved in seconds", async ({ pag
   await dialog.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByRole("dialog")).toBeHidden();
   expect(puts).toEqual([{ settings: { "app.autolist.recheckInterval": 43200 } }]);
+});
+
+test("«Не обрезать поддомены» says its price and is saved as a live switch", async ({ page }) => {
+  const puts: unknown[] = [];
+  const body = answer({ ...AUTOLIST });
+  body.classes = { ...body.classes, "app.autolist.keepSubdomains": "live" };
+  await openSettings(
+    page,
+    async (r) => {
+      if (r.request().method() === "PUT") {
+        puts.push(r.request().postDataJSON());
+        await r.fulfill({
+          json: { applied: ["app.autolist.keepSubdomains"], pendingRestart: [] },
+        });
+        return;
+      }
+      await r.fulfill({ json: body });
+    },
+    { groups: GROUPS, locale: "ru" },
+  );
+  const field = row(page, "app.autolist.keepSubdomains");
+  await expect(field).toContainText("Добавляется cdn.example.com, а не весь example.com.");
+  await expect(field).toContainText("понадобится несколько правил");
+  const toggle = field.getByRole("switch", { name: "Не обрезать поддомены" });
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-checked", "true");
+  await page.getByRole("button", { name: "Сохранить", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Сохранить", exact: true }).click();
+  await expect(page.getByRole("dialog")).toBeHidden();
+  expect(puts).toEqual([{ settings: { "app.autolist.keepSubdomains": true } }]);
 });
 
 test("a recheck interval that is not a whole hour reads as decimal hours", async ({ page }) => {

@@ -39,6 +39,7 @@ struct firc_sub_job {
     uint8_t expected_hash[FIRC_SHA256_DIGEST_LEN];
     uint64_t seq;
     bool cache_first;
+    firc_group_list_t *shell;
 };
 
 typedef enum firc_sub_event_kind {
@@ -105,7 +106,6 @@ firc_err_t firc_sub_worker_start(firc_sub_worker_t *w);
 /* Raises the cancel token, joins the thread, frees whatever was still queued. NULL-safe. */
 void firc_sub_worker_free(firc_sub_worker_t *w);
 
-/* Takes ownership of job->url even on error; folds by group_id (waiting replaced, running gets a follow-up). */
 firc_err_t firc_sub_worker_enqueue(firc_sub_worker_t *w, firc_sub_job_t *job);
 
 void firc_sub_worker_cut_group(firc_sub_worker_t *w, firc_id_t group_id);

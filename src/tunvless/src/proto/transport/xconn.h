@@ -16,6 +16,9 @@
 #define XC_FREE_KEEP       16
 #define XC_OUT_HIGH        (256 * 1024)
 #define XC_OUT_LOW         (64 * 1024)
+#define XC_SHARE           64
+#define XC_NOTSENT         16384
+#define XC_LOOP_CAP        (16 * XC_OUT_HIGH)
 #define XC_CTL_MAX         (256 * 1024)
 #define XC_CTL_HOLD        (128 * 1024)
 #define XC_CTL_RESUME      (64 * 1024)
@@ -64,12 +67,13 @@ struct xc_st {
     uint32_t disc;
     uint64_t wu_at, read_ms;
     struct h2m_in in;
+    uint64_t mark;
 };
 
 struct xconn {
     struct xc_ref ref;
     int state, rc, done;
-    uint8_t shared, retired;
+    uint8_t shared, retired, counted;
     struct tr_node node;
     struct tr_link link;
     struct h2m h2;
@@ -87,6 +91,7 @@ struct xconn {
     size_t stage_pay;
     struct xc_q out;
     size_t q_pay, pend_n, q_ctl, stage_ctl;
+    uint64_t out_n;
     int64_t held_n;
     uint8_t in_dial, listed, oom, discard, pend_due, nown_due, paused;
     uint16_t pend_at;
@@ -131,6 +136,8 @@ void xs_close_code(struct xs *s, uint32_t code);
 long xs_room(const struct xs *s);
 long xc_post_room(const struct xconn *x, size_t n);
 int  xc_slot_free(const struct xconn *x);
+int  xc_lets_in(const struct xconn *x);
+void xconn_count(struct xconn *x);
 size_t xc_pend_free(void);
 int  xs_send(const struct xs *s, const unsigned char *d, size_t n, int end);
 int  xs_send_q(const struct xs *s, struct xc_q *q, size_t n, int end);

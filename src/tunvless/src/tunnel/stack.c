@@ -238,7 +238,6 @@ struct conn {
     uint8_t answered;
     uint8_t mux;
     uint8_t fm_wait;
-    uint8_t no_due;
     uint8_t fin_up;
     uint8_t raw;
     uint8_t ask;
@@ -346,8 +345,6 @@ _Static_assert(EARLY_CAP <= 65535, "EARLY_CAP fits the unscaled window field of 
  * node's congestion window): with a fast close node it stuck at 100-200 KB (148, 151 and 1382
  * Mbit/s in three runs instead of 1286-1349). A brake "65535 while more than 65535 bytes are
  * unsent in the socket" (SIOCOUTQNSD) made the window flap (1079 Mbit/s instead of 1404).
- * Behind a narrow link the loop, shared by all its connections, blocks in the write to the node
- * (SO_SNDTIMEO) and other connections' ACKs wait in the TUN queue; that happens with any window.
  * The client's window towards us (client_room) is unaffected.
  */
 #define RCV_WND_MIN 65535u        /* what fits in the window field unscaled */
@@ -598,6 +595,11 @@ static void node_sock_silence(int fd) {
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
 }
 
+static void link_silence(const struct conn *c) {
+    node_sock_silence(c->fd);
+    if (g_dl->ops->fd_up) node_sock_silence(g_dl->ops->fd_up(SESS(c)));
+}
+
 /* The link was cut, not closed: the TCP socket is in CLOSE — the kernel cut it by time (the
  * silence threshold above) or the node sent RST. A close by the node (FIN) leaves CLOSE_WAIT and
  * a protocol parse error leaves ESTABLISHED; neither counts as cut. Not TCP: unknown, 0. */
@@ -689,6 +691,7 @@ static __thread int g_worker;
  * The diagnostic counters read the clock themselves: they measure what happens inside a turn. */
 static __thread uint64_t g_now_ns;
 static __thread time_t g_now_s;
+static __thread time_t g_asked_s;
 
 #define KB_PERIOD_NS 1000000000ull
 #define KB_EARLY 0x80000000ull
@@ -1291,7 +1294,7 @@ static int flow_link(struct conn *c, int spare_ok) {
     }
     if (spare_ok && g_spare_want > 0 && spare_checkout(SESS(c)) == 0) {
         c->fd = d->fd(SESS(c));
-        node_sock_silence(c->fd);
+        link_silence(c);
         return 0;
     }
     int qr = conn_submit(c);
@@ -1621,16 +1624,17 @@ static long conn_room(const struct conn *c) {
     return g_dl->ops->room(g_dl->ctx, SESS(c));
 }
 
+static int conn_holds(const struct conn *c) {
+    return c->fm_wait == 2 || (c->fm_wait && g_dl->ops->fd_up);
+}
+
 static int conn_due(struct conn *c, uint64_t now_ms, int *next_ms) {
     *next_ms = -1;
-    if (c->no_due || !g_dl->ops->due) return 0;
+    if (c->fm_wait == 2 || !g_dl->ops->due) return 0;
     int dr = g_dl->ops->due(SESS(c), now_ms, next_ms);
     if (dr == SEND_REDIAL) return conn_redial(c) == 0 ? SEND_REDIAL : -1;
     if (dr != SEND_OK) return -1;
-    if (*next_ms == -2) {
-        c->no_due = 1;
-        *next_ms = -1;
-    }
+    if (c->fm_wait && *next_ms < 0) c->last = g_now_s;
     c->fm_wait = (uint8_t)(*next_ms < 0 ? 0 : *next_ms ? 1 : 2);
     return 0;
 }
@@ -2217,7 +2221,10 @@ static int downstream_pump(struct conn *c, const struct tun_dev *tun, struct soc
     TR("%zu bytes from server\n", got);
 
     if (pair && (pair->count || (got <= RTX_START / 2 && g_dl->ops->pair_ready(g_dl->ctx, s, rx, got)))) {
-        return g_dl->ops->deliver(g_dl->ctx, s, 0, rx, got, pair_collect, pair) ? -1 : 0;
+        if (g_dl->ops->deliver(g_dl->ctx, s, 0, rx, got, pair_collect, pair)) return -1;
+        int dr = conn_due(c, g_now_ns / 1000000, &next);
+        if (dr == SEND_REDIAL) return PUMP_REDIAL;
+        return dr ? PUMP_DUE : 0;
     }
     struct emit_ctx e = { .c = c, .tun = tun, .total = 0 };
     if (g_dl->ops->deliver(g_dl->ctx, s, c->is_udp, rx, got,
@@ -2516,7 +2523,7 @@ static void drain_conn(struct conn *c, const struct tun_dev *tun);
 static int send_or_wait(struct conn *c, const struct tun_dev *tun, const unsigned char *d,
                         size_t n) {
     int sr = upstream_send(c, d, n);
-    if (sr != SEND_AGAIN || c->mux) return sr;
+    if (sr != SEND_AGAIN || c->mux || c->fm_wait == 2) return sr;
     struct pollfd sp = { .fd = c->fd, .events = POLLIN };
     if (!(g_dl->ops->caps & DC_ACK_PACED) && client_can_take_record(c) &&
         poll(&sp, 1, 5) > 0 && (sp.revents & POLLIN)) {
@@ -2989,7 +2996,7 @@ static void drain_conn_reads(struct conn *c, const struct tun_dev *tun) {
             return;
         }
         struct sock_pair pair = { .count = 0 };
-        int allowed = c->sock && !c->ib && !c->is_udp && !c->mux && c->no_due &&
+        int allowed = c->sock && !c->ib && !c->is_udp && !c->mux &&
                       !c->rtx.len && d->pair_ready && reads + 1 < DRAIN_MAX_READS &&
                       g_rx_total - drained_from <= DRAIN_MAX_BYTES - RTX_START;
         int pr = downstream_pump(c, tun, allowed ? &pair : NULL);
@@ -3041,7 +3048,7 @@ static void drain_conn_reads(struct conn *c, const struct tun_dev *tun) {
 static int sock_read(struct conn *c, const struct tun_dev *tun) {
     unsigned char *buf = g_ls->sock;
     size_t total = 0;
-    while (!c->early && !c->client_fin && !c->srv_closed && total < DRAIN_MAX_BYTES) {
+    while (!c->early && !c->client_fin && !c->srv_closed && c->fm_wait != 2 && total < DRAIN_MAX_BYTES) {
         if (conn_raw_ready(c, DIAL_RAW_TX)) {
             conn_raw_drive(c, DIAL_RAW_TX, DRAIN_MAX_BYTES - total);
             return 0;
@@ -3102,7 +3109,7 @@ static int conn_ready(struct conn *c, const struct tun_dev *tun) {
     c->pending = 0;
     if (!c->mux) {
         c->fd = d->fd(SESS(c));
-        if (c->rc == 0) node_sock_silence(c->fd);
+        if (c->rc == 0) link_silence(c);
     }
     if (c->client_gone) {
         /* The client gave up during the handshake. Nobody to answer: close both the flow to the
@@ -3288,7 +3295,7 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     }
 
     if (!(c->raw & RAW_ACTIVE) && c->client_fin && !c->srv_closed &&
-        (c->fin_up || !g_dl->ops->finish) && g_now_s - c->last > half_closed_wait(c)) {
+        (c->fin_up || !g_dl->ops->finish) && !conn_holds(c) && g_now_s - c->last > half_closed_wait(c)) {
         c->srv_closed = 1;
         c->closed_at = now;
     }
@@ -3441,6 +3448,8 @@ struct loop {
     struct tcp_lane *tcp;
     uint64_t stats_at, loop_at, spare_at;
     unsigned nodes_seen, tcp6_offs;
+    int flow_slot;
+    uint32_t flow_seen;
     struct mux_host mh;
     struct epoll_event evs[EVS_MAX];
     unsigned char pkt[TUNNEL_BUF];
@@ -4563,7 +4572,7 @@ static void sock_set(struct loop *L, struct conn *c, unsigned arm) {
 
 static void sock_arm(struct loop *L, struct conn *c) {
     long room = c->raw & DIAL_RAW_TX ? -1 : conn_room(c);
-    unsigned arm = (!c->early && !c->client_fin && !c->srv_closed && room != 0 &&
+    unsigned arm = (!c->early && !c->client_fin && !c->srv_closed && room != 0 && c->fm_wait != 2 &&
                     !conn_raw_pending(c, DIAL_RAW_TX) ? ARM_IN : 0u) |
                    (c->rtx.len || conn_raw_pending(c, DIAL_RAW_RX) ? ARM_OUT : 0u);
     if (!arm && !c->srv_closed && (c->raw & RAW_ACTIVE)) arm = ARM_ERR;
@@ -4600,7 +4609,7 @@ static int conn_redial(struct conn *c) {
     if (g_loop && c->fd >= 0) epoll_ctl(g_loop->ep, EPOLL_CTL_DEL, c->fd, NULL);
     c->armed = 0;
     c->fd = -1;
-    c->fm_wait = !c->no_due;
+    c->fm_wait = 1;
     __atomic_store_n(&c->done, 0, __ATOMIC_RELEASE);
     c->pending = 1;
     if (conn_submit(c) != 0) {
@@ -4628,6 +4637,147 @@ static void mux_wake(void *arg, uint16_t owner, unsigned what, int rc) {
     if (what & XW_ROOM) room_watch(c);
 }
 
+#define FLOW_LOOPS 64
+#define FLOW_ROWS 4096
+#define FLOW_WAIT_MS 200
+
+struct flow_row {
+    union fk_addr a, d;
+    uint16_t port, dport;
+    uint8_t v6, udp;
+    struct dial_play play;
+};
+
+static struct flow_slot {
+    struct loop *L;
+    int efd;
+    uint32_t done;
+    struct flow_row *rows;
+    size_t n;
+} g_flow[FLOW_LOOPS];
+static pthread_mutex_t g_flow_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_flow_req;
+static int g_flow_busy;
+
+static void flow_join(struct loop *L) {
+    L->flow_slot = -1;
+    L->flow_seen = __atomic_load_n(&g_flow_req, __ATOMIC_ACQUIRE);
+    pthread_mutex_lock(&g_flow_mu);
+    for (int i = 0; i < FLOW_LOOPS && L->flow_slot < 0; i++)
+        if (!g_flow[i].L) {
+            g_flow[i] = (struct flow_slot){ .L = L, .efd = L->efd, .done = L->flow_seen };
+            L->flow_slot = i;
+        }
+    pthread_mutex_unlock(&g_flow_mu);
+}
+
+static void flow_leave(struct loop *L) {
+    if (L->flow_slot < 0) return;
+    pthread_mutex_lock(&g_flow_mu);
+    free(g_flow[L->flow_slot].rows);
+    g_flow[L->flow_slot] = (struct flow_slot){ 0 };
+    pthread_mutex_unlock(&g_flow_mu);
+    L->flow_slot = -1;
+}
+
+static void flow_pass(struct loop *L) {
+    uint32_t req = __atomic_load_n(&g_flow_req, __ATOMIC_ACQUIRE);
+    if (req == L->flow_seen || L->flow_slot < 0) return;
+    L->flow_seen = req;
+    struct flow_row *v = g_live_n ? malloc((size_t)g_live_n * sizeof *v) : NULL;
+    size_t n = 0;
+    for (int li = 0; v && g_dl->ops->plays && li < g_live_n; li++) {
+        const struct conn *c = &g_conns[g_live[li]];
+        if (c->ib || c->pending) continue;
+        struct flow_row *r = &v[n];
+        *r = (struct flow_row){ .a = c->key.src, .d = c->key.dst, .port = c->key.sport, .dport = c->key.dport,
+                                .udp = c->is_udp, .v6 = c->key.v6, .play = { .index = -1 } };
+        if (c->sock) {
+            struct cm_real od = cm_real_of(&c->odst);
+            memcpy(r->d.b, od.b, sizeof r->d.b);
+            r->v6 = od.v6;
+        }
+        g_dl->ops->plays(g_dl->ctx, SESS(c), &r->play);
+        if (r->play.index >= 0 || r->play.fallback || r->play.id[0]) n++;
+    }
+    pthread_mutex_lock(&g_flow_mu);
+    struct flow_slot *s = &g_flow[L->flow_slot];
+    if (s->done != req) {
+        free(s->rows);
+        s->rows = v;
+        s->n = n;
+        s->done = req;
+        v = NULL;
+    }
+    pthread_mutex_unlock(&g_flow_mu);
+    free(v);
+}
+
+static int flow_waiting(uint32_t req) {
+    int left = 0;
+    for (int i = 0; i < FLOW_LOOPS; i++)
+        if (g_flow[i].L && g_flow[i].done != req) left++;
+    return left;
+}
+
+static void *flow_list(void *arg) {
+    uint32_t req = (uint32_t)(uintptr_t)arg;
+    pthread_mutex_lock(&g_flow_mu);
+    __atomic_store_n(&g_flow_req, req, __ATOMIC_RELEASE);
+    for (int i = 0; i < FLOW_LOOPS; i++)
+        if (g_flow[i].L && g_flow[i].done != req) efd_wake(g_flow[i].efd);
+    pthread_mutex_unlock(&g_flow_mu);
+    struct timespec step = { 0, 2000000 };
+    uint64_t end = now_ns() + FLOW_WAIT_MS * 1000000ull;
+    while (now_ns() < end) {
+        pthread_mutex_lock(&g_flow_mu);
+        int left = flow_waiting(req);
+        pthread_mutex_unlock(&g_flow_mu);
+        if (!left) break;
+        nanosleep(&step, NULL);
+    }
+    struct flow_row *got[FLOW_LOOPS];
+    size_t got_n[FLOW_LOOPS], k = 0;
+    pthread_mutex_lock(&g_flow_mu);
+    for (int i = 0; i < FLOW_LOOPS; i++)
+        if (g_flow[i].done == req && g_flow[i].rows) {
+            got[k] = g_flow[i].rows;
+            got_n[k++] = g_flow[i].n;
+            g_flow[i].rows = NULL;
+        }
+    pthread_mutex_unlock(&g_flow_mu);
+    size_t sent = 0;
+    int ok = 1;
+    for (size_t j = 0; j < k; j++) {
+        for (size_t i = 0; ok && i < got_n[j] && sent < FLOW_ROWS; i++, sent++) {
+            const struct flow_row *r = &got[j][i];
+            char a[INET6_ADDRSTRLEN], d[INET6_ADDRSTRLEN];
+            inet_ntop(r->v6 ? AF_INET6 : AF_INET, r->a.b, a, sizeof a);
+            inet_ntop(r->v6 ? AF_INET6 : AF_INET, r->d.b, d, sizeof d);
+            ok = ctl_emit_flow(req, r->udp, a, r->port, d, r->dport, &r->play);
+        }
+        free(got[j]);
+    }
+    if (ok) ctl_emit_flowend(req, sent);
+    __atomic_store_n(&g_flow_busy, 0, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+void stack_flows(uint32_t req) {
+    if (__atomic_exchange_n(&g_flow_busy, 1, __ATOMIC_ACQ_REL)) return;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    tstack_set(&a, 128 * 1024);
+    pthread_t th;
+    int err = pthread_create(&th, &a, flow_list, (void *)(uintptr_t)req);
+    pthread_attr_destroy(&a);
+    if (err) {
+        __atomic_store_n(&g_flow_busy, 0, __ATOMIC_RELEASE);
+        fprintf(stderr, LOG_W "flows not listed: %s\n", strerror(err));
+    }
+}
+
 static void loop_mux(struct loop *L) {
     g_loop = L;
     g_mux_tun = &L->tun;
@@ -4650,6 +4800,7 @@ static void mux_pass(int phase) {
 
 static int loop_open(struct loop *L, const struct tun_dev *tun, int own) {
     memset(L, 0, offsetof(struct loop, evs));
+    L->flow_slot = -1;
     L->tun = *tun;
     L->efd = L->ctl = L->ibw = -1;
     L->own = (uint8_t)(own != 0);
@@ -4688,10 +4839,12 @@ static int loop_open(struct loop *L, const struct tun_dev *tun, int own) {
         if (ifd >= 0 && epoll_ctl(L->ep, EPOLL_CTL_ADD, ifd, &e) == 0) L->ibw = ifd;
     }
     loop_mux(L);
+    flow_join(L);
     return 0;
 }
 
 static void loop_close(struct loop *L) {
+    flow_leave(L);
     if (g_loop == L) {
         g_loop = NULL;
         g_mux_tun = NULL;
@@ -4714,6 +4867,8 @@ static int loop_turn(struct loop *L, int max_ms) {
     uint64_t now = now_ns();
     g_now_ns = now;
     g_now_s = (time_t)(now / 1000000000ull);
+    int ask_all = g_asked_s != g_now_s;
+    g_asked_s = g_now_s;
     tcp6_pass(L);
 
     if (L->loop_at) {
@@ -4746,6 +4901,7 @@ static int loop_turn(struct loop *L, int max_ms) {
             continue;
         }
         if (c->fm_wait && c->srv_closed) c->fm_wait = 0;
+        if (c->fm_wait == 2 && ask_all) c->fm_wait = 1;
         if (c->fm_wait) {
             int next;
             int dr = conn_due(c, now / 1000000, &next);
@@ -4852,6 +5008,7 @@ static int loop_turn(struct loop *L, int max_ms) {
         }
     }
     if (r < 0) return errno == EINTR ? 0 : -1;
+    flow_pass(L);
     mux_pass(MUXP_EARLY);
 
     /* Finished jobs. The SYN-ACK went to the client on SYN: here the flow to the node is
@@ -4978,6 +5135,10 @@ static int loop_turn(struct loop *L, int max_ms) {
             continue;
         }
         if (events & EPOLLOUT) out_woke = 1;
+        if (c->fm_wait == 2 && (events & EPOLLOUT)) {
+            c->fm_wait = 1;
+            c->last = g_now_s;
+        }
         if ((events & (EPOLLOUT | EPOLLHUP)) && conn_raw_pending(c, DIAL_RAW_TX))
             conn_raw_drive(c, DIAL_RAW_TX, DRAIN_MAX_BYTES);
         if (!(events & ~(uint32_t)EPOLLOUT)) continue;

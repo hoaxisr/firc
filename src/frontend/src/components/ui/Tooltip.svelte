@@ -25,6 +25,11 @@
     if (!pressed) shown = true;
   }
 
+  function enter() {
+    pressed = false;
+    open();
+  }
+
   function close() {
     if (shown) hide(triggerEl);
     shown = false;
@@ -53,7 +58,7 @@
   data-value={value}
   style:display="inline-flex"
   aria-describedby={shown ? "global-tooltip" : undefined}
-  onpointerenter={open}
+  onpointerenter={enter}
   onpointerleave={leave}
   onpointerdown={press}
   onfocusin={focus}

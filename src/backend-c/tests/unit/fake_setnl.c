@@ -7,10 +7,12 @@
 #include <linux/netfilter/ipset/ip_set.h>
 #include <linux/netfilter/ipset/ip_set_hash.h>
 #include <linux/netfilter/nfnetlink.h>
+#include <linux/sockios.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -61,6 +63,8 @@ struct fake_setnl {
     size_t fail_nth2;
     int fail_err2;
     size_t adds_seen;
+    bool filled;
+    bool drops;
     void (*step)(const char *, const char *, void *);
     void *step_ud;
     size_t messages, sends, largest;
@@ -163,7 +167,9 @@ static int insert(set_t *s, const member_t *m) {
     return 0;
 }
 
-static void reply(struct fake_setnl *f, const void *buf, size_t len) { (void)send(f->fd, buf, len, MSG_NOSIGNAL); }
+static void reply(struct fake_setnl *f, const void *buf, size_t len) {
+    if (!f->drops) { (void)send(f->fd, buf, len, MSG_NOSIGNAL); }
+}
 
 static void ack(struct fake_setnl *f, const struct nlmsghdr *req, int err) {
     uint8_t buf[128];
@@ -270,7 +276,16 @@ static int do_create(struct fake_setnl *f, const char *name, const struct nlattr
     return 0;
 }
 
-static int do_add(struct fake_setnl *f, const char *name, const struct nlattr **tb) {
+static int erase(set_t *s, const member_t *m, bool excl) {
+    long r = slot_of(s, m);
+    if (r < 0) { return excl ? IPSET_ERR_EXIST : 0; }
+    s->m[s->slots[r] - 1] = s->m[s->n - 1];
+    s->n--;
+    reindex(s, s->n_slots);
+    return 0;
+}
+
+static int do_adt(struct fake_setnl *f, const char *name, const struct nlattr **tb, uint8_t cmd, bool excl) {
     set_t *s = find(f, name);
     if (s == NULL) { return ENOENT; }
     if (tb[IPSET_ATTR_DATA] == NULL || !nested(tb[IPSET_ATTR_DATA])) { return IPSET_ERR_PROTOCOL; }
@@ -295,7 +310,8 @@ static int do_add(struct fake_setnl *f, const char *name, const struct nlattr **
         if (m.cidr == 0 || m.cidr > alen * 8) { return IPSET_ERR_INVALID_CIDR; }
     }
     mask(&m, s->family);
-    return insert(s, &m);
+    if (cmd == IPSET_CMD_TEST) { return slot_of(s, &m) >= 0 ? 0 : IPSET_ERR_EXIST; }
+    return cmd == IPSET_CMD_DEL ? erase(s, &m, excl) : insert(s, &m);
 }
 
 static int do_destroy(struct fake_setnl *f, const struct nlattr **tb) {
@@ -396,6 +412,8 @@ static const char *what_of(uint8_t cmd) {
     case IPSET_CMD_RENAME: return "rename";
     case IPSET_CMD_SWAP: return "swap";
     case IPSET_CMD_ADD: return "add";
+    case IPSET_CMD_DEL: return "del";
+    case IPSET_CMD_TEST: return "test";
     case IPSET_CMD_LIST: return "list";
     default: return "other";
     }
@@ -464,8 +482,12 @@ static void handle(struct fake_setnl *f, const struct nlmsghdr *h) {
                 err = f->fail_err2;
                 f->fail_nth2 = 0;
             } else {
-                err = has_name ? do_add(f, name, tb) : IPSET_ERR_PROTOCOL;
+                err = has_name ? do_adt(f, name, tb, cmd, false) : IPSET_ERR_PROTOCOL;
             }
+            break;
+        case IPSET_CMD_DEL:
+        case IPSET_CMD_TEST:
+            err = has_name ? do_adt(f, name, tb, cmd, (h->nlmsg_flags & NLM_F_EXCL) != 0) : IPSET_ERR_PROTOCOL;
             break;
         case IPSET_CMD_LIST:
             if (dump) {
@@ -496,6 +518,8 @@ static void *kernel_main(void *ud) {
         if (got <= 0) { break; }
         pthread_mutex_lock(&f->mu);
         f->sends++;
+        int unread = 0;
+        f->drops = f->filled && ioctl(f->fd, SIOCOUTQ, &unread) == 0 && unread > 0;
         if ((size_t)got > f->largest) { f->largest = (size_t)got; }
         const struct nlmsghdr *first = (const struct nlmsghdr *)f->rbuf;
         if (mnl_nlmsg_ok(first, (int)got)) {
@@ -663,6 +687,29 @@ bool fake_setnl_has(fake_setnl_t *f, const char *name) {
     bool r = find(f, name) != NULL;
     pthread_mutex_unlock(&f->mu);
     return r;
+}
+
+void fake_setnl_fill_replies(fake_setnl_t *f) {
+    uint8_t buf[128];
+    memset(buf, 0, sizeof(buf));
+    struct nlmsghdr *nlh = mnl_nlmsg_put_header(buf);
+    nlh->nlmsg_type = NLMSG_ERROR;
+    nlh->nlmsg_seq = UINT32_MAX;
+    mnl_nlmsg_put_extra_header(nlh, sizeof(struct nlmsgerr));
+    pthread_mutex_lock(&f->mu);
+    f->filled = true;
+    while (send(f->fd, buf, nlh->nlmsg_len, MSG_NOSIGNAL | MSG_DONTWAIT) > 0) {}
+    pthread_mutex_unlock(&f->mu);
+}
+
+void fake_setnl_flush(fake_setnl_t *f, const char *name) {
+    pthread_mutex_lock(&f->mu);
+    set_t *s = find(f, name);
+    if (s != NULL) {
+        s->n = 0;
+        reindex(s, s->n_slots);
+    }
+    pthread_mutex_unlock(&f->mu);
 }
 
 size_t fake_setnl_count(fake_setnl_t *f, const char *name) {

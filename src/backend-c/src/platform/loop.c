@@ -12,7 +12,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/signalfd.h>
-#include <sys/timerfd.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "firc/log.h"
@@ -20,10 +20,10 @@
 
 #define FIRC_LOOP_MAX_EVENTS 64
 #define FIRC_LOOP_POST_CAP 1024
+#define NS_PER_MS 1000000u
 
 typedef enum watch_kind {
     WATCH_FD = 0,
-    WATCH_TIMER,
     WATCH_SIGNAL,
     WATCH_WAKEUP,
 } watch_kind_t;
@@ -31,15 +31,22 @@ typedef enum watch_kind {
 typedef struct watch {
     watch_kind_t kind;
     int fd;
-    int id;
-    bool oneshot;
+    uint32_t events;
     firc_fd_cb fd_cb;
-    firc_timer_cb timer_cb;
     firc_signal_cb signal_cb;
     void *ud;
     bool dead;
     struct watch *next;
 } watch_t;
+
+typedef struct loop_timer {
+    int id;
+    uint64_t due_ns;
+    uint64_t interval_ns;
+    firc_timer_cb cb;
+    void *ud;
+    struct loop_timer *next;
+} loop_timer_t;
 
 typedef struct post_item {
     firc_post_cb cb;
@@ -52,6 +59,8 @@ struct firc_loop {
     int wakeup_fd;
     _Atomic bool stopping;
     watch_t *watches;
+    loop_timer_t *timers;
+    uint64_t wake_ns;
     int next_timer_id;
     bool ids_wrapped;
     firc_queue_t *posts;
@@ -123,6 +132,7 @@ firc_err_t firc_loop_create(firc_loop_t **out)
     loop->wakeup_fd = -1;
     loop->sigfd = -1;
     loop->next_timer_id = 1;
+    loop->wake_ns = UINT64_MAX;
 
     loop->epfd = epoll_create1(EPOLL_CLOEXEC);
     if (loop->epfd < 0) {
@@ -164,11 +174,16 @@ void firc_loop_destroy(firc_loop_t *loop)
     watch_t *w = loop->watches;
     while (w != NULL) {
         watch_t *next = w->next;
-        if (w->kind == WATCH_TIMER || w->kind == WATCH_SIGNAL) {
+        if (w->kind == WATCH_SIGNAL) {
             close(w->fd);
         }
         free(w);
         w = next;
+    }
+    while (loop->timers != NULL) {
+        loop_timer_t *t = loop->timers;
+        loop->timers = t->next;
+        free(t);
     }
     graveyard_clear(loop);
     if (loop->posts != NULL) {
@@ -199,6 +214,7 @@ firc_err_t firc_loop_add_fd(firc_loop_t *loop, int fd, uint32_t events, firc_fd_
     }
     w->kind = WATCH_FD;
     w->fd = fd;
+    w->events = events;
     w->fd_cb = cb;
     w->ud = ud;
     firc_err_t err = watch_register(loop, w, events);
@@ -220,20 +236,37 @@ static watch_t *find_fd_watch(firc_loop_t *loop, int fd)
     return NULL;
 }
 
+static firc_err_t watch_mask(firc_loop_t *loop, watch_t *w, uint32_t events)
+{
+    if (w->events == events) { return FIRC_OK; }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = events;
+    ev.data.ptr = w;
+    if (epoll_ctl(loop->epfd, EPOLL_CTL_MOD, w->fd, &ev) != 0) {
+        return firc_err_from_errno(errno);
+    }
+    w->events = events;
+    return FIRC_OK;
+}
+
 firc_err_t firc_loop_mod_fd(firc_loop_t *loop, int fd, uint32_t events)
 {
     watch_t *w = find_fd_watch(loop, fd);
     if (w == NULL) {
         return FIRC_ERR_NOENT;
     }
-    struct epoll_event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.events = events;
-    ev.data.ptr = w;
-    if (epoll_ctl(loop->epfd, EPOLL_CTL_MOD, fd, &ev) != 0) {
-        return firc_err_from_errno(errno);
-    }
-    return FIRC_OK;
+    return watch_mask(loop, w, events);
+}
+
+firc_err_t firc_loop_switch_fd(firc_loop_t *loop, int fd, uint32_t events, firc_fd_cb cb,
+                               void *ud)
+{
+    watch_t *w = find_fd_watch(loop, fd);
+    if (w == NULL) { return FIRC_ERR_NOENT; }
+    w->fd_cb = cb;
+    w->ud = ud;
+    return watch_mask(loop, w, events);
 }
 
 firc_err_t firc_loop_del_fd(firc_loop_t *loop, int fd)
@@ -249,82 +282,99 @@ firc_err_t firc_loop_del_fd(firc_loop_t *loop, int fd)
     return err;
 }
 
+static uint64_t now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u * NS_PER_MS + (uint64_t)ts.tv_nsec;
+}
+
+static loop_timer_t **find_timer(firc_loop_t *loop, int id)
+{
+    loop_timer_t **p = &loop->timers;
+    while (*p != NULL && (*p)->id != id) { p = &(*p)->next; }
+    return p;
+}
+
+static int next_timer_id(firc_loop_t *loop)
+{
+    int id;
+    do {
+        if (loop->next_timer_id == INT_MAX) {
+            loop->next_timer_id = 1;
+            loop->ids_wrapped = true;
+        }
+        id = loop->next_timer_id++;
+    } while (loop->ids_wrapped && *find_timer(loop, id) != NULL);
+    return id;
+}
+
 firc_err_t firc_loop_add_timer(firc_loop_t *loop, uint64_t initial_ms,
                            uint64_t interval_ms, firc_timer_cb cb, void *ud,
                            int *out_id)
 {
-    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
-    if (tfd < 0) {
-        return firc_err_from_errno(errno);
-    }
-    struct itimerspec its;
-    memset(&its, 0, sizeof(its));
-    its.it_value.tv_sec = (time_t)(initial_ms / 1000);
-    its.it_value.tv_nsec = (long)(initial_ms % 1000) * 1000000L;
-    if (initial_ms == 0) {
-        /* timerfd disarms on an all-zero it_value, so "now" is 1 ns. */
-        its.it_value.tv_nsec = 1;
-    }
-    its.it_interval.tv_sec = (time_t)(interval_ms / 1000);
-    its.it_interval.tv_nsec = (long)(interval_ms % 1000) * 1000000L;
-    if (timerfd_settime(tfd, 0, &its, NULL) != 0) {
-        firc_err_t e = firc_err_from_errno(errno);
-        close(tfd);
-        return e;
-    }
-
-    watch_t *w = calloc(1, sizeof(*w));
-    if (w == NULL) {
-        close(tfd);
-        return FIRC_ERR_NOMEM;
-    }
-    w->kind = WATCH_TIMER;
-    w->fd = tfd;
-    w->oneshot = interval_ms == 0;
-    /* Ids start at 1 (0 means "no timer" to callers) and skip ids still in use after wrapping. */
-    if (loop->next_timer_id >= INT_MAX) {
-        loop->next_timer_id = 1;
-        loop->ids_wrapped = true;
-    }
-    w->id = loop->next_timer_id++;
-    while (loop->ids_wrapped) {
-        bool taken = false;
-        for (watch_t *o = loop->watches; o != NULL; o = o->next) {
-            if (o->kind == WATCH_TIMER && o->id == w->id) {
-                taken = true;
-                break;
-            }
-        }
-        if (!taken) { break; }
-        if (loop->next_timer_id >= INT_MAX) { loop->next_timer_id = 1; }
-        w->id = loop->next_timer_id++;
-    }
-    w->timer_cb = cb;
-    w->ud = ud;
-    firc_err_t err = watch_register(loop, w, EPOLLIN);
-    if (err != FIRC_OK) {
-        close(tfd);
-        free(w);
-        return err;
-    }
-    watch_link(loop, w);
-    if (out_id != NULL) {
-        *out_id = w->id;
-    }
+    loop_timer_t *t = malloc(sizeof(*t));
+    if (t == NULL) { return FIRC_ERR_NOMEM; }
+    t->id = next_timer_id(loop);
+    t->due_ns = now_ns() + initial_ms * NS_PER_MS;
+    t->interval_ns = interval_ms * NS_PER_MS;
+    t->cb = cb;
+    t->ud = ud;
+    t->next = loop->timers;
+    loop->timers = t;
+    if (t->due_ns < loop->wake_ns) { loop->wake_ns = t->due_ns; }
+    if (out_id != NULL) { *out_id = t->id; }
     return FIRC_OK;
 }
 
 firc_err_t firc_loop_del_timer(firc_loop_t *loop, int timer_id)
 {
-    for (watch_t *w = loop->watches; w != NULL; w = w->next) {
-        if (w->kind == WATCH_TIMER && w->id == timer_id) {
-            (void)epoll_ctl(loop->epfd, EPOLL_CTL_DEL, w->fd, NULL);
-            close(w->fd);
-            watch_retire(loop, w);
-            return FIRC_OK;
-        }
+    loop_timer_t **p = find_timer(loop, timer_id);
+    loop_timer_t *t = *p;
+    if (t == NULL) { return FIRC_ERR_NOENT; }
+    *p = t->next;
+    free(t);
+    return FIRC_OK;
+}
+
+static int wait_ms(const firc_loop_t *loop)
+{
+    if (loop->wake_ns == UINT64_MAX) { return -1; }
+    uint64_t now = now_ns();
+    if (loop->wake_ns <= now) { return 0; }
+    uint64_t ms = (loop->wake_ns - now + NS_PER_MS - 1) / NS_PER_MS;
+    return ms < INT_MAX ? (int)ms : INT_MAX;
+}
+
+static loop_timer_t **earliest_timer(firc_loop_t *loop)
+{
+    loop_timer_t **best = &loop->timers;
+    for (loop_timer_t **p = &loop->timers; *p != NULL; p = &(*p)->next) {
+        if ((*p)->due_ns <= (*best)->due_ns) { best = p; }
     }
-    return FIRC_ERR_NOENT;
+    return best;
+}
+
+static void run_timers(firc_loop_t *loop)
+{
+    if (loop->wake_ns == UINT64_MAX) { return; }
+    uint64_t now = now_ns();
+    if (loop->wake_ns > now) { return; }
+    while (!atomic_load(&loop->stopping)) {
+        loop_timer_t **p = earliest_timer(loop);
+        loop_timer_t *t = *p;
+        loop->wake_ns = t != NULL ? t->due_ns : UINT64_MAX;
+        if (t == NULL || t->due_ns > now) { return; }
+        firc_timer_cb cb = t->cb;
+        void *ud = t->ud;
+        if (t->interval_ns != 0) {
+            t->due_ns += ((now - t->due_ns) / t->interval_ns + 1) * t->interval_ns;
+        } else {
+            *p = t->next;
+            free(t);
+        }
+        cb(loop, ud);
+    }
 }
 
 firc_err_t firc_loop_block_signals(const sigset_t *set)
@@ -419,21 +469,6 @@ static void handle_wakeup(firc_loop_t *loop)
     }
 }
 
-static void handle_timer(firc_loop_t *loop, watch_t *w)
-{
-    uint64_t expirations;
-    if (read(w->fd, &expirations, sizeof(expirations)) !=
-        (ssize_t)sizeof(expirations)) {
-        return;
-    }
-    /* Read before the callback: it may delete this timer. */
-    bool oneshot = w->oneshot;
-    int id = w->id;
-    w->timer_cb(loop, w->ud);
-    /* Retire a fired one-shot: nothing disarms a timerfd by firing, so its fd would leak. */
-    if (oneshot) { (void)firc_loop_del_timer(loop, id); }
-}
-
 static void handle_signal(firc_loop_t *loop, watch_t *w)
 {
     struct signalfd_siginfo si;
@@ -447,7 +482,7 @@ firc_err_t firc_loop_run(firc_loop_t *loop)
     struct epoll_event events[FIRC_LOOP_MAX_EVENTS];
 
     while (!atomic_load(&loop->stopping)) {
-        int n = epoll_wait(loop->epfd, events, FIRC_LOOP_MAX_EVENTS, -1);
+        int n = epoll_wait(loop->epfd, events, FIRC_LOOP_MAX_EVENTS, wait_ms(loop));
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -465,9 +500,6 @@ firc_err_t firc_loop_run(firc_loop_t *loop)
             case WATCH_WAKEUP:
                 handle_wakeup(loop);
                 break;
-            case WATCH_TIMER:
-                handle_timer(loop, w);
-                break;
             case WATCH_SIGNAL:
                 handle_signal(loop, w);
                 break;
@@ -478,6 +510,7 @@ firc_err_t firc_loop_run(firc_loop_t *loop)
         }
         loop->dispatching = false;
         graveyard_clear(loop);
+        run_timers(loop);
     }
     atomic_store(&loop->stopping, false);
     return FIRC_OK;

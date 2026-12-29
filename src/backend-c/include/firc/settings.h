@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "firc/err.h"
 #include "firc/models.h"
@@ -46,7 +47,7 @@ typedef struct firc_setting {
     firc_setting_apply_t apply; /* FIRC_APPLY_NONE for update.check and every restart row */
 } firc_setting_t;
 
-#define FIRC_SETTINGS_COUNT 44
+#define FIRC_SETTINGS_COUNT 45
 extern const firc_setting_t firc_settings[FIRC_SETTINGS_COUNT];
 
 /* An http or https URL with a name or IPv4 host, no blanks, 512 characters at most; what the check's fetch accepts,
@@ -66,6 +67,8 @@ const firc_setting_t *firc_setting_find(const char *path); /* NULL if path names
 /* whether a and b hold the same value for s; a NULL string equals "" */
 bool firc_setting_equal(const firc_setting_t *s, const firc_app_config_t *a,
                         const firc_app_config_t *b);
+
+uint64_t firc_settings_stamp(const firc_app_config_t *c);
 
 /* dst's value for s becomes a copy of src's; FIRC_ERR_NOMEM leaves dst unchanged */
 firc_err_t firc_setting_copy(const firc_setting_t *s, firc_app_config_t *dst,

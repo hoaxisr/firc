@@ -88,6 +88,7 @@ int firc_strat_store_open(const char *dir, const firc_strat_store_t **out);
 void firc_strat_store_close(void);
 void firc_strat_store_drop(void);
 void firc_strat_end(void);
+uint64_t firc_strat_stamp(void);
 void firc_strat_plays(const firc_strat_store_t *s, firc_strat_plays_t *out);
 bool firc_strat_plays_otherwise(const char *dir, const firc_strat_plays_t *was);
 int firc_strat_list(const char *dir, firc_strat_t *out, size_t cap, size_t *n);
@@ -97,6 +98,7 @@ int firc_strat_about(const char *dir, const uint64_t *idents, size_t n, firc_str
 void firc_strat_found_free(firc_strat_found_t *f);
 int firc_strat_add_all(const char *dir, const firc_strat_new_t *v, size_t n, firc_strat_no_t *no);
 int firc_strat_remove(const char *dir, const char *name, bool *changed, firc_strat_no_t *no);
+int firc_strat_order_put(const char *dir, const char *const *names, size_t n, size_t above, firc_strat_no_t *no);
 int firc_strat_fault(const char *dir, const char *id, int err, struct dsy_user_files *rows);
 int firc_strat_resolve(const char *dir, const char *id, bool quic, bool *found);
 

@@ -22,12 +22,14 @@
 #include "firc/autolistcand.h"
 #include "firc/autolistprobes.h"
 #include "firc/autolistrules.h"
+#include "firc/changes.h"
 #include "firc/dnspipeline.h"
 #include "firc/log.h"
 #include "firc/recall.h"
 #include "firc/netfilter_cleaner.h"
 #include "firc/system.h"
 #include "firc/yamlio.h"
+#include "test_changes_util.h"
 
 static uint16_t g_tcp_port;
 
@@ -41,6 +43,8 @@ typedef struct {
     firc_loop_t *loop;
     firc_httpd_t *tcp;
     firc_system_ctx_t system_ctx;
+    firc_tunnels_ctx_t tunnels;
+    firc_changes_ctx_t changes;
     pthread_t th;
 } rig_t;
 
@@ -180,6 +184,13 @@ static const char RULES[] =
     "      - {id: 00000003, type: namespace, rule: hand.example, enable: true}\n"
     "      - {id: 00000004, type: namespace, rule: off.example, enable: false, autolist: off.example}\n";
 
+static bool write_text(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) { return false; }
+    bool ok = fputs(text, f) >= 0;
+    return fclose(f) == 0 && ok;
+}
+
 static bool rig_up_with(rig_t *r, const setup_t *su) {
     static int nth = 0;
     g_tcp_port = (uint16_t)(18399 + ++nth);
@@ -218,6 +229,7 @@ static bool rig_up_with(rig_t *r, const setup_t *su) {
                          "      - {id: %08x, type: namespace, rule: r%d.example, enable: true, autolist: r%d.example}\n",
                          0x100 + i, i, i);
     }
+    if (su->conf_path != NULL && !write_text(su->conf_path, config)) { return false; }
     if (firc_config_init_defaults(&r->cfg) != FIRC_OK) { return false; }
     if (firc_config_load_buffer(&r->cfg, config, strlen(config)) != FIRC_OK) { return false; }
     if (su->no_check_url && firc_strset(&r->cfg.app.check.url, "") != FIRC_OK) { return false; }
@@ -248,6 +260,8 @@ static bool rig_up_with(rig_t *r, const setup_t *su) {
     if (firc_httpd_create(r->loop, &r->tcp) != FIRC_OK) { return false; }
     r->system_ctx.app = r->app;
     firc_system_register_routes(r->tcp, &r->system_ctx);
+    r->changes = (firc_changes_ctx_t){.app = r->app, .tunnels = &r->tunnels, .tick_ms = 40};
+    firc_changes_register_routes(r->tcp, &r->changes);
     if (firc_httpd_listen_tcp(r->tcp, "127.0.0.1", g_tcp_port) != FIRC_OK) { return false; }
     return pthread_create(&r->th, NULL, loop_thread, r->loop) == 0;
 }
@@ -263,6 +277,7 @@ static void rig_stop_loop(rig_t *r) {
 }
 
 static void rig_down(rig_t *r) {
+    firc_changes_close(&r->changes);
     firc_httpd_destroy(r->tcp);
     firc_app_destroy(r->app);
     kernels_stop();
@@ -646,6 +661,287 @@ TEST candidate_add_route_adds_once(void) {
     rig_stop_loop(&r);
     ASSERT_EQ(1u, rules_named(r.app, "example.com"));
     ASSERT_STR_EQ("blocked.example.com", rule_of(r.app, "example.com")->autolist);
+    rig_down(&r);
+    PASS();
+}
+
+static void doze(int ms) {
+    struct timespec ts = {ms / 1000, ms % 1000 * 1000000L};
+    nanosleep(&ts, NULL);
+}
+
+static int dial(void) {
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(g_tcp_port)};
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd >= 0 && connect(fd, (struct sockaddr *)&to, sizeof(to)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+TEST a_page_is_told_of_a_name_found_and_added_but_not_of_its_count(void) {
+    static chg_t c;
+    rig_t r;
+    ASSERT(rig_up(&r));
+    ASSERT(chg_open(&c, dial(), doze, "?parts=autolist"));
+    ASSERT_STR_EQ("{\"changed\":[]}", chg_next(&c, 2000));
+    ASSERT_STR_EQ("nothing", chg_next(&c, 200));
+    ASSERT(fail_twice(&r, "blocked.example.com", 50001));
+    ASSERT_STR_EQ("{\"changed\":[\"autolist\"]}", chg_next(&c, 5000));
+    cand_want_t want = {"example.com", "candidate"};
+    cJSON_Delete(wait_status(has_candidate, &want));
+    while (strcmp(chg_next(&c, 300), "nothing") != 0) { ASSERT(!c.ended); }
+    atomic_fetch_add(&g_now, 5);
+    ASSERT(fail_twice(&r, "blocked.example.com", 50011));
+    double four = 4;
+    cJSON *st = wait_status(failures_are, &four);
+    ASSERT_EQ(1800000005, (int64_t)num_of(candidate(st, "example.com"), "lastAt"));
+    cJSON_Delete(st);
+    ASSERT_STR_EQ("nothing", chg_next(&c, 300));
+    ASSERT_EQ(200, request("POST", "/api/v1/system/autolist/candidates/example.com/add", g_buf, sizeof(g_buf)));
+    ASSERT_STR_EQ("{\"changed\":[\"autolist\"]}", chg_next(&c, 5000));
+    close(c.fd);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    PASS();
+}
+
+typedef struct {
+    rig_t *r;
+    void (*edit)(rig_t *r);
+    uint64_t value;
+    _Atomic bool done;
+} ask_t;
+
+static void ask_cb(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    ask_t *a = ud;
+    if (a->edit != NULL) { a->edit(a->r); }
+    a->value = firc_app_autolist_stamp(a->r->app);
+    atomic_store(&a->done, true);
+}
+
+static uint64_t value_after(rig_t *r, void (*edit)(rig_t *r)) {
+    ask_t a = {.r = r, .edit = edit};
+    if (firc_loop_post(r->loop, ask_cb, &a) != FIRC_OK) { return 0; }
+    while (!atomic_load(&a.done)) { doze(1); }
+    return a.value;
+}
+
+static uint64_t value_moved(rig_t *r, uint64_t was) {
+    uint64_t now = was;
+    for (int i = 0; i < 300 && now == was; i++) {
+        doze(10);
+        now = value_after(r, NULL);
+    }
+    return now;
+}
+
+static void set_mode(rig_t *r) { (void)firc_strset(&r->cfg.app.autolist.mode, "add"); }
+static void set_group(rig_t *r) { (void)firc_strset(&r->cfg.app.autolist.group, "0a0b0c0e"); }
+static void turn_off(rig_t *r) {
+    r->cfg.app.autolist.enabled = false;
+    (void)firc_app_autolist_apply(r->app);
+}
+static void turn_on(rig_t *r) {
+    r->cfg.app.autolist.enabled = true;
+    (void)firc_app_autolist_apply(r->app);
+}
+static void block_target(rig_t *r) {
+    firc_group_t *g = (firc_group_t *)target(r->app);
+    (void)firc_strset(&g->iface, FIRC_IFACE_BLOCK);
+}
+
+TEST the_automatic_list_changes_with_its_switch_its_mode_and_its_group(void) {
+    rig_t r;
+    ASSERT(rig_up(&r));
+    uint64_t was = value_after(&r, NULL);
+    ASSERT_EQ(was, value_after(&r, NULL));
+    uint64_t off = value_after(&r, turn_off);
+    uint64_t on = value_after(&r, turn_on);
+    uint64_t mode = value_after(&r, set_mode);
+    uint64_t group = value_after(&r, set_group);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    ASSERT(off != was);
+    ASSERT(on != off);
+    ASSERT(mode != on);
+    ASSERT(group != mode);
+    PASS();
+}
+
+TEST the_automatic_list_changes_when_another_group_takes_its_rules(void) {
+    static const char two[] =
+        "groups:\n  - {id: 0a0b0c0d, name: Autolist, interface: nwg9, enable: true, rules: []}\n"
+        "  - {id: 0a0b0c0e, name: Other, interface: nwg9, enable: true, rules: []}\n";
+    rig_t r;
+    setup_t su = {.groups = two};
+    ASSERT(rig_up_with(&r, &su));
+    uint64_t was = value_after(&r, NULL);
+    uint64_t now = value_after(&r, set_group);
+    cJSON *st = status();
+    ASSERT_STR_EQm("both can take rules", "", str_of(st, "whyOff"));
+    cJSON_Delete(st);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    ASSERT(now != was);
+    PASS();
+}
+
+TEST the_automatic_list_changes_when_its_group_can_take_no_rule(void) {
+    rig_t r;
+    ASSERT(rig_up(&r));
+    uint64_t was = value_after(&r, NULL);
+    uint64_t blocked = value_after(&r, block_target);
+    uint64_t off = value_after(&r, turn_off);
+    uint64_t on = value_after(&r, turn_on);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    ASSERT(blocked != was);
+    ASSERT(off != blocked);
+    ASSERT(on != off);
+    PASS();
+}
+
+TEST the_automatic_list_changes_as_a_check_starts_and_ends(void) {
+    rig_t r;
+    ASSERT(rig_up(&r));
+    plan("quiet.example", FIRC_AUTOLIST_UNKNOWN, 0, false, 0);
+    uint64_t was = value_after(&r, NULL);
+    atomic_store(&g_gate_closed, true);
+    ASSERT_EQ(202, probe_host("quiet.example"));
+    uint64_t begun = value_moved(&r, was);
+    doze(100);
+    begun = value_after(&r, NULL);
+    ASSERT(begun != was);
+    ASSERT_EQ(begun, value_after(&r, NULL));
+    atomic_store(&g_gate_closed, false);
+    uint64_t ended = value_moved(&r, begun);
+    ASSERT(ended != begun);
+    ASSERTm("a check over between two looks is seen too", ended != was);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    PASS();
+}
+
+TEST the_automatic_list_changes_when_a_recheck_had_nothing_to_check(void) {
+    static const char bare[] =
+        "groups:\n  - {id: 0a0b0c0d, name: Autolist, interface: nwg9, enable: true, rules: []}\n";
+    rig_t r;
+    setup_t su = {.groups = bare};
+    ASSERT(rig_up_with(&r, &su));
+    uint64_t was = value_after(&r, NULL);
+    ASSERT_EQ(200, request("POST", "/api/v1/system/autolist/check", g_buf, sizeof(g_buf)));
+    uint64_t now = value_after(&r, NULL);
+    rig_stop_loop(&r);
+    ASSERT_EQ((size_t)0, n_probed());
+    rig_down(&r);
+    ASSERT(now != was);
+    PASS();
+}
+
+static void rule_off(rig_t *r) { ((firc_rule_t *)rule_of(r->app, "example.com"))->enable = false; }
+
+TEST the_automatic_list_changes_when_the_rule_of_an_added_name_is_switched_on_again(void) {
+    rig_t r;
+    ASSERT(rig_up(&r));
+    ASSERT(fail_twice(&r, "blocked.example.com", 50001));
+    cand_want_t want = {"example.com", "candidate"};
+    cJSON_Delete(wait_status(has_candidate, &want));
+    ASSERT_EQ(200, request("POST", "/api/v1/system/autolist/candidates/example.com/add", g_buf, sizeof(g_buf)));
+    uint64_t was = value_after(&r, rule_off);
+    ASSERT_EQ(200, request("POST", "/api/v1/system/autolist/candidates/example.com/add", g_buf, sizeof(g_buf)));
+    uint64_t now = value_after(&r, NULL);
+    cJSON *st = status();
+    ASSERT_EQ(1, (int)num_of(st, "switchedOn"));
+    cJSON_Delete(st);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    ASSERT(now != was);
+    PASS();
+}
+
+static bool ptr_none(const cJSON *st, const void *arg) {
+    (void)arg;
+    return strcmp(str_of(address_row(st), "ptrState"), "none") == 0;
+}
+
+TEST the_automatic_list_changes_when_no_name_is_found_for_an_address(void) {
+    uint16_t up = 0;
+    int fd = udp_upstream(&up);
+    ASSERT(fd >= 0);
+    char more[128];
+    snprintf(more, sizeof(more), "  dnsProxy: {upstream: {address: 127.0.0.1, port: %u}}\n", (unsigned)up);
+    rig_t r;
+    setup_t su = {.app_more = more};
+    ASSERT(rig_up_with(&r, &su));
+    ASSERT(resets(&r, CLIENT, "doh.example.com", 50001));
+    cJSON *st = wait_status(has_address, NULL);
+    ASSERT_STR_EQ("pending", str_of(address_row(st), "ptrState"));
+    cJSON_Delete(st);
+    doze(100);
+    uint64_t was = value_after(&r, NULL);
+    for (int i = 0; i < 3; i++) {
+        st = wait_status(ptr_none, NULL);
+        if (ptr_none(st, NULL)) { break; }
+        cJSON_Delete(st);
+        st = NULL;
+    }
+    ASSERT(st != NULL);
+    cJSON_Delete(st);
+    ASSERT(value_after(&r, NULL) != was);
+    close(fd);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    PASS();
+}
+
+static bool address_failed_4(const cJSON *st, const void *arg) {
+    (void)arg;
+    return num_of(address_row(st), "fails") == 4;
+}
+
+TEST an_address_and_the_name_found_for_it_are_changes_but_its_count_is_not(void) {
+    uint16_t up = 0;
+    int fd = udp_upstream(&up);
+    ASSERT(fd >= 0);
+    char more[128];
+    snprintf(more, sizeof(more), "  dnsProxy: {upstream: {address: 127.0.0.1, port: %u}}\n", (unsigned)up);
+    rig_t r;
+    setup_t su = {.app_more = more};
+    ASSERT(rig_up_with(&r, &su));
+    uint64_t was = value_after(&r, NULL);
+    ASSERT(resets(&r, CLIENT, "doh.example.com", 50001));
+    cJSON_Delete(wait_status(has_address, NULL));
+    uint8_t q[512];
+    struct sockaddr_in peer;
+    socklen_t plen = sizeof(peer);
+    ssize_t n = recvfrom(fd, q, sizeof(q), 0, (struct sockaddr *)&peer, &plen);
+    ASSERT(n > 12);
+    doze(100);
+    uint64_t found = value_after(&r, NULL);
+    ASSERT(found != was);
+    ASSERT(resets(&r, CLIENT, "doh.example.com", 50011));
+    cJSON_Delete(wait_status(address_failed_4, NULL));
+    ASSERT_EQm("more failures of the same address", found, value_after(&r, NULL));
+    static const uint8_t rr[] = {0xc0, 0x0c, 0, 12, 0, 1, 0, 0, 1, 44, 0, 6, 1, 'a', 2, 'b', 'c', 0};
+    uint8_t a[600];
+    memcpy(a, q, (size_t)n);
+    a[2] = 0x81;
+    a[3] = 0x80;
+    a[7] = 1;
+    memcpy(a + n, rr, sizeof(rr));
+    ASSERT_EQ(n + (ssize_t)sizeof(rr), sendto(fd, a, (size_t)n + sizeof(rr), 0, (struct sockaddr *)&peer, plen));
+    cJSON_Delete(wait_status(ptr_named, NULL));
+    uint64_t named = value_after(&r, NULL);
+    ASSERT(named != found);
+    ASSERT_EQ(200, request_body("POST", "/api/v1/system/autolist/addresses/203.0.113.7/dismiss",
+                                "{\"proto\":\"tcp\",\"port\":443}", g_buf, sizeof(g_buf)));
+    ASSERT(value_after(&r, NULL) != named);
+    close(fd);
+    rig_stop_loop(&r);
     rig_down(&r);
     PASS();
 }
@@ -1816,6 +2112,58 @@ TEST an_add_writes_its_rule_over_the_saved_groups_only(void) {
     return res;
 }
 
+TEST an_add_keeps_an_edit_of_the_file_not_yet_reloaded(void) {
+    char dir[] = "/tmp/firc_al_app_XXXXXX";
+    ASSERT(tmpdirs_make(dir) != NULL);
+    char conf[512], path[512];
+    snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
+    snprintf(path, sizeof(path), "%s/groups.yaml", dir);
+    rig_t r;
+    setup_t su = {.mode = "add", .conf_path = conf};
+    ASSERT(rig_up_with(&r, &su));
+    ASSERT(write_text(path, "groups:\n"
+                            "  - id: 0a0b0c0d\n"
+                            "    name: Autolist\n"
+                            "    interface: nwg9\n"
+                            "    enable: true\n"
+                            "    rules:\n"
+                            "      - {id: 00000044, type: domain, rule: edited.example, enable: true}\n"));
+    ASSERT(fail_twice(&r, "blocked.example.com", 50001));
+    cand_want_t want = {"example.com", "added"};
+    cJSON_Delete(wait_status(has_candidate, &want));
+    rig_stop_loop(&r);
+    rig_down(&r);
+    const char *groups = saved_groups(dir);
+    ASSERT(groups != NULL);
+    ASSERTm(groups, strstr(groups, "rule: edited.example") != NULL);
+    ASSERTm(groups, strstr(groups, "rule: example.com") != NULL);
+    ASSERTm(groups, strstr(groups, "rule: hand.example") == NULL);
+    PASS();
+}
+
+TEST an_add_is_saved_while_the_settings_file_is_broken(void) {
+    char dir[] = "/tmp/firc_al_app_XXXXXX";
+    ASSERT(tmpdirs_make(dir) != NULL);
+    char conf[512], path[512];
+    snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
+    snprintf(path, sizeof(path), "%s/groups.yaml", dir);
+    rig_t r;
+    setup_t su = {.mode = "add", .conf_path = conf};
+    ASSERT(rig_up_with(&r, &su));
+    ASSERT(write_text(path, "groups:\n"
+                            "  - {id: 0a0b0c0d, name: Autolist, interface: nwg9, enable: true}\n"));
+    ASSERT(write_text(conf, "app: {logLevel: [\n"));
+    ASSERT(fail_twice(&r, "blocked.example.com", 50001));
+    cand_want_t want = {"example.com", "added"};
+    cJSON_Delete(wait_status(has_candidate, &want));
+    rig_stop_loop(&r);
+    rig_down(&r);
+    const char *groups = saved_groups(dir);
+    ASSERT(groups != NULL);
+    ASSERTm(groups, strstr(groups, "rule: example.com") != NULL);
+    PASS();
+}
+
 TEST an_automatic_add_logs_no_config_warning(void) {
     char dir[] = "/tmp/firc_al_app_XXXXXX";
     ASSERT(tmpdirs_make(dir) != NULL);
@@ -1932,7 +2280,7 @@ static void unsaved_marked_rule_on_loop(firc_loop_t *loop, void *ud) {
     firc_rule_t *r = j->err == FIRC_OK ? firc_rule_new() : NULL;
     if (j->err == FIRC_OK && r == NULL) { j->err = FIRC_ERR_NOMEM; }
     if (j->err == FIRC_OK) { j->err = firc_id_parse("0000abcd", &r->id); }
-    if (j->err == FIRC_OK) { j->err = firc_strset(&r->type, "namespace"); }
+    if (j->err == FIRC_OK) { j->err = firc_rule_set_type(r, "namespace"); }
     if (j->err == FIRC_OK) { j->err = firc_strset(&r->rule, "mem.example"); }
     if (j->err == FIRC_OK) { j->err = firc_strset(&r->autolist, "mem.example"); }
     firc_group_t next = {0};
@@ -3060,6 +3408,548 @@ TEST a_switch_off_whose_sync_fails_leaves_the_rule_on(void) {
     PASS();
 }
 
+static const char KEEP[] = ", keepSubdomains: true";
+
+TEST kept_subdomains_propose_and_add_the_host(void) {
+    rig_t r;
+    setup_t su = {.app_extra = KEEP};
+    ASSERT(rig_up_with(&r, &su));
+    ASSERT(fail_twice(&r, "cdn.big.example", 50001));
+    cand_want_t want = {"cdn.big.example", "candidate"};
+    cJSON *st = wait_status(has_candidate, &want);
+    ASSERT_STR_EQ("candidate", str_of(candidate(st, "cdn.big.example"), "state"));
+    ASSERT_STR_EQ("cdn.big.example", str_of(candidate(st, "cdn.big.example"), "host"));
+    ASSERT(candidate(st, "big.example") == NULL);
+    cJSON_Delete(st);
+    ASSERT_EQ(200, request("POST", "/api/v1/system/autolist/candidates/cdn.big.example/add", g_buf, sizeof(g_buf)));
+    rig_stop_loop(&r);
+    const firc_rule_t *rule = rule_of(r.app, "cdn.big.example");
+    ASSERT(rule != NULL);
+    ASSERT_STR_EQ("namespace", rule->type);
+    ASSERT_STR_EQ("cdn.big.example", rule->autolist);
+    ASSERT(rule_of(r.app, "big.example") == NULL);
+    rig_down(&r);
+    PASS();
+}
+
+TEST kept_subdomains_never_add_a_domain_for_several_hosts(void) {
+    rig_t r;
+    setup_t su = {.mode = "add", .app_extra = KEEP};
+    ASSERT(rig_up_with(&r, &su));
+    ASSERT(fail_once(&r, "a.many.example", 50001));
+    ASSERT(fail_once(&r, "b.many.example", 50002));
+    ASSERT(fail_once(&r, "b.many.example", 50003));
+    cand_want_t want = {"b.many.example", "added"};
+    cJSON *st = wait_status(has_candidate, &want);
+    ASSERT_EQ(1, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(st, "candidates")));
+    ASSERT_STR_EQ("added", str_of(candidate(st, "b.many.example"), "state"));
+    cJSON_Delete(st);
+    rig_stop_loop(&r);
+    ASSERT(rule_of(r.app, "b.many.example") != NULL);
+    ASSERT(rule_of(r.app, "a.many.example") == NULL);
+    ASSERT(rule_of(r.app, "many.example") == NULL);
+    rig_down(&r);
+    PASS();
+}
+
+TEST an_enabled_rule_of_the_domain_covers_kept_subdomains(void) {
+    rig_t r;
+    setup_t su = {.mode = "add", .app_extra = KEEP};
+    ASSERT(rig_up_with(&r, &su));
+    ASSERT(fail_twice(&r, "cdn.hand.example", 50001));
+    ASSERT(fail_twice(&r, "cdn.off.example", 50011));
+    cand_want_t want = {"cdn.off.example", "added"};
+    cJSON *st = wait_status(has_candidate, &want);
+    ASSERT_STR_EQ("added", str_of(candidate(st, "cdn.off.example"), "state"));
+    ASSERT_EQ(1, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(st, "candidates")));
+    cJSON_Delete(st);
+    plan("img.hand.example", FIRC_AUTOLIST_BLOCKED, FIRC_AL_WHY_FREEZE, false, 16384);
+    ASSERT_EQ(202, probe_host("img.hand.example"));
+    st = wait_status(has_result, "img.hand.example");
+    ASSERT_STR_EQ("blocked", str_of(result_of(st, "img.hand.example"), "verdict"));
+    ASSERT(candidate(st, "img.hand.example") == NULL);
+    cJSON_Delete(st);
+    rig_stop_loop(&r);
+    ASSERT(rule_of(r.app, "cdn.hand.example") == NULL);
+    ASSERT(rule_of(r.app, "img.hand.example") == NULL);
+    ASSERT_FALSE(rule_of(r.app, "off.example")->enable);
+    rig_down(&r);
+    PASS();
+}
+
+TEST kept_subdomains_never_take_a_whole_public_suffix(void) {
+    rig_t r;
+    setup_t su = {.app_extra = KEEP};
+    ASSERT(rig_up_with(&r, &su));
+    ASSERT(fail_twice(&r, "github.io", 50001));
+    ASSERT(fail_twice(&r, "img.alice.github.io", 50011));
+    cand_want_t want = {"img.alice.github.io", "candidate"};
+    cJSON *st = wait_status(has_candidate, &want);
+    ASSERT(candidate(st, "img.alice.github.io") != NULL);
+    ASSERT_EQ(1, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(st, "candidates")));
+    cJSON_Delete(st);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    PASS();
+}
+
+TEST an_excluded_neighbour_does_not_stop_kept_subdomains(void) {
+    rig_t r;
+    setup_t su = {.app_extra = ", keepSubdomains: true, exclude: [mail.big.example, x.img.big.example]"};
+    ASSERT(rig_up_with(&r, &su));
+    ASSERT(fail_twice(&r, "smtp.mail.big.example", 50001));
+    ASSERT(fail_twice(&r, "img.big.example", 50011));
+    ASSERT(fail_twice(&r, "cdn.big.example", 50021));
+    cand_want_t want = {"cdn.big.example", "candidate"};
+    cJSON *st = wait_status(has_candidate, &want);
+    ASSERT(candidate(st, "cdn.big.example") != NULL);
+    ASSERT_EQ(1, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(st, "candidates")));
+    cJSON_Delete(st);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    PASS();
+}
+
+TEST the_recheck_switches_off_host_and_domain_rules_alike(void) {
+    rig_t r;
+    setup_t su = {.mode = "add", .app_extra = KEEP};
+    ASSERT(rig_up_with(&r, &su));
+    ASSERT(fail_twice(&r, "cdn.big.example", 50001));
+    cand_want_t want = {"cdn.big.example", "added"};
+    cJSON_Delete(wait_status(has_candidate, &want));
+    plan("cdn.big.example", FIRC_AUTOLIST_REACHABLE, 0, true, 900);
+    ASSERT_EQ(200, request("POST", "/api/v1/system/autolist/check", g_buf, sizeof(g_buf)));
+    cJSON *st = wait_status(check_done, NULL);
+    ASSERT_EQ(2, (int)num_of(st, "switchedOff"));
+    ASSERT_STR_EQ("off", str_of(candidate(st, "cdn.big.example"), "state"));
+    cJSON_Delete(st);
+    ASSERT(fail_twice(&r, "cdn.big.example", 50011));
+    cJSON_Delete(wait_status(has_candidate, &want));
+    rig_stop_loop(&r);
+    ASSERT_FALSE(rule_of(r.app, "up.example")->enable);
+    ASSERT(rule_of(r.app, "cdn.big.example")->enable);
+    ASSERT_EQ(1u, rules_named(r.app, "cdn.big.example"));
+    rig_down(&r);
+    PASS();
+}
+
+static void keep_on_loop(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    toggle_job_t *j = ud;
+    j->r->cfg.app.autolist.keep_subdomains = true;
+    (void)firc_app_autolist_apply(j->r->app);
+    atomic_store(&j->done, true);
+}
+
+static bool keep_from_now_on(rig_t *r) {
+    toggle_job_t j = {.r = r};
+    atomic_init(&j.done, false);
+    if (firc_loop_post(r->loop, keep_on_loop, &j) != FIRC_OK) { return false; }
+    for (int i = 0; i < 2000 && !atomic_load(&j.done); i++) { nanosleep(&(struct timespec){0, 1000000}, NULL); }
+    return atomic_load(&j.done);
+}
+
+TEST a_domain_waiting_for_its_probe_is_not_stuck_by_the_switch(void) {
+    rig_t r;
+    ASSERT(rig_up(&r));
+    ASSERT(hint(&r, CLIENT, "www.many.example"));
+    ASSERT(hint(&r, CLIENT, "i.many.example"));
+    for (uint16_t port = 50001; port <= 50002; port++) {
+        const char *host = port == 50001 ? "www.many.example" : "i.many.example";
+        ASSERT(hello(&r, CLIENT, port, host));
+        ASSERT(reply(&r, CLIENT, 2, port, 0x10));
+        atomic_fetch_add(&g_now, 11);
+        ASSERT(fin(&r, CLIENT, port, 1000 + 16384));
+    }
+    cand_want_t checking = {"many.example", "checking"};
+    cJSON *st = wait_status(has_candidate, &checking);
+    ASSERT_STR_EQ("www.many.example", str_of(candidate(st, "many.example"), "host"));
+    cJSON_Delete(st);
+    ASSERT(keep_from_now_on(&r));
+    plan("www.many.example", FIRC_AUTOLIST_BLOCKED, FIRC_AL_WHY_FREEZE, false, 16384);
+    ASSERT(tick(&r));
+    cand_want_t want = {"www.many.example", "candidate"};
+    st = wait_status(has_candidate, &want);
+    ASSERT_STR_EQ("candidate", str_of(candidate(st, "www.many.example"), "state"));
+    ASSERT_STR_EQ("candidate", str_of(candidate(st, "many.example"), "state"));
+    cJSON_Delete(st);
+    ASSERT_EQ(200, request("POST", "/api/v1/system/autolist/candidates/www.many.example/add", g_buf, sizeof(g_buf)));
+    rig_stop_loop(&r);
+    const firc_rule_t *rule = rule_of(r.app, "www.many.example");
+    ASSERT(rule != NULL);
+    ASSERT_FALSE(rule->autolist_by_domain);
+    ASSERT(rule_of(r.app, "many.example") == NULL);
+    rig_down(&r);
+    PASS();
+}
+
+TEST a_probe_of_a_subdomain_leaves_the_kept_domain_waiting(void) {
+    rig_t r;
+    setup_t su = {.app_extra = KEEP};
+    ASSERT(rig_up_with(&r, &su));
+    ASSERT(hint(&r, CLIENT, "big.example"));
+    ASSERT(syn_flow(&r, 50001));
+    ASSERT(syn_flow(&r, 50002));
+    cand_want_t checking = {"big.example", "checking"};
+    cJSON_Delete(wait_status(has_candidate, &checking));
+    plan("cdn.big.example", FIRC_AUTOLIST_REACHABLE, 0, false, 70000);
+    ASSERT_EQ(202, probe_host("cdn.big.example"));
+    cJSON *st = wait_status(has_result, "cdn.big.example");
+    ASSERT_STR_EQ("checking", str_of(candidate(st, "big.example"), "state"));
+    cJSON_Delete(st);
+    plan("big.example", FIRC_AUTOLIST_REACHABLE, 0, false, 70000);
+    ASSERT_EQ(202, probe_host("big.example"));
+    st = wait_status(has_result, "big.example");
+    ASSERT(candidate(st, "big.example") == NULL);
+    cJSON_Delete(st);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    PASS();
+}
+
+static enum greatest_test_res a_rewritten_host_is_not_stuck(const char *later) {
+    rig_t r;
+    ASSERT(rig_up(&r));
+    ASSERT(hint(&r, CLIENT, "www.many.example"));
+    ASSERT(syn_flow(&r, 50001));
+    ASSERT(syn_flow(&r, 50002));
+    cand_want_t checking = {"many.example", "checking"};
+    cJSON *st = wait_status(has_candidate, &checking);
+    ASSERT_STR_EQ("www.many.example", str_of(candidate(st, "many.example"), "host"));
+    cJSON_Delete(st);
+    double failures = 2;
+    ASSERT(fail_twice(&r, later, 50011));
+    st = wait_status(failures_are, &failures);
+    ASSERT_STR_EQ(later, str_of(candidate(st, "many.example"), "host"));
+    ASSERT_STR_EQ("checking", str_of(candidate(st, "many.example"), "state"));
+    cJSON_Delete(st);
+    ASSERT(keep_from_now_on(&r));
+    plan("www.many.example", FIRC_AUTOLIST_BLOCKED, FIRC_AL_WHY_NO_CONNECT, false, 0);
+    ASSERT(tick(&r));
+    cand_want_t want = {"www.many.example", "candidate"};
+    st = wait_status(has_candidate, &want);
+    ASSERT_STR_EQ("candidate", str_of(candidate(st, "www.many.example"), "state"));
+    ASSERT_STR_EQ("candidate", str_of(candidate(st, "many.example"), "state"));
+    cJSON_Delete(st);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    PASS();
+}
+
+TEST a_domain_noted_for_another_host_is_not_stuck_by_the_switch(void) {
+    return a_rewritten_host_is_not_stuck("i.many.example");
+}
+
+TEST a_domain_noted_for_its_bare_name_is_not_stuck_by_the_switch(void) {
+    return a_rewritten_host_is_not_stuck("many.example");
+}
+
+TEST an_open_probe_forgets_a_kept_subdomain(void) {
+    rig_t r;
+    setup_t su = {.app_extra = KEEP};
+    ASSERT(rig_up_with(&r, &su));
+    ASSERT(hint(&r, CLIENT, "cdn.big.example"));
+    ASSERT(syn_flow(&r, 50001));
+    ASSERT(syn_flow(&r, 50002));
+    cand_want_t checking = {"cdn.big.example", "checking"};
+    cJSON *st = wait_status(has_candidate, &checking);
+    ASSERT_STR_EQ("checking", str_of(candidate(st, "cdn.big.example"), "state"));
+    cJSON_Delete(st);
+    plan("cdn.big.example", FIRC_AUTOLIST_REACHABLE, 0, false, 70000);
+    ASSERT(tick(&r));
+    st = wait_status(has_result, "cdn.big.example");
+    ASSERT_STR_EQ("open", str_of(result_of(st, "cdn.big.example"), "verdict"));
+    ASSERT(candidate(st, "cdn.big.example") == NULL);
+    cJSON_Delete(st);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    PASS();
+}
+
+TEST a_check_of_a_kept_subdomain_shows_it_checking(void) {
+    rig_t r;
+    setup_t su = {.app_extra = KEEP};
+    ASSERT(rig_up_with(&r, &su));
+    ASSERT(fail_twice(&r, "big.example", 50001));
+    ASSERT(fail_twice(&r, "cdn.big.example", 50011));
+    cand_want_t want = {"cdn.big.example", "candidate"};
+    cJSON_Delete(wait_status(has_candidate, &want));
+    plan("cdn.big.example", FIRC_AUTOLIST_REACHABLE, 0, false, 70000);
+    atomic_store(&g_gate_closed, true);
+    ASSERT_EQ(202, probe_host("cdn.big.example"));
+    cJSON *st = status();
+    ASSERT_STR_EQ("checking", str_of(candidate(st, "cdn.big.example"), "state"));
+    ASSERT_STR_EQ("candidate", str_of(candidate(st, "big.example"), "state"));
+    cJSON_Delete(st);
+    atomic_store(&g_gate_closed, false);
+    st = wait_status(has_result, "cdn.big.example");
+    ASSERT_STR_EQ("candidate", str_of(candidate(st, "cdn.big.example"), "state"));
+    cJSON_Delete(st);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    PASS();
+}
+
+static enum greatest_test_res a_name_no_rule_takes(const char *extra, const char *odd, const char *good) {
+    rig_t r;
+    setup_t su = {.app_extra = extra};
+    ASSERT(rig_up_with(&r, &su));
+    ASSERT(fail_twice(&r, odd, 50001));
+    ASSERT(fail_twice(&r, "cdn.big.example", 50011));
+    cand_want_t want = {good, "candidate"};
+    cJSON *st = wait_status(has_candidate, &want);
+    ASSERT_EQ(4, (int)num_of(st, "failures"));
+    ASSERT(candidate(st, good) != NULL);
+    ASSERT_EQ(1, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(st, "candidates")));
+    cJSON_Delete(st);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    PASS();
+}
+
+TEST a_kept_subdomain_no_rule_takes_is_not_proposed(void) {
+    return a_name_no_rule_takes(KEEP, "a*b.odd.example", "cdn.big.example");
+}
+
+TEST a_domain_no_rule_takes_is_not_proposed(void) {
+    return a_name_no_rule_takes(NULL, "www.a*b.example", "big.example");
+}
+
+TEST a_host_no_rule_takes_does_not_propose_its_domain(void) {
+    return a_name_no_rule_takes(NULL, "a*b.odd.example", "big.example");
+}
+
+static bool stall_once(rig_t *r, const char *host, uint16_t port) {
+    if (!hint(r, CLIENT, host) || !hello(r, CLIENT, port, host) || !reply(r, CLIENT, 2, port, 0x10)) { return false; }
+    atomic_fetch_add(&g_now, 11);
+    return fin(r, CLIENT, port, 1000 + 16384);
+}
+
+static bool stall_twice(rig_t *r, const char *host, uint16_t port) {
+    return stall_once(r, host, port) && stall_once(r, host, (uint16_t)(port + 1));
+}
+
+static bool fill_with_requests(void) {
+    atomic_store(&g_gate_closed, true);
+    char host[64];
+    for (int i = 0; i < FIRC_AUTOLIST_PROBES_QUEUE; i++) {
+        snprintf(host, sizeof(host), "u%d.example", i);
+        if (probe_host(host) != 202) { return false; }
+    }
+    cJSON *st = status();
+    bool full = num_of(probes_of(st), "queued") == FIRC_AUTOLIST_PROBES_QUEUE;
+    cJSON_Delete(st);
+    return full;
+}
+
+static enum greatest_test_res pushed_out(const char *extra, const char *name, int fails, const char *state) {
+    rig_t r;
+    setup_t su = {.app_extra = extra};
+    ASSERT(rig_up_with(&r, &su));
+    ASSERT(stall_twice(&r, "www.many.example", 50001));
+    cand_want_t checking = {name, "checking"};
+    cJSON_Delete(wait_status(has_candidate, &checking));
+    double failures = fails;
+    for (int i = 0; i < fails; i++) { ASSERT(fail_once(&r, "www.many.example", (uint16_t)(50011 + i))); }
+    cJSON *st = wait_status(failures_are, &failures);
+    ASSERT_STR_EQ("checking", str_of(candidate(st, name), "state"));
+    cJSON_Delete(st);
+    ASSERT(fill_with_requests());
+    st = status();
+    ASSERT_STR_EQ("checking", str_of(candidate(st, name), "state"));
+    cJSON_Delete(st);
+    ASSERT_EQ(202, probe_host("last.example"));
+    st = status();
+    if (state == NULL) {
+        ASSERT(candidate(st, name) == NULL);
+    } else {
+        ASSERT_STR_EQ(state, str_of(candidate(st, name), "state"));
+    }
+    cJSON_Delete(st);
+    atomic_store(&g_gate_closed, false);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    PASS();
+}
+
+TEST a_domain_whose_probe_is_pushed_out_is_forgotten(void) {
+    return pushed_out(NULL, "many.example", 0, NULL);
+}
+
+TEST a_failed_domain_whose_probe_is_pushed_out_waits_for_the_user(void) {
+    return pushed_out(NULL, "many.example", 2, "candidate");
+}
+
+TEST a_kept_subdomain_whose_probe_is_pushed_out_is_forgotten(void) {
+    return pushed_out(KEEP, "www.many.example", 0, NULL);
+}
+
+TEST a_recheck_that_pushes_a_probe_out_settles_its_candidate(void) {
+    rig_t r;
+    ASSERT(rig_up(&r));
+    ASSERT(stall_twice(&r, "www.many.example", 50001));
+    cand_want_t checking = {"many.example", "checking"};
+    cJSON_Delete(wait_status(has_candidate, &checking));
+    ASSERT(fill_with_requests());
+    ASSERT_EQ(200, request("POST", "/api/v1/system/autolist/check", g_buf, sizeof(g_buf)));
+    cJSON *st = status();
+    ASSERT(candidate(st, "many.example") == NULL);
+    cJSON_Delete(st);
+    atomic_store(&g_gate_closed, false);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    PASS();
+}
+
+TEST a_nomination_that_pushes_a_probe_out_settles_its_candidate(void) {
+    rig_t r;
+    ASSERT(rig_up(&r));
+    ASSERT(stall_twice(&r, "www.many.example", 50001));
+    cand_want_t checking = {"many.example", "checking"};
+    cJSON_Delete(wait_status(has_candidate, &checking));
+    ASSERT(fill_with_requests());
+    ASSERT(stall_twice(&r, "cdn.big.example", 50011));
+    cand_want_t next = {"big.example", "checking"};
+    cJSON *st = wait_status(has_candidate, &next);
+    ASSERT_STR_EQ("checking", str_of(candidate(st, "big.example"), "state"));
+    ASSERT(candidate(st, "many.example") == NULL);
+    cJSON_Delete(st);
+    atomic_store(&g_gate_closed, false);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    PASS();
+}
+
+static bool host_is_i(const cJSON *st, const void *arg) {
+    return strcmp(str_of(candidate(st, arg), "host"), "i.many.example") == 0;
+}
+
+TEST a_domain_keeps_its_notes_when_its_next_host_takes_the_place(void) {
+    rig_t r;
+    ASSERT(rig_up(&r));
+    ASSERT(stall_twice(&r, "www.many.example", 50001));
+    cand_want_t checking = {"many.example", "checking"};
+    cJSON *st = wait_status(has_candidate, &checking);
+    ASSERT_EQ(2, (int)num_of(candidate(st, "many.example"), "notes"));
+    cJSON_Delete(st);
+    ASSERT(fill_with_requests());
+    ASSERT(stall_twice(&r, "i.many.example", 50011));
+    st = wait_status(host_is_i, "many.example");
+    ASSERT_STR_EQ("checking", str_of(candidate(st, "many.example"), "state"));
+    ASSERT_EQ(4, (int)num_of(candidate(st, "many.example"), "notes"));
+    cJSON_Delete(st);
+    atomic_store(&g_gate_closed, false);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    PASS();
+}
+
+TEST a_domain_keeps_checking_when_a_request_for_it_takes_the_place(void) {
+    rig_t r;
+    ASSERT(rig_up(&r));
+    ASSERT(stall_twice(&r, "www.many.example", 50001));
+    cand_want_t checking = {"many.example", "checking"};
+    cJSON_Delete(wait_status(has_candidate, &checking));
+    ASSERT(fill_with_requests());
+    ASSERT_EQ(202, probe_host("i.many.example"));
+    cJSON *st = status();
+    ASSERT_STR_EQ("checking", str_of(candidate(st, "many.example"), "state"));
+    cJSON_Delete(st);
+    atomic_store(&g_gate_closed, false);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    PASS();
+}
+
+TEST a_domain_is_not_listed_for_a_host_no_rule_takes(void) {
+    rig_t r;
+    setup_t su = {.threshold = 3};
+    ASSERT(rig_up_with(&r, &su));
+    ASSERT(fail_once(&r, "a*b.many.example", 50001));
+    ASSERT(fail_once(&r, "a*b.many.example", 50002));
+    ASSERT(fail_once(&r, "c.many.example", 50003));
+    for (uint16_t port = 50011; port < 50014; port++) { ASSERT(fail_once(&r, "cdn.big.example", port)); }
+    cand_want_t want = {"big.example", "candidate"};
+    cJSON *st = wait_status(has_candidate, &want);
+    ASSERT(candidate(st, "big.example") != NULL);
+    ASSERT(candidate(st, "many.example") == NULL);
+    cJSON_Delete(st);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    PASS();
+}
+
+TEST a_domain_is_not_nominated_for_a_host_no_rule_takes(void) {
+    rig_t r;
+    ASSERT(rig_up(&r));
+    ASSERT(stall_once(&r, "a*b.many.example", 50001));
+    ASSERT(stall_once(&r, "c.many.example", 50002));
+    ASSERT(stall_twice(&r, "cdn.big.example", 50011));
+    cand_want_t want = {"big.example", "checking"};
+    cJSON *st = wait_status(has_candidate, &want);
+    ASSERT(candidate(st, "big.example") != NULL);
+    ASSERT(candidate(st, "many.example") == NULL);
+    cJSON_Delete(st);
+    rig_stop_loop(&r);
+    rig_down(&r);
+    PASS();
+}
+
+static enum greatest_test_res nominated_then_rechecked(uint8_t verdict, const char *state) {
+    rig_t r;
+    ASSERT(rig_up(&r));
+    ASSERT(stall_twice(&r, "www.up.example", 50001));
+    cand_want_t checking = {"up.example", "checking"};
+    cJSON *st = wait_status(has_candidate, &checking);
+    ASSERT_STR_EQ("checking", str_of(candidate(st, "up.example"), "state"));
+    cJSON_Delete(st);
+    plan("www.up.example", verdict, verdict == FIRC_AUTOLIST_BLOCKED ? FIRC_AL_WHY_FREEZE : 0, false, 16384);
+    ASSERT_EQ(200, request("POST", "/api/v1/system/autolist/check", g_buf, sizeof(g_buf)));
+    st = wait_status(check_done, NULL);
+    ASSERT(result_of(st, "www.up.example") != NULL);
+    if (state == NULL) {
+        ASSERT(candidate(st, "up.example") == NULL);
+    } else {
+        ASSERT_STR_EQ(state, str_of(candidate(st, "up.example"), "state"));
+    }
+    cJSON_Delete(st);
+    rig_stop_loop(&r);
+    ASSERT_EQ(verdict != FIRC_AUTOLIST_REACHABLE, rule_of(r.app, "up.example")->enable);
+    rig_down(&r);
+    PASS();
+}
+
+TEST a_nominated_host_a_recheck_finds_blocked_is_already_added(void) {
+    return nominated_then_rechecked(FIRC_AUTOLIST_BLOCKED, "added");
+}
+
+TEST a_nominated_host_a_recheck_cannot_reach_is_forgotten(void) {
+    return nominated_then_rechecked(FIRC_AUTOLIST_UNKNOWN, NULL);
+}
+
+TEST a_nominated_host_a_recheck_finds_open_is_off(void) {
+    return nominated_then_rechecked(FIRC_AUTOLIST_REACHABLE, "off");
+}
+
+TEST a_rule_that_is_off_or_made_by_hand_is_not_shown_as_added(void) {
+    static const char *const names[] = {"off.example", "hand.example"};
+    for (size_t i = 0; i < 2; i++) {
+        rig_t r;
+        ASSERT(rig_up(&r));
+        ASSERT(stall_twice(&r, names[i], 50001));
+        cand_want_t checking = {names[i], "checking"};
+        cJSON_Delete(wait_status(has_candidate, &checking));
+        plan(names[i], FIRC_AUTOLIST_BLOCKED, FIRC_AL_WHY_FREEZE, false, 16384);
+        ASSERT(tick(&r));
+        cJSON *st = wait_status(has_result, names[i]);
+        ASSERT_STR_EQ("candidate", str_of(candidate(st, names[i]), "state"));
+        cJSON_Delete(st);
+        rig_stop_loop(&r);
+        rig_down(&r);
+    }
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -3068,6 +3958,15 @@ int main(int argc, char **argv) {
     RUN_TEST(candidates_mode_adds_nothing);
     RUN_TEST(add_mode_adds_through_the_helper);
     RUN_TEST(candidate_add_route_adds_once);
+    RUN_TEST(a_page_is_told_of_a_name_found_and_added_but_not_of_its_count);
+    RUN_TEST(the_automatic_list_changes_with_its_switch_its_mode_and_its_group);
+    RUN_TEST(the_automatic_list_changes_when_another_group_takes_its_rules);
+    RUN_TEST(the_automatic_list_changes_when_its_group_can_take_no_rule);
+    RUN_TEST(the_automatic_list_changes_as_a_check_starts_and_ends);
+    RUN_TEST(the_automatic_list_changes_when_a_recheck_had_nothing_to_check);
+    RUN_TEST(the_automatic_list_changes_when_the_rule_of_an_added_name_is_switched_on_again);
+    RUN_TEST(the_automatic_list_changes_when_no_name_is_found_for_an_address);
+    RUN_TEST(an_address_and_the_name_found_for_it_are_changes_but_its_count_is_not);
     RUN_TEST(dismiss_hides_for_a_day);
     RUN_TEST(uncovered_client_stores_no_hint);
     RUN_TEST(a_bypass_shows_as_an_address_row);
@@ -3109,6 +4008,8 @@ int main(int argc, char **argv) {
     RUN_TEST(domain_listing_marks_most_failed_host);
     RUN_TEST(short_after_domain_listing_keeps_rule);
     RUN_TEST(an_add_writes_its_rule_over_the_saved_groups_only);
+    RUN_TEST(an_add_keeps_an_edit_of_the_file_not_yet_reloaded);
+    RUN_TEST(an_add_is_saved_while_the_settings_file_is_broken);
     RUN_TEST(an_automatic_add_logs_no_config_warning);
     RUN_TEST(an_add_into_a_group_never_saved_warns_and_writes_nothing);
     RUN_TEST(a_switch_off_reaches_the_file_and_skips_an_unsaved_rule);
@@ -3149,5 +4050,33 @@ int main(int argc, char **argv) {
     RUN_TEST(an_owned_sni_the_device_asked_for_is_no_row);
     RUN_TEST(a_clock_stepped_back_does_not_stop_ptr_lookups);
     RUN_TEST(an_owned_sni_on_a_hinted_answered_address_is_a_bypass_by_sni);
+    RUN_TEST(kept_subdomains_propose_and_add_the_host);
+    RUN_TEST(kept_subdomains_never_add_a_domain_for_several_hosts);
+    RUN_TEST(an_enabled_rule_of_the_domain_covers_kept_subdomains);
+    RUN_TEST(kept_subdomains_never_take_a_whole_public_suffix);
+    RUN_TEST(an_excluded_neighbour_does_not_stop_kept_subdomains);
+    RUN_TEST(the_recheck_switches_off_host_and_domain_rules_alike);
+    RUN_TEST(a_domain_waiting_for_its_probe_is_not_stuck_by_the_switch);
+    RUN_TEST(a_probe_of_a_subdomain_leaves_the_kept_domain_waiting);
+    RUN_TEST(a_domain_noted_for_another_host_is_not_stuck_by_the_switch);
+    RUN_TEST(a_domain_noted_for_its_bare_name_is_not_stuck_by_the_switch);
+    RUN_TEST(an_open_probe_forgets_a_kept_subdomain);
+    RUN_TEST(a_check_of_a_kept_subdomain_shows_it_checking);
+    RUN_TEST(a_kept_subdomain_no_rule_takes_is_not_proposed);
+    RUN_TEST(a_domain_no_rule_takes_is_not_proposed);
+    RUN_TEST(a_host_no_rule_takes_does_not_propose_its_domain);
+    RUN_TEST(a_domain_whose_probe_is_pushed_out_is_forgotten);
+    RUN_TEST(a_failed_domain_whose_probe_is_pushed_out_waits_for_the_user);
+    RUN_TEST(a_kept_subdomain_whose_probe_is_pushed_out_is_forgotten);
+    RUN_TEST(a_recheck_that_pushes_a_probe_out_settles_its_candidate);
+    RUN_TEST(a_nomination_that_pushes_a_probe_out_settles_its_candidate);
+    RUN_TEST(a_domain_keeps_its_notes_when_its_next_host_takes_the_place);
+    RUN_TEST(a_domain_keeps_checking_when_a_request_for_it_takes_the_place);
+    RUN_TEST(a_domain_is_not_listed_for_a_host_no_rule_takes);
+    RUN_TEST(a_domain_is_not_nominated_for_a_host_no_rule_takes);
+    RUN_TEST(a_nominated_host_a_recheck_finds_blocked_is_already_added);
+    RUN_TEST(a_nominated_host_a_recheck_cannot_reach_is_forgotten);
+    RUN_TEST(a_nominated_host_a_recheck_finds_open_is_off);
+    RUN_TEST(a_rule_that_is_off_or_made_by_hand_is_not_shown_as_added);
     GREATEST_MAIN_END();
 }

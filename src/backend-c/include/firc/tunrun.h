@@ -103,6 +103,7 @@ const firc_tunnels_t *firc_tunrun_config(const firc_tunrun_t *t);
 firc_err_t firc_tunrun_restart(firc_tunrun_t *t, const char *id);
 
 size_t firc_tunrun_restart_desync(firc_tunrun_t *t);
+void firc_tunrun_desync_order(firc_tunrun_t *t);
 
 typedef struct {
     const firc_dsy_own_t *v;
@@ -119,6 +120,8 @@ firc_err_t firc_tunrun_desync_ask(firc_tunrun_t *t, const char *id, const char *
                                   void *ud);
 
 /* See firc_tunsup_start_seq, firc_tunsup_started and firc_tunsup_updated. */
+firc_err_t firc_tunrun_flows_ask(firc_tunrun_t *t, const char *id, int wait_ms, firc_tun_flows_fn fn, void *ud);
+const firc_tun_node_t *firc_tunrun_node_at(const firc_tunrun_t *t, const char *id, int pos);
 uint64_t firc_tunrun_start_seq(const firc_tunrun_t *t);
 uint64_t firc_tunrun_started(const firc_tunrun_t *t, const char *id);
 uint64_t firc_tunrun_updated(const firc_tunrun_t *t, const char *id);
@@ -134,6 +137,9 @@ void firc_tunrun_node_answered(firc_tunrun_t *t, const char *id, const char *key
 
 /* Sends tunnel id's ready child a wake with these node links, nothing when n is 0. */
 void firc_tunrun_wake(firc_tunrun_t *t, const char *id, const char *const *links, size_t n);
+
+bool firc_tunrun_has_child(const firc_tunrun_t *t, const char *id);
+firc_err_t firc_tunrun_first(firc_tunrun_t *t, const char *id, const char *key);
 
 /* True while the node with this key of tunnel id is among tunvless's active ones. */
 bool firc_tunrun_node_active(const firc_tunrun_t *t, const char *id, const char *key);
@@ -152,6 +158,7 @@ typedef struct {
 } firc_tun_check_t;
 
 bool firc_tunrun_node_check(const firc_tunrun_t *t, const char *id, const char *key, firc_tun_check_t *out);
+bool firc_tunrun_node_hand(const firc_tunrun_t *t, const char *id, const char *key, firc_tun_check_t *out);
 
 typedef struct {
     double mbps;
@@ -176,6 +183,8 @@ bool firc_tunrun_bandwidth(const firc_tunrun_t *t, const char *id, int64_t wall_
 
 /* False when id is not configured; mark is its uplink mark (0 for auto), held while a child runs with it. */
 bool firc_tunrun_mark_of(const firc_tunrun_t *t, const char *id, uint32_t *mark, bool *held);
+
+uint64_t firc_tunrun_stamp(const firc_tunrun_t *t);
 
 bool firc_tunrun_fallback_up(const firc_tunrun_t *t, const char *id);
 

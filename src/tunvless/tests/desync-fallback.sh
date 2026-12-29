@@ -194,11 +194,11 @@ case_option_refused_without_desync_and_zero() {
     done
     start_tun "$tmp/opt.bin" 4660 --desync-fallback-mark $DFB
     check "option_refused_without_desync_and_zero: a nonzero hex mark with --desync starts" \
-        '{"type":"ready","dev":"dsd0","tcpPort":3600,"tcpPort6":0}' "$(grep '"ready"' "$EV" | head -n 1)"
+        '{"type":"ready","proto":1,"version":"'"$("$BIN" -V | sed 's/^tunvless //')"'","dev":"dsd0","tcpPort":3600,"tcpPort6":0}' "$(grep '"ready"' "$EV" | head -n 1)"
     stop_tun
     start_tun "$tmp/opt.bin" 4660 --desync-fallback-mark 11206656
     check "option_refused_without_desync_and_zero: a nonzero decimal mark with --desync starts" \
-        '{"type":"ready","dev":"dsd0","tcpPort":3600,"tcpPort6":0}' "$(grep '"ready"' "$EV" | head -n 1)"
+        '{"type":"ready","proto":1,"version":"'"$("$BIN" -V | sed 's/^tunvless //')"'","dev":"dsd0","tcpPort":3600,"tcpPort6":0}' "$(grep '"ready"' "$EV" | head -n 1)"
     stop_tun
 }
 
@@ -3049,6 +3049,14 @@ echoed() { ip netns exec dsd-c timeout 40 python3 -I -c "$ECHO" "$1" 3145728 2>&
 GV=rr1---sn-x.googlevideo.com
 GV_RE='rr1---sn-x\.googlevideo\.com'
 files_of() { find "/proc/$TP/fd" -mindepth 1 2>/dev/null | wc -l; }
+files_back_to() {
+    n=0
+    while [ "$(files_of)" != "$1" ] && [ $n -lt 50 ]; do
+        sleep 0.1
+        n=$((n + 1))
+    done
+    files_of
+}
 answers_to() { grep -c "^NAME $1 from $WAN_SRC answer$" "$tmp/peer.out"; }
 
 case_a_warm_up_opens_a_closed_node() {
@@ -3069,8 +3077,7 @@ case_a_warm_up_opens_a_closed_node() {
         "$(cat "$tmp/wu1" "$tmp/wu2" | oneline)"
     check "two_flows_warm_up_at_once: nothing else is played" "3 1 6" \
         "$(strategies_of "$GV_RE" | grep -cxF 'silver:18 win (ok)') $(strategies_of "$GV_RE" | grep -c loss) $(answers_to $GV)"
-    sleep 1
-    check "a_warm_up_opens_a_closed_node: no descriptor is left" "$was" "$(files_of)"
+    check "a_warm_up_opens_a_closed_node: no descriptor is left" "$was" "$(files_back_to "$was")"
     stop_tun
 }
 
@@ -3084,8 +3091,7 @@ case_a_failed_warm_up_is_a_loss_of_the_strategy() {
         "$(in_window "$(timed 198.18.0.5 $GV)" OPEN 2.0 3.5)"
     check "a_failed_warm_up_is_a_loss_of_the_strategy" "silver:18 loss (warm-up) none win (ok)" "$(strategies_of "$GV_RE" | oneline)"
     check "a_failed_warm_up_is_a_loss_of_the_strategy: it was not skipped" 0 "$(grep -c "skipped" "$LOG")"
-    sleep 1
-    check "a_failed_warm_up_is_a_loss_of_the_strategy: no descriptor is left" "$was" "$(files_of)"
+    check "a_failed_warm_up_is_a_loss_of_the_strategy: no descriptor is left" "$was" "$(files_back_to "$was")"
     stop_tun
 }
 

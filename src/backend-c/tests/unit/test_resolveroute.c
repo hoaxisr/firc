@@ -453,7 +453,7 @@ static void add_namespace_rule(firc_group_t *g, const char *domain)
 {
     firc_rule_t *r = firc_rule_new();
     r->id = test_random_id();
-    firc_strset(&r->type, "namespace");
+    firc_rule_set_type(r, "namespace");
     firc_strset(&r->rule, domain);
     r->enable = true;
     firc_group_add_rule(g, r);
@@ -602,7 +602,7 @@ static void add_answer_rule(firc_group_t *g, const char *domain, const char *ans
 {
     firc_rule_t *r = firc_rule_new();
     r->id = test_random_id();
-    firc_strset(&r->type, "domain");
+    firc_rule_set_type(r, "domain");
     firc_strset(&r->rule, domain);
     firc_strset(&r->answer, answer);
     r->enable = true;

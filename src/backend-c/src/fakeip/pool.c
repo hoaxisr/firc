@@ -814,7 +814,7 @@ static bool entry_in(mapping_t *const *set, size_t n, const mapping_t *m) {
 firc_err_t firc_fakeip_set_reals(firc_fakeip_t *f, const char *qname, const char *group_id, int64_t now,
                                  const firc_ip_t *reals, size_t n, firc_fakeip_hits_t *out) {
     if (f == NULL || qname == NULL || group_id == NULL || (reals == NULL && n > 0)) { return FIRC_ERR_INVAL; }
-    firc_fakeip_hits_t local = {0};
+    firc_fakeip_hits_t local;
     if (out == NULL) { out = &local; }
     out->n = 0;
     out->capped = false;
@@ -898,6 +898,7 @@ firc_err_t firc_fakeip_set_reals(firc_fakeip_t *f, const char *qname, const char
             firc_fakeip_hit_t *hit = &out->hit[out->n++];
             hit->fake[FAM_V4] = e->addr[FAM_V4];
             hit->fake[FAM_V6] = e->addr[FAM_V6];
+            hit->real = reals[i];
             hit->family = fi;
         }
     }

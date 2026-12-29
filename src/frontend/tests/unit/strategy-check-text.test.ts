@@ -372,7 +372,7 @@ describe("the words of the strategy check", () => {
       said("open", "none"),
       "a.ru открывается и без стратегии. Выберите другой сайт, который у вас не открывается",
     );
-    assert.strictEqual(said("no_address", "none"), "Адрес a.ru не найден. Проверьте имя сайта");
+    assert.strictEqual(said("no_address", "none"), "Адрес a.ru не найден. Проверьте домен");
     assert.strictEqual(said("unsent", "unsent"), "Роутер не смог ничего отправить этому сайту");
     assert.strictEqual(
       searchResult(
@@ -434,7 +434,7 @@ describe("the words of the strategy check", () => {
       said("open", "none"),
       "a.ru открывается по HTTPS и без стратегии. Поищите по QUIC или выберите другой сайт, который у вас не открывается",
     );
-    assert.strictEqual(said("no_address", "none"), "Адрес a.ru не найден. Проверьте имя сайта");
+    assert.strictEqual(said("no_address", "none"), "Адрес a.ru не найден. Проверьте домен");
     assert.strictEqual(
       said("no_dns", "none"),
       "Не удалось узнать адрес a.ru: ни один сервер DNS over HTTPS не ответил",

@@ -14,6 +14,7 @@
 
 typedef struct {
     const char *iface;
+    uint32_t mark;
     const firc_devsel_t *devices;
     const firc_nf_devices_t *rendered;
     bool unsure;
@@ -29,6 +30,7 @@ typedef struct {
     const firc_ifaddr_t *addrs;
     size_t n_addrs;
     const firc_nf_wans_t *wans;
+    const firc_nf_nets_t *nets;
     const firc_fakeip_t *pool;
     firc_devsel_policy_fn policy;
     firc_devsel_device_fn device;

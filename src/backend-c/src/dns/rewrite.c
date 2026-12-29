@@ -29,7 +29,6 @@ static bool drop_from_answer(uint16_t t) {
 
 static void set_address_rr(firc_dns_rr_t *rr, const firc_dns_question_t *q, const firc_ip_t *ip,
                            uint8_t *rdata, uint32_t ttl) {
-    memset(rr, 0, sizeof(*rr));
     memcpy(rr->name, q->name, q->name_len);
     rr->name_len = q->name_len;
     rr->rtype = ip->len == 4 ? FIRC_DNS_TYPE_A : FIRC_DNS_TYPE_AAAA;
@@ -57,15 +56,17 @@ firc_err_t firc_dns_msg_collapse(firc_dns_msg_t *msg, const firc_ip_t *fake4, si
         }
     }
 
-    /* Everything that can fail is allocated before anything is touched. */
     size_t n_new = n4 + n6;
-    firc_dns_rr_t *grown = NULL;
-    uint8_t **rds = NULL;
-    if (n_new > 0) {
-        grown = realloc(msg->answers, (msg->n_answers + n_new) * sizeof(*grown));
+    size_t n_kept = 0;
+    for (size_t i = 0; i < msg->n_answers; i++) { n_kept += !drop_from_answer(msg->answers[i].rtype); }
+    if (n_kept + n_new > msg->n_answers) {
+        firc_dns_rr_t *grown = realloc(msg->answers, (n_kept + n_new) * sizeof(*grown));
         if (grown == NULL) { return FIRC_ERR_NOMEM; }
         msg->answers = grown;
-        rds = calloc(n_new, sizeof(*rds));
+    }
+    uint8_t **rds = NULL;
+    if (n_new > 0) {
+        rds = malloc(n_new * sizeof(*rds));
         if (rds == NULL) { return FIRC_ERR_NOMEM; }
     }
     for (size_t i = 0; i < n_new; i++) {

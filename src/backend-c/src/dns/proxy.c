@@ -20,6 +20,7 @@
 #include "firc/anscache.h"
 #include "firc/log.h"
 #include "firc/logrep.h"
+#include "firc/rand.h"
 #include "firc/resolver_addr.h"
 #include "pktinfo.h"
 
@@ -137,7 +138,6 @@ struct firc_dnsproxy {
     struct exchange *prefetch_head;
     size_t n_prefetch;
     struct exchange *lookup_head;
-    uint16_t lookup_seq;
 };
 
 static void pool_init(sock_pool_t *p, size_t cap)
@@ -147,20 +147,20 @@ static void pool_init(sock_pool_t *p, size_t cap)
     p->cap = cap;
 }
 
-static void pool_clear(sock_pool_t *p)
+static void pool_drain(firc_loop_t *loop, sock_pool_t *p)
 {
     for (size_t i = 0; i < p->len; i++) {
+        (void)firc_loop_del_fd(loop, p->fds[i]);
         close(p->fds[i]);
     }
-    free(p->fds);
-    p->fds = NULL;
     p->len = 0;
 }
 
-static void pool_drain(sock_pool_t *p)
+static void pool_clear(firc_loop_t *loop, sock_pool_t *p)
 {
-    for (size_t i = 0; i < p->len; i++) { close(p->fds[i]); }
-    p->len = 0;
+    pool_drain(loop, p);
+    free(p->fds);
+    p->fds = NULL;
 }
 
 static int pool_get(sock_pool_t *p)
@@ -171,11 +171,21 @@ static int pool_get(sock_pool_t *p)
     return -1;
 }
 
-static void pool_put(sock_pool_t *p, int fd)
+static void on_idle_readable(firc_loop_t *loop, int fd, uint32_t events, void *ud)
 {
-    if (p->len < p->cap) {
+    (void)loop;
+    (void)events;
+    (void)ud;
+    char c;
+    (void)recv(fd, &c, sizeof(c), 0);
+}
+
+static void pool_put(firc_loop_t *loop, sock_pool_t *p, int fd)
+{
+    if (p->len < p->cap && firc_loop_switch_fd(loop, fd, EPOLLIN, on_idle_readable, NULL) == FIRC_OK) {
         p->fds[p->len++] = fd;
     } else {
+        (void)firc_loop_del_fd(loop, fd);
         close(fd);
     }
 }
@@ -290,7 +300,8 @@ typedef struct exchange {
     uint64_t upstream_gen;
     /* upstream_tunnel, not tunnel, decides which pool the socket returns to */
     bool upstream_tunnel;
-    bool connecting;
+    bool over_tcp;
+    bool truncated;
 
     uint8_t *req;
     size_t req_len;
@@ -656,7 +667,7 @@ static tunnel_pool_t *tpool_for(firc_dnsproxy_t *p, const firc_dnsproxy_route_t 
         p->n_tpools++;
     }
     if (t->gen < rt->gen) {
-        pool_drain(&t->pool);
+        pool_drain(p->loop, &t->pool);
         t->gen = rt->gen;
         t->epoch++;
     }
@@ -667,7 +678,7 @@ void firc_dnsproxy_close_group_pools(firc_dnsproxy_t *p, firc_id_t group_id)
 {
     for (size_t i = 0; i < p->n_tpools; i++) {
         if (id_same(p->tpools[i].id, group_id)) {
-            pool_drain(&p->tpools[i].pool);
+            pool_drain(p->loop, &p->tpools[i].pool);
             p->tpools[i].epoch++;
         }
     }
@@ -692,7 +703,7 @@ void firc_dnsproxy_forget_group(firc_dnsproxy_t *p, firc_id_t group_id)
     }
     for (size_t i = 0; i < p->n_tpools;) {
         if (id_same(p->tpools[i].id, group_id)) {
-            pool_clear(&p->tpools[i].pool);
+            pool_clear(p->loop, &p->tpools[i].pool);
             p->tpools[i] = p->tpools[--p->n_tpools];
         } else {
             i++;
@@ -721,12 +732,11 @@ static void exchange_free(exchange_t *ex)
     free(ex);
 }
 
-/* firc_loop_mod_fd changes only the mask, so a callback switch is del + add. */
-static bool rearm_fd(firc_loop_t *loop, int fd, uint32_t events, firc_fd_cb cb,
-                     void *ud)
+static bool watch_upstream(firc_dnsproxy_t *p, int fd, bool fresh, uint32_t events, firc_fd_cb cb, void *ud)
 {
-    (void)firc_loop_del_fd(loop, fd);
-    return firc_loop_add_fd(loop, fd, events, cb, ud) == FIRC_OK;
+    firc_err_t err = fresh ? firc_loop_add_fd(p->loop, fd, events, cb, ud)
+                           : firc_loop_switch_fd(p->loop, fd, events, cb, ud);
+    return err == FIRC_OK;
 }
 
 static void held_unlink(firc_dnsproxy_t *p, exchange_t *ex);
@@ -739,14 +749,22 @@ static void start_upstream(firc_dnsproxy_t *p, exchange_t *ex);
 static void on_timeout(firc_loop_t *loop, void *ud);
 static bool follow_up(exchange_t *ex, firc_dns_msg_t *a);
 
-/* Pool by upstream_tunnel, never tunnel: a marked socket must not reach the common pool. */
+static void retry_stop(firc_dnsproxy_t *p, exchange_t *ex)
+{
+    if (ex->retry_timer_id > 0) {
+        firc_loop_del_timer(p->loop, ex->retry_timer_id);
+        ex->retry_timer_id = 0;
+    }
+}
+
 static void upstream_release(firc_dnsproxy_t *p, exchange_t *ex, bool reuse)
 {
     if (ex->upstream_fd < 0) { return; }
-    firc_loop_del_fd(p->loop, ex->upstream_fd);
-    if (reuse && !ex->is_tcp && !ex->upstream_tunnel && ex->upstream_gen == p->upstream_gen) {
-        pool_put(&p->udp_pool, ex->upstream_fd);
+    retry_stop(p, ex);
+    if (reuse && !ex->over_tcp && !ex->upstream_tunnel && ex->upstream_gen == p->upstream_gen) {
+        pool_put(p->loop, &p->udp_pool, ex->upstream_fd);
     } else {
+        firc_loop_del_fd(p->loop, ex->upstream_fd);
         close(ex->upstream_fd);
     }
     ex->upstream_fd = -1;
@@ -764,11 +782,11 @@ static void leg_release(firc_dnsproxy_t *p, exchange_t *ex, leg_t *leg, bool reu
         }
     }
     if (leg->fd < 0) { return; }
-    firc_loop_del_fd(p->loop, leg->fd);
     tunnel_pool_t *t = reuse ? tpool_find(p, &ex->route, leg->server) : NULL;
     if (t != NULL && t->gen == ex->route.gen && t->epoch == leg->tpool_epoch) {
-        pool_put(&t->pool, leg->fd);
+        pool_put(p->loop, &t->pool, leg->fd);
     } else {
+        firc_loop_del_fd(p->loop, leg->fd);
         close(leg->fd);
     }
     leg->fd = -1;
@@ -779,10 +797,7 @@ static void legs_release(firc_dnsproxy_t *p, exchange_t *ex, bool reuse)
     for (size_t i = 0; i < ex->n_legs; i++) { leg_release(p, ex, &ex->legs[i], reuse); }
     ex->n_legs = 0;
     ex->legs_open = 0;
-    if (ex->retry_timer_id > 0) {
-        firc_loop_del_timer(p->loop, ex->retry_timer_id);
-        ex->retry_timer_id = 0;
-    }
+    retry_stop(p, ex);
 }
 
 static void hosts_looked_up(exchange_t *ex, const firc_dns_msg_t *answer, firc_dns_resolver_t resolver);
@@ -868,6 +883,30 @@ static void udp_reply(firc_dnsproxy_t *p, exchange_t *ex, const uint8_t *data,
     (void)sendmsg(p->udp_fd, &msg, 0);
 }
 
+static void on_client_writable(firc_loop_t *loop, int fd, uint32_t events,
+                               void *ud)
+{
+    exchange_t *ex = ud;
+    if (events & (EPOLLERR | EPOLLHUP)) {
+        exchange_finish(ex, false);
+        return;
+    }
+    while (ex->out_sent < ex->out_len) {
+        ssize_t n = send(fd, ex->out + ex->out_sent,
+                         ex->out_len - ex->out_sent, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                (void)firc_loop_mod_fd(loop, fd, EPOLLOUT);
+                return;
+            }
+            exchange_finish(ex, false);
+            return;
+        }
+        ex->out_sent += (size_t)n;
+    }
+    exchange_finish(ex, false);
+}
+
 static void exchange_send(exchange_t *ex, const uint8_t *out, size_t out_len)
 {
     firc_dnsproxy_t *p = ex->p;
@@ -888,13 +927,7 @@ static void exchange_send(exchange_t *ex, const uint8_t *out, size_t out_len)
         memcpy(ex->out + 2, out, out_len);
         ex->out_len = out_len + 2;
         ex->out_sent = 0;
-        if (ex->upstream_fd >= 0) {
-            firc_loop_del_fd(p->loop, ex->upstream_fd);
-            close(ex->upstream_fd);
-            ex->upstream_fd = -1;
-            ex->upstream_tunnel = false;
-        }
-        /* From here nothing may fall back: the leg timer becomes the client write's. */
+        upstream_release(p, ex, true);
         if (ex->tunnel) {
             ex->tunnel = false;
             if (ex->timer_id > 0) {
@@ -907,7 +940,7 @@ static void exchange_send(exchange_t *ex, const uint8_t *out, size_t out_len)
                 }
             }
         }
-        firc_loop_mod_fd(p->loop, ex->client_fd, EPOLLOUT);
+        on_client_writable(p->loop, ex->client_fd, EPOLLOUT, ex);
         return;
     }
     udp_reply(p, ex, out, out_len);
@@ -1078,10 +1111,9 @@ static bool question_matches(const exchange_t *ex, const firc_dns_msg_t *msg)
            name_eq_nocase(a->name, ex->q.name, a->name_len);
 }
 
-/* UDP: ignore it and keep waiting (late duplicate, spoof); TCP or a cache hit: an unusable answer. */
 static void stray_answer(exchange_t *ex)
 {
-    if (ex->is_tcp || ex->resolver == FIRC_DNS_RESOLVER_CACHE) { leg_failed(ex, FIRC_DNS_RESOLVER_FALLBACK_SERVFAIL); }
+    if (ex->over_tcp || ex->resolver == FIRC_DNS_RESOLVER_CACHE) { leg_failed(ex, FIRC_DNS_RESOLVER_FALLBACK_SERVFAIL); }
 }
 
 static bool lookup_again_over_tcp(firc_dnsproxy_t *p, exchange_t *ex);
@@ -1250,6 +1282,16 @@ static void tunnel_won(exchange_t *ex, const firc_dns_msg_t *msg, const uint8_t 
     }
 }
 
+static void ask_whole_over_tcp(exchange_t *ex)
+{
+    firc_dnsproxy_t *p = ex->p;
+    firc_loop_del_timer(p->loop, ex->timer_id);
+    ex->timer_id = 0;
+    upstream_release(p, ex, true);
+    ex->truncated = true;
+    start_upstream(p, ex);
+}
+
 static void deliver_response(exchange_t *ex, const uint8_t *resp, size_t resp_len)
 {
     firc_dnsproxy_t *p = ex->p;
@@ -1280,6 +1322,11 @@ static void deliver_response(exchange_t *ex, const uint8_t *resp, size_t resp_le
     } else if (common_leg_open(ex) && !ex->route.dns_only) {
         upstream_answered(p);
     }
+    if (ex->is_tcp && !ex->over_tcp && common_leg_open(ex) && (msg->flags & FIRC_DNS_FLAG_TC) != 0) {
+        firc_dns_msg_free(msg);
+        ask_whole_over_tcp(ex);
+        return;
+    }
     deliver_parsed(ex, msg, resp, resp_len);
 }
 
@@ -1301,26 +1348,12 @@ static void on_upstream(firc_loop_t *loop, int fd, uint32_t events, void *ud)
         return;
     }
 
-    if (ex->is_tcp && ex->connecting) {
-        int err = 0;
-        socklen_t elen = sizeof(err);
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 ||
-            err != 0) {
-            leg_failed(ex, FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE);
-            return;
-        }
-        ex->connecting = false;
-        firc_loop_mod_fd(loop, fd, EPOLLOUT);
-        return;
-    }
-
-    if (!ex->is_tcp) {
+    if (!ex->over_tcp) {
         uint8_t buf[FIRC_DNS_MAX_MSG];
         ssize_t n = recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) {
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                return;
-            }
+        if (n == 0) { return; }
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) { return; }
             leg_failed(ex, FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE);
             return;
         }
@@ -1376,16 +1409,6 @@ static void on_upstream_writable(firc_loop_t *loop, int fd, uint32_t events,
         leg_failed(ex, FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE);
         return;
     }
-    if (ex->is_tcp && ex->connecting) {
-        int err = 0;
-        socklen_t elen = sizeof(err);
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 ||
-            err != 0) {
-            leg_failed(ex, FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE);
-            return;
-        }
-        ex->connecting = false;
-    }
     while (ex->req_sent < ex->req_len) {
         ssize_t n = ex->p->ops.send(ex->p->ops.ud, fd, ex->req + ex->req_sent,
                          ex->req_len - ex->req_sent, MSG_NOSIGNAL);
@@ -1398,7 +1421,7 @@ static void on_upstream_writable(firc_loop_t *loop, int fd, uint32_t events,
         }
         ex->req_sent += (size_t)n;
     }
-    if (!rearm_fd(loop, fd, EPOLLIN, on_upstream, ex)) {
+    if (firc_loop_switch_fd(loop, fd, EPOLLIN, on_upstream, ex) != FIRC_OK) {
         leg_failed(ex, FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE);
     }
 }
@@ -1494,8 +1517,9 @@ static void on_leg_readable(firc_loop_t *loop, int fd, uint32_t events, void *ud
     }
     uint8_t buf[FIRC_DNS_MAX_MSG];
     ssize_t n = recv(fd, buf, sizeof(buf), 0);
-    if (n <= 0) {
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { return; }
+    if (n == 0) { return; }
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) { return; }
         leg_fail(leg, FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE, false);
         return;
     }
@@ -1568,7 +1592,8 @@ static bool leg_open(firc_dnsproxy_t *p, exchange_t *ex, leg_t *leg)
     if (rt->url_ids[leg->server] != 0) { return doh_leg_open(p, ex, leg); }
     if (rt->dot_ids[leg->server] != 0) { return dot_leg_open(p, ex, leg); }
     int fd = (t != NULL && t->gen == rt->gen) ? pool_get(&t->pool) : -1;
-    if (fd < 0) {
+    bool fresh = fd < 0;
+    if (fresh) {
         fd = p->ops.open(p->ops.ud, rt->servers[leg->server].ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (fd < 0) { return false; }
         if (rt->mark != 0 && p->ops.set_mark(p->ops.ud, fd, rt->mark) != 0) {
@@ -1586,7 +1611,7 @@ static bool leg_open(firc_dnsproxy_t *p, exchange_t *ex, leg_t *leg)
     leg->fd = fd;
     ssize_t n = p->ops.send(p->ops.ud, fd, ex->req, ex->req_len, MSG_NOSIGNAL);
     bool sent = n == (ssize_t)ex->req_len || (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
-    if (!sent || firc_loop_add_fd(p->loop, fd, EPOLLIN, on_leg_readable, leg) != FIRC_OK) {
+    if (!sent || !watch_upstream(p, fd, fresh, EPOLLIN, on_leg_readable, leg)) {
         leg_release(p, ex, leg, false);
         return false;
     }
@@ -1604,6 +1629,16 @@ static void on_retry(firc_loop_t *loop, void *ud)
     if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
         leg_fail(leg, FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE, false);
     }
+}
+
+static void on_common_retry(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    exchange_t *ex = ud;
+    ex->retry_timer_id = 0;
+    size_t off = ex->framed ? 2u : 0u;
+    ssize_t n = ex->p->ops.send(ex->p->ops.ud, ex->upstream_fd, ex->req + off, ex->req_len - off, MSG_NOSIGNAL);
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) { leg_failed(ex, FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE); }
 }
 
 static void start_legs(firc_dnsproxy_t *p, exchange_t *ex)
@@ -1634,31 +1669,6 @@ static void start_legs(firc_dnsproxy_t *p, exchange_t *ex)
     if (ex->n_legs == 1 && !ex->legs[0].doh && !ex->legs[0].dot && window > FIRC_DNSPROXY_RETRY_MS) {
         (void)firc_loop_add_timer(p->loop, FIRC_DNSPROXY_RETRY_MS, 0, on_retry, ex, &ex->retry_timer_id);
     }
-}
-
-static void on_client_writable(firc_loop_t *loop, int fd, uint32_t events,
-                               void *ud)
-{
-    (void)loop;
-    (void)fd;
-    exchange_t *ex = ud;
-    if (events & (EPOLLERR | EPOLLHUP)) {
-        exchange_finish(ex, false);
-        return;
-    }
-    while (ex->out_sent < ex->out_len) {
-        ssize_t n = send(ex->client_fd, ex->out + ex->out_sent,
-                         ex->out_len - ex->out_sent, MSG_NOSIGNAL);
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                return;
-            }
-            exchange_finish(ex, false);
-            return;
-        }
-        ex->out_sent += (size_t)n;
-    }
-    exchange_finish(ex, false);
 }
 
 static bool answer_now(exchange_t *ex)
@@ -1787,16 +1797,22 @@ static void leg_failed(exchange_t *ex, firc_dns_resolver_t why)
     tunnel_failed(ex, why);
 }
 
+static bool upstream_on_router(const firc_dnsproxy_t *p)
+{
+    if (p->family == AF_INET6) {
+        return IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6 *)&p->upstream_sa)->sin6_addr);
+    }
+    return ntohl(((const struct sockaddr_in *)&p->upstream_sa)->sin_addr.s_addr) >> 24 == 127;
+}
+
 static void start_upstream(firc_dnsproxy_t *p, exchange_t *ex)
 {
-    /* Reset read state: the TCP client read and a failed tunnel leg reused it. */
     ex->len_got = 0;
     ex->resp_expected = 0;
     ex->resp_got = 0;
     free(ex->resp);
     ex->resp = NULL;
-    ex->req_sent = 0;
-    ex->connecting = false;
+    ex->over_tcp = ex->is_tcp && (ex->tunnel || ex->truncated || !upstream_on_router(p));
     if (!ex->tunnel && ex->route.no_fallback) {
         answer_servfail(ex);
         return;
@@ -1817,8 +1833,7 @@ static void start_upstream(firc_dnsproxy_t *p, exchange_t *ex)
         family = ex->route.servers[ex->server].ss_family;
     }
 
-    if (ex->is_tcp && !ex->framed) {
-        /* Framed once, for both legs. */
+    if (ex->over_tcp && !ex->framed) {
         uint8_t *framed = malloc(ex->req_len + 2);
         if (framed == NULL) {
             exchange_finish(ex, false);
@@ -1832,12 +1847,13 @@ static void start_upstream(firc_dnsproxy_t *p, exchange_t *ex)
         ex->req_len += 2;
         ex->framed = true;
     }
+    ex->req_sent = ex->framed && !ex->over_tcp ? 2 : 0;
 
     int fd = -1;
-    if (!ex->is_tcp && !ex->tunnel) { fd = pool_get(&p->udp_pool); }
+    if (!ex->over_tcp && !ex->tunnel) { fd = pool_get(&p->udp_pool); }
     bool fresh = fd < 0;
     if (fresh) {
-        fd = p->ops.open(p->ops.ud, family, (ex->is_tcp ? SOCK_STREAM : SOCK_DGRAM) | SOCK_NONBLOCK | SOCK_CLOEXEC);
+        fd = p->ops.open(p->ops.ud, family, (ex->over_tcp ? SOCK_STREAM : SOCK_DGRAM) | SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (fd < 0) {
             leg_failed(ex, FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE);
             return;
@@ -1856,39 +1872,35 @@ static void start_upstream(firc_dnsproxy_t *p, exchange_t *ex)
         }
         if (marked) { (void)firc_logrep_ok(&p->mark_refused, NULL, "group resolver: SO_MARK"); }
         int rc = p->ops.connect(p->ops.ud, fd, dst, dst_len);
-        if (rc < 0 && !(ex->is_tcp && errno == EINPROGRESS)) {
+        if (rc < 0 && !(ex->over_tcp && errno == EINPROGRESS)) {
             leg_failed(ex, FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE);
             return;
         }
-        ex->connecting = ex->is_tcp && rc < 0;
     }
 
-    if (ex->is_tcp) {
-        if (firc_loop_add_fd(p->loop, fd, EPOLLOUT, on_upstream_writable, ex) != FIRC_OK) {
-            leg_failed(ex, FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE);
-            return;
-        }
-    } else {
-        ssize_t n = p->ops.send(p->ops.ud, fd, ex->req, ex->req_len, MSG_NOSIGNAL);
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-            leg_failed(ex, FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE);
-            return;
-        }
-        ex->req_sent = (n > 0) ? (size_t)n : 0;
-        uint32_t ev = (ex->req_sent < ex->req_len) ? EPOLLOUT : EPOLLIN;
-        firc_fd_cb cb = (ev == EPOLLOUT) ? on_upstream_writable : on_upstream;
-        if (firc_loop_add_fd(p->loop, fd, ev, cb, ex) != FIRC_OK) {
-            leg_failed(ex, FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE);
-            return;
-        }
+    ssize_t n = p->ops.send(p->ops.ud, fd, ex->req + ex->req_sent, ex->req_len - ex->req_sent, MSG_NOSIGNAL);
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        leg_failed(ex, FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE);
+        return;
+    }
+    if (n > 0) { ex->req_sent += (size_t)n; }
+    uint32_t ev = (ex->req_sent < ex->req_len) ? EPOLLOUT : EPOLLIN;
+    firc_fd_cb cb = (ev == EPOLLOUT) ? on_upstream_writable : on_upstream;
+    if (!watch_upstream(p, fd, fresh, ev, cb, ex)) {
+        leg_failed(ex, FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE);
+        return;
     }
 
     int tid = 0;
-    if (firc_loop_add_timer(p->loop, leg_timeout_ms(ex), 0, on_timeout, ex, &tid) != FIRC_OK) {
+    uint32_t window = leg_timeout_ms(ex);
+    if (firc_loop_add_timer(p->loop, window, 0, on_timeout, ex, &tid) != FIRC_OK) {
         leg_failed(ex, FIRC_DNS_RESOLVER_FALLBACK_UNREACHABLE);
         return;
     }
     ex->timer_id = tid;
+    if (ex->is_tcp && !ex->over_tcp && window > FIRC_DNSPROXY_RETRY_MS) {
+        (void)firc_loop_add_timer(p->loop, FIRC_DNSPROXY_RETRY_MS, 0, on_common_retry, ex, &ex->retry_timer_id);
+    }
 }
 
 static bool qtype_offset(const uint8_t *m, size_t len, size_t *at)
@@ -2365,6 +2377,8 @@ static firc_err_t lookup_start(firc_dnsproxy_t *p, const firc_dnsproxy_route_t *
                                uint16_t qtype, bool tcp, bool keep_aaaa, firc_dnsproxy_lookup_fn done, void *ud,
                                exchange_t *client)
 {
+    uint8_t id[2];
+    if (firc_random_bytes(id, sizeof(id)) != FIRC_OK) { return FIRC_ERR_SYS; }
     static const uint8_t opt[11] = {0, 0, FIRC_DNS_TYPE_OPT, FIRC_DNS_EDNS_SIZE >> 8, FIRC_DNS_EDNS_SIZE & 0xff};
     bool grouped = rt != NULL && rt->n_servers > 0 && (rt->mark != 0 || rt->dns_only);
     size_t opt_len = grouped ? 0 : sizeof(opt);
@@ -2375,9 +2389,7 @@ static firc_err_t lookup_start(firc_dnsproxy_t *p, const firc_dnsproxy_route_t *
         free(ex);
         return FIRC_ERR_NOMEM;
     }
-    uint16_t id = (uint16_t)(++p->lookup_seq * 40503u);
-    req[0] = (uint8_t)(id >> 8);
-    req[1] = (uint8_t)id;
+    memcpy(req, id, sizeof(id));
     req[2] = 0x01;
     req[5] = 1;
     req[11] = opt_len > 0;
@@ -2398,12 +2410,13 @@ static firc_err_t lookup_start(firc_dnsproxy_t *p, const firc_dnsproxy_route_t *
     ex->req = req;
     ex->req_len = len;
     ex->udp_max = UINT16_MAX;
-    ex->qid = id;
+    ex->qid = msg->id;
     ex->n_q = 1;
     ex->q = msg->questions[0];
     ex->deadline_ms = mono_ms() + p->cfg.timeout_ms;
     ex->resolver = FIRC_DNS_RESOLVER_UPSTREAM;
     ex->is_tcp = tcp;
+    ex->truncated = tcp;
     ex->lookup = true;
     ex->keep_aaaa = keep_aaaa;
     ex->lookup_fn = done;
@@ -2664,9 +2677,7 @@ static void on_tcp_client_read(firc_loop_t *loop, int fd, uint32_t events,
         firc_loop_del_timer(ex->p->loop, ex->timer_id);
         ex->timer_id = 0;
     }
-    firc_loop_del_fd(ex->p->loop, ex->client_fd);
-    if (firc_loop_add_fd(ex->p->loop, ex->client_fd, 0, on_client_writable,
-                       ex) != FIRC_OK) {
+    if (firc_loop_switch_fd(ex->p->loop, ex->client_fd, 0, on_client_writable, ex) != FIRC_OK) {
         exchange_finish(ex, false);
         return;
     }
@@ -2916,8 +2927,8 @@ void firc_dnsproxy_destroy(firc_dnsproxy_t *p)
         firc_loop_del_fd(p->loop, p->tcp_fd);
         close(p->tcp_fd);
     }
-    pool_clear(&p->udp_pool);
-    for (size_t i = 0; i < p->n_tpools; i++) { pool_clear(&p->tpools[i].pool); }
+    pool_clear(p->loop, &p->udp_pool);
+    for (size_t i = 0; i < p->n_tpools; i++) { pool_clear(p->loop, &p->tpools[i].pool); }
     free(p->tpools);
     free(p->upstream_addr);
     free(p->health);
@@ -2984,8 +2995,7 @@ firc_err_t firc_dnsproxy_set_upstream(firc_dnsproxy_t *p, const char *addr, uint
     p->family = fam;
     p->upstream_gen++;
     /* Idle sockets are connected to the old server. */
-    for (size_t i = 0; i < p->udp_pool.len; i++) { close(p->udp_pool.fds[i]); }
-    p->udp_pool.len = 0;
+    pool_drain(p->loop, &p->udp_pool);
     FIRC_INFO("DNS proxy upstream is now %s:%u", copy, port);
     return FIRC_OK;
 }

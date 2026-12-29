@@ -10,6 +10,7 @@
   export let title = "";
   export let maxWidth = 300;
   export let contentClass = "";
+  export let onescape: ((event: KeyboardEvent) => void) | undefined = undefined;
 
   const dispatch = createEventDispatcher();
 
@@ -23,6 +24,7 @@
   <Dialog.Content
     class="dialog"
     escapeKeydownBehavior="close"
+    onEscapeKeydown={onescape}
     onOpenAutoFocus={(e) => {
       e.preventDefault();
     }}

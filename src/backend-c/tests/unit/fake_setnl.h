@@ -35,6 +35,8 @@ void fake_setnl_hold_adds(fake_setnl_t *f, bool on);
 void fake_setnl_on_step(fake_setnl_t *f, void (*fn)(const char *what, const char *name, void *ud), void *ud);
 
 bool fake_setnl_has(fake_setnl_t *f, const char *name);
+void fake_setnl_fill_replies(fake_setnl_t *f);
+void fake_setnl_flush(fake_setnl_t *f, const char *name);
 size_t fake_setnl_count(fake_setnl_t *f, const char *name);
 bool fake_setnl_contains(fake_setnl_t *f, const char *name, const firc_nf_prefix_t *p);
 bool fake_setnl_meta(fake_setnl_t *f, const char *name, fake_setnl_meta_t *out);

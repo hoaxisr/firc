@@ -111,7 +111,7 @@ test("Block and Block by DNS each say what they do", async ({ page }) => {
   await expect(blackhole.locator(".option-subline")).toBeVisible();
   await expect(block.locator(".option-label")).toHaveText("Блокировать по DNS");
   await expect(block.locator(".option-subline")).toHaveText(
-    "ответить на имена сами, никуда не вести",
+    "ответить на запросы сами, никуда не вести",
   );
   await expect(block.locator(".option-subline")).toBeVisible();
   await expect(block.locator(".option-label")).toHaveCSS("color", "rgb(253, 151, 31)");

@@ -3154,6 +3154,42 @@ TEST wake_command_is_the_verb_the_links_and_the_empty_line(void)
     PASS();
 }
 
+static void inbounds_then_first_cb(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    rec_t *r = ud;
+    r->cmd_rc = firc_tunsup_command(r->s, "a", FIRC_TUN_CMD_INBOUNDS, k_inb_line, sizeof k_inb_line - 1, NULL, 0);
+    r->cmd_rc2 = firc_tunsup_command(r->s, "a", FIRC_TUN_CMD_FIRST, "L1\n", 3, NULL, 0);
+}
+
+TEST first_command_is_the_verb_the_link_and_the_empty_line(void)
+{
+    env_setup("ktcp");
+    log_to_file();
+    char *l1[] = {"vless://u@h1:1#x"};
+    two_lists(l1, 1, l1, 1);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    ASSERT(run_until_ready(&r, 2000));
+    firc_loop_add_timer(r.loop, 10, 0, inbounds_then_first_cb, &r, NULL);
+    firc_loop_add_timer(r.loop, 200, 0, inbounds_cb, &r, NULL);
+    run_ms(&r, 500);
+    ASSERT_EQ(FIRC_OK, r.cmd_rc);
+    ASSERT_EQ(FIRC_OK, r.cmd_rc2);
+    rec_close(&r);
+    log_done();
+    char buf[1024];
+    read_file(g_stdin, buf, sizeof buf);
+    ASSERT(strstr(buf, "inbounds\n127.0.0.1:1081 - - -\n\nfirst\nL1\n\ninbounds\n127.0.0.1:1081 - - -\n\n") != NULL);
+    char log[4096];
+    read_file(g_log, log, sizeof log);
+    ASSERT_EQ(0, count_of(log, "inbound lines"));
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
 static void inbounds_empty_cb(firc_loop_t *loop, void *ud)
 {
     (void)loop;
@@ -5931,6 +5967,183 @@ TEST a_silent_child_times_the_list_out(void)
     PASS();
 }
 
+typedef struct {
+    firc_loop_t *loop;
+    int calls;
+    firc_err_t err;
+    size_t n;
+    firc_tun_flow_t rows[4];
+} flowed_t;
+
+static void on_flows(firc_err_t err, firc_tun_flow_t *rows, size_t n, void *ud)
+{
+    flowed_t *f = ud;
+    f->calls++;
+    f->err = err;
+    f->n = n;
+    for (size_t k = 0; k < n && k < 4; k++) {
+        f->rows[k] = rows[k];
+    }
+    free(rows);
+    firc_loop_stop(f->loop);
+}
+
+#define FLOW(req, rest) "flow " #req " tcp 192.168.1.10 50001 198.18.0.5 443 " rest "\n"
+
+TEST a_flow_list_names_each_flow_s_node_by_its_list_position(void)
+{
+    env_setup("nodes");
+    setenv("FAKE_EVENTS", "{\"type\":\"active\",\"nodes\":[\"x\"],\"index\":[0]}", 1);
+    setenv("FAKE_ASK_1", FLOW(1, "node 1") FLOW(2, "node 0") FLOW(1, "node 7")
+           "flow 1 udp fd00::2 4433 2001:db8::7 443 node 0\n"
+           "{\"type\":\"flowend\",\"req\":1,\"count\":3}", 1);
+    char *l1[] = {"vless://u@h0:1#x", "vless://u@h0:1#x", "vless://u@h1:1#y"};
+    two_lists(l1, 3, l1, 3);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &g_set1, NULL, NULL));
+    run_ms(&r, 400);
+    static flowed_t f;
+    memset(&f, 0, sizeof f);
+    f.loop = r.loop;
+    ASSERT_EQ(FIRC_OK, firc_tunsup_flows_ask(r.s, "a", 300, on_flows, &f));
+    run_ms(&r, 2000);
+    ASSERT_EQ(1, f.calls);
+    ASSERT_EQ(FIRC_OK, f.err);
+    ASSERT_EQ(3, f.n);
+    ASSERT_EQ(2, f.rows[0].pos);
+    ASSERT(!f.rows[0].udp);
+    ASSERT_EQ(4, f.rows[0].src.len);
+    ASSERT_EQ(10, f.rows[0].src.b[3]);
+    ASSERT_EQ(50001, f.rows[0].sport);
+    ASSERT_EQ(5, f.rows[0].dst.b[3]);
+    ASSERT_EQ(443, f.rows[0].dport);
+    ASSERT_EQ(-1, f.rows[1].pos);
+    ASSERT(f.rows[2].udp);
+    ASSERT_EQ(16, f.rows[2].src.len);
+    ASSERT_EQ(4433, f.rows[2].sport);
+    ASSERT_EQ(0, f.rows[2].pos);
+    char in[512];
+    read_file(g_stdin, in, sizeof in);
+    ASSERT(strstr(in, "\nflows 1\n") != NULL);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_desync_flow_list_carries_strategies_and_the_fallback(void)
+{
+    env_setup("desync");
+    setenv("FAKE_EVENTS", EV_DSY_K, 1);
+    setenv("FAKE_ASK_1", FLOW(1, "strategy golden:7") FLOW(1, "fallback") "{\"type\":\"flowend\",\"req\":1,\"count\":2}", 1);
+    static rec_t r;
+    static asked_t a;
+    desync_up(&r, &a, 1, "k.example");
+    static flowed_t f;
+    memset(&f, 0, sizeof f);
+    f.loop = r.loop;
+    ASSERT_EQ(FIRC_OK, firc_tunsup_flows_ask(r.s, "a", 300, on_flows, &f));
+    run_ms(&r, 2000);
+    ASSERT_EQ(1, f.calls);
+    ASSERT_EQ(FIRC_OK, f.err);
+    ASSERT_EQ(2, f.n);
+    ASSERT_STR_EQ("golden:7", f.rows[0].strategy);
+    ASSERT(!f.rows[0].fallback);
+    ASSERT_EQ(-1, f.rows[0].pos);
+    ASSERT(f.rows[1].fallback);
+    ASSERT_STR_EQ("", f.rows[1].strategy);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+static void flows_up(rec_t *r)
+{
+    char *l1[] = {"vless://u@h0:1#x", "vless://u@h0:1#x", "vless://u@h1:1#y"};
+    two_lists(l1, 3, l1, 3);
+    rec_open(r);
+    firc_tunsup_apply(r->s, &g_set1, NULL, NULL);
+    run_ms(r, 400);
+}
+
+TEST a_flow_list_finds_each_node_once_and_keeps_at_most_4096_flows(void)
+{
+    env_setup("nodes");
+    setenv("FAKE_EVENTS", "{\"type\":\"active\",\"nodes\":[\"x\"],\"index\":[0]}", 1);
+    setenv("FAKE_ASK_1", "flows 4100 1\n{\"type\":\"flowend\",\"req\":1,\"count\":4100}", 1);
+    static rec_t r;
+    flows_up(&r);
+    static flowed_t f;
+    memset(&f, 0, sizeof f);
+    f.loop = r.loop;
+    size_t walks = firc_tunsup_node_walks_for_test();
+    ASSERT_EQ(FIRC_OK, firc_tunsup_flows_ask(r.s, "a", 3000, on_flows, &f));
+    run_ms(&r, 5000);
+    ASSERT_EQ(1, f.calls);
+    ASSERT_EQ(FIRC_OK, f.err);
+    ASSERT_EQ_FMT((size_t)4096, f.n, "%zu");
+    ASSERT_EQ(2, f.rows[0].pos);
+    ASSERT_EQ(2, f.rows[3].pos);
+    ASSERT_EQ_FMT((size_t)1, firc_tunsup_node_walks_for_test() - walks, "%zu");
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_flow_list_ends_on_its_own_end_line_only(void)
+{
+    env_setup("nodes");
+    setenv("FAKE_EVENTS", "{\"type\":\"active\",\"nodes\":[\"x\"],\"index\":[0]}", 1);
+    setenv("FAKE_ASK_1", "{\"type\":\"dsyend\",\"req\":1,\"count\":0}\n" FLOW(1, "node 1")
+           "{\"type\":\"flowend\",\"req\":1,\"count\":1}", 1);
+    static rec_t r;
+    flows_up(&r);
+    static flowed_t f;
+    memset(&f, 0, sizeof f);
+    f.loop = r.loop;
+    ASSERT_EQ(FIRC_OK, firc_tunsup_flows_ask(r.s, "a", 300, on_flows, &f));
+    run_ms(&r, 2000);
+    ASSERT_EQ(1, f.calls);
+    ASSERT_EQ(FIRC_OK, f.err);
+    ASSERT_EQ_FMT((size_t)1, f.n, "%zu");
+    ASSERT_EQ(2, f.rows[0].pos);
+    rec_close(&r);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST a_flow_list_not_ended_in_time_gives_up_at_its_deadline(void)
+{
+    env_setup("desync");
+    setenv("FAKE_EVENTS", EV_DSY_K, 1);
+    setenv("FAKE_ASK_1", FLOW(1, "strategy golden:7"), 1);
+    static rec_t r;
+    static asked_t a;
+    desync_up(&r, &a, 1, "k.example");
+    static flowed_t f;
+    memset(&f, 0, sizeof f);
+    f.loop = r.loop;
+    int64_t t0 = now_ms();
+    ASSERT_EQ(FIRC_OK, firc_tunsup_flows_ask(r.s, "a", 300, on_flows, &f));
+    run_ms(&r, 5000);
+    int64_t took = now_ms() - t0;
+    ASSERT_EQ(1, f.calls);
+    ASSERT_EQ(FIRC_ERR_TIMEOUT, f.err);
+    ASSERT_EQ_FMT((size_t)1, f.n, "%zu");
+    ASSERT_STR_EQ("golden:7", f.rows[0].strategy);
+    ASSERT(took >= 290 && took < 1500);
+    ASSERT_EQ(FIRC_ERR_STATE, firc_tunsup_flows_ask(r.s, "nope", 300, on_flows, &f));
+    rec_close(&r);
+    ASSERT_EQ(1, f.calls);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
 TEST a_child_that_dies_midway_releases_every_ask(void)
 {
     env_setup("desync");
@@ -6806,6 +7019,89 @@ TEST clear_command_written_when_live(void)
     PASS();
 }
 
+static void order_cb(firc_loop_t *loop, void *ud)
+{
+    (void)loop;
+    rec_t *r = ud;
+    r->cmd_rc = firc_tunsup_command(r->s, "a", FIRC_TUN_CMD_ORDER, NULL, 0, NULL, 0);
+    r->cmd_rc2 = firc_tunsup_command(r->s, "nope", FIRC_TUN_CMD_ORDER, NULL, 0, NULL, 0);
+}
+
+TEST order_command_written_when_live(void)
+{
+    env_setup("desync");
+    firc_tunnel_t t;
+    firc_tunnels_t set;
+    desync_one(&t, &set);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_ERR_STATE, firc_tunsup_command(r.s, "a", FIRC_TUN_CMD_ORDER, NULL, 0, NULL, 0));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    ASSERT(run_until_ready(&r, 2000));
+    firc_loop_add_timer(r.loop, 10, 0, order_cb, &r, NULL);
+    run_ms(&r, 300);
+    ASSERT_EQ(FIRC_OK, r.cmd_rc);
+    ASSERT_EQ(FIRC_ERR_STATE, r.cmd_rc2);
+    rec_close(&r);
+    char buf[512];
+    read_file(g_stdin, buf, sizeof buf);
+    ASSERT_STR_EQ("\norder\n", buf);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST an_order_before_ready_reaches_the_child_on_ready(void)
+{
+    env_setup("desync");
+    setenv("FAKE_SLEEP", "1", 1);
+    firc_tunnel_t t;
+    firc_tunnels_t set;
+    desync_one(&t, &set);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 300);
+    ASSERT_FALSE(firc_tunsup_ready(r.s, "a"));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_command(r.s, "a", FIRC_TUN_CMD_ORDER, NULL, 0, NULL, 0));
+    ASSERT(run_until_ready(&r, 3000));
+    run_ms(&r, 300);
+    rec_close(&r);
+    char buf[512];
+    read_file(g_stdin, buf, sizeof buf);
+    ASSERT_STR_EQ("\norder\n", buf);
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
+TEST an_order_owed_by_a_child_restarted_before_ready_is_dropped(void)
+{
+    env_setup("desync");
+    setenv("FAKE_SLEEP", "1", 1);
+    setenv("FAKE_STDIN_APPEND", "1", 1);
+    firc_tunnel_t t;
+    firc_tunnels_t set;
+    desync_one(&t, &set);
+    static rec_t r;
+    rec_open(&r);
+    ASSERT_EQ(FIRC_OK, firc_tunsup_apply(r.s, &set, NULL, NULL));
+    run_ms(&r, 300);
+    ASSERT_FALSE(firc_tunsup_ready(r.s, "a"));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_command(r.s, "a", FIRC_TUN_CMD_ORDER, NULL, 0, NULL, 0));
+    ASSERT_EQ(FIRC_OK, firc_tunsup_restart(r.s, "a"));
+    run_ms(&r, 300);
+    ASSERT(run_until_ready(&r, 4000));
+    run_ms(&r, 300);
+    rec_close(&r);
+    char buf[512];
+    read_file(g_stdin, buf, sizeof buf);
+    ASSERT_EQ(NULL, strstr(buf, "order"));
+    ASSERT(no_children());
+    env_teardown();
+    PASS();
+}
+
 static void epoch_cb(firc_loop_t *loop, void *ud)
 {
     (void)loop;
@@ -6855,7 +7151,8 @@ static void off_desync_cb(firc_loop_t *loop, void *ud)
     rec_t *r = ud;
     r->cmd_rc = firc_tunsup_command(r->s, "a", FIRC_TUN_CMD_CLEAR, NULL, 0, NULL, 0);
     r->cmd_rc2 = firc_tunsup_command(r->s, "a", FIRC_TUN_CMD_EPOCH, "ppp0", 4, NULL, 0);
-    if (firc_tunsup_command(r->s, "a", FIRC_TUN_CMD_EPOCH, "a/b", 3, NULL, 0) != FIRC_ERR_STATE) {
+    if (firc_tunsup_command(r->s, "a", FIRC_TUN_CMD_EPOCH, "a/b", 3, NULL, 0) != FIRC_ERR_STATE ||
+        firc_tunsup_command(r->s, "a", FIRC_TUN_CMD_ORDER, NULL, 0, NULL, 0) != FIRC_ERR_STATE) {
         r->cmd_rc2 = FIRC_ERR_INVAL;
     }
 }
@@ -7497,6 +7794,11 @@ int main(int argc, char **argv)
     RUN_TEST(two_lists_at_once_are_told_apart);
     RUN_TEST(a_list_longer_than_the_memory_is_cut);
     RUN_TEST(a_silent_child_times_the_list_out);
+    RUN_TEST(a_flow_list_names_each_flow_s_node_by_its_list_position);
+    RUN_TEST(a_desync_flow_list_carries_strategies_and_the_fallback);
+    RUN_TEST(a_flow_list_not_ended_in_time_gives_up_at_its_deadline);
+    RUN_TEST(a_flow_list_finds_each_node_once_and_keeps_at_most_4096_flows);
+    RUN_TEST(a_flow_list_ends_on_its_own_end_line_only);
     RUN_TEST(a_child_that_dies_midway_releases_every_ask);
     RUN_TEST(a_stopped_tunnel_releases_its_ask);
     RUN_TEST(a_forget_takes_the_row_and_the_total);
@@ -7520,6 +7822,9 @@ int main(int argc, char **argv)
     RUN_TEST(full_table_evicts_a_none_row_first);
     RUN_TEST(full_table_of_named_rows_drops_a_new_none_row);
     RUN_TEST(clear_command_written_when_live);
+    RUN_TEST(order_command_written_when_live);
+    RUN_TEST(an_order_before_ready_reaches_the_child_on_ready);
+    RUN_TEST(an_order_owed_by_a_child_restarted_before_ready_is_dropped);
     RUN_TEST(epoch_command_framed_and_bad_tokens_refused);
     RUN_TEST(a_desync_tunnel_with_a_fallback_carries_its_mark);
     RUN_TEST(fallback_command_framed_and_refused_without_fallback);
@@ -7588,6 +7893,7 @@ int main(int argc, char **argv)
     RUN_TEST(a_command_before_ready_is_refused);
     RUN_TEST(inbounds_command_reaches_the_child);
     RUN_TEST(wake_command_is_the_verb_the_links_and_the_empty_line);
+    RUN_TEST(first_command_is_the_verb_the_link_and_the_empty_line);
     RUN_TEST(an_empty_inbounds_command_is_the_verb_and_the_empty_line);
     RUN_TEST(inbounds_before_ready_is_refused);
     RUN_TEST(a_null_inbounds_text_is_the_empty_command);

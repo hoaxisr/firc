@@ -19,6 +19,7 @@
 </script>
 
 <script lang="ts">
+  import { DropdownMenu } from "bits-ui";
   import { getContext, tick } from "svelte";
 
   import Button from "../../../components/ui/Button.svelte";
@@ -39,9 +40,10 @@
   import RuleComment from "./RuleComment.svelte";
   import RulePorts from "./RulePorts.svelte";
   import RuleStrategy from "./RuleStrategy.svelte";
+  import SiteLink from "./SiteLink.svelte";
 
   import { Delete, Grip, TriangleAlert } from "../../../components/ui/icons";
-  import { answerMode } from "../../../data/iface-choices";
+  import { answerMode, isSink } from "../../../data/iface-choices";
   import { draggable, droppable, type Chip, type Edge } from "../../../lib/dnd";
   import { RULE_TYPES, ruleTakesPorts, type Rule } from "../../../types";
   import { autolistTip } from "../../../utils/autolist-tip";
@@ -49,6 +51,7 @@
     isSinkAnswer,
     isValidAnswer,
     isValidPorts,
+    siteUrl,
     VALIDATOP_MAP,
   } from "../../../utils/rule-validators";
   import { deviceNames, namedHosts } from "../../logs/journal";
@@ -62,6 +65,7 @@
     rule_id: string;
     group_id: string;
     isHighlighted?: boolean;
+    onselectrules: (ruleId: string | null) => void;
     [key: string]: any;
   };
 
@@ -72,6 +76,7 @@
     rule_id,
     group_id,
     isHighlighted = false,
+    onselectrules,
     ...rest
   }: Props = $props();
 
@@ -100,6 +105,11 @@
 
   let overlap = $derived(store.ruleOverlap(rule.id));
 
+  const site = $derived(
+    ifaceList(store.data[group_index] ?? { interface: "" }).some(isSink)
+      ? null
+      : siteUrl(rule.type, rule.rule),
+  );
   const mode = $derived(store.data[group_index] ? answerMode(store.data[group_index]) : "none");
   const hostsRule = $derived(mode === "hosts");
   const showsAnswer = $derived(mode !== "none" && !ruleTakesPorts(rule.type));
@@ -210,6 +220,8 @@
     store.markDataRevision();
   }
 
+  let menuOpen = $state(false);
+
   type DnDTransferData = {
     rule_id: string;
     group_id: string;
@@ -235,8 +247,11 @@
     const align = () => {
       const mark = box.querySelector("mark");
       const end = mark ? mark.offsetLeft + mark.offsetWidth : 0;
-      box.scrollLeft =
-        mark && end > box.clientWidth ? end - box.clientWidth + box.clientWidth / 4 : 0;
+      const ellipsis =
+        box.scrollWidth > box.clientWidth ? parseFloat(getComputedStyle(box).fontSize) : 0;
+      const scrolled = end > box.clientWidth - ellipsis;
+      box.style.textOverflow = scrolled ? "clip" : "";
+      box.scrollLeft = scrolled ? end - box.clientWidth * 0.75 : 0;
     };
     const observer = new ResizeObserver(align);
     observer.observe(box);
@@ -287,9 +302,35 @@
   }}
 >
   <div class="rule-row" class:autolist-off={autoOff} role="presentation">
-    <div class="grip" data-index={rule_index} data-group-index={group_index} title={t("Drag Rule")}>
-      <Grip />
-    </div>
+    <DropdownMenu.Root bind:open={menuOpen}>
+      <DropdownMenu.Trigger>
+        {#snippet child({ props })}
+          <button
+            {...props}
+            type="button"
+            class="grip"
+            data-index={rule_index}
+            data-group-index={group_index}
+            title={t("Drag the rule or click for a menu")}
+            onpointerdown={undefined}
+            onpointerup={undefined}
+            onclick={() => (menuOpen = !menuOpen)}
+          >
+            <Grip />
+          </button>
+        {/snippet}
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content class="bulk-menu" align="start" sideOffset={4} collisionPadding={8}>
+          <DropdownMenu.Item class="bulk-menu-item" onSelect={() => onselectrules(rule_id)}>
+            {t("Move to a group…")}
+          </DropdownMenu.Item>
+          <DropdownMenu.Item class="bulk-menu-item" onSelect={() => onselectrules(null)}>
+            {t("Select several…")}
+          </DropdownMenu.Item>
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
     <div class="type">
       <div class="label">{t("Type")}</div>
       <Select options={typeOptions} bind:selected={rule.type} onValueChange={typeValidation} />
@@ -303,28 +344,31 @@
         class:with-answer={showsAnswer}
       >
         <div class="search-highlight-field">
-          <input
-            type="text"
-            placeholder={t("rule pattern...")}
-            title={rule.rule}
-            class="table-input pattern-input"
-            class:search-text-hidden={hasPatternSearchHighlight}
-            bind:value={rule.rule}
-            bind:this={input}
-            oninput={patternValidation}
-            onfocusout={patternValidation}
-          />
-          {#if hasPatternSearchHighlight && patternHighlightParts}
-            <div class="search-highlight-overlay" aria-hidden="true" bind:this={overlay}>
-              {#each patternHighlightParts as part}
-                {#if part.matched}
-                  <mark>{part.text}</mark>
-                {:else}
-                  {part.text}
-                {/if}
-              {/each}
-            </div>
-          {/if}
+          <div class="pattern-text">
+            <input
+              type="text"
+              placeholder={t("rule pattern...")}
+              title={rule.rule}
+              class="table-input pattern-input"
+              class:search-text-hidden={hasPatternSearchHighlight}
+              bind:value={rule.rule}
+              bind:this={input}
+              oninput={patternValidation}
+              onfocusout={patternValidation}
+            />
+            {#if hasPatternSearchHighlight && patternHighlightParts}
+              <div class="search-highlight-overlay" aria-hidden="true" bind:this={overlay}>
+                {#each patternHighlightParts as part}
+                  {#if part.matched}
+                    <mark>{part.text}</mark>
+                  {:else}
+                    {part.text}
+                  {/if}
+                {/each}
+              </div>
+            {/if}
+          </div>
+          {#if site}<SiteLink href={site} />{/if}
         </div>
         {#if showsAnswer}
           <span class="answer-arrow" aria-hidden="true">→</span>
@@ -394,12 +438,12 @@
         {/if}
       </div>
     </div>
+    <RuleComment
+      comment={rule.comment}
+      matched={Boolean(ruleSearchMatchMask & RULE_SEARCH_MATCH_COMMENT)}
+      onchange={setComment}
+    />
     <div class="actions">
-      <RuleComment
-        comment={rule.comment}
-        matched={Boolean(ruleSearchMatchMask & RULE_SEARCH_MATCH_COMMENT)}
-        onchange={setComment}
-      />
       <div class="duplicate-indicator-slot" class:is-empty={!overlap}>
         {#if overlap}
           <Tooltip value={store.overlapText(overlap)}>
@@ -480,8 +524,15 @@
     opacity: 0.55;
   }
 
-  .search-highlight-field {
+  .pattern-text {
     position: relative;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .search-highlight-field {
+    display: flex;
+    align-items: center;
     width: 100%;
     min-width: 0;
   }
@@ -706,9 +757,11 @@
   }
 
   .actions {
+    grid-column: 4;
+    grid-row: 1;
+    justify-self: end;
     display: flex;
     align-items: center;
-    justify-content: end;
     gap: 0.5rem;
   }
 
@@ -728,6 +781,10 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    padding: 0;
+    border: none;
+    border-radius: 0.3rem;
+    background: transparent;
     cursor: grab;
     color: var(--text-2);
     position: relative;
@@ -738,8 +795,14 @@
     -webkit-touch-callout: none;
     touch-action: none;
   }
-  .grip:hover {
+  .grip:hover,
+  .grip[data-state="open"] {
+    border: none;
+    background: transparent;
     color: var(--text);
+  }
+  .grip:focus-visible {
+    outline: 2px solid var(--accent);
   }
 
   .duplicate-indicator[data-overlap="split"] {
@@ -881,6 +944,7 @@
       justify-content: center;
       align-items: center;
       align-self: center;
+      margin-left: 2.1rem;
     }
   }
 </style>

@@ -20,13 +20,13 @@ void firc_loop_destroy(firc_loop_t *loop);
 firc_err_t firc_loop_add_fd(firc_loop_t *loop, int fd, uint32_t events, firc_fd_cb cb,
                         void *ud);
 firc_err_t firc_loop_mod_fd(firc_loop_t *loop, int fd, uint32_t events);
+firc_err_t firc_loop_switch_fd(firc_loop_t *loop, int fd, uint32_t events, firc_fd_cb cb,
+                               void *ud);
 firc_err_t firc_loop_del_fd(firc_loop_t *loop, int fd);
 
-/* One-shot timers are retired by the loop after the callback returns; initial_ms 0 fires at once. */
 firc_err_t firc_loop_add_timer(firc_loop_t *loop, uint64_t initial_ms,
                            uint64_t interval_ms, firc_timer_cb cb, void *ud,
                            int *out_id);
-/* FIRC_ERR_NOENT for an unknown or already-fired one-shot id; safe to call blindly. */
 firc_err_t firc_loop_del_timer(firc_loop_t *loop, int timer_id);
 
 /* Blocks `set` in the calling thread; call before the first pthread_create so threads inherit it. */

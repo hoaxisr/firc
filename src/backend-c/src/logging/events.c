@@ -2,12 +2,12 @@
 
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
 #include "firc/rand.h"
 
-/* One lock, held for a struct copy; nothing inside allocates or logs (a log call there would deadlock). */
 typedef struct log_slot {
     uint64_t seq;
     int64_t at;
@@ -21,8 +21,16 @@ typedef struct log_ring {
     size_t size, head, used;
 } log_ring_t;
 
+typedef struct packed_event {
+    uint64_t seq;
+    unsigned char data[];
+} packed_event_t;
+
+enum { EVENT_WORDS = sizeof(firc_event_t) / sizeof(uint32_t), PACKED_MAX = sizeof(firc_event_t) + 2 };
+_Static_assert(sizeof(firc_event_t) % sizeof(uint32_t) == 0 && EVENT_WORDS <= UINT8_MAX, "an event is packed by words");
+
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-static firc_event_t g_dns[FIRC_EVENTS_RING];
+static packed_event_t *g_dns[FIRC_EVENTS_RING];
 static log_slot_t g_debug_slots[FIRC_EVENTS_DEBUG_RING];
 static log_slot_t g_info_slots[FIRC_EVENTS_LOG_RING];
 static log_slot_t g_warn_slots[FIRC_EVENTS_WARN_RING];
@@ -57,19 +65,109 @@ static void log_push(log_ring_t *r, const firc_event_t *e)
     if (r->used < r->size) { r->used++; }
 }
 
+void firc_event_dns_add(firc_event_dns_t *d, const firc_ip_t *fake, const firc_ip_t *real) {
+    const uint8_t fl = fake != NULL ? fake->len : 0, rl = real != NULL ? real->len : 0;
+    if (d->n_addrs == 0) {
+        d->fake_len = fl;
+        d->real_len = rl;
+    }
+    const size_t step = (size_t)fl + rl, at = d->n_addrs * step;
+    if (fl != d->fake_len || rl != d->real_len || d->n_addrs >= FIRC_EVENT_ADDRS || at + step > sizeof(d->addrs)) {
+        if (d->more < UINT8_MAX) { d->more++; }
+        return;
+    }
+    if (fl != 0) { memcpy(d->addrs + at, fake->b, fl); }
+    if (rl != 0) { memcpy(d->addrs + at + fl, real->b, rl); }
+    d->n_addrs++;
+}
+
+bool firc_event_dns_at(const firc_event_dns_t *d, size_t i, firc_ip_t *fake, firc_ip_t *real) {
+    *fake = *real = (firc_ip_t){{0}, 0};
+    const size_t step = (size_t)d->fake_len + d->real_len;
+    if (i >= d->n_addrs || (i + 1) * step > sizeof(d->addrs)) { return false; }
+    memcpy(fake->b, d->addrs + i * step, d->fake_len);
+    memcpy(real->b, d->addrs + i * step + d->fake_len, d->real_len);
+    fake->len = d->fake_len;
+    real->len = d->real_len;
+    return true;
+}
+
+static size_t event_pack(const firc_event_t *e, unsigned char *out)
+{
+    uint32_t w[EVENT_WORDS];
+    memcpy(w, e, sizeof(w));
+    size_t at = 0;
+    for (size_t i = 0; i < EVENT_WORDS;) {
+        size_t from = i;
+        while (i < EVENT_WORDS && w[i] == 0) { i++; }
+        out[at++] = (unsigned char)(i - from);
+        from = i;
+        while (i < EVENT_WORDS && w[i] != 0) { i++; }
+        out[at++] = (unsigned char)(i - from);
+        memcpy(out + at, w + from, (i - from) * sizeof(w[0]));
+        at += (i - from) * sizeof(w[0]);
+    }
+    return at;
+}
+
+static void event_unpack(const unsigned char *in, firc_event_t *e)
+{
+    unsigned char *p = (unsigned char *)e;
+    memset(e, 0, sizeof(*e));
+    for (size_t i = 0; i < EVENT_WORDS;) {
+        i += *in++;
+        size_t lit = *in++;
+        memcpy(p + i * sizeof(uint32_t), in, lit * sizeof(uint32_t));
+        in += lit * sizeof(uint32_t);
+        i += lit;
+    }
+}
+
+static packed_event_t *packed_new(const firc_event_t *e)
+{
+    unsigned char buf[PACKED_MAX];
+    size_t n = event_pack(e, buf);
+    packed_event_t *k = malloc(sizeof(*k) + n);
+    if (k != NULL) { memcpy(k->data, buf, n); }
+    return k;
+}
+
+static packed_event_t *dns_push(packed_event_t *k)
+{
+    packed_event_t *old = g_dns[g_dns_head];
+    g_dns[g_dns_head] = k;
+    g_dns_head = (g_dns_head + 1) % FIRC_EVENTS_RING;
+    if (g_dns_used < FIRC_EVENTS_RING) { g_dns_used++; }
+    return old;
+}
+
 void firc_event_put(firc_event_t *e)
 {
+    packed_event_t *k = NULL;
+    if (e->kind != FIRC_EVENT_LOG) {
+        e->seq = 0;
+        k = packed_new(e);
+        if (k == NULL) { return; }
+    }
     pthread_mutex_lock(&g_mu);
     e->seq = g_next_seq++;
     if (e->kind == FIRC_EVENT_LOG) {
         firc_log_level_t lv = e->u.log.level;
         log_push(&g_logs[lv >= FIRC_LOG_WARN ? RING_WARN : lv == FIRC_LOG_INFO ? RING_INFO : RING_DEBUG], e);
     } else {
-        g_dns[g_dns_head] = *e;
-        g_dns_head = (g_dns_head + 1) % FIRC_EVENTS_RING;
-        if (g_dns_used < FIRC_EVENTS_RING) { g_dns_used++; }
+        k->seq = e->seq;
+        k = dns_push(k);
     }
     pthread_mutex_unlock(&g_mu);
+    free(k);
+}
+
+uint64_t firc_event_last(void)
+{
+    pthread_mutex_lock(&g_mu);
+    uint64_t seq = g_next_seq - 1;
+    pthread_mutex_unlock(&g_mu);
+    return seq;
 }
 
 void firc_event_put_log(firc_log_level_t level, int64_t at, const char *source, const char *text)
@@ -87,7 +185,7 @@ void firc_event_put_log(firc_log_level_t level, int64_t at, const char *source, 
 static uint64_t dns_seq(const void *ring, size_t i)
 {
     (void)ring;
-    return g_dns[slot(g_dns_head, g_dns_used, FIRC_EVENTS_RING, i)].seq;
+    return g_dns[slot(g_dns_head, g_dns_used, FIRC_EVENTS_RING, i)]->seq;
 }
 
 static uint64_t log_seq(const void *ring, size_t i)
@@ -145,7 +243,9 @@ size_t firc_event_read(uint64_t since, firc_event_t *out, size_t cap,
         if (pick < N_LOG_RINGS) {
             log_out(&g_logs[pick], at[pick]++, &out[n++]);
         } else {
-            out[n++] = g_dns[slot(g_dns_head, g_dns_used, FIRC_EVENTS_RING, d++)];
+            const packed_event_t *k = g_dns[slot(g_dns_head, g_dns_used, FIRC_EVENTS_RING, d++)];
+            event_unpack(k->data, &out[n]);
+            out[n++].seq = k->seq;
         }
     }
     pthread_mutex_unlock(&g_mu);
@@ -186,6 +286,10 @@ void firc_event_reset_for_test(void)
     pthread_mutex_lock(&g_mu);
     g_next_seq = 1;
     g_dns_head = g_dns_used = 0;
+    for (size_t i = 0; i < FIRC_EVENTS_RING; i++) {
+        free(g_dns[i]);
+        g_dns[i] = NULL;
+    }
     for (size_t r = 0; r < N_LOG_RINGS; r++) { g_logs[r].head = g_logs[r].used = 0; }
     pthread_mutex_unlock(&g_mu);
 }

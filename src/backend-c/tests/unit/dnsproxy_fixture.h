@@ -158,6 +158,8 @@ typedef struct {
     _Atomic int marked_fd;
     _Atomic int connects_marked;
     _Atomic int stream_opens;
+    _Atomic int last_fd;
+    _Atomic int stream_cut;
 } rec_t;
 
 static rec_t g_rec;
@@ -178,6 +180,7 @@ static int rec_open(void *ud, int family, int type) {
         return -1;
     }
     int fd = firc_dnsproxy_sock_ops_real.open(NULL, family, type);
+    atomic_store(&r->last_fd, fd);
     int was = fd;
     if (fd >= 0) { atomic_compare_exchange_strong(&r->marked_fd, &was, -1); }
     return fd;
@@ -216,6 +219,17 @@ static ssize_t rec_send(void *ud, int fd, const void *buf, size_t len, int flags
     if (e != 0) {
         errno = e;
         return -1;
+    }
+    int type = 0;
+    socklen_t tl = sizeof(type);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) == 0 && type == SOCK_STREAM) {
+        int cut = atomic_load(&r->stream_cut);
+        if (cut > 0) { atomic_store(&r->stream_cut, cut - 1); }
+        if (cut == 2) { return firc_dnsproxy_sock_ops_real.send(NULL, fd, buf, 5, flags); }
+        if (cut == 1) {
+            errno = EAGAIN;
+            return -1;
+        }
     }
     return firc_dnsproxy_sock_ops_real.send(NULL, fd, buf, len, flags);
 }
@@ -376,10 +390,12 @@ static void wait_held(firc_dnsproxy_t *proxy, size_t n) {
 }
 
 typedef struct {
+    int tcp_fd;
     int fd;
     uint16_t port;
     _Atomic uint8_t mark;
     _Atomic int received;
+    _Atomic int last_id;
     _Atomic int hold;
     _Atomic int go;
     _Atomic int stop;
@@ -395,6 +411,7 @@ typedef struct {
     _Atomic int second_a_sink;
     _Atomic int hold_ms;
     _Atomic int decoy_first;
+    _Atomic int again;
     _Atomic int drop;
     _Atomic int tc;
     _Atomic int replied;
@@ -498,6 +515,7 @@ static void *stub_serve(void *arg) {
         socklen_t fl = sizeof(from);
         ssize_t n = recvfrom(s->fd, q, sizeof(q), 0, (struct sockaddr *)&from, &fl);
         if (n <= 0) { continue; }
+        if (n > 1) { atomic_store(&s->last_id, q[0] << 8 | q[1]); }
         atomic_fetch_add(&s->received, 1);
         if (atomic_load(&s->v6only)) {
             size_t qd_end = 0;
@@ -565,23 +583,40 @@ static void *stub_serve(void *arg) {
             } else {
                 d[13] = 'b';
             }
-            sendto(s->fd, d, alen, 0, (struct sockaddr *)&from, fl);
+            sendto(s->fd, d, decoy == 3 ? 0 : alen, 0, (struct sockaddr *)&from, fl);
         }
         sendto(s->fd, a, alen, 0, (struct sockaddr *)&from, fl);
+        if (atomic_load(&s->again)) { sendto(s->fd, a, alen, 0, (struct sockaddr *)&from, fl); }
         atomic_fetch_add(&s->replied, 1);
     }
     return NULL;
 }
 
+static bool stub_bind(stub_t *s) {
+    int one = 1;
+    for (int i = 0; i < 20; i++) {
+        s->fd = socket(AF_INET, SOCK_DGRAM, 0);
+        s->tcp_fd = socket(AF_INET, SOCK_STREAM, 0);
+        setsockopt(s->tcp_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (s->fd >= 0 && s->tcp_fd >= 0 && bind_loopback(s->fd, 0, &s->port) &&
+            bind_loopback(s->tcp_fd, s->port, NULL)) {
+            return true;
+        }
+        close(s->fd);
+        close(s->tcp_fd);
+    }
+    return false;
+}
+
 static bool stub_start(stub_t *s, uint8_t mark) {
     memset(s, 0, sizeof(*s));
     atomic_store(&s->mark, mark);
-    s->fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (s->fd < 0) { return false; }
+    if (!stub_bind(s)) { return false; }
     struct timeval tv = {.tv_sec = 0, .tv_usec = 100000};
     setsockopt(s->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    if (!bind_loopback(s->fd, 0, &s->port) || pthread_create(&s->th, NULL, stub_serve, s) != 0) {
+    if (pthread_create(&s->th, NULL, stub_serve, s) != 0) {
         close(s->fd);
+        close(s->tcp_fd);
         return false;
     }
     return true;
@@ -591,6 +626,7 @@ static void stub_stop(stub_t *s) {
     atomic_store(&s->stop, 1);
     pthread_join(s->th, NULL);
     close(s->fd);
+    close(s->tcp_fd);
 }
 
 typedef struct {
@@ -984,7 +1020,7 @@ static int tcp_open(uint16_t port) {
 static void hosts_rule(firc_group_t *g, const char *domain, const char *answer) {
     firc_rule_t *r = firc_rule_new();
     r->id.b[3] = (uint8_t)(g->n_rules + 1);
-    firc_strset(&r->type, "domain");
+    firc_rule_set_type(r, "domain");
     firc_strset(&r->rule, domain);
     firc_strset(&r->answer, answer);
     r->enable = true;

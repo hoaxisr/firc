@@ -215,7 +215,7 @@ test.describe("The DNS health tag opens the journal", () => {
       rcode: "NOERROR",
       decision: "issued",
       group: { id: "0a000021", name: "Flaky" },
-      fake: "198.18.0.5",
+      fakes: ["198.18.0.5"],
       reals: ["142.250.1.1"],
     }));
     await page.route(/\/system\/events(\?.*)?$/, (route) => {

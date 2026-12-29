@@ -40,6 +40,8 @@
 #include "firc/tunsubs.h"
 #include "firc/version.h"
 
+#include "../../../tunvless/tests/sub-pq-samples.h"
+
 #define API_PORT 18143
 #define SUB_PORT 18144
 #define FAKE "tests/unit/fixtures/fake_tunvless.sh"
@@ -340,6 +342,8 @@ static void teardown(void *ud)
     g_with_pipeline = false;
     unsetenv("FAKE_AFTER");
     unsetenv("FAKE_STDIN_DIR");
+    unsetenv("FAKE_FIRST_EVENTS");
+    unsetenv("FAKE_SLEEP");
     g_sub_body = SUB_BODY;
     if (g_wake_dir[0] != 0) {
         g_wake_dir[0] = 0;
@@ -708,11 +712,11 @@ TEST preview_follows_the_draft_from_cached_bodies_without_links(void)
     ASSERT(same_json(ans,
                      "{\"nodes\":["
                      "{\"key\":\"0000000b:C\",\"name\":\"C\",\"source\":\"P\",\"isNew\":false,\"excluded\":false,"
-                     "\"overCap\":false,\"skipReason\":\"\"},"
+                     "\"overCap\":false,\"skipReason\":\"\",\"info\":{\"host\":\"c.example.invalid\",\"port\":443,\"proto\":\"vless\",\"transport\":\"tcp\",\"security\":\"none\"}},"
                      "{\"key\":\"0000000b:A\",\"name\":\"A\",\"source\":\"P\",\"isNew\":true,\"excluded\":false,"
-                     "\"overCap\":false,\"skipReason\":\"\"},"
+                     "\"overCap\":false,\"skipReason\":\"\",\"info\":{\"host\":\"a.example.invalid\",\"port\":443,\"proto\":\"vless\",\"transport\":\"tcp\",\"security\":\"none\"}},"
                      "{\"key\":\"0000000b:B\",\"name\":\"B\",\"source\":\"P\",\"isNew\":true,\"excluded\":true,"
-                     "\"overCap\":false,\"skipReason\":\"\"}],"
+                     "\"overCap\":false,\"skipReason\":\"\",\"info\":{\"host\":\"b.example.invalid\",\"port\":443,\"proto\":\"vless\",\"transport\":\"tcp\",\"security\":\"none\"}}],"
                      "\"matched\":3,\"total\":4,"
                      "\"subscriptions\":[{\"name\":\"P\",\"cached\":true},{\"name\":\"Q\",\"cached\":false}]}"));
     cJSON_Delete(ans);
@@ -737,13 +741,13 @@ TEST preview_follows_the_draft_from_cached_bodies_without_links(void)
 #define SUB_ROWS                                                                                    \
     "{\"nodes\":["                                                                                   \
     "{\"key\":\"0000000b:A\",\"name\":\"A\",\"source\":\"P\",\"isNew\":true,\"excluded\":false,"         \
-    "\"overCap\":false,\"skipReason\":\"\"},"                                         \
+    "\"overCap\":false,\"skipReason\":\"\",\"info\":{\"host\":\"a.example.invalid\",\"port\":443,\"proto\":\"vless\",\"transport\":\"tcp\",\"security\":\"none\"}},"                                         \
     "{\"key\":\"0000000b:B\",\"name\":\"B\",\"source\":\"P\",\"isNew\":true,\"excluded\":false,"         \
-    "\"overCap\":false,\"skipReason\":\"\"},"                                         \
+    "\"overCap\":false,\"skipReason\":\"\",\"info\":{\"host\":\"b.example.invalid\",\"port\":443,\"proto\":\"vless\",\"transport\":\"tcp\",\"security\":\"none\"}},"                                         \
     "{\"key\":\"0000000b:C\",\"name\":\"C\",\"source\":\"P\",\"isNew\":true,\"excluded\":false,"         \
-    "\"overCap\":false,\"skipReason\":\"\"},"                                         \
+    "\"overCap\":false,\"skipReason\":\"\",\"info\":{\"host\":\"c.example.invalid\",\"port\":443,\"proto\":\"vless\",\"transport\":\"tcp\",\"security\":\"none\"}},"                                         \
     "{\"key\":\"0000000b:D\",\"name\":\"D\",\"source\":\"P\",\"isNew\":true,\"excluded\":false,"         \
-    "\"overCap\":false,\"skipReason\":\"\"}],"                                        \
+    "\"overCap\":false,\"skipReason\":\"\",\"info\":{\"host\":\"d.example.invalid\",\"port\":443,\"proto\":\"vless\",\"transport\":\"tcp\",\"security\":\"none\"}}],"                                        \
     "\"matched\":4,\"total\":4,\"subscriptions\":[{\"name\":\"P\",\"cached\":true}]}"
 
 /* catches: the node table emptied in the editor while the draft names another uplink than the saved one */
@@ -771,7 +775,7 @@ TEST preview_lists_a_bracketed_ipv6_link_as_usable(void)
                             &ans));
     ASSERT(same_json(ans,
                      "{\"nodes\":[{\"key\":\"0000000a:six\",\"name\":\"six\",\"source\":\"link\",\"isNew\":true,"
-                     "\"excluded\":false,\"overCap\":false,\"skipReason\":\"\"}],"
+                     "\"excluded\":false,\"overCap\":false,\"skipReason\":\"\",\"info\":{\"host\":\"2001:db8::7\",\"port\":8443,\"proto\":\"vless\",\"transport\":\"tcp\",\"security\":\"none\"}}],"
                      "\"matched\":1,\"total\":1,\"subscriptions\":[]}"));
     cJSON_Delete(ans);
     PASS();
@@ -797,9 +801,10 @@ TEST preview_of_a_disabled_tunnel_shows_its_held_nodes(void)
     PASS();
 }
 
-#define ROW_OF(k) \
+#define ROW_OF(k, h) \
     "{\"key\":\"0000000b:" k "\",\"name\":\"" k "\",\"source\":\"P\",\"isNew\":false,\"excluded\":false," \
-    "\"overCap\":false,\"skipReason\":\"\"}"
+    "\"overCap\":false,\"skipReason\":\"\",\"info\":{\"host\":\"" h ".example.invalid\",\"port\":443," \
+    "\"proto\":\"vless\",\"transport\":\"tcp\",\"security\":\"none\"}}"
 
 /* catches: a saved reversed order previewed with nodes repeated or dropped */
 TEST a_saved_reversed_order_previews_every_node_once_in_that_order(void)
@@ -823,7 +828,7 @@ TEST a_saved_reversed_order_previews_every_node_once_in_that_order(void)
     int code = call_api("POST", "/api/v1/tunnels/preview", body, &ans);
     free(body);
     ASSERT_EQ(200, code);
-    ASSERT(same_json(ans, "{\"nodes\":[" ROW_OF("D") "," ROW_OF("C") "," ROW_OF("B") "," ROW_OF("A") "],"
+    ASSERT(same_json(ans, "{\"nodes\":[" ROW_OF("D", "d") "," ROW_OF("C", "c") "," ROW_OF("B", "b") "," ROW_OF("A", "a") "],"
                           "\"matched\":4,\"total\":4,\"subscriptions\":[{\"name\":\"P\",\"cached\":true}]}"));
     cJSON_Delete(ans);
     PASS();
@@ -1130,6 +1135,450 @@ TEST a_saved_probe_wakes_the_child_with_the_answered_links(void)
     ASSERT_EQ(1, lines_of(in_a, "wake"));
     ASSERT_EQ(0, lines_of(in_b, "wake"));
     ASSERT(lines_of(in_b, "vless://") > 0);
+    PASS();
+}
+
+#define SECRET_ECH "AEX%2BDQBBNwAgACANG785NbYxf2vAoHiUugO7PDLchnWNz2f%2B95epg2DJewAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA%3D"
+#define SECRET_UUID "5ec0da7a-5ec0-4000-8000-00005ec0da7a"
+#define SECRET_PBK "5ecPBK5ecPBK5ecPBK5ecPBK5ecPBK5ecPBK5ecPBKA"
+#define SECRET_PCS "5ec55ec55ec55ec55ec55ec55ec55ec55ec55ec55ec55ec55ec55ec55ec55ec5"
+#define SECRET_PKS "5ec65ec65ec65ec65ec65ec65ec65ec65ec65ec65ec65ec65ec65ec65ec65ec6"
+
+static char g_secret_body[16384];
+
+static const cJSON *row_named(const cJSON *ans, const char *name)
+{
+    const cJSON *r = NULL;
+    cJSON_ArrayForEach(r, at(ans, "nodes"))
+    {
+        if (cJSON_IsString(at(r, "name")) && strcmp(at(r, "name")->valuestring, name) == 0) {
+            return r;
+        }
+    }
+    return NULL;
+}
+
+TEST preview_info_names_the_node_and_never_a_secret(void)
+{
+    snprintf(g_secret_body, sizeof g_secret_body,
+             "vless://" SECRET_UUID "@r.example.invalid:443?type=xhttp&mode=packet-up&path=%%2Fxp&security=reality"
+             "&sni=r.sni.example&fp=chrome&pbk=" SECRET_PBK "&sid=5ec1d05ec1d0&pqv=%s#R\n"
+             "vless://" SECRET_UUID "@t.example.invalid:8443?type=ws&path=%%2Fws&host=cdn.example&security=tls"
+             "&sni=t.sni.example&fp=firefox&pcs=" SECRET_PCS "&ech=%s"
+             "&headers=X-Sec%%3A%%205ecHDR0value%%0A&allowInsecure=1#T\n"
+             "vless://" SECRET_UUID "@g.example.invalid:443?type=grpc&serviceName=gsvc&security=tls&sni=g.sni.example"
+             "&pks=" SECRET_PKS "&encryption=%s#G\n"
+             "vless://" SECRET_UUID "@m.example.invalid:443?type=tcp&security=tls&sni=m.sni.example"
+             "&flow=xtls-rprx-vision&encryption=%s"
+             "&fm={\"tcp\":[{\"type\":\"fragment\",\"settings\":{\"packets\":\"tlshello\",\"length\":\"10-20\"}},"
+             "{\"type\":\"sudoku\",\"settings\":{\"password\":\"5ecSUDOKUpw\"}}]}#M\n"
+             "hysteria2://5ecHY2pass@h.example.invalid:443,20000-20002/?sni=hs.example&obfs=salamander"
+             "&obfs-password=5ecOBFSpw#H\n"
+             "vless://" SECRET_UUID "@s.example.invalid:443?security=none&headerType=http#S\n",
+             PQV_KEY, SECRET_ECH, ENC_X25519, ENC_MLKEM);
+    g_sub_body = g_secret_body;
+    ASSERT(hx_start(SUB_TUN, 0) != NULL);
+    ASSERT(wait_for_cached(5000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("POST", "/api/v1/tunnels/preview", SUB_DRAFT(""), &ans));
+    ASSERT_EQ(6, cJSON_GetArraySize(at(ans, "nodes")));
+    ASSERT(same_json(at(row_named(ans, "R"), "info"),
+                     "{\"host\":\"r.example.invalid\",\"port\":443,\"proto\":\"vless\",\"transport\":\"xhttp\","
+                     "\"mode\":\"packet-up\",\"path\":\"/xp\",\"security\":\"reality\",\"sni\":\"r.sni.example\","
+                     "\"alpn\":\"h2\",\"fp\":\"chrome\"}"));
+    ASSERT(same_json(at(row_named(ans, "T"), "info"),
+                     "{\"host\":\"t.example.invalid\",\"port\":8443,\"proto\":\"vless\",\"transport\":\"ws\","
+                     "\"path\":\"/ws\",\"hostHeader\":\"cdn.example\",\"security\":\"tls\",\"sni\":\"t.sni.example\","
+                     "\"alpn\":\"http/1.1\",\"fp\":\"firefox\",\"insecure\":true}"));
+    ASSERT(same_json(at(row_named(ans, "G"), "info"),
+                     "{\"host\":\"g.example.invalid\",\"port\":443,\"proto\":\"vless\",\"transport\":\"grpc\","
+                     "\"service\":\"gsvc\",\"security\":\"tls\",\"sni\":\"g.sni.example\",\"alpn\":\"h2\"}"));
+    ASSERT(same_json(at(row_named(ans, "M"), "info"),
+                     "{\"host\":\"m.example.invalid\",\"port\":443,\"proto\":\"vless\",\"transport\":\"tcp\","
+                     "\"security\":\"tls\",\"sni\":\"m.sni.example\",\"flow\":\"xtls-rprx-vision\","
+                     "\"obfs\":\"fragment, sudoku\"}"));
+    ASSERT(same_json(at(row_named(ans, "H"), "info"),
+                     "{\"host\":\"h.example.invalid\",\"port\":443,\"proto\":\"hysteria2\",\"transport\":\"quic\","
+                     "\"security\":\"tls\",\"sni\":\"hs.example\",\"alpn\":\"h3\",\"obfs\":\"salamander\","
+                     "\"ports\":\"443,20000-20002\"}"));
+    ASSERT(same_json(at(row_named(ans, "S"), "info"),
+                     "{\"host\":\"s.example.invalid\",\"port\":443,\"proto\":\"vless\",\"transport\":\"tcp\","
+                     "\"security\":\"none\"}"));
+    ASSERT_STR_EQ("tcp headerType=http is not supported", at(row_named(ans, "S"), "skipReason")->valuestring);
+    cJSON_Delete(ans);
+    char pqv[41], enc_x[41], enc_m[41];
+    snprintf(pqv, sizeof pqv, "%.40s", PQV_KEY);
+    snprintf(enc_x, sizeof enc_x, "%.40s", ENC_X25519 + strlen(ENC_X25519) - 40);
+    snprintf(enc_m, sizeof enc_m, "%.40s", ENC_MLKEM + 32);
+    const char *const secrets[] = {"5ec0da7a", "5ecPBK",  "5ec1d05ec1d0", pqv,          enc_x,       enc_m,
+                                   "mlkem768", "5ec55ec5", "5ec65ec6",    "DQBBNwAgACANG785", "5ecHDR0value",
+                                   "5ecHY2pass", "5ecOBFSpw", "5ecSUDOKUpw"};
+    for (size_t i = 0; i < sizeof secrets / sizeof *secrets; i++) {
+        ASSERTm(secrets[i], strstr(g_raw, secrets[i]) == NULL);
+    }
+    PASS();
+}
+
+#define FIRST_TUNS                                                                                  \
+    "tunnels:\n  - id: a\n    device: tunvless0\n    description: kept-0\n    sources:\n"            \
+    "      - id: 0000000a\n        link: \"" LINK_A "\"\n"                                           \
+    "      - id: 0000000b\n        link: \"" LINK_B "\"\n"                                           \
+    "      - id: 0000000c\n        link: \"vless://" U "@c.example.invalid:443?security=none#C\"\n" \
+    "      - id: 0000000d\n        link: \"vless://" U "@s.example.invalid:443?security=none&headerType=http#S\"\n" \
+    "    order: [\"0000000c:C\"]\n    exclude: [\"0000000b:B\"]\n"                                    \
+    "  - id: o\n    device: tunvless3\n    enable: false\n    sources:\n"                           \
+    "      - id: 0000000a\n        link: \"" LINK_A "\"\n"                                           \
+    "  - id: d\n    device: tunvless4\n    desync: true\n"                                          \
+    "  - id: l\n    device: tunvless5\n    select: latency\n    sources:\n"                         \
+    "      - id: 0000000a\n        link: \"" LINK_A "\"\n"
+
+static int first_of(const char *id, const char *body, cJSON **ans)
+{
+    char path[128];
+    snprintf(path, sizeof path, "/api/v1/tunnels/%s/nodes/first", id);
+    return call_api("POST", path, body, ans);
+}
+
+static bool first_follows_nodes(const char *path, const char *host)
+{
+    static char buf[65536];
+    slurp(path, buf, sizeof buf);
+    const char *f = strstr(buf, "\nfirst\n");
+    if (f == NULL) {
+        return false;
+    }
+    const char *link = f + 7;
+    const char *end = strchr(link, '\n');
+    if (end == NULL || end[1] != '\n') {
+        return false;
+    }
+    char line[512];
+    snprintf(line, sizeof line, "%.*s", (int)(end - link), link);
+    if (strstr(line, host) == NULL) {
+        return false;
+    }
+    const char *n = NULL;
+    for (const char *p = strstr(buf, "nodes\n"); p != NULL && p < f; p = strstr(p + 1, "\nnodes\n")) {
+        n = p;
+    }
+    if (n == NULL) {
+        return false;
+    }
+    const char *head = strchr(n, '\n') + 1;
+    return strncmp(head, line, strlen(line)) == 0 && head[strlen(line)] == '\n';
+}
+
+TEST first_puts_the_key_first_and_tells_the_child(void)
+{
+    snprintf(g_wake_dir, sizeof g_wake_dir, "/tmp/firc_tunfirst_XXXXXX");
+    ASSERT(tmpdirs_make(g_wake_dir) != NULL);
+    setenv("FAKE_STDIN_DIR", g_wake_dir, 1);
+    ASSERT(hx_start(FIRST_TUNS, 0) != NULL);
+    ASSERT(wait_for_status("a", "up", 3000));
+    char in[128];
+    snprintf(in, sizeof in, "%s/tunvless0", g_wake_dir);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, first_of("a", "{\"key\":\"0000000a:A\"}", &ans));
+    ASSERT(same_json(at(ans, "order"), "[\"0000000a:A\",\"0000000c:C\",\"0000000b:B\",\"0000000d:S\"]"));
+    ASSERT(cJSON_IsTrue(at(ans, "active")));
+    ASSERT_EQ(2, cJSON_GetArraySize(ans));
+    cJSON_Delete(ans);
+    sleep_ms(300);
+    ASSERT(first_follows_nodes(in, "@a.example.invalid"));
+    ASSERT_EQ(1, lines_of(in, "first"));
+    ASSERT_EQ(200, first_of("a", "{\"key\":\"0000000c:C\"}", &ans));
+    ASSERT(same_json(at(ans, "order"), "[\"0000000c:C\",\"0000000a:A\",\"0000000b:B\",\"0000000d:S\"]"));
+    ASSERT(cJSON_IsFalse(at(ans, "active")));
+    cJSON_Delete(ans);
+    sleep_ms(300);
+    ASSERT_EQ(2, lines_of(in, "first"));
+    char file[8192];
+    slurp(g_hx->path, file, sizeof file);
+    const char *c = strstr(file, "0000000c:C");
+    const char *a = c != NULL ? strstr(c, "0000000a:A") : NULL;
+    ASSERT(a != NULL && strstr(a, "0000000b:B") != NULL);
+    ASSERT(strstr(file, "kept-0") != NULL);
+    cJSON *got = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &got));
+    ASSERT(same_json(at(tunnel_named(got, "a"), "order"),
+                     "[\"0000000c:C\",\"0000000a:A\",\"0000000b:B\",\"0000000d:S\"]"));
+    cJSON_Delete(got);
+    PASS();
+}
+
+TEST first_refuses_with_a_code_and_changes_nothing(void)
+{
+    snprintf(g_wake_dir, sizeof g_wake_dir, "/tmp/firc_tunfirst_XXXXXX");
+    ASSERT(tmpdirs_make(g_wake_dir) != NULL);
+    setenv("FAKE_STDIN_DIR", g_wake_dir, 1);
+    ASSERT(hx_start(FIRST_TUNS, 0) != NULL);
+    ASSERT(wait_for_status("a", "up", 3000));
+    char before[8192], after[8192];
+    slurp(g_hx->path, before, sizeof before);
+    static const char *const cases[][3] = {
+        {"a", "{\"key\":\"0000000a:Z\"}", "unknown"},  {"a", "{\"key\":\"0000000b:B\"}", "excluded"},
+        {"a", "{\"key\":\"0000000d:S\"}", "skipped"},  {"o", "{\"key\":\"0000000a:A\"}", "off"},
+        {"d", "{\"key\":\"0000000a:A\"}", "desync"},   {"l", "{\"key\":\"0000000a:A\"}", "latency"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        cJSON *ans = NULL;
+        ASSERT_EQm(cases[i][2], 400, first_of(cases[i][0], cases[i][1], &ans));
+        ASSERT_STR_EQm(cases[i][2], cases[i][2], at(ans, "code")->valuestring);
+        ASSERTm(cases[i][2], cJSON_IsString(at(ans, "error")));
+        cJSON_Delete(ans);
+    }
+    cJSON *ans = NULL;
+    ASSERT_EQ(400, first_of("a", "{\"key\":\"0000000d:S\"}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"tcp headerType=http is not supported\",\"code\":\"skipped\"}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(400, first_of("a", "{\"key\":7}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"must be a node key\",\"field\":\"key\",\"tunnel\":\"a\"}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(404, first_of("nope", "{\"key\":\"0000000a:A\"}", NULL));
+    slurp(g_hx->path, after, sizeof after);
+    ASSERT_STR_EQ(before, after);
+    sleep_ms(300);
+    char in[128];
+    snprintf(in, sizeof in, "%s/tunvless0", g_wake_dir);
+    ASSERT_EQ(0, lines_of(in, "first"));
+    PASS();
+}
+
+#define FIRST_CHECK(why, extra)                                                                     \
+    "{\"type\":\"check\",\"node\":\"C\",\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,"          \
+    "\"why\":\"" why "\"" extra "}"
+
+static const cJSON *node_of(const cJSON *state, const char *id, const char *key)
+{
+    const cJSON *n = NULL;
+    cJSON_ArrayForEach(n, at(tunnel_named(state, id), "nodes"))
+    {
+        if (strcmp(at(n, "key")->valuestring, key) == 0) {
+            return n;
+        }
+    }
+    return NULL;
+}
+
+TEST the_hand_result_outlives_later_checks_until_a_new_choice(void)
+{
+    setenv("FAKE_FIRST_EVENTS",
+           FIRST_CHECK("routine", "") "\n" FIRST_CHECK("refused", ",\"hand\":true") "\n"
+           "{\"type\":\"check\",\"node\":\"C\",\"ok\":true,\"handshake_ms\":5,\"first_byte_ms\":7}",
+           1);
+    ASSERT(hx_start(FIRST_TUNS, 0) != NULL);
+    ASSERT(wait_for_status("a", "up", 3000));
+    ASSERT_EQ(200, first_of("a", "{\"key\":\"0000000c:C\"}", NULL));
+    bool seen = false;
+    for (int i = 0; i < 50 && !seen; i++) {
+        sleep_ms(50);
+        cJSON *st = NULL;
+        call_api("GET", "/api/v1/tunnels/state", NULL, &st);
+        const cJSON *c = at(node_of(st, "a", "0000000c:C"), "check");
+        seen = c != NULL && cJSON_IsTrue(at(c, "ok"));
+        cJSON_Delete(st);
+    }
+    ASSERT(seen);
+    cJSON *st = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &st));
+    const cJSON *h = at(node_of(st, "a", "0000000c:C"), "hand");
+    ASSERT(h != NULL);
+    ASSERT(cJSON_IsFalse(at(h, "ok")));
+    ASSERT_STR_EQ("refused", at(h, "why")->valuestring);
+    ASSERT(at(at(node_of(st, "a", "0000000c:C"), "check"), "hand") == NULL);
+    ASSERT(node_of(st, "a", "0000000a:A") != NULL);
+    ASSERT(at(node_of(st, "a", "0000000a:A"), "hand") == NULL);
+    cJSON_Delete(st);
+    ASSERT_EQ(200, first_of("a", "{\"key\":\"0000000c:C\"}", NULL));
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &st));
+    ASSERT(at(node_of(st, "a", "0000000c:C"), "hand") == NULL);
+    ASSERT(cJSON_IsTrue(at(at(node_of(st, "a", "0000000c:C"), "check"), "ok")));
+    cJSON_Delete(st);
+    PASS();
+}
+
+TEST a_choice_waiting_for_ready_is_dropped_when_another_node_goes_first(void)
+{
+    snprintf(g_wake_dir, sizeof g_wake_dir, "/tmp/firc_tunfirst_XXXXXX");
+    ASSERT(tmpdirs_make(g_wake_dir) != NULL);
+    setenv("FAKE_STDIN_DIR", g_wake_dir, 1);
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_SLEEP", "1", 1);
+    ASSERT(hx_start(FIRST_TUNS, 0) != NULL);
+    char in[128];
+    snprintf(in, sizeof in, "%s/tunvless0", g_wake_dir);
+    int code = 409;
+    for (int i = 0; i < 40 && code == 409; i++) {
+        code = first_of("a", "{\"key\":\"0000000c:C\"}", NULL);
+        sleep_ms(code == 409 ? 20 : 0);
+    }
+    ASSERT_EQ(200, code);
+    cJSON *got = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &got));
+    cJSON *ta = (cJSON *)tunnel_named(got, "a");
+    ASSERT(ta != NULL);
+    cJSON_ReplaceItemInObjectCaseSensitive(ta, "order", cJSON_Parse("[\"0000000a:A\",\"0000000c:C\"]"));
+    char *body = cJSON_PrintUnformatted(got);
+    cJSON_Delete(got);
+    int put = call_api("PUT", "/api/v1/tunnels", body, NULL);
+    free(body);
+    ASSERT_EQ(200, put);
+    ASSERT(wait_for_status("a", "up", 4000));
+    sleep_ms(300);
+    ASSERT(lines_of(in, "vless://") > 0);
+    ASSERT_EQ(0, lines_of(in, "first"));
+    PASS();
+}
+
+TEST first_reaches_a_child_still_starting_once_it_is_ready(void)
+{
+    snprintf(g_wake_dir, sizeof g_wake_dir, "/tmp/firc_tunfirst_XXXXXX");
+    ASSERT(tmpdirs_make(g_wake_dir) != NULL);
+    setenv("FAKE_STDIN_DIR", g_wake_dir, 1);
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_SLEEP", "1", 1);
+    ASSERT(hx_start(FIRST_TUNS, 0) != NULL);
+    char in[128];
+    snprintf(in, sizeof in, "%s/tunvless0", g_wake_dir);
+    int code = 409;
+    cJSON *ans = NULL;
+    for (int i = 0; i < 40 && code == 409; i++) {
+        cJSON_Delete(ans);
+        ans = NULL;
+        code = first_of("a", "{\"key\":\"0000000c:C\"}", &ans);
+        sleep_ms(code == 409 ? 20 : 0);
+    }
+    ASSERT_EQ(200, code);
+    ASSERT(cJSON_IsFalse(at(ans, "active")));
+    cJSON_Delete(ans);
+    sleep_ms(200);
+    ASSERT_EQ(0, lines_of(in, "first"));
+    ASSERT(wait_for_status("a", "up", 3000));
+    sleep_ms(300);
+    ASSERT_EQ(1, lines_of(in, "first"));
+    char got[4096];
+    slurp(in, got, sizeof got);
+    ASSERT_STR_EQ("vless://" U "@c.example.invalid:443?type=tcp&security=none#C\n"
+                  "vless://" U "@a.example.invalid:443?type=tcp&security=none#A\n\n"
+                  "first\nvless://" U "@c.example.invalid:443?type=tcp&security=none#C\n\n",
+                  got);
+    PASS();
+}
+
+TEST first_409_down_without_a_child_saves_nothing(void)
+{
+    setenv("FAKE_MODE", "crash", 1);
+    ASSERT(hx_start("tunnels:\n  - id: u\n    device: tunvless6\n    sources:\n"
+                    "      - id: 0000000a\n        link: \"" LINK_A "\"\n",
+                    0) != NULL);
+    sleep_ms(400);
+    char before[8192], after[8192];
+    slurp(g_hx->path, before, sizeof before);
+    cJSON *ans = NULL;
+    ASSERT_EQ(409, first_of("u", "{\"key\":\"0000000a:A\"}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"the tunnel has no process to switch\",\"code\":\"down\"}"));
+    cJSON_Delete(ans);
+    slurp(g_hx->path, after, sizeof after);
+    ASSERT_STR_EQ(before, after);
+    PASS();
+}
+
+TEST first_keeps_saved_keys_without_rows_in_place(void)
+{
+    ASSERT(hx_start("tunnels:\n  - id: a\n    device: tunvless0\n    sources:\n"
+                    "      - id: 0000000a\n        link: \"" LINK_A "\"\n"
+                    "      - id: 0000000c\n        link: \"vless://" U "@c.example.invalid:443?security=none#C\"\n"
+                    "      - id: 0000000e\n        subscription: { name: Q, url: \"http://127.0.0.1:1/q\" }\n"
+                    "    order: [\"0000000c:C\", \"0000000e:X\"]\n",
+                    0) != NULL);
+    ASSERT(wait_for_status("a", "up", 3000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, first_of("a", "{\"key\":\"0000000a:A\"}", &ans));
+    ASSERT(same_json(at(ans, "order"), "[\"0000000a:A\",\"0000000c:C\",\"0000000e:X\"]"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(200, first_of("a", "{\"key\":\"0000000c:C\"}", &ans));
+    ASSERT(same_json(at(ans, "order"), "[\"0000000c:C\",\"0000000a:A\",\"0000000e:X\"]"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+static char g_many_body[32768];
+
+TEST first_refuses_a_node_past_the_cap(void)
+{
+    size_t o = 0;
+    for (int i = 0; i <= FIRC_TUN_MAX_NODES; i++) {
+        o += (size_t)snprintf(g_many_body + o, sizeof g_many_body - o,
+                              "vless://" U "@n%d.example.invalid:443?security=none#N%d\n", i, i);
+    }
+    g_sub_body = g_many_body;
+    ASSERT(hx_start(SUB_TUN, 0) != NULL);
+    ASSERT(wait_for_cached(5000));
+    cJSON *ans = NULL;
+    ASSERT_EQ(400, first_of("s", "{\"key\":\"0000000b:N256\"}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"the node is past the node cap\",\"code\":\"full\"}"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(200, first_of("s", "{\"key\":\"0000000b:N255\"}", &ans));
+    ASSERT_STR_EQ("0000000b:N255", cJSON_GetArrayItem(at(ans, "order"), 0)->valuestring);
+    ASSERT_STR_EQ("0000000b:N0", cJSON_GetArrayItem(at(ans, "order"), 1)->valuestring);
+    ASSERT_EQ(FIRC_TUN_MAX_NODES + 1, cJSON_GetArraySize(at(ans, "order")));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST first_500_when_the_file_cannot_be_written(void)
+{
+    if (geteuid() == 0) {
+        SKIPm("root can write a read-only directory");
+    }
+    snprintf(g_wake_dir, sizeof g_wake_dir, "/tmp/firc_tunfirst_XXXXXX");
+    ASSERT(tmpdirs_make(g_wake_dir) != NULL);
+    setenv("FAKE_STDIN_DIR", g_wake_dir, 1);
+    ASSERT(hx_start(FIRST_TUNS, 0) != NULL);
+    ASSERT(wait_for_status("a", "up", 3000));
+    char before[8192], after[8192];
+    slurp(g_hx->path, before, sizeof before);
+    ASSERT_EQ(0, chmod(g_hx->dir, 0500));
+    cJSON *ans = NULL;
+    int code = first_of("a", "{\"key\":\"0000000a:A\"}", &ans);
+    chmod(g_hx->dir, 0700);
+    ASSERT_EQ(500, code);
+    cJSON_Delete(ans);
+    slurp(g_hx->path, after, sizeof after);
+    ASSERT_STR_EQ(before, after);
+    cJSON *got = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &got));
+    ASSERT(same_json(at(tunnel_named(got, "a"), "order"), "[\"0000000c:C\"]"));
+    cJSON_Delete(got);
+    sleep_ms(300);
+    char in[128];
+    snprintf(in, sizeof in, "%s/tunvless0", g_wake_dir);
+    ASSERT_EQ(0, lines_of(in, "first"));
+    PASS();
+}
+
+TEST first_keeps_what_an_earlier_put_saved(void)
+{
+    ASSERT(hx_start(FIRST_TUNS, 0) != NULL);
+    ASSERT(wait_for_status("a", "up", 3000));
+    cJSON *got = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &got));
+    cJSON *a = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(at(got, "tunnels"), 0), "description");
+    ASSERT(a != NULL);
+    cJSON_SetValuestring(a, "kept-1");
+    char *body = cJSON_PrintUnformatted(got);
+    cJSON_Delete(got);
+    int put = call_api("PUT", "/api/v1/tunnels", body, NULL);
+    free(body);
+    ASSERT_EQ(200, put);
+    ASSERT_EQ(200, first_of("a", "{\"key\":\"0000000a:A\"}", NULL));
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &got));
+    ASSERT_STR_EQ("kept-1", at(tunnel_named(got, "a"), "description")->valuestring);
+    ASSERT_STR_EQ("0000000a:A", cJSON_GetArrayItem(at(tunnel_named(got, "a"), "order"), 0)->valuestring);
+    cJSON_Delete(got);
+    char file[8192];
+    slurp(g_hx->path, file, sizeof file);
+    ASSERT(strstr(file, "kept-1") != NULL);
     PASS();
 }
 
@@ -1458,7 +1907,7 @@ TEST the_routes_need_a_session(void)
         {"GET", "/api/v1/tunnels/state"},    {"GET", "/api/v1/tunnels/headers"},
         {"POST", "/api/v1/tunnels/preview"},
         {"POST", "/api/v1/tunnels/probe"},   {"GET", "/api/v1/tunnels/probe"},   {"POST", "/api/v1/tunnels/a/refresh"},
-        {"POST", "/api/v1/tunnels/a/restart"},
+        {"POST", "/api/v1/tunnels/a/restart"},   {"POST", "/api/v1/tunnels/a/nodes/first"},
     };
     for (size_t i = 0; i < sizeof routes / sizeof routes[0]; i++) {
         int fd = send_request(routes[i][0], routes[i][1], "{}", false);
@@ -1937,7 +2386,7 @@ static void add_desync_group(hx_t *h, const char *id, const char *name, const ch
         firc_rule_t *r = firc_rule_new();
         r->id = test_random_id();
         r->enable = true;
-        (void)firc_strset(&r->type, type);
+        (void)firc_rule_set_type(r, type);
         (void)firc_strset(&r->rule, pattern);
         (void)firc_group_add_rule(g, r);
     }
@@ -3687,6 +4136,17 @@ SUITE(tunnels_api)
     RUN_TEST(a_probe_of_chosen_keys_checks_only_those);
     RUN_TEST(a_saved_probe_clears_down_only_for_the_nodes_that_answered);
     RUN_TEST(a_saved_probe_wakes_the_child_with_the_answered_links);
+    RUN_TEST(preview_info_names_the_node_and_never_a_secret);
+    RUN_TEST(first_puts_the_key_first_and_tells_the_child);
+    RUN_TEST(first_refuses_with_a_code_and_changes_nothing);
+    RUN_TEST(first_refuses_a_node_past_the_cap);
+    RUN_TEST(the_hand_result_outlives_later_checks_until_a_new_choice);
+    RUN_TEST(a_choice_waiting_for_ready_is_dropped_when_another_node_goes_first);
+    RUN_TEST(first_reaches_a_child_still_starting_once_it_is_ready);
+    RUN_TEST(first_409_down_without_a_child_saves_nothing);
+    RUN_TEST(first_keeps_saved_keys_without_rows_in_place);
+    RUN_TEST(first_500_when_the_file_cannot_be_written);
+    RUN_TEST(first_keeps_what_an_earlier_put_saved);
     RUN_TEST(a_second_probe_is_refused_while_one_runs);
     RUN_TEST(a_probe_through_an_uplink_needs_the_saved_mark);
     RUN_TEST(the_routes_need_a_session);

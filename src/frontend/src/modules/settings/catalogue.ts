@@ -325,15 +325,26 @@ export const SECTIONS: Section[] = [
       ),
       row(
         () => t("Group"),
-        () =>
-          t(
-            "Where to add; watches only the devices it covers. A domain is added as example.com with its subdomains",
-          ),
+        () => t("Where to add; watches only the devices it covers"),
         [
           {
             key: "app.autolist.group",
             label: () => t("Group"),
             control: { kind: "group" },
+          },
+        ],
+      ),
+      row(
+        () => t("Keep subdomains"),
+        () =>
+          t(
+            "Adds cdn.example.com, not all of example.com. A site with several subdomains then needs several rules; video sites are caught poorly",
+          ),
+        [
+          {
+            key: "app.autolist.keepSubdomains",
+            label: () => t("Keep subdomains"),
+            control: { kind: "switch" },
           },
         ],
       ),

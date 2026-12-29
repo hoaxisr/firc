@@ -40,6 +40,7 @@ typedef struct firc_ruleset_deps {
     firc_tunnel_dev_fn tunnel_dev;
     void *tunnel_ud;
     const firc_nf_wans_t *wans;
+    const firc_nf_nets_t *nets;
 } firc_ruleset_deps_t;
 
 /* group borrowed (must outlive the ruleset); deps copied. Mutated on the loop thread only. */
@@ -83,6 +84,7 @@ const char *firc_ruleset_active_iface(const firc_ruleset_t *rs);
 firc_err_t firc_ruleset_set_active(firc_ruleset_t *rs, size_t to, bool blocked);
 /* The routed group's link, else NULL; loop thread only. */
 const firc_ipset_to_link_t *firc_ruleset_link(const firc_ruleset_t *rs);
+void firc_ruleset_nets_moved(firc_ruleset_t *rs);
 
 /* Re-stages the chains for a full rebuild; ip rule and routes are left alone. No-op unless enabled. */
 firc_err_t firc_ruleset_prepare_iptables(firc_ruleset_t *rs);

@@ -21,6 +21,7 @@
 #define SETNL_MSG_MAX 256
 #define SETNL_ROUND_MS 2000
 #define SETNL_MIN_SIZE 1024u
+#define SETNL_UPDATE_PART 4
 
 struct firc_setnl {
     int fd;
@@ -119,6 +120,7 @@ static firc_err_t from_code(int code) {
 static firc_err_t round_trip(firc_setnl_t *s, size_t len, uint32_t first, uint32_t last, bool dump, int *code,
                              msg_fn fn, void *ud) {
     *code = 0;
+    while (recv(s->fd, s->in, SETNL_RECV, MSG_DONTWAIT) > 0 || errno == ENOBUFS || errno == EINTR) {}
     ssize_t sent = send(s->fd, s->out, len, 0);
     if (sent < 0) { return firc_err_from_errno(errno); }
     if ((size_t)sent != len) { return FIRC_ERR_IO; }
@@ -253,7 +255,8 @@ static firc_err_t two_names(firc_setnl_t *s, uint8_t cmd, const char *from, cons
 }
 
 static firc_err_t create(firc_setnl_t *s, const char *name, uint8_t family, size_t n) {
-    uint32_t maxelem = n > SETNL_MIN_SIZE ? (uint32_t)n : SETNL_MIN_SIZE;
+    size_t room = n + n / SETNL_UPDATE_PART;
+    uint32_t maxelem = room > SETNL_MIN_SIZE ? (uint32_t)room : SETNL_MIN_SIZE;
     uint32_t want = n / 2 > SETNL_MIN_SIZE ? (uint32_t)(n / 2) : SETNL_MIN_SIZE;
     uint32_t hashsize = SETNL_MIN_SIZE;
     while (hashsize < want) { hashsize <<= 1u; }
@@ -271,40 +274,73 @@ static firc_err_t create(firc_setnl_t *s, const char *name, uint8_t family, size
     return err != FIRC_OK ? err : from_code(code);
 }
 
-static firc_err_t flush_adds(firc_setnl_t *s, size_t len, uint32_t first, struct nlmsghdr *last) {
+static firc_err_t flush_batch(firc_setnl_t *s, size_t len, uint32_t first, struct nlmsghdr *last) {
     last->nlmsg_flags = (uint16_t)(last->nlmsg_flags | NLM_F_ACK);
     int code = 0;
     firc_err_t err = round_trip(s, len, first, last->nlmsg_seq, false, &code, NULL, NULL);
     return err != FIRC_OK ? err : from_code(code);
 }
 
-static firc_err_t add_all(firc_setnl_t *s, const char *name, uint8_t family, const firc_nf_prefix_t *v, size_t n) {
-    const size_t alen = family == 4 ? 4u : 16u;
+static size_t next_only_in(const firc_nf_prefixes_t *a, const firc_nf_prefixes_t *b, size_t *i, size_t *j) {
+    for (; *i < a->n; (*i)++) {
+        int c = -1;
+        while (*j < b->n && (c = memcmp(&b->v[*j], &a->v[*i], sizeof(*a->v))) < 0) { (*j)++; }
+        if (*j == b->n || c != 0) { return (*i)++; }
+    }
+    return a->n;
+}
+
+static struct nlmsghdr *put_member(firc_setnl_t *s, size_t off, uint8_t cmd, const char *name,
+                                   const firc_nf_prefix_t *p) {
+    const size_t alen = p->family == 4 ? 4u : 16u;
     const uint16_t addr_type =
-        (uint16_t)((family == 4 ? SETNL_ATTR_IPADDR_IPV4 : SETNL_ATTR_IPADDR_IPV6) | SETNL_F_NET_BYTEORDER);
+        (uint16_t)((p->family == 4 ? SETNL_ATTR_IPADDR_IPV4 : SETNL_ATTR_IPADDR_IPV6) | SETNL_F_NET_BYTEORDER);
+    struct nlmsghdr *nlh = begin(s->out + off, cmd, cmd == SETNL_CMD_DEL ? NLM_F_EXCL : 0);
+    nlh->nlmsg_seq = ++s->seq;
+    mnl_attr_put_strz(nlh, SETNL_ATTR_SETNAME, name);
+    struct nlattr *data = mnl_attr_nest_start(nlh, SETNL_ATTR_DATA);
+    struct nlattr *ip = mnl_attr_nest_start(nlh, SETNL_ATTR_IP);
+    mnl_attr_put(nlh, addr_type, alen, p->addr);
+    mnl_attr_nest_end(nlh, ip);
+    mnl_attr_put_u8(nlh, SETNL_ATTR_CIDR, p->cidr);
+    mnl_attr_nest_end(nlh, data);
+    return nlh;
+}
+
+static firc_err_t send_all(firc_setnl_t *s, uint8_t cmd, const char *name, const firc_nf_prefixes_t *p,
+                           const firc_nf_prefixes_t *except) {
     size_t off = 0;
     uint32_t first = 0;
     struct nlmsghdr *last = NULL;
-    for (size_t i = 0; i < n; i++) {
+    size_t at = 0, seen = 0;
+    for (size_t i; (i = next_only_in(p, except, &at, &seen)) < p->n;) {
         if (off + SETNL_MSG_MAX > SETNL_DATAGRAM) {
-            firc_err_t err = flush_adds(s, off, first, last);
+            firc_err_t err = flush_batch(s, off, first, last);
             if (err != FIRC_OK) { return err; }
             off = 0;
         }
-        struct nlmsghdr *nlh = begin(s->out + off, SETNL_CMD_ADD, 0);
-        nlh->nlmsg_seq = ++s->seq;
-        if (off == 0) { first = nlh->nlmsg_seq; }
-        mnl_attr_put_strz(nlh, SETNL_ATTR_SETNAME, name);
-        struct nlattr *data = mnl_attr_nest_start(nlh, SETNL_ATTR_DATA);
-        struct nlattr *ip = mnl_attr_nest_start(nlh, SETNL_ATTR_IP);
-        mnl_attr_put(nlh, addr_type, alen, v[i].addr);
-        mnl_attr_nest_end(nlh, ip);
-        mnl_attr_put_u8(nlh, SETNL_ATTR_CIDR, v[i].cidr);
-        mnl_attr_nest_end(nlh, data);
-        off += nlh->nlmsg_len;
-        last = nlh;
+        last = put_member(s, off, cmd, name, &p->v[i]);
+        if (off == 0) { first = last->nlmsg_seq; }
+        off += last->nlmsg_len;
     }
-    return off > 0 ? flush_adds(s, off, first, last) : FIRC_OK;
+    return off > 0 ? flush_batch(s, off, first, last) : FIRC_OK;
+}
+
+static firc_err_t test_one_kept(firc_setnl_t *s, const char *name, const firc_nf_prefixes_t *was,
+                                const firc_nf_prefixes_t *now) {
+    for (size_t i = 0, j = 0; i < was->n && j < now->n;) {
+        int c = memcmp(&was->v[i], &now->v[j], sizeof(*was->v));
+        if (c == 0) {
+            struct nlmsghdr *nlh = put_member(s, 0, SETNL_CMD_TEST, name, &was->v[i]);
+            return flush_batch(s, nlh->nlmsg_len, nlh->nlmsg_seq, nlh);
+        }
+        if (c < 0) {
+            i++;
+        } else {
+            j++;
+        }
+    }
+    return FIRC_OK;
 }
 
 static firc_err_t swap_in(firc_setnl_t *s, const char *live, const char *scratch) {
@@ -324,15 +360,20 @@ static firc_err_t swap_in(firc_setnl_t *s, const char *live, const char *scratch
     return FIRC_OK;
 }
 
+static bool prefixes_ok(uint8_t family, const firc_nf_prefix_t *v, size_t n) {
+    if ((family != 4 && family != 6) || (n > 0 && v == NULL) || ((n >> 16) >> 14) != 0) { return false; }
+    const uint8_t most = family == 4 ? 32 : 128;
+    for (size_t i = 0; i < n; i++) {
+        if (v[i].family != family || v[i].cidr == 0 || v[i].cidr > most) { return false; }
+    }
+    return true;
+}
+
 firc_err_t firc_setnl_replace(firc_setnl_t *s, const char *live, const char *scratch, uint8_t family,
                               const firc_nf_prefix_t *v, size_t n) {
     if (s == NULL || !name_ok(live) || !name_ok(scratch) || strcmp(live, scratch) == 0 ||
-        (family != 4 && family != 6) || (n > 0 && v == NULL) || ((n >> 16) >> 16) != 0) {
+        !prefixes_ok(family, v, n)) {
         return FIRC_ERR_INVAL;
-    }
-    const uint8_t most = family == 4 ? 32 : 128;
-    for (size_t i = 0; i < n; i++) {
-        if (v[i].family != family || v[i].cidr == 0 || v[i].cidr > most) { return FIRC_ERR_INVAL; }
     }
     if (!s->probed) {
         firc_err_t err = firc_setnl_probe(s, NULL);
@@ -342,10 +383,25 @@ firc_err_t firc_setnl_replace(firc_setnl_t *s, const char *live, const char *scr
     firc_err_t err = destroy_one(s, scratch);
     if (err != FIRC_OK) { return err; }
     err = create(s, scratch, family, n);
-    if (err == FIRC_OK) { err = add_all(s, scratch, family, v, n); }
+    const firc_nf_prefixes_t all = {.v = (firc_nf_prefix_t *)v, .n = n}, none = {0};
+    if (err == FIRC_OK) { err = send_all(s, SETNL_CMD_ADD, scratch, &all, &none); }
     if (err == FIRC_OK) { err = swap_in(s, live, scratch); }
     if (err != FIRC_OK) { (void)destroy_one(s, scratch); }
     return err;
+}
+
+firc_err_t firc_setnl_update(firc_setnl_t *s, const char *live, uint8_t family, const firc_nf_prefixes_t *was,
+                             const firc_nf_prefixes_t *now) {
+    if (s == NULL || !name_ok(live) || !prefixes_ok(family, was->v, was->n) || !prefixes_ok(family, now->v, now->n)) {
+        return FIRC_ERR_INVAL;
+    }
+    size_t moved = 0;
+    for (size_t i = 0, j = 0; next_only_in(now, was, &i, &j) < now->n;) { moved++; }
+    for (size_t i = 0, j = 0; next_only_in(was, now, &i, &j) < was->n;) { moved++; }
+    if (moved > now->n / SETNL_UPDATE_PART) { return FIRC_ERR_LIMIT; }
+    firc_err_t err = test_one_kept(s, live, was, now);
+    if (err == FIRC_OK) { err = send_all(s, SETNL_CMD_ADD, live, now, was); }
+    return err != FIRC_OK ? err : send_all(s, SETNL_CMD_DEL, live, was, now);
 }
 
 typedef struct {

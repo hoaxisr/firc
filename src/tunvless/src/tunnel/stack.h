@@ -36,6 +36,8 @@ int stack_tcp6_ok(void);
 
 uint64_t stack_user_bytes(void);
 
+void stack_flows(uint32_t req);
+
 /* Wakes every loop to reset its TUN connections and waits for them, at most wait_ms. Any thread. */
 void stack_stop(int wait_ms);
 

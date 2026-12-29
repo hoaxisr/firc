@@ -62,7 +62,11 @@ def main() -> int:
         print(line, file=sys.stderr)
         rc = 1
     for locale in sorted(LOCALES.glob("*.json")):
-        have = set(json.loads(locale.read_text(encoding="utf-8")))
+        pairs = json.loads(locale.read_text(encoding="utf-8"), object_pairs_hook=list)
+        have = {k for k, _ in pairs}
+        for k in sorted({k for k, _ in pairs if [p for p, _ in pairs].count(k) > 1}):
+            print(f"{locale.name}: twice {k!r}", file=sys.stderr)
+            rc = 1
         missing = sorted(used - have)
         unused = sorted(have - used)
         for k in missing:

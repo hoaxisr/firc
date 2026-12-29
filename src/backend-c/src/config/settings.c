@@ -15,6 +15,7 @@
 #include "firc/mark.h"
 #include "firc/pool_reject.h"
 #include "firc/rtnl.h"
+#include "firc/stamp.h"
 #include "firc/taprules.h"
 #include "firc/autolistrules.h"
 #include "firc/regdomain.h"
@@ -72,6 +73,7 @@ const firc_setting_t firc_settings[] = {
     {"app.autolist.recheckInterval", FIRC_SK_SEC, LIVE, AT(autolist.recheck_interval), 0, FIRC_APPLY_AUTOLIST},
     {"app.autolist.checkInterface", FIRC_SK_STRING, LIVE, AT(autolist.check_iface), 0, FIRC_APPLY_AUTOLIST},
     {"app.autolist.mode", FIRC_SK_STRING, LIVE, AT(autolist.mode), 0, FIRC_APPLY_AUTOLIST},
+    {"app.autolist.keepSubdomains", FIRC_SK_BOOL, LIVE, AT(autolist.keep_subdomains), 0, FIRC_APPLY_AUTOLIST},
     {"app.speedtest.host", FIRC_SK_STRING, LIVE, AT(speedtest.host), 0, FIRC_APPLY_NONE},
     {"app.speedtest.ports", FIRC_SK_STRING, LIVE, AT(speedtest.ports), 0, FIRC_APPLY_NONE},
 };
@@ -121,6 +123,43 @@ bool firc_setting_equal(const firc_setting_t *s, const firc_app_config_t *a,
     }
     }
     return false;
+}
+
+static size_t value_size(firc_setting_kind_t kind)
+{
+    switch (kind) {
+    case FIRC_SK_BOOL: return sizeof(bool);
+    case FIRC_SK_PORT: return sizeof(uint16_t);
+    case FIRC_SK_U64: return sizeof(uint64_t);
+    case FIRC_SK_U32:
+    case FIRC_SK_HEX32: return sizeof(uint32_t);
+    case FIRC_SK_CHUNK: return sizeof(uint8_t);
+    case FIRC_SK_MS:
+    case FIRC_SK_SEC: return sizeof(firc_duration_t);
+    case FIRC_SK_ADDR:
+    case FIRC_SK_STRING:
+    case FIRC_SK_LIST: break;
+    }
+    return 0;
+}
+
+uint64_t firc_settings_stamp(const firc_app_config_t *c)
+{
+    uint64_t h = FIRC_STAMP_START;
+    for (size_t i = 0; i < FIRC_SETTINGS_COUNT; i++) {
+        const firc_setting_t *s = &firc_settings[i];
+        const void *at = cfield_at(c, s->off);
+        if (s->kind == FIRC_SK_ADDR || s->kind == FIRC_SK_STRING) {
+            h = firc_stamp_str(h, *(char *const *)at);
+        } else if (s->kind == FIRC_SK_LIST) {
+            size_t n = *(const size_t *)cfield_at(c, s->off_n);
+            h = firc_stamp_num(h, n);
+            for (size_t k = 0; k < n; k++) { h = firc_stamp_str(h, (*(char **const *)at)[k]); }
+        } else {
+            h = firc_stamp_bytes(h, at, value_size(s->kind));
+        }
+    }
+    return h;
 }
 
 static firc_err_t copy_list(const firc_setting_t *s, firc_app_config_t *dst,

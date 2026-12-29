@@ -12,7 +12,7 @@ const { canBackup, toggleEntry, isHostsGroup } =
   await import("../../src/modules/groups/iface-list");
 const { isValidAnswer, isSinkAnswer } = await import("../../src/utils/rule-validators");
 const { hostsLine, parseImportLine, reasonLabel } = await import("../../src/utils/import-lines");
-const { toConfigPayload, withoutStaleAnswers } =
+const { lostByMove, toConfigPayload, withoutStaleAnswers } =
   await import("../../src/modules/groups/groups-data");
 const { describeDnsTail } = await import("../../src/modules/logs/journal");
 const { computeOverlaps } = await import("../../src/modules/groups/overlap");
@@ -336,9 +336,9 @@ describe("hosts lines import as rules with answers", () => {
     assert.deepStrictEqual(
       reasons.map((r) => reasonLabel(r, tr)),
       [
-        "не доменное имя",
+        "это не домен",
         "не подходит к выбранному типу",
-        "нужны адрес и имена после него",
+        "нужны адрес и домены после него",
         "не домен, не адрес и не шаблон",
       ],
     );
@@ -406,6 +406,26 @@ describe("a hosts group's save body", () => {
         [false, "nas.home"],
       ],
     );
+  });
+
+  it("a move counts the rules that lose an answer or a strategy in the other group", () => {
+    const strategy = { tcp: "golden:3" };
+    const rules = [
+      { type: "domain", answer: "10.8.0.5" },
+      { type: "domain", strategy },
+      { type: "namespace", answer: "10.8.0.5", strategy },
+      { type: "domain" },
+      { type: "subnet", answer: "10.8.0.5", strategy },
+    ];
+    const lost = (from: string, to: string | string[]) =>
+      lostByMove(rules, { interface: from }, { interface: to });
+    const none = { rules: 0, fields: [] };
+    assert.deepStrictEqual(lost("nwg0", "block"), { rules: 3, fields: ["answer", "strategy"] });
+    assert.deepStrictEqual(lost("nwg0", "dns"), { rules: 3, fields: ["answer", "strategy"] });
+    assert.deepStrictEqual(lost("nwg0", "hosts"), { rules: 2, fields: ["strategy"] });
+    assert.deepStrictEqual(lost("hosts", "block"), { rules: 2, fields: ["answer"] });
+    assert.deepStrictEqual(lost("nwg0", ["nwg1", "nwg2"]), none);
+    assert.deepStrictEqual(lost("block", "dns"), none);
   });
 
   it("a subnet rule loses its answer, a domain rule beside it keeps one", () => {
@@ -519,6 +539,7 @@ const dns = (o: Partial<DnsEvent>): DnsEvent => ({
   decision: "hosts",
   resolver: "local",
   group: { id: "0a000001", name: "Home" },
+  fakes: [],
   reals: [],
   ...o,
 });

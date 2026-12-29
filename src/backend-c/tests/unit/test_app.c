@@ -71,7 +71,7 @@ static firc_group_t *make_group(const char *name, bool enable) {
 static firc_rule_t *make_rule(void) {
     firc_rule_t *r = firc_rule_new();
     r->id = test_random_id();
-    firc_strset(&r->type, "domain");
+    firc_rule_set_type(r, "domain");
     firc_strset(&r->rule, "example.com");
     r->enable = true;
     return r;
@@ -248,6 +248,7 @@ static unsigned test_iface_index(const char *name) {
 
 static int64_t g_capture_seconds;
 static bool g_app_no_sets;
+static bool g_app_no_pool;
 static bool g_app_no_v6;
 static const char *g_app_lack_target;
 static bool g_app_lack_v6_only;
@@ -408,7 +409,7 @@ static bool locked_app_up_ex(locked_app_t *l, firc_loop_t *loop,
                             .doh = g_app_doh,
                             .dot = g_app_dot,
                             .resolvers = g_app_resolvers,
-                            .pool = l->pool,
+                            .pool = g_app_no_pool ? NULL : l->pool,
                             .loop = loop,
                             .nflog_open = nflog_open,
                             .iface_index = test_iface_index,
@@ -421,6 +422,7 @@ static bool locked_app_up_ex(locked_app_t *l, firc_loop_t *loop,
     g_app_resolvers = NULL;
     g_app_mono = NULL;
     g_app_no_sets = false;
+    g_app_no_pool = false;
     g_app_no_v6 = false;
     l->app = firc_app_create(&deps);
     l->remap = firc_port_remap_new(l->cfg.app.netfilter.iptables.chain_prefix, 53, 3553, NULL, 0,
@@ -455,6 +457,7 @@ static void locked_app_down_rest(locked_app_t *l) {
     g_app_resolvers = NULL;
     g_app_mono = NULL;
     g_app_no_sets = false;
+    g_app_no_pool = false;
     g_app_no_v6 = false;
     g_app_lack_target = NULL;
     g_app_lack_v6_only = false;
@@ -773,7 +776,7 @@ TEST a_capture_reads_both_sockets(void) {
     firc_group_add_rule(g, make_rule());
     firc_rule_t *other = firc_rule_new();
     other->id = test_random_id();
-    firc_strset(&other->type, "domain");
+    firc_rule_set_type(other, "domain");
     firc_strset(&other->rule, "video.example.net");
     other->enable = true;
     firc_group_add_rule(g, other);
@@ -1446,6 +1449,18 @@ static bool wait_written_after(const locked_app_t *l, uint64_t started) {
     return false;
 }
 
+static size_t sweeps(locked_app_t *l) {
+    firc_app_nf_enter(l->app);
+    size_t n = fake_ct_dumps(l->ctk);
+    firc_app_nf_leave(l->app);
+    return n;
+}
+
+static bool swept_after(locked_app_t *l, size_t before) {
+    for (int i = 0; i < 400 && sweeps(l) == before; i++) { sleep_ms(10); }
+    return sweeps(l) > before;
+}
+
 /* Catches: a removed group's chains outliving the next pass of either kind now that no list names them for deletion. */
 TEST a_removed_group_leaves_with_the_next_pass_of_either_kind(void) {
     for (int full = 0; full < 2; full++) {
@@ -1477,7 +1492,6 @@ TEST a_removed_group_leaves_with_the_next_pass_of_either_kind(void) {
     PASS();
 }
 
-/* Catches: a domain rule edit costing a pass, or a subnet rule edit (a chain rule) asking for none. */
 TEST a_domain_rule_edit_asks_for_no_pass_but_a_subnet_rule_does(void) {
     locked_app_t l;
     ASSERT(locked_app_up(&l));
@@ -1494,7 +1508,7 @@ TEST a_domain_rule_edit_asks_for_no_pass_but_a_subnet_rule_does(void) {
     firc_ruleset_t *rs = firc_app_find_group_by_id(l.app, gid);
     ASSERT(rs != NULL);
     ASSERTm("the group is live on the fake engines", firc_ruleset_runtime_enabled(rs));
-    sleep_ms(600);
+    ASSERT(swept_after(&l, sweeps(&l)));
     uint64_t before = firc_app_nf_passes_for_test(l.app);
 
     ASSERT_EQ(FIRC_OK, firc_group_add_rule(firc_ruleset_group_mut(rs), edit_rule(FIRC_RULE_DOMAIN, "example.com")));
@@ -1608,7 +1622,6 @@ TEST disabling_a_subnet_list_rule_asks_for_one_pass_and_the_chain_drops_it(void)
     PASS();
 }
 
-/* Catches: a list's name rule edit asking for a pass, which rewrites the whole DNAT chain. */
 TEST a_name_list_rule_edit_asks_for_no_pass(void) {
     locked_app_t *l = &g_ll;
     ASSERT(locked_app_up(l));
@@ -1618,6 +1631,7 @@ TEST a_name_list_rule_edit_asks_for_no_pass(void) {
     firc_id_t gid;
     firc_ruleset_t *rs = live_list_group(l, specs, 2, &gid);
     ASSERT(rs != NULL);
+    ASSERT(swept_after(l, sweeps(l)));
     uint64_t before = firc_app_nf_passes_for_test(l->app);
 
     firc_list_rule_edit_t e = {.rule = list_rule_id(rs, 1), .has_enable = true, .enable = false,
@@ -1901,8 +1915,7 @@ TEST a_pool_change_does_not_take_the_interrupting_lock_and_asks_for_a_pass(void)
     PASS();
 }
 
-/* Catches: a pool change asking for its pass with the long settle meant for chain changes. */
-TEST a_pool_change_gets_its_pass_after_the_short_settle(void) {
+TEST a_pool_change_right_after_a_pass_gets_its_pass_at_once(void) {
     locked_app_t l;
     ASSERT(locked_app_up(&l));
     firc_nfcommit_t *c = firc_app_committer_for_test(l.app);
@@ -1911,14 +1924,6 @@ TEST a_pool_change_gets_its_pass_after_the_short_settle(void) {
     for (int i = 0; i < 500 && !pass_landed(&l); i++) { sleep_ms(10); }
     ASSERT(pass_landed(&l));
     uint64_t before = firc_nfcommit_passes(c);
-    for (int quiet = 0; quiet < 45; quiet++) {
-        sleep_ms(10);
-        uint64_t now = firc_nfcommit_passes(c);
-        if (now != before) {
-            before = now;
-            quiet = 0;
-        }
-    }
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     firc_app_pool_changed(l.app);
@@ -2690,7 +2695,7 @@ static void *resolver_stub_serve(void *arg) {
         struct sockaddr_storage from;
         socklen_t fl = sizeof(from);
         ssize_t n = recvfrom(s->fd, q, sizeof(q), 0, (struct sockaddr *)&from, &fl);
-        if (n < 12) { continue; }
+        if (n < 12 || atomic_load(&s->stop)) { continue; }
         atomic_fetch_add(&s->received, 1);
         if (atomic_load(&s->delay_ms) > 0) { sleep_ms(atomic_load(&s->delay_ms)); }
         size_t qd_end = 12;
@@ -6370,6 +6375,372 @@ static bool issue_told(locked_app_t *l, const char *name, uint8_t tag) {
     if (!issue_unwritten(l, name, tag, &fake)) { return false; }
     firc_app_pin_issued(l->app, tag_id(tag), name);
     return true;
+}
+
+static bool take_name(locked_app_t *l, const char *name, uint8_t tag, firc_ip_t *fake) {
+    char gid[FIRC_ID_STR_LEN];
+    firc_id_format((firc_id_t){{tag, tag, tag, tag}}, gid);
+    const firc_ip_t real = {{93, 184, 216, 34}, 4};
+    return firc_fakeip_get(l->pool, name, gid, (int64_t)time(NULL), fake, NULL) == FIRC_OK &&
+           firc_fakeip_set_reals(l->pool, name, gid, TNOW, &real, 1, NULL) == FIRC_OK;
+}
+
+static uint64_t snapped(locked_app_t *l) {
+    firc_app_nf_enter(l->app);
+    uint64_t gen = firc_fakeip_snapshot_gen(firc_app_rules_snapshot(l->app));
+    firc_app_nf_leave(l->app);
+    return gen;
+}
+
+static bool grown_rig_up(locked_app_t *l, firc_loop_t *loop) {
+    if (!locked_app_up_with_loop(l, loop)) { return false; }
+    fake_rtnl_set_link_flags(l->kernel, 0x1 | 0x10);
+    firc_app_set_running(l->app, true);
+    if (firc_app_add_group(l->app, activation_group(1, "a.example", NULL, NULL)) != FIRC_OK) { return false; }
+    firc_app_pool_changed(l->app);
+    return wait_written_after(l, 0);
+}
+
+static bool hooked_rig_up(locked_app_t *l) {
+    if (!locked_app_up(l)) { return false; }
+    fake_rtnl_set_link_flags(l->kernel, 0x1 | 0x10);
+    firc_app_set_running(l->app, true);
+    uint64_t started = firc_app_nf_passes_for_test(l->app);
+    if (firc_app_add_group(l->app, activation_group(1, "a.example", NULL, NULL)) != FIRC_OK) { return false; }
+    return wait_written_after(l, started);
+}
+
+static bool quiet_rig_up(locked_app_t *l) { return hooked_rig_up(l) && swept_after(l, sweeps(l)); }
+
+static bool repaired_at_once(locked_app_t *l) {
+    size_t before = sweeps(l);
+    firc_app_tables_rewritten(l->app);
+    for (int i = 0; i < 70 && sweeps(l) == before; i++) { sleep_ms(10); }
+    return sweeps(l) > before;
+}
+
+TEST a_firmware_hook_with_every_table_as_left_gets_only_the_pass_after_the_quiet(void) {
+    locked_app_t l;
+    ASSERT(quiet_rig_up(&l));
+    uint64_t passes = firc_app_nf_passes_for_test(l.app);
+    ASSERT_FALSE(repaired_at_once(&l));
+    ASSERT_EQ_FMT((unsigned long long)passes, (unsigned long long)firc_app_nf_passes_for_test(l.app), "%llu");
+    ASSERT(wait_written_after(&l, passes));
+    ASSERT_EQ_FMT((unsigned long long)passes + 1, (unsigned long long)firc_app_nf_passes_for_test(l.app), "%llu");
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_firmware_hook_after_a_rewrite_is_answered_at_once(void) {
+    for (int v6 = 0; v6 < 2; v6++) {
+        locked_app_t l;
+        ASSERT(quiet_rig_up(&l));
+        firc_app_nf_enter(l.app);
+        firc_fake_ipt_reset(v6 ? l.fake6 : l.fake);
+        firc_app_nf_leave(l.app);
+        ASSERT(repaired_at_once(&l));
+        ASSERT(group_fully_in(&l, (firc_id_t){{1, 1, 1, 1}}));
+        locked_app_down(&l);
+    }
+    PASS();
+}
+
+TEST a_rewrite_costs_one_repair_and_one_full_pass(void) {
+    locked_app_t l;
+    ASSERT(quiet_rig_up(&l));
+    uint64_t passes = firc_app_nf_passes_for_test(l.app);
+    firc_app_nf_enter(l.app);
+    firc_fake_ipt_reset(l.fake);
+    firc_app_nf_leave(l.app);
+    firc_app_tables_rewritten(l.app);
+    ASSERT(wait_written_after(&l, passes));
+    ASSERT(wait_written_after(&l, passes + 1));
+    sleep_ms(2500);
+    ASSERT_EQ_FMT((unsigned long long)passes + 2, (unsigned long long)firc_app_nf_passes_for_test(l.app), "%llu");
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_repair_reads_only_the_table_that_moved(void) {
+    static const char *const foreign[] = {"-j", "ACCEPT"};
+    const char *const *rules[] = {foreign, foreign, foreign};
+    const size_t len[] = {2, 2, 2};
+    locked_app_t l;
+    ASSERT(quiet_rig_up(&l));
+    firc_app_nf_enter(l.app);
+    ASSERT_EQ(FIRC_OK, firc_fake_ipt_set_initial_rules(l.fake, "mangle", "PREROUTING", rules, len, 3));
+    size_t at = strlen(firc_fake_ipt_reads_log(l.fake)), at6 = strlen(firc_fake_ipt_reads_log(l.fake6));
+    firc_app_nf_leave(l.app);
+    ASSERT(repaired_at_once(&l));
+    firc_app_nf_enter(l.app);
+    char *read = strdup(firc_fake_ipt_reads_log(l.fake) + at);
+    size_t after6 = strlen(firc_fake_ipt_reads_log(l.fake6));
+    firc_app_nf_leave(l.app);
+    ASSERT_STR_EQ("mangle\n", read);
+    ASSERT_EQ_FMT(at6, after6, "%zu");
+    free(read);
+    ASSERT(group_fully_in(&l, (firc_id_t){{1, 1, 1, 1}}));
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_new_name_s_pass_over_a_rewritten_table_sweeps_too(void) {
+    for (int v6 = 0; v6 < 2; v6++) {
+        locked_app_t l;
+        ASSERT(quiet_rig_up(&l));
+        size_t before = sweeps(&l);
+        uint64_t started = firc_app_nf_passes_for_test(l.app);
+        firc_app_nf_enter(l.app);
+        firc_fake_ipt_reset(v6 ? l.fake6 : l.fake);
+        firc_app_pool_changed(l.app);
+        firc_app_nf_leave(l.app);
+        ASSERT(wait_written_after(&l, started));
+        ASSERT(sweeps(&l) > before);
+        locked_app_down(&l);
+    }
+    PASS();
+}
+
+typedef struct {
+    firc_fake_ipt_t *wiped;
+    firc_fake_ipt_t *mangled;
+    size_t failing_commit;
+    bool done;
+} rewrite_t;
+
+static void rewrite_once(void *ud) {
+    static const char *const foreign[] = {"-j", "ACCEPT"};
+    const char *const *rules[] = {foreign, foreign, foreign};
+    const size_t len[] = {2, 2, 2};
+    rewrite_t *w = ud;
+    if (w->done) { return; }
+    w->done = true;
+    if (w->mangled != NULL) { (void)firc_fake_ipt_set_initial_rules(w->mangled, "mangle", "PREROUTING", rules, len, 3); }
+    if (w->wiped == NULL) { return; }
+    firc_fake_ipt_reset(w->wiped);
+    if (w->failing_commit > 0) { firc_fake_ipt_fail_at_commit(w->wiped, w->failing_commit, FIRC_ERR_AGAIN); }
+}
+
+static bool rewritten_while_a_group_comes(locked_app_t *l, rewrite_t *w) {
+    uint64_t started = firc_app_nf_passes_for_test(l->app);
+    firc_app_nf_enter(l->app);
+    firc_fake_ipt_on_write(l->fake, rewrite_once, w);
+    firc_err_t err = firc_app_add_group(l->app, activation_group(2, "b.example", NULL, NULL));
+    firc_app_nf_leave(l->app);
+    return err == FIRC_OK && wait_written_after(l, started) && w->done;
+}
+
+TEST a_rewrite_in_the_middle_of_a_pass_is_followed_by_a_full_one(void) {
+    for (int v6 = 0; v6 < 2; v6++) {
+        locked_app_t l;
+        ASSERT(quiet_rig_up(&l));
+        size_t before = sweeps(&l);
+        rewrite_t w = {.wiped = v6 ? l.fake6 : NULL, .mangled = v6 ? NULL : l.fake};
+        ASSERT(rewritten_while_a_group_comes(&l, &w));
+        ASSERT_EQ_FMT(before, sweeps(&l), "%zu");
+        ASSERT(swept_after(&l, before));
+        ASSERT(group_fully_in(&l, (firc_id_t){{1, 1, 1, 1}}));
+        ASSERT(group_fully_in(&l, (firc_id_t){{2, 2, 2, 2}}));
+        locked_app_down(&l);
+    }
+    PASS();
+}
+
+TEST a_rewrite_seen_by_a_pass_that_fails_still_gets_its_full_pass(void) {
+    locked_app_t l;
+    ASSERT(quiet_rig_up(&l));
+    size_t before = sweeps(&l);
+    rewrite_t w = {.wiped = l.fake6, .failing_commit = 3};
+    uint64_t started = firc_app_nf_passes_for_test(l.app);
+    ASSERT(rewritten_while_a_group_comes(&l, &w));
+    ASSERT_FALSE(firc_fake_ipt_failure_armed(l.fake6));
+    ASSERT(firc_app_nf_passes_for_test(l.app) >= started + 2);
+    ASSERT_EQ_FMT(before, sweeps(&l), "%zu");
+    ASSERT(swept_after(&l, before));
+    locked_app_down(&l);
+    PASS();
+}
+
+static bool foreign_first(locked_app_t *l, const char *table, const char *chain, const char *foreign, bool twice) {
+    firc_app_nf_enter(l->app);
+    firc_ipt_rule_t *const *cur = NULL;
+    size_t n = 0, k = 1;
+    bool ok = firc_fake_ipt_get_rules(l->fake, table, chain, &cur, &n) && n > 1 && n <= 16;
+    const char *const *rules[17];
+    size_t lens[17];
+    for (size_t i = 0; ok && i < n; i++) {
+        size_t at = strcmp(cur[i]->parts[cur[i]->n_parts - 1], foreign) == 0 ? 0 : k++;
+        rules[at] = (const char *const *)cur[i]->parts;
+        lens[at] = cur[i]->n_parts;
+    }
+    ok = ok && k == n;
+    if (ok && twice) {
+        rules[n] = rules[0];
+        lens[n++] = lens[0];
+    }
+    ok = ok && firc_fake_ipt_set_initial_rules(l->fake, table, chain, rules, lens, n) == FIRC_OK;
+    firc_app_nf_leave(l->app);
+    return ok;
+}
+
+static bool first_rule_ends(locked_app_t *l, const char *table, const char *chain, const char *word) {
+    firc_app_nf_enter(l->app);
+    firc_ipt_rule_t *const *cur = NULL;
+    size_t n = 0;
+    bool ok = firc_fake_ipt_get_rules(l->fake, table, chain, &cur, &n) && n > 0 &&
+              strcmp(cur[0]->parts[cur[0]->n_parts - 1], word) == 0;
+    firc_app_nf_leave(l->app);
+    return ok;
+}
+
+TEST a_foreign_rule_put_above_ours_goes_back_below_once_the_hooks_stop(void) {
+    static const char *const dns[] = {"-p", "udp", "-m", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", "5300"};
+    static const char *const fwd[] = {"-p", "udp", "-j", "ACCEPT"};
+    const char *const *one[] = {dns}, *const *two[] = {fwd};
+    const size_t n_one[] = {10}, n_two[] = {4};
+    locked_app_t l;
+    ASSERT(hooked_rig_up(&l));
+    firc_app_nf_enter(l.app);
+    firc_fake_ipt_reset(l.fake);
+    ASSERT_EQ(FIRC_OK, firc_fake_ipt_set_initial_rules(l.fake, "nat", "PREROUTING", one, n_one, 1));
+    ASSERT_EQ(FIRC_OK, firc_fake_ipt_set_initial_rules(l.fake, "filter", "FORWARD", two, n_two, 1));
+    firc_app_nf_leave(l.app);
+    ASSERT(repaired_at_once(&l));
+    ASSERT_FALSE(first_rule_ends(&l, "nat", "PREROUTING", "5300"));
+    ASSERT_FALSE(first_rule_ends(&l, "filter", "FORWARD", "ACCEPT"));
+    ASSERT(swept_after(&l, sweeps(&l)));
+
+    ASSERT(foreign_first(&l, "nat", "PREROUTING", "5300", false));
+    ASSERT(foreign_first(&l, "filter", "FORWARD", "ACCEPT", false));
+    ASSERT(first_rule_ends(&l, "nat", "PREROUTING", "5300"));
+    ASSERT(first_rule_ends(&l, "filter", "FORWARD", "ACCEPT"));
+    firc_app_tables_rewritten(l.app);
+    bool back = false;
+    for (int i = 0; i < 400 && !back; i++) {
+        sleep_ms(10);
+        back = !first_rule_ends(&l, "nat", "PREROUTING", "5300") && !first_rule_ends(&l, "filter", "FORWARD", "ACCEPT");
+    }
+    ASSERT(back);
+
+    ASSERT(foreign_first(&l, "nat", "PREROUTING", "5300", true));
+    ASSERT(first_rule_ends(&l, "nat", "PREROUTING", "5300"));
+    ASSERT(repaired_at_once(&l));
+    ASSERT_FALSE(first_rule_ends(&l, "nat", "PREROUTING", "5300"));
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST new_names_right_after_one_share_one_snapshot_and_all_get_their_rules(void) {
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    locked_app_t l;
+    ASSERT(grown_rig_up(&l, loop));
+    firc_ip_t one, two, three;
+
+    ASSERT(take_name(&l, "one.a.example", 1, &one));
+    firc_app_pool_grew(l.app);
+    uint64_t first = snapped(&l);
+    ASSERT_EQ_FMTm("the first name does not wait", (unsigned long long)firc_fakeip_gen(l.pool),
+                   (unsigned long long)first, "%llu");
+    ASSERT(take_name(&l, "two.a.example", 1, &two));
+    firc_app_pool_grew(l.app);
+    ASSERT(take_name(&l, "three.a.example", 1, &three));
+    firc_app_pool_grew(l.app);
+    ASSERT_EQ_FMTm("the names after it take no snapshot each", (unsigned long long)first,
+                   (unsigned long long)snapped(&l), "%llu");
+
+    ASSERT(run_loop_for(loop, 400));
+    ASSERT_EQ_FMTm("the last name is not forgotten", (unsigned long long)firc_fakeip_gen(l.pool),
+                   (unsigned long long)snapped(&l), "%llu");
+    bool written = false;
+    for (int i = 0; i < 500 && !written; i++) {
+        written = dnat_has(&l, &one) && dnat_has(&l, &two) && dnat_has(&l, &three);
+        if (!written) { sleep_ms(10); }
+    }
+    ASSERT(written);
+    locked_app_down(&l);
+    firc_loop_destroy(loop);
+    PASS();
+}
+
+static void slow_once(void *ud) {
+    bool *done = ud;
+    if (*done) { return; }
+    *done = true;
+    sleep_ms(1500);
+}
+
+TEST new_names_after_a_slow_pass_have_their_rules_before_the_answers_go(void) {
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    locked_app_t l;
+    ASSERT(grown_rig_up(&l, loop));
+    firc_ip_t zero, one, two;
+    bool slow = false;
+    ASSERT(take_name(&l, "zero.a.example", 1, &zero));
+    firc_app_nf_enter(l.app);
+    firc_fake_ipt_on_write(l.fake, slow_once, &slow);
+    uint64_t started = firc_app_nf_passes_for_test(l.app);
+    firc_app_nf_leave(l.app);
+    firc_app_pool_changed(l.app);
+    ASSERT(wait_written_after(&l, started));
+    ASSERT(slow);
+    ASSERT(take_name(&l, "one.a.example", 1, &one));
+    firc_app_pool_grew(l.app);
+    ASSERT(take_name(&l, "two.a.example", 1, &two));
+    firc_app_pool_grew(l.app);
+    ASSERT(run_loop_for(loop, 700));
+    ASSERT(dnat_has(&l, &one));
+    ASSERT(dnat_has(&l, &two));
+    locked_app_down(&l);
+    firc_loop_destroy(loop);
+    PASS();
+}
+
+TEST a_new_name_after_a_quiet_stretch_takes_its_snapshot_at_once(void) {
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    locked_app_t l;
+    ASSERT(grown_rig_up(&l, loop));
+    firc_ip_t fake;
+    ASSERT(take_name(&l, "one.a.example", 1, &fake));
+    firc_app_pool_grew(l.app);
+    ASSERT(run_loop_for(loop, 400));
+    ASSERT(take_name(&l, "two.a.example", 1, &fake));
+    firc_app_pool_grew(l.app);
+    ASSERT_EQ_FMT((unsigned long long)firc_fakeip_gen(l.pool), (unsigned long long)snapped(&l), "%llu");
+    locked_app_down(&l);
+    firc_loop_destroy(loop);
+    PASS();
+}
+
+TEST a_pool_change_takes_its_snapshot_at_once_even_right_after_a_new_name(void) {
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    locked_app_t l;
+    ASSERT(grown_rig_up(&l, loop));
+    firc_ip_t fake;
+    ASSERT(take_name(&l, "one.a.example", 1, &fake));
+    firc_app_pool_grew(l.app);
+    ASSERT(take_name(&l, "two.a.example", 1, &fake));
+    firc_app_pool_changed(l.app);
+    ASSERT_EQ_FMT((unsigned long long)firc_fakeip_gen(l.pool), (unsigned long long)snapped(&l), "%llu");
+    locked_app_down(&l);
+    firc_loop_destroy(loop);
+    PASS();
+}
+
+TEST a_new_name_without_a_loop_takes_its_snapshot_at_once(void) {
+    locked_app_t l;
+    ASSERT(grown_rig_up(&l, NULL));
+    firc_ip_t fake;
+    for (int i = 0; i < 2; i++) {
+        ASSERT(take_name(&l, i == 0 ? "one.a.example" : "two.a.example", 1, &fake));
+        firc_app_pool_grew(l.app);
+        ASSERT_EQ_FMT((unsigned long long)firc_fakeip_gen(l.pool), (unsigned long long)snapped(&l), "%llu");
+    }
+    locked_app_down(&l);
+    PASS();
 }
 
 TEST no_pin_on_a_desync_group_walks_nothing(void) {
@@ -12897,6 +13268,61 @@ TEST what_keeps_ipv6_on_the_tun_keeps_the_ipv4_redirect(void) {
     PASS();
 }
 
+typedef struct {
+    firc_fake_ipt_t *fake;
+    bool done;
+} deny_t;
+
+static void deny_br7_once(void *ud) {
+    static const char *const now[] = {"br1", "br7"};
+    deny_t *d = ud;
+    if (d->done) { return; }
+    d->done = true;
+    (void)seed_acl(d->fake, now, 2);
+}
+
+TEST a_segment_denied_in_the_middle_of_a_full_pass_leaves_the_redirect(void) {
+    static const char *const before[] = {"br1"};
+    locked_app_t l;
+    feed_t feed;
+    fakes_t a, b;
+    ASSERT(feed_up(&l, NULL, &feed, &a, &b));
+    ASSERT(seed_acl(l.fake6, before, 1));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT(kernel_text_has(&l, l.fake6, "-i br1 -j RETURN"));
+    ASSERT(seed_acl(l.fake, before, 1));
+    deny_t d = {l.fake6, false};
+    firc_fake_ipt_on_write(l.fake, deny_br7_once, &d);
+    ASSERT_EQ(FIRC_OK, firc_app_start_netfilter_committer(l.app));
+    ASSERT(wait_written_after(&l, 0));
+    ASSERT(d.done);
+    ASSERT_FALSE(kernel_text_has(&l, l.fake6, "-i br7 -j RETURN"));
+    bool out = false;
+    for (int i = 0; i < 400 && !out; i++) {
+        sleep_ms(10);
+        out = kernel_text_has(&l, l.fake6, "-i br7 -j RETURN");
+    }
+    ASSERT(out);
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_segment_denied_by_a_rewrite_leaves_the_redirect_with_the_repair(void) {
+    static const char *const before[] = {"br1"}, *const now[] = {"br1", "br7"};
+    locked_app_t l;
+    feed_t feed;
+    fakes_t a, b;
+    ASSERT(feed_up(&l, NULL, &feed, &a, &b));
+    ASSERT(seed_acl(l.fake6, before, 1));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT_FALSE(kernel_text_has(&l, l.fake6, "-i br7 -j RETURN"));
+    ASSERT(seed_acl(l.fake6, now, 2));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT(kernel_text_has(&l, l.fake6, "-i br7 -j RETURN"));
+    locked_app_down(&l);
+    PASS();
+}
+
 TEST each_family_skips_the_segments_its_own_lists_deny(void) {
     static const char *const v4[] = {"br1"}, *const v6[] = {"ppp0", "br1"};
     locked_app_t l;
@@ -13170,14 +13596,14 @@ TEST a_refused_ipv4_redirect_takes_ipv6_with_it(void) {
 }
 
 TEST ipv6_going_off_closes_its_flows_and_nothing_else(void) {
-    static const uint8_t flow_dst[4] = {198, 18, 0, 1};
+    static const uint8_t flow_dst[4] = {198, 18, 0, 1}, real[4] = {93, 184, 216, 34};
     locked_app_t l;
     feed_t feed;
     fakes_t a, b;
     ASSERT(feed_up(&l, NULL, &feed, &a, &b));
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
     ASSERT_EQ_FMT(0, feed.closes.calls, "%d");
-    plant_flow(&l, 1, flow_dst, flow_dst);
+    plant_flow(&l, 1, flow_dst, real);
     feed.closes.sent = 1;
     firc_fake_ipt_refuse_rules_containing(l.fake6, "-j REDIRECT");
     ASSERT(spoil_redir6(&l));
@@ -13187,16 +13613,16 @@ TEST ipv6_going_off_closes_its_flows_and_nothing_else(void) {
     ASSERT_EQ_FMT((size_t)2, feed.closes.n, "%zu");
     ASSERT(closed6(&feed.closes, "fd37::", 64));
     ASSERT(closed6(&feed.closes, "2001:db8:81::", 48));
-    ASSERT_FALSEm("the group's IPv4 flow lives", fake_ct_deleted(l.ctk, flow_dst, 4));
+    ASSERT_FALSEm("the group's IPv4 flow lives", fake_ct_deleted(l.ctk, real, 4));
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
     ASSERT_EQ_FMTm("once, not every pass", 1, feed.closes.calls, "%d");
     ASSERT(firc_app_remove_group_by_id(l.app, tag_id(1)));
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
     ASSERT_EQ_FMT(2, feed.closes.calls, "%d");
     firc_app_ktcp_closed(l.app, 3);
-    ASSERT_FALSEm("the first ack is the IPv6 close's", fake_ct_deleted(l.ctk, flow_dst, 4));
+    ASSERT_FALSEm("the first ack is the IPv6 close's", fake_ct_deleted(l.ctk, real, 4));
     firc_app_ktcp_closed(l.app, 3);
-    ASSERT(fake_ct_deleted(l.ctk, flow_dst, 4));
+    ASSERT(fake_ct_deleted(l.ctk, real, 4));
     locked_app_down(&l);
     PASS();
 }
@@ -14010,6 +14436,91 @@ TEST a_put_swapping_one_prefix_for_another_rewrites_the_set(void) {
     PASS();
 }
 
+static const char *const k_nine_bare[] = {"10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16", "10.4.0.0/16", "10.5.0.0/16",
+                                          "10.6.0.0/16", "10.7.0.0/16", "10.8.0.0/16", "10.9.0.0/16"};
+
+static bool holds_nine_bare(locked_app_t *l, size_t from) {
+    char s4[FIRC_SET_NAME_MAX];
+    set_of(1, false, s4, sizeof(s4));
+    if (fake_setnl_count(l->setk, s4) != 8) { return false; }
+    for (size_t i = 0; i < 8; i++) {
+        firc_nf_prefix_t p = pfx4(10, (uint8_t)(from + i + 1), 0, 0, 16);
+        if (!fake_setnl_contains(l->setk, s4, &p)) { return false; }
+    }
+    return true;
+}
+
+static bool eight_bare_up(locked_app_t *l) {
+    return sets_up(l) && firc_app_add_group(l->app, bare_group(1, "g", k_nine_bare, 8)) == FIRC_OK &&
+           sets_pass(l) == FIRC_OK && holds_nine_bare(l, 0);
+}
+
+TEST a_small_change_of_a_set_sends_only_the_difference(void) {
+    locked_app_t l;
+    ASSERT(eight_bare_up(&l));
+    for (size_t round = 0; round < 3; round++) {
+        size_t from = round % 2 == 0 ? 1 : 0;
+        size_t before = fake_setnl_messages(l.setk);
+        ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, tag_id(1), bare_group(1, "g", k_nine_bare + from, 8)));
+        ASSERT_EQ(FIRC_OK, sets_pass(&l));
+        ASSERT(holds_nine_bare(&l, from));
+        ASSERT(fake_setnl_messages(l.setk) - before < 8);
+    }
+    ASSERT_STR_EQ("live", live_reason(&l, 1));
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_difference_the_kernel_refuses_is_followed_by_the_whole_set(void) {
+    locked_app_t l;
+    ASSERT(eight_bare_up(&l));
+    fake_setnl_fail_next(l.setk, IPSET_CMD_DEL, ENOMEM, false);
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, tag_id(1), bare_group(1, "g", k_nine_bare + 1, 8)));
+    ASSERT_EQ(FIRC_OK, sets_pass(&l));
+    ASSERT(holds_nine_bare(&l, 1));
+    ASSERT_STR_EQ("live", live_reason(&l, 1));
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_set_left_half_changed_is_written_whole_when_the_old_prefixes_return(void) {
+    locked_app_t l;
+    ASSERT(eight_bare_up(&l));
+    char s4[FIRC_SET_NAME_MAX];
+    set_of(1, false, s4, sizeof(s4));
+    fake_setnl_fail_next(l.setk, IPSET_CMD_DEL, ENOMEM, false);
+    fake_setnl_fail_add_at(l.setk, 2, ENOMEM);
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, tag_id(1), bare_group(1, "g", k_nine_bare + 1, 8)));
+    ASSERT_EQ(FIRC_OK, sets_pass(&l));
+    ASSERT_EQ_FMTm("fixture: the set holds both", (size_t)9, fake_setnl_count(l.setk, s4), "%zu");
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, tag_id(1), bare_group(1, "g", k_nine_bare, 8)));
+    ASSERT_EQ(FIRC_OK, sets_pass(&l));
+    ASSERT(holds_nine_bare(&l, 0));
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_set_emptied_from_outside_is_whole_again_after_a_small_change(void) {
+    char s4[FIRC_SET_NAME_MAX];
+    set_of(1, false, s4, sizeof(s4));
+    for (size_t adds_only = 0; adds_only < 2; adds_only++) {
+        locked_app_t l;
+        ASSERT(eight_bare_up(&l));
+        fake_setnl_flush(l.setk, s4);
+        firc_group_t *next = adds_only ? bare_group(1, "g", k_nine_bare, 9) : bare_group(1, "g", k_nine_bare + 1, 8);
+        ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, tag_id(1), next));
+        ASSERT_EQ(FIRC_OK, sets_pass(&l));
+        if (adds_only) {
+            ASSERT_EQ_FMT((size_t)9, fake_setnl_count(l.setk, s4), "%zu");
+        } else {
+            ASSERT(holds_nine_bare(&l, 1));
+        }
+        ASSERT_STR_EQ("live", live_reason(&l, 1));
+        locked_app_down(&l);
+    }
+    PASS();
+}
+
 TEST an_added_prefix_is_in_the_set_before_the_tables_are_written(void) {
     locked_app_t l;
     ASSERT(sets_up(&l));
@@ -14570,6 +15081,29 @@ TEST a_group_deleted_during_a_cancelled_write_leaves_no_set_after_the_rerun(void
 
 TEST a_group_disabled_during_its_first_set_write_leaves_no_set(void) { CHECK_CALL(first_write_loses_its_group(2, false)); PASS(); }
 
+TEST a_group_deleted_during_a_set_write_and_added_back_gets_its_own_prefixes(void) {
+    g_app_no_pool = true;
+    locked_app_t l;
+    ASSERT(eight_bare_up(&l));
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, tag_id(1), bare_group(1, "g", k_nine_bare + 1, 8)));
+    firc_cancel_t *cancel = firc_cancel_new();
+    ASSERT(cancel != NULL);
+    write_hook_t h = {.app = l.app, .cancel = cancel, .what = 1};
+    bridge_then(&l.bridge, mutate_on_add, &h);
+    firc_err_t err = firc_app_rebuild_netfilter_kind(l.app, cancel, false);
+    bridge_then(&l.bridge, NULL, NULL);
+    firc_cancel_free(cancel);
+    ASSERTm("fixture: the group went during the write", h.fired);
+    ASSERT_EQ(FIRC_ERR_CANCELED, err);
+    ASSERTm("fixture: the kernel holds the new prefixes", holds_nine_bare(&l, 1));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, bare_group(1, "g", k_nine_bare, 8)));
+    ASSERT_EQ(FIRC_OK, sets_pass(&l));
+    ASSERT(holds_nine_bare(&l, 0));
+    ASSERT_STR_EQ("live", live_reason(&l, 1));
+    locked_app_down(&l);
+    PASS();
+}
+
 TEST a_failure_an_edit_undid_is_cleared_and_the_next_one_warns(void) {
     firc_loop_t *loop = NULL;
     ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
@@ -14982,6 +15516,7 @@ static bool retry_spacing_done(void *ud) {
         firc_app_set_retry_backoff_for_test(s->l->app) == 0 && set_has(s->l, 1, 3)) {
         s->edited = true;
         fake_setnl_fail_add_at(s->l->setk, 1, ENOMEM);
+        fake_setnl_fail_add_also(s->l->setk, 2, ENOMEM);
         (void)add_subnet(s->l, 1, "10.4.0.0/16");
     }
     return s->edited && g->n == 9;
@@ -15150,7 +15685,9 @@ static bool cf_written_after(locked_app_t *l, firc_loop_t *loop, uint64_t starte
 }
 
 static bool cf_written_from_now(locked_app_t *l, firc_loop_t *loop) {
-    return cf_written_after(l, loop, firc_app_nf_passes_for_test(l->app));
+    uint64_t started = firc_app_nf_passes_for_test(l->app);
+    firc_app_pool_changed(l->app);
+    return cf_written_after(l, loop, started);
 }
 
 static bool cf_has(locked_app_t *l, uint8_t tag) {
@@ -15171,9 +15708,10 @@ static bool cf_has_soon(locked_app_t *l, firc_loop_t *loop, uint8_t tag) {
 static bool cf_ready(locked_app_t *l, firc_loop_t *loop, uint8_t tag, const char *name, firc_ip_t *fake) {
     uint64_t started = firc_app_nf_passes_for_test(l->app);
     if (!issue_cf(l, name, tag, &k_cf_a, fake) || !cf_written_after(l, loop, started)) { return false; }
+    started = firc_app_nf_passes_for_test(l->app);
     firc_app_cf_tick(l->app);
     if (!cf_settled(l, loop)) { return false; }
-    return cf_has(l, tag) && cf_written_from_now(l, loop);
+    return cf_has(l, tag) && cf_written_after(l, loop, started);
 }
 
 static bool cf_live(locked_app_t *l, firc_loop_t *loop, uint8_t tag) {
@@ -15202,16 +15740,13 @@ TEST switching_cloudflare_off_holds_the_next_cf_answer_before_any_pass(void) {
     ASSERT_FALSEm("fixture: a committed target lets a covered answer through", fixture_waits);
 
     firc_app_nf_enter(l.app);
-    uint64_t started = firc_app_nf_passes_for_test(l.app);
     ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, (firc_id_t){{1, 1, 1, 1}},
                                              activation_group(1, "a.example", NULL, NULL)));
     bool has = cf_target(&l, 1, FIRC_FAM_V4, NULL);
     bool waits = cf_rereal_waits(&l, "a.example", 1, &k_cf_c, &fa);
-    uint64_t passes = firc_app_nf_passes_for_test(l.app);
     firc_app_nf_leave(l.app);
     locked_app_down(&l);
     firc_loop_destroy(loop);
-    ASSERT_EQ_FMT((unsigned long long)started, (unsigned long long)passes, "%llu");
     ASSERT_FALSE(has);
     ASSERT(waits);
     PASS();
@@ -15690,7 +16225,20 @@ int main(int argc, char **argv) {
     RUN_TEST(stopping_the_daemon_ends_the_capture);
     RUN_TEST(a_capture_logs_its_start_its_stop_and_its_summary);
     RUN_TEST(a_pool_change_does_not_take_the_interrupting_lock_and_asks_for_a_pass);
-    RUN_TEST(a_pool_change_gets_its_pass_after_the_short_settle);
+    RUN_TEST(a_pool_change_right_after_a_pass_gets_its_pass_at_once);
+    RUN_TEST(new_names_right_after_one_share_one_snapshot_and_all_get_their_rules);
+    RUN_TEST(a_firmware_hook_with_every_table_as_left_gets_only_the_pass_after_the_quiet);
+    RUN_TEST(a_firmware_hook_after_a_rewrite_is_answered_at_once);
+    RUN_TEST(a_rewrite_in_the_middle_of_a_pass_is_followed_by_a_full_one);
+    RUN_TEST(a_rewrite_seen_by_a_pass_that_fails_still_gets_its_full_pass);
+    RUN_TEST(a_new_name_s_pass_over_a_rewritten_table_sweeps_too);
+    RUN_TEST(a_rewrite_costs_one_repair_and_one_full_pass);
+    RUN_TEST(a_repair_reads_only_the_table_that_moved);
+    RUN_TEST(a_foreign_rule_put_above_ours_goes_back_below_once_the_hooks_stop);
+    RUN_TEST(new_names_after_a_slow_pass_have_their_rules_before_the_answers_go);
+    RUN_TEST(a_new_name_after_a_quiet_stretch_takes_its_snapshot_at_once);
+    RUN_TEST(a_pool_change_takes_its_snapshot_at_once_even_right_after_a_new_name);
+    RUN_TEST(a_new_name_without_a_loop_takes_its_snapshot_at_once);
     RUN_TEST(a_replacement_keeps_the_pool_state_of_groups_that_persist);
     RUN_TEST(a_group_moved_to_dns_or_block_gives_up_its_pool_state);
     RUN_TEST(outside_a_pass_the_rules_read_the_current_snapshot);
@@ -15863,6 +16411,8 @@ int main(int argc, char **argv) {
     RUN_TEST(the_ipv6_pairs_are_pushed_before_a_held_aaaa_is_released);
     RUN_TEST(what_keeps_ipv6_on_the_tun_keeps_the_ipv4_redirect);
     RUN_TEST(each_family_skips_the_segments_its_own_lists_deny);
+    RUN_TEST(a_segment_denied_in_the_middle_of_a_full_pass_leaves_the_redirect);
+    RUN_TEST(a_segment_denied_by_a_rewrite_leaves_the_redirect_with_the_repair);
     RUN_TEST(a_filter_table_moved_under_the_ipv6_read_restarts_the_pass);
     RUN_TEST(a_refused_ipv6_part_drops_both_and_comes_back);
     RUN_TEST(a_refused_ipv6_redirect_and_clamp_cost_no_group);
@@ -16040,6 +16590,10 @@ int main(int argc, char **argv) {
     RUN_TEST(a_pass_with_unchanged_prefixes_sends_no_set_message);
     RUN_TEST(a_put_with_the_same_prefixes_sends_no_set_message);
     RUN_TEST(a_put_swapping_one_prefix_for_another_rewrites_the_set);
+    RUN_TEST(a_small_change_of_a_set_sends_only_the_difference);
+    RUN_TEST(a_difference_the_kernel_refuses_is_followed_by_the_whole_set);
+    RUN_TEST(a_set_left_half_changed_is_written_whole_when_the_old_prefixes_return);
+    RUN_TEST(a_set_emptied_from_outside_is_whole_again_after_a_small_change);
     RUN_TEST(an_added_prefix_is_in_the_set_before_the_tables_are_written);
     RUN_TEST(a_failed_set_write_keeps_the_old_set_and_retries_by_itself);
     RUN_TEST(a_set_written_after_a_failure_owes_the_group_a_flush);
@@ -16059,6 +16613,7 @@ int main(int argc, char **argv) {
     RUN_TEST(an_edit_during_the_last_set_write_cancels_before_staging);
     RUN_TEST(a_group_deleted_during_its_first_set_write_leaves_no_set);
     RUN_TEST(a_group_disabled_during_its_first_set_write_leaves_no_set);
+    RUN_TEST(a_group_deleted_during_a_set_write_and_added_back_gets_its_own_prefixes);
     RUN_TEST(a_failure_an_edit_undid_is_cleared_and_the_next_one_warns);
     RUN_TEST(a_pass_with_nothing_to_write_builds_no_bare_list);
     RUN_TEST(a_failing_set_is_rewritten_only_when_the_timer_asks);

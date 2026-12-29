@@ -23,6 +23,7 @@
 #include "setnl_xt_bridge.h"
 
 #include "firc/app.h"
+#include "firc/keenetic_rci.h"
 #include "firc/dnat.h"
 #include "firc/events.h"
 #include "firc/fakeip.h"
@@ -877,8 +878,8 @@ static const char *const k_dns_10_99_0_2_tcp[] = {"-d", "10.99.0.2/32", "-p", "t
                                                   "-j", "DNAT", "--to-destination", ":3553"};
 static const uint8_t k_v6[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7};
 
-static struct ifaddrs g_ifa[16];
-static struct sockaddr_storage g_sa[16];
+static struct ifaddrs g_ifa[80];
+static struct sockaddr_storage g_sa[80];
 static size_t g_ifa_n;
 static bool g_ifa_stub, g_ifa_fail;
 static unsigned g_ifa_reads;
@@ -2233,14 +2234,63 @@ static bool wan_rig_build(tun_rig_t *r, firc_loop_t *loop, const char *first, co
     fake_rtnl_name_link(r->kernel, IF_BR0, "br0");
     fake_rtnl_name_link(r->kernel, IF_BR1, "br1");
     fake_rtnl_name_link(r->kernel, IF_NWG2, "nwg2");
+    stub_reset();
     return true;
 }
 
 static bool wan_rig_up(tun_rig_t *r) { return wan_rig_build(r, NULL, "0.0.0.0/0", "0.0.0.0/0"); }
 
 static void wan_rig_down(tun_rig_t *r) {
+    g_ifa_stub = false;
     tun_rig_down(r);
     firc_rtnl_set_nametoindex_for_test(NULL);
+}
+
+enum { K_IFF_UP_RUNNING = 0x41 };
+
+static void stub_net(const char *name, const uint8_t ip[4], uint8_t prefix, bool up) {
+    static struct sockaddr_in addr[80], mask[80];
+    size_t i = g_ifa_n;
+    addr[i].sin_family = mask[i].sin_family = AF_INET;
+    memcpy(&addr[i].sin_addr, ip, 4);
+    uint32_t m = prefix == 0 ? 0 : htonl(~0u << (32 - prefix));
+    memcpy(&mask[i].sin_addr, &m, 4);
+    g_ifa[g_ifa_n++] = (struct ifaddrs){.ifa_name = (char *)name, .ifa_addr = (struct sockaddr *)&addr[i],
+                                        .ifa_netmask = (struct sockaddr *)&mask[i],
+                                        .ifa_flags = up ? K_IFF_UP_RUNNING : 0};
+}
+
+static void stub_lan(void) { stub_net("br0", (const uint8_t[]){192, 168, 1, 1}, 24, true); }
+
+static void stub_peer(const char *name, const uint8_t ip[4], const uint8_t far[4]) {
+    static struct sockaddr_in addr[8], dst[8];
+    static size_t k;
+    size_t i = k++ % 8;
+    addr[i].sin_family = dst[i].sin_family = AF_INET;
+    memcpy(&addr[i].sin_addr, ip, 4);
+    memcpy(&dst[i].sin_addr, far, 4);
+    g_ifa[g_ifa_n++] = (struct ifaddrs){.ifa_name = (char *)name, .ifa_addr = (struct sockaddr *)&addr[i],
+                                        .ifa_dstaddr = (struct sockaddr *)&dst[i], .ifa_flags = 0x51};
+}
+
+static void levels_of(tun_rig_t *r, const firc_kn_alias_t *items, size_t n) {
+    firc_kn_aliases_t levels = {.items = malloc(n * sizeof(*items)), .n = n};
+    if (levels.items == NULL) { abort(); }
+    memcpy(levels.items, items, n * sizeof(*items));
+    firc_app_take_levels(r->app, &levels);
+}
+
+static void levels_private(tun_rig_t *r) {
+    static const firc_kn_alias_t lan[] = {{.system_name = "br0", .level = FIRC_KN_LEVEL_OWN},
+                                          {.system_name = "br1", .level = FIRC_KN_LEVEL_OWN}};
+    levels_of(r, lan, 2);
+}
+
+static size_t net_returns(tun_rig_t *r, uint8_t tag, const char *cidr) {
+    char chain[32];
+    snprintf(chain, sizeof(chain), "FIRC_%02x%02x%02x%02x", tag, tag, tag, tag);
+    const char *want[] = {"-d", cidr, "-j", "RETURN"};
+    return count_rule(r->fake, "mangle", chain, want, 4);
 }
 
 static void wan_default(tun_rig_t *r, int family, uint32_t table, uint32_t oif) {
@@ -2334,6 +2384,36 @@ TEST a_pass_that_writes_the_marks_ends_the_flows_that_went_past_them(void) {
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
     ASSERTm("the firmware had taken them away", leak_ended(&r, 2));
     leak_rig_down(&r);
+    PASS();
+}
+
+TEST a_network_coming_back_ends_the_flows_its_group_took_meanwhile(void) {
+    static const uint8_t b[4] = {192, 168, 2, 20}, tun[4] = {10, 77, 0, 1};
+    tun_rig_t r;
+    ASSERT(wan_rig_build(&r, NULL, "0.0.0.0/0", NULL));
+    bridge_attach(&r.bridge, r.setk, r.fake, r.fake6);
+    stub_reset();
+    levels_private(&r);
+    stub_lan();
+    stub_net("br1", (const uint8_t[]){192, 168, 2, 1}, 24, false);
+    ASSERT(firc_app_refresh_wans(r.app));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    uint32_t field = firc_ruleset_mark_field(firc_app_find_group_by_id(r.app, tag_id(1)));
+    fake_ct_add(r.ctk, AF_INET, k_left_from, b, b, 0x40000000u | field);
+    fake_ct_last_left_as(r.ctk, tun);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    bool early = fake_ct_deleted(r.ctk, b, 4);
+    g_ifa[g_ifa_n - 1].ifa_flags = K_IFF_UP_RUNNING;
+    ASSERT(firc_app_refresh_wans(r.app));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    bool ended = fake_ct_deleted(r.ctk, b, 4);
+    size_t returns = net_returns(&r, 1, "192.168.2.0/24");
+    g_ifa_stub = false;
+    bridge_detach(&r.bridge);
+    wan_rig_down(&r);
+    ASSERT_FALSEm("the network was not ours while it was down", early);
+    ASSERT_EQ_FMT((size_t)1, returns, "%zu");
+    ASSERT(ended);
     PASS();
 }
 
@@ -2619,6 +2699,155 @@ TEST an_unmoved_default_route_asks_for_no_pass(void) {
     PASS();
 }
 
+TEST a_network_of_the_router_asks_for_a_pass_only_under_a_wide_rule(void) {
+    tun_rig_t wide, narrow;
+    ASSERT(wan_rig_up(&wide));
+    levels_private(&wide);
+    ASSERT_EQ(FIRC_OK, firc_app_start_netfilter_committer(wide.app));
+    uint64_t before = passes_asked(&wide);
+    stub_lan();
+    bool first = firc_app_refresh_wans(wide.app);
+    uint64_t moved = passes_asked(&wide);
+    bool second = firc_app_refresh_wans(wide.app);
+    uint64_t unmoved = passes_asked(&wide);
+    g_ifa_n = 0;
+    bool third = firc_app_refresh_wans(wide.app);
+    uint64_t gone = passes_asked(&wide);
+    firc_app_stop_netfilter_committer(wide.app);
+    wan_rig_down(&wide);
+    ASSERT(first && second && third);
+    ASSERT_EQ_FMT((unsigned long long)before + 1, (unsigned long long)moved, "%llu");
+    ASSERT_EQ_FMT((unsigned long long)moved, (unsigned long long)unmoved, "%llu");
+    ASSERT_EQ_FMT((unsigned long long)moved + 1, (unsigned long long)gone, "%llu");
+    ASSERT(wan_rig_build(&narrow, NULL, "198.51.100.0/24", NULL));
+    levels_private(&narrow);
+    ASSERT_EQ(FIRC_OK, firc_app_start_netfilter_committer(narrow.app));
+    before = passes_asked(&narrow);
+    stub_lan();
+    first = firc_app_refresh_wans(narrow.app);
+    moved = passes_asked(&narrow);
+    firc_app_stop_netfilter_committer(narrow.app);
+    wan_rig_down(&narrow);
+    ASSERT(first);
+    ASSERT_EQ_FMT((unsigned long long)before, (unsigned long long)moved, "%llu");
+    PASS();
+}
+
+TEST a_network_of_the_router_is_one_the_firmware_calls_its_own(void) {
+    tun_rig_t r;
+    ASSERT(wan_rig_up(&r));
+    wan_default(&r, AF_INET, RT_TABLE_MAIN, IF_PPP0);
+    stub_lan();
+    stub_net("eth3", (const uint8_t[]){10, 20, 0, 5}, 19, true);
+    stub_net("eth2.1", (const uint8_t[]){10, 30, 0, 1}, 24, true);
+    stub_net("nwg5", (const uint8_t[]){10, 40, 0, 1}, 24, true);
+    stub_net("nwg0", (const uint8_t[]){172, 16, 6, 1}, 24, false);
+    stub_peer("ppp1", (const uint8_t[]){10, 255, 0, 1}, (const uint8_t[]){10, 255, 0, 9});
+    stub_peer("ppp0", (const uint8_t[]){100, 64, 0, 7}, (const uint8_t[]){100, 64, 0, 1});
+    stub_peer("l2tp0", (const uint8_t[]){10, 66, 0, 5}, (const uint8_t[]){10, 66, 0, 1});
+    stub_peer("tunvless3", (const uint8_t[]){10, 77, 0, 1}, (const uint8_t[]){10, 77, 0, 2});
+    set_port(&r, 3, r.ports[3]);
+    ASSERT(firc_app_refresh_wans(r.app));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    size_t before = net_returns(&r, 1, "192.168.1.0/24") + net_returns(&r, 1, "10.255.0.9/32");
+    static const firc_kn_alias_t items[] = {
+        {.system_name = "eth3", .level = FIRC_KN_LEVEL_PUBLIC}, {.system_name = "eth3"},
+        {.system_name = "br0", .level = FIRC_KN_LEVEL_OWN},     {.system_name = "eth2.1"},
+        {.system_name = "nwg0", .level = FIRC_KN_LEVEL_OWN},    {.system_name = "ppp0", .level = FIRC_KN_LEVEL_PUBLIC},
+        {.system_name = "tunvless3", .level = FIRC_KN_LEVEL_OWN}, {.system_name = "l2tp0", .level = FIRC_KN_LEVEL_PUBLIC},
+    };
+    levels_of(&r, items, sizeof(items) / sizeof(items[0]));
+    ASSERT(firc_app_refresh_wans(r.app));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    size_t lan = net_returns(&r, 1, "192.168.1.0/24"), port = net_returns(&r, 1, "10.20.0.0/19");
+    size_t bare = net_returns(&r, 1, "10.30.0.0/24"), unlisted = net_returns(&r, 1, "10.40.0.0/24");
+    size_t down = net_returns(&r, 1, "172.16.6.0/24"), client = net_returns(&r, 1, "10.255.0.9/32");
+    size_t wan_peer = net_returns(&r, 1, "100.64.0.1/32"), tun_peer = net_returns(&r, 1, "10.77.0.2/32");
+    size_t public_peer = net_returns(&r, 1, "10.66.0.1/32");
+    wan_rig_down(&r);
+    ASSERT_EQ_FMTm("no networks before the levels are known", (size_t)0, before, "%zu");
+    ASSERT_EQ_FMT((size_t)1, lan, "%zu");
+    ASSERT_EQ_FMTm("the provider's Ethernet port under PPPoE is public", (size_t)0, port, "%zu");
+    ASSERT_EQ_FMTm("listed without a level", (size_t)0, bare, "%zu");
+    ASSERT_EQ_FMTm("not listed", (size_t)0, unlisted, "%zu");
+    ASSERT_EQ_FMTm("switched off", (size_t)0, down, "%zu");
+    ASSERT_EQ_FMTm("a client of the router's own VPN server", (size_t)1, client, "%zu");
+    ASSERT_EQ_FMT((size_t)0, wan_peer, "%zu");
+    ASSERT_EQ_FMT((size_t)0, tun_peer, "%zu");
+    ASSERT_EQ_FMTm("the far end of the router's own VPN client", (size_t)0, public_peer, "%zu");
+    PASS();
+}
+
+TEST an_interface_without_carrier_stays_a_network_of_the_router(void) {
+    tun_rig_t r;
+    ASSERT(wan_rig_up(&r));
+    levels_private(&r);
+    stub_lan();
+    g_ifa[g_ifa_n - 1].ifa_flags = 0x1;
+    ASSERT(firc_app_refresh_wans(r.app));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    size_t lan = net_returns(&r, 1, "192.168.1.0/24");
+    wan_rig_down(&r);
+    ASSERT_EQ_FMT((size_t)1, lan, "%zu");
+    PASS();
+}
+
+static size_t rules_with(firc_fake_ipt_t *f, const char *chain, const char *word) {
+    firc_ipt_rule_t *const *rules = NULL;
+    size_t n = 0, found = 0;
+    if (!firc_fake_ipt_get_rules(f, "mangle", chain, &rules, &n)) { return 0; }
+    for (size_t i = 0; i < n; i++) {
+        bool has = false;
+        for (size_t j = 0; j < rules[i]->n_parts && !has; j++) { has = strcmp(rules[i]->parts[j], word) == 0; }
+        found += has;
+    }
+    return found;
+}
+
+TEST a_router_past_the_cap_of_networks_is_said_once(void) {
+    tun_rig_t r;
+    ASSERT(wan_rig_up(&r));
+    levels_private(&r);
+    uint64_t mark = said_mark();
+    for (uint8_t i = 0; i < FIRC_NF_NETS_MAX + 1; i++) { stub_net("br0", (const uint8_t[]){10, 0, i, 1}, 24, true); }
+    bool first = firc_app_refresh_wans(r.app);
+    stub_net("br1", (const uint8_t[]){9, 0, 0, 1}, 24, true);
+    bool second = firc_app_refresh_wans(r.app);
+    size_t said = said_since(mark, "networks of its own");
+    g_ifa_n = 1;
+    bool third = firc_app_refresh_wans(r.app);
+    g_ifa_n = FIRC_NF_NETS_MAX + 2;
+    bool fourth = firc_app_refresh_wans(r.app);
+    size_t again = said_since(mark, "networks of its own");
+    wan_rig_down(&r);
+    ASSERT(first && second && third && fourth);
+    ASSERT_EQ_FMTm("a client connecting past the cap says nothing more", (size_t)1, said, "%zu");
+    ASSERT_EQ_FMTm("back under the cap and past it again is said again", (size_t)2, again, "%zu");
+    PASS();
+}
+
+TEST a_kernel_without_addrtype_still_writes_the_subnet_rules(void) {
+    tun_rig_t r;
+    firc_ip_t f1 = {{0}, 0};
+    firc_event_reset_for_test();
+    ASSERT(tun_rig_up_lacking(&r, false, "addrtype", 1));
+    ASSERT(add_tun_group(&r, 1, "tunvless3", "a.example", "0.0.0.0/0", &f1));
+    stub_reset();
+    uint64_t mark = said_mark();
+    bool read = firc_app_refresh_wans(r.app) && firc_app_refresh_wans(r.app);
+    firc_err_t err = firc_app_rebuild_netfilter(r.app, NULL);
+    size_t marks = rules_with(r.fake, "FIRC_01010101", "ORIGINAL");
+    size_t locals = rules_with(r.fake, "FIRC_01010101", "addrtype");
+    g_ifa_stub = false;
+    tun_rig_down(&r);
+    ASSERT(read);
+    ASSERT_EQ(FIRC_OK, err);
+    ASSERT_EQ_FMT((size_t)2, marks, "%zu");
+    ASSERT_EQ_FMT((size_t)0, locals, "%zu");
+    ASSERT_EQ_FMT((size_t)1, said_since(mark, "the kernel has no addrtype match"), "%zu");
+    PASS();
+}
+
 static size_t warned(const char *needle) {
     static firc_event_t ev[256];
     uint64_t next = 0, dropped = 0;
@@ -2890,7 +3119,13 @@ int main(int argc, char **argv) {
     RUN_TEST(the_home_segment_and_app_link_are_never_a_wan);
     RUN_TEST(a_wan_that_vanished_is_still_returned_for);
     RUN_TEST(an_unmoved_default_route_asks_for_no_pass);
+    RUN_TEST(a_network_of_the_router_asks_for_a_pass_only_under_a_wide_rule);
+    RUN_TEST(a_network_of_the_router_is_one_the_firmware_calls_its_own);
+    RUN_TEST(an_interface_without_carrier_stays_a_network_of_the_router);
+    RUN_TEST(a_kernel_without_addrtype_still_writes_the_subnet_rules);
+    RUN_TEST(a_router_past_the_cap_of_networks_is_said_once);
     RUN_TEST(a_pass_that_writes_the_marks_ends_the_flows_that_went_past_them);
+    RUN_TEST(a_network_coming_back_ends_the_flows_its_group_took_meanwhile);
     RUN_TEST(a_sweep_that_failed_is_repeated_by_the_next_pass);
     RUN_TEST(a_sweep_that_failed_is_repeated_without_a_pass);
     RUN_TEST(a_device_the_table_did_not_know_is_looked_at_once_more);

@@ -1,4 +1,5 @@
 #include "firc/system.h"
+#include "firc/connections.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -105,6 +106,13 @@ static const char *bypass_how_name(uint8_t how) {
     return "addr";
 }
 
+static void push_ip(cJSON *list, const firc_ip_t *ip) {
+    char s[INET6_ADDRSTRLEN];
+    if (list != NULL && ip->len != 0 && inet_ntop(ip->len == 4 ? AF_INET : AF_INET6, ip->b, s, sizeof(s)) != NULL) {
+        cJSON_AddItemToArray(list, cJSON_CreateString(s));
+    }
+}
+
 static void dns_to_json(cJSON *item, const firc_event_dns_t *d) {
     char tmp[16];
     put_ip(item, "client", &d->client);
@@ -120,15 +128,14 @@ static void dns_to_json(cJSON *item, const firc_event_dns_t *d) {
             cJSON_AddStringToObject(g, "name", d->group_name);
         }
     }
-    put_ip(item, "fake", &d->fake);
+    cJSON *fakes = cJSON_AddArrayToObject(item, "fakes");
     cJSON *reals = cJSON_AddArrayToObject(item, "reals");
-    for (uint8_t i = 0; reals != NULL && i < d->n_reals && i < FIRC_EVENT_REALS; i++) {
-        char s[INET6_ADDRSTRLEN];
-        const firc_ip_t *ip = &d->reals[i];
-        if (inet_ntop(ip->len == 4 ? AF_INET : AF_INET6, ip->b, s, sizeof(s)) != NULL) {
-            cJSON_AddItemToArray(reals, cJSON_CreateString(s));
-        }
+    firc_ip_t fake, real;
+    for (size_t i = 0; firc_event_dns_at(d, i, &fake, &real); i++) {
+        push_ip(fakes, &fake);
+        push_ip(reals, &real);
     }
+    if (d->more != 0) { cJSON_AddNumberToObject(item, "more", d->more); }
 }
 
 /* last is absent when the recall has none inside its horizon (FIRC_BYPASS_NOT_ASKED) */
@@ -988,6 +995,7 @@ static void stats_drop(firc_system_ctx_t *ctx) {
 }
 
 void firc_system_close(firc_system_ctx_t *ctx) {
+    firc_conns_close(ctx);
     (void)firc_app_set_dnsstats(ctx->app, NULL, NULL);
     stats_drop(ctx);
     while (ctx->fresh_waiters != NULL) {
@@ -1047,8 +1055,7 @@ static void handle_netfilterd_hook(firc_http_req_t *req, firc_http_res_t *res, v
             cJSON_IsString(table_j) ? table_j->valuestring : "");
     cJSON_Delete(json);
 
-    /* never turned into an HTTP error: the firmware fires this hook mid-rewrite and ignores the answer */
-    (void)firc_app_force_commit_iptables(ctx->app);
+    firc_app_tables_rewritten(ctx->app);
     firc_http_res_write(res, 200, NULL, NULL, 0);
 }
 
@@ -1640,6 +1647,8 @@ void firc_system_register_routes(firc_httpd_t *h, firc_system_ctx_t *ctx) {
     must_route(h, "GET", "/api/v1/system/policies", handle_policies, ctx);
     must_route(h, "GET", "/api/v1/system/hosts", handle_hosts, ctx);
     must_route(h, "GET", "/api/v1/system/pool", handle_pool, ctx);
+    must_route(h, "GET", "/api/v1/system/connections", firc_conns_handle, ctx);
+    must_route(h, "GET", "/api/v1/system/connections/rule", firc_conns_rule_handle, ctx);
     must_route(h, "GET", "/api/v1/system/resolvers", handle_resolvers, ctx);
     must_route(h, "GET", "/api/v1/system/netfilter", handle_netfilter, ctx);
     must_route(h, "GET", "/api/v1/system/autolist", handle_autolist, ctx);

@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <time.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 
 #include "fmlink.h"
 #include "osrand.h"
@@ -15,16 +16,24 @@
 
 struct fm_piece { uint32_t n; int32_t gap; };
 
+struct fm_buf {
+    struct fm_buf *next;
+    uint32_t off, len;
+    unsigned char d[16384];
+};
+
+static __thread size_t g_held;
+
 struct fm_link {
     size_t n;
     struct fm_layer *lay;
-    int loop, err, fd, eof;
+    int loop, err, fd, eof, full;
     uint64_t now, due, hs_due;
     fm_emit_fn emit;
     void *arg;
     const char *why;
-    unsigned char *qd;
-    size_t qd_head, qd_len, qd_cap;
+    struct fm_buf *qh, *qt;
+    size_t qd_len;
     struct fm_piece *qp;
     size_t qp_head, qp_len, qp_cap;
 };
@@ -132,12 +141,24 @@ out:
     return rc;
 }
 
+static void q_drop(struct fm_link *l, size_t n) {
+    g_held -= n;
+    l->qd_len -= n;
+    for (struct fm_buf *b; n && (b = l->qh);) {
+        size_t k = b->len - b->off < n ? b->len - b->off : n;
+        b->off += (uint32_t)k;
+        n -= k;
+        if (b->off < b->len) return;
+        l->qh = b->next;
+        if (!l->qh) l->qt = NULL;
+        free(b);
+    }
+}
+
 static void q_release(struct fm_link *l) {
-    free(l->qd);
+    q_drop(l, l->qd_len);
     free(l->qp);
-    l->qd = NULL;
     l->qp = NULL;
-    l->qd_head = l->qd_len = l->qd_cap = 0;
     l->qp_head = l->qp_len = l->qp_cap = 0;
 }
 
@@ -240,9 +261,11 @@ static int emit_block(void *arg, const unsigned char *d, size_t n, int64_t gap) 
     return hs_wait(l, gap);
 }
 
-static int send_once(int fd, const unsigned char *d, size_t n, size_t *sent) {
+static int send_once(int fd, struct iovec *iov, size_t cnt, size_t *sent) {
+    struct msghdr m = { .msg_iov = iov, .msg_iovlen = cnt };
     for (;;) {
-        ssize_t w = send(fd, d, n, MSG_NOSIGNAL);
+        ssize_t w = cnt == 1 ? send(fd, iov->iov_base, iov->iov_len, MSG_NOSIGNAL | MSG_DONTWAIT)
+                             : sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (w >= 0) { *sent = (size_t)w; return 0; }
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) { *sent = 0; return 0; }
@@ -266,6 +289,29 @@ static int q_room(void **buf, size_t *head, size_t len, size_t *cap, size_t add,
     return 0;
 }
 
+static int q_add(struct fm_link *l, const unsigned char *d, size_t n) {
+    while (n) {
+        struct fm_buf *b = l->qt;
+        if (!b || b->len == sizeof b->d) {
+            b = malloc(sizeof *b);
+            if (!b) return -1;
+            b->next = NULL;
+            b->off = b->len = 0;
+            if (l->qt) l->qt->next = b;
+            else l->qh = b;
+            l->qt = b;
+        }
+        size_t k = sizeof b->d - b->len < n ? sizeof b->d - b->len : n;
+        memcpy(b->d + b->len, d, k);
+        b->len += (uint32_t)k;
+        l->qd_len += k;
+        g_held += k;
+        d += k;
+        n -= k;
+    }
+    return 0;
+}
+
 static int32_t gap32(int64_t g) {
     return g <= 0 ? 0 : g > INT32_MAX ? INT32_MAX : (int32_t)g;
 }
@@ -277,13 +323,16 @@ static int enqueue(struct fm_link *l, const unsigned char *d, size_t n, int64_t 
         d += UINT32_MAX;
         n -= UINT32_MAX;
     }
-    if (q_room((void **)&l->qd, &l->qd_head, l->qd_len, &l->qd_cap, n, 1) ||
-        q_room((void **)&l->qp, &l->qp_head, l->qp_len, &l->qp_cap, 1, sizeof(struct fm_piece))) {
+    int merge = !l->n && l->qp_len;
+    if ((!merge && q_room((void **)&l->qp, &l->qp_head, l->qp_len, &l->qp_cap, 1, sizeof(struct fm_piece))) ||
+        q_add(l, d, n)) {
         l->why = "out of memory for the send queue";
         return TR_EIO;
     }
-    memcpy(l->qd + l->qd_head + l->qd_len, d, n);
-    l->qd_len += n;
+    if (merge) {
+        l->qp[l->qp_head].n += (uint32_t)n;
+        return 0;
+    }
     l->qp[l->qp_head + l->qp_len].n = (uint32_t)n;
     l->qp[l->qp_head + l->qp_len].gap = gap32(gap);
     l->qp_len++;
@@ -307,7 +356,7 @@ static int emit_loop(void *arg, const unsigned char *d, size_t n, int64_t gap) {
     }
     if (!l->qp_len && l->due <= l->now) {
         size_t sent;
-        int rc = send_once(l->fd, d, n, &sent);
+        int rc = send_once(l->fd, &(struct iovec){ (void *)d, n }, 1, &sent);
         if (rc) return rc;
         if (sent == n) {
             if (gap > 0) l->due = l->now + (uint64_t)gap;
@@ -316,6 +365,7 @@ static int emit_loop(void *arg, const unsigned char *d, size_t n, int64_t gap) {
         d += sent;
         n -= sent;
         l->due = l->now;
+        l->full = 1;
     }
     return enqueue(l, d, n, gap);
 }
@@ -327,11 +377,11 @@ ssize_t fm_send(struct fm_link *l, int fd, const void *d, size_t n, int direct) 
     size_t top = direct ? splice_top(l) : l->n;
     int rc;
     if (l->loop) {
-        if (q_mem(l) >= FM_Q_HARD) {
+        if (q_mem(l) >= (l->n ? FM_Q_HARD : 2 * FM_TAIL_MAX)) {
             l->why = "the send queue is full";
             return l->err = TR_EIO;
         }
-        l->now = tr_mono_ms();
+        if (l->n) l->now = tr_mono_ms();
         rc = shape_at(l, top, d, n, emit_loop, l);
     } else {
         rc = shape_at(l, top, d, n, emit_block, l);
@@ -343,6 +393,11 @@ ssize_t fm_send(struct fm_link *l, int fd, const void *d, size_t n, int direct) 
 int fm_kick(struct fm_link *l, int fd, uint64_t now_ms_, int *next_ms) {
     *next_ms = -1;
     if (l->err) return l->err;
+    if (l->full) {
+        l->full = 0;
+        *next_ms = 0;
+        return 0;
+    }
     while (l->qp_len) {
         if (l->due > now_ms_) {
             uint64_t w = l->due - now_ms_;
@@ -350,16 +405,22 @@ int fm_kick(struct fm_link *l, int fd, uint64_t now_ms_, int *next_ms) {
             return 0;
         }
         struct fm_piece *p = &l->qp[l->qp_head];
-        size_t sent;
-        int rc = send_once(fd, l->qd + l->qd_head, p->n, &sent);
+        struct iovec iov[16];
+        size_t sent, cnt = 0, want = 0;
+        for (struct fm_buf *b = l->qh; b && cnt < 16 && want < p->n; b = b->next) {
+            size_t k = b->len - b->off < p->n - want ? b->len - b->off : p->n - want;
+            iov[cnt++] = (struct iovec){ b->d + b->off, k };
+            want += k;
+        }
+        int rc = send_once(fd, iov, cnt, &sent);
         if (rc) return l->err = rc;
-        l->qd_head += sent;
-        l->qd_len -= sent;
-        uint64_t at = tr_mono_ms();
+        q_drop(l, sent);
+        uint64_t at = l->n ? tr_mono_ms() : now_ms_;
         if (at < now_ms_) at = now_ms_;
         if (sent < p->n) {
             p->n -= (uint32_t)sent;
-            l->due = at;
+            if (sent == want) continue;
+            l->due = l->n ? at : 0;
             *next_ms = 0;
             return 0;
         }
@@ -368,7 +429,7 @@ int fm_kick(struct fm_link *l, int fd, uint64_t now_ms_, int *next_ms) {
         l->qp_len--;
         if (g > 0) l->due = at + (uint64_t)g;
     }
-    q_release(l);
+    if (l->n) q_release(l);
     return 0;
 }
 
@@ -512,8 +573,24 @@ void fm_rand_bytes(unsigned char *b, size_t n, uint8_t from, uint8_t to) {
     for (size_t i = 0; i < n; i++) b[i] = (uint8_t)(from + b[i] % span);
 }
 
+struct fm_link *fm_link_tail(void) {
+    struct fm_link *l = calloc(1, sizeof *l);
+    if (l) l->fd = -1;
+    return l;
+}
+
+int fm_masked(const struct fm_link *l) { return l && l->n; }
+
+int fm_waits(const struct fm_link *l) { return l && l->qp_len; }
+
+int fm_full(const struct fm_link *l, int udp) {
+    size_t m = l ? q_mem(l) : 0;
+    return m >= FM_Q_MAX && (udp || g_held >= 2 * FM_LOOP_CAP);
+}
+
 size_t fm_room(const struct fm_link *l) {
     size_t m = l ? q_mem(l) : 0;
+    if (l && !l->n && g_held < FM_LOOP_CAP) return m >= FM_TAIL_MAX ? 0 : FM_TAIL_MAX - m;
     return m >= FM_Q_MAX ? 0 : (FM_Q_MAX - m) / fm_grow(l);
 }
 

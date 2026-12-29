@@ -907,6 +907,13 @@ describe("the reason of a failed check", () => {
       ["target_unreachable", "nope", "", "the node could not reach the target: nope"],
       ["target_unreachable", undefined, "", "the node could not reach the target"],
       ["tls", undefined, "corrupt TLS record", "TLS error: corrupt TLS record"],
+      ["dns", undefined, "x.example: no address", "the node's name does not resolve"],
+      [
+        "service",
+        undefined,
+        "https://s.example/ fails: 403",
+        "the node answers but does not pass the group's service check",
+      ],
       ["other", undefined, "x", "x"],
       ["other", undefined, "", "did not answer"],
       ["upgrade_status", undefined, "upgrade answered nothing", "upgrade answered nothing"],

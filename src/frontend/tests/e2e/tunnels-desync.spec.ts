@@ -815,7 +815,7 @@ test.describe("Desync tunnels", () => {
     await tunnels.stillAfterAnimation("d");
     await expect(tunnels.card("d")).toContainText("Память стратегий");
     await expect(tunnels.card("d")).toContainText("Golden №7");
-    await expect(tunnels.card("d")).toContainText("запомнено имён: 2");
+    await expect(tunnels.card("d")).toContainText("запомнено доменов: 2");
     await expect(tunnels.card("d")).toContainText("1 ч назад");
   });
 });

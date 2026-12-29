@@ -8,6 +8,7 @@ import type {
   StrategyFindsRes,
   StrategyFound,
   StrategyNote,
+  StrategyOrder,
   StrategyPart,
   StrategyProto,
   StrategyRow,
@@ -255,6 +256,7 @@ export class MockStrategies {
   #set: StrategySet | "" = "";
   #found: MockFind[] = [];
   #through: { tunnel?: string } = {};
+  #order: StrategyOrder | null = null;
 
   constructor(init: {
     own: MockOwn[];
@@ -543,7 +545,38 @@ export class MockStrategies {
         })),
         ...this.own.map((o) => this.#ownRow(o, groups, running)),
       ],
+      ...(this.#order ? { order: this.#complete(this.#order) } : {}),
     };
+  }
+
+  #complete(order: StrategyOrder): StrategyOrder {
+    const names = this.own.map((o) => o.name).filter((name) => NAME.test(name));
+    const told = new Set([...order.above, ...order.below]);
+    return {
+      above: [...names.filter((name) => !told.has(name)).sort(), ...order.above],
+      below: [...order.below],
+    };
+  }
+
+  putOrder(body: unknown): MockAnswer {
+    const { above, below } = (body ?? {}) as Partial<StrategyOrder>;
+    const list = (value: unknown) =>
+      Array.isArray(value) && value.every((name) => typeof name === "string");
+    if (!list(above) || !list(below)) {
+      return no(400, "value", "order", "order is above and below, lists of names");
+    }
+    const seen = new Set<string>();
+    for (const name of [...above!, ...below!]) {
+      if (!NAME.test(name)) return no(400, "name", name, `not a strategy name: ${name}`);
+      if (seen.has(name)) return no(400, "twice", name, `${name} stands twice in the order`);
+      if (!this.own.some((o) => o.name === name)) {
+        return no(400, "unknown", name, `no strategy named ${name}`);
+      }
+      seen.add(name);
+    }
+    this.#order =
+      above!.length || below!.length ? { above: [...above!], below: [...below!] } : null;
+    return { status: 204 };
   }
 
   #ownRow(o: MockOwn, groups: PinningGroup[], running: boolean): StrategyRow {
@@ -586,6 +619,12 @@ export class MockStrategies {
     const at = this.own.findIndex((o) => o.name === name);
     if (at < 0) return { status: 404, body: { error: `no strategy named ${name}` } };
     this.own.splice(at, 1);
+    if (this.#order) {
+      const kept = (list: string[]) => list.filter((n) => n !== name);
+      const above = kept(this.#order.above);
+      const below = kept(this.#order.below);
+      this.#order = above.length || below.length ? { above, below } : null;
+    }
     return { status: 204 };
   }
 

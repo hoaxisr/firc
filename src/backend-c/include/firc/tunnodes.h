@@ -21,6 +21,25 @@ typedef struct {
 } firc_tun_body_t;
 
 typedef struct {
+    char host[128];
+    uint16_t port;
+    uint8_t proto;
+    bool insecure;
+    char transport[16];
+    char mode[16];
+    char path[128];
+    char host_header[128];
+    char service[64];
+    char security[16];
+    char sni[128];
+    char alpn[16];
+    char fp[16];
+    char flow[32];
+    char obfs[96];
+    char ports[384];
+} firc_tun_info_t;
+
+typedef struct {
     char key[192];
     char name[101];
     char source[64];
@@ -28,6 +47,7 @@ typedef struct {
     char skip_reason[96];
     size_t link_len;
     char *link;
+    firc_tun_info_t *info;
 } firc_tun_node_t;
 
 typedef struct {
@@ -45,6 +65,9 @@ extern pthread_mutex_t firc_tun_parse_mutex;
    link is sent to tunvless. Subscription sources take the body matching (url, mark, headers signature), if any. */
 firc_err_t firc_tun_nodes_build(const firc_tunnel_t *t, uint32_t mark, const firc_tun_body_t *bodies,
                                 size_t n_bodies, firc_tun_nodes_t *out);
+
+firc_err_t firc_tun_nodes_build_info(const firc_tunnel_t *t, uint32_t mark, const firc_tun_body_t *bodies,
+                                     size_t n_bodies, firc_tun_nodes_t *out);
 
 void firc_tun_nodes_free(firc_tun_nodes_t *n);
 

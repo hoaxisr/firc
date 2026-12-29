@@ -1,7 +1,9 @@
 #include "control.h"
+#include "dialer.h"
 #include "ckcode.h"
 #include "dsymem.h"
 #include <dirent.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -10,6 +12,7 @@
 #include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
+
 
 #define ROW_BACKLOG 8192
 #define ROW_STEP_MS 2
@@ -43,6 +46,18 @@ void ctl_close_inherited_fds(void) {
     for (int fd = 3; fd < max; fd++) close(fd);
 }
 
+static size_t utf8_len(const unsigned char *s) {
+    unsigned c = s[0];
+    if (c < 0xc2 || c > 0xf4) return 0;
+    size_t n = c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+    for (size_t i = 1; i < n; i++)
+        if ((s[i] & 0xc0) != 0x80) return 0;
+    if ((c == 0xe0 && s[1] < 0xa0) || (c == 0xed && s[1] > 0x9f) || (c == 0xf0 && s[1] < 0x90) ||
+        (c == 0xf4 && s[1] > 0x8f))
+        return 0;
+    return n;
+}
+
 size_t ctl_json_str(char *out, size_t cap, const char *s) {
     size_t o = 0;
     if (cap < 3) return 0;
@@ -53,7 +68,9 @@ size_t ctl_json_str(char *out, size_t cap, const char *s) {
         size_t k;
         if (c == '"' || c == '\\') { tmp[0] = '\\'; tmp[1] = (char)c; k = 2; }
         else if (c < 0x20) { snprintf(tmp, sizeof tmp, "\\u%04x", c); k = 6; }
-        else { tmp[0] = (char)c; k = 1; }
+        else if (c < 0x80) { tmp[0] = (char)c; k = 1; }
+        else if ((k = utf8_len((const unsigned char *)s))) { memcpy(tmp, s, k); s += k - 1; }
+        else { memcpy(tmp, "\xef\xbf\xbd", 3); k = 3; }
         if (o + k + 2 > cap) return 0;
         memcpy(out + o, tmp, k);
         o += k;
@@ -68,6 +85,7 @@ static void emit(const char *line, size_t n) {
     pthread_mutex_lock(&g_mu);
     while (n > 0) {
         ssize_t w = write(1, line, n);
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) break;
         line += w;
         n -= (size_t)w;
@@ -99,11 +117,13 @@ static void emit1(const char *type, const char *key, const char *val) {
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
 }
 
-void ctl_emit_ready(const char *dev, int tcp_port, int tcp_port6) {
+void ctl_emit_ready(const char *dev, const char *version, int tcp_port, int tcp_port6) {
     char v[300], l[1024];
+    char ver[300];
     ctl_json_str_trunc(v, sizeof v, dev);
-    int n = snprintf(l, sizeof l, "{\"type\":\"ready\",\"dev\":%s,\"tcpPort\":%d,\"tcpPort6\":%d}\n", v,
-                     tcp_port, tcp_port6);
+    ctl_json_str_trunc(ver, sizeof ver, version);
+    int n = snprintf(l, sizeof l, "{\"type\":\"ready\",\"proto\":1,\"version\":%s,\"dev\":%s,\"tcpPort\":%d,\"tcpPort6\":%d}\n",
+                     ver, v, tcp_port, tcp_port6);
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
 }
 
@@ -141,15 +161,6 @@ void ctl_emit_node_up(const char *node, int index) {
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
 }
 
-void ctl_emit_node_down(const char *node, int index, const char *why) {
-    char a[300], b[300], l[1024];
-    ctl_json_str_trunc(a, sizeof a, node);
-    ctl_json_str_trunc(b, sizeof b, why);
-    int n = snprintf(l, sizeof l, "{\"type\":\"node_down\",\"node\":%s,\"index\":%d,\"why\":%s}\n",
-                     a, index, b);
-    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
-}
-
 static void put_ck(char *k, size_t cap, const struct ck *ck) {
     char c[100];
     int o = snprintf(k, cap, ",\"code\":\"%s\"", ck_name(ck ? (int)ck->code : 0));
@@ -157,7 +168,22 @@ static void put_ck(char *k, size_t cap, const struct ck *ck) {
         snprintf(k + o, cap - (size_t)o, ",\"arg\":%s", c);
 }
 
+void ctl_emit_node_down(const char *node, int index, const char *why, const struct ck *ck) {
+    char a[300], b[300], k[140] = "", l[1024];
+    ctl_json_str_trunc(a, sizeof a, node);
+    ctl_json_str_trunc(b, sizeof b, why);
+    if (ck) put_ck(k, sizeof k, ck);
+    int n = snprintf(l, sizeof l, "{\"type\":\"node_down\",\"node\":%s,\"index\":%d,\"why\":%s%s}\n",
+                     a, index, b, k);
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+}
+
 void ctl_emit_check(const char *node, int index, int ok, int hs, int ttfb, const char *why, const struct ck *ck) {
+    ctl_emit_check_as(node, index, ok, hs, ttfb, why, ck, 0);
+}
+
+void ctl_emit_check_as(const char *node, int index, int ok, int hs, int ttfb, const char *why, const struct ck *ck,
+                       int hand) {
     char a[300], b[300], w[310] = "", k[140] = "", l[1024];
     ctl_json_str_trunc(a, sizeof a, node);
     if (!ok || (why && why[0])) {
@@ -167,8 +193,8 @@ void ctl_emit_check(const char *node, int index, int ok, int hs, int ttfb, const
     if (!ok) put_ck(k, sizeof k, ck);
     int n = snprintf(l, sizeof l,
                      "{\"type\":\"check\",\"node\":%s,\"index\":%d,\"ok\":%s,\"handshake_ms\":%d,"
-                     "\"first_byte_ms\":%d%s%s}\n",
-                     a, index, ok ? "true" : "false", hs, ttfb, w, k);
+                     "\"first_byte_ms\":%d%s%s%s}\n",
+                     a, index, ok ? "true" : "false", hs, ttfb, w, k, hand ? ",\"hand\":true" : "");
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
 }
 
@@ -293,6 +319,26 @@ bool ctl_emit_dsyrow(uint32_t req, const char *host, const char *id, uint32_t wi
     if (!out_has_room()) return false;
     if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
     return true;
+}
+
+bool ctl_emit_flow(uint32_t req, int udp, const char *src, unsigned sport, const char *dst, unsigned dport,
+                   const struct dial_play *p) {
+    char what[64] = "", l[256];
+    if (p->index >= 0) snprintf(what, sizeof what, "node %d", p->index);
+    else if (p->fallback) snprintf(what, sizeof what, "fallback");
+    else if (p->id[0] && !memchr(p->id, ' ', strnlen(p->id, sizeof p->id))) snprintf(what, sizeof what, "strategy %.48s", p->id);
+    else return true;
+    int n = snprintf(l, sizeof l, "flow %" PRIu32 " %s %s %u %s %u %s\n", req, udp ? "udp" : "tcp", src, sport, dst, dport,
+                     what);
+    if (!out_has_room()) return false;
+    if (n > 0 && (size_t)n < sizeof l) emit(l, (size_t)n);
+    return true;
+}
+
+void ctl_emit_flowend(uint32_t req, size_t count) {
+    char l[80];
+    int n = snprintf(l, sizeof l, "{\"type\":\"flowend\",\"req\":%" PRIu32 ",\"count\":%zu}\n", req, count);
+    emit(l, (size_t)n);
 }
 
 void ctl_emit_dsyend(uint32_t req, size_t count) {

@@ -46,6 +46,17 @@ typedef struct {
 typedef bool (*firc_ct_want_fn)(void *ud, const firc_ct_flow_t *flow);
 firc_err_t firc_ct_flush_wanted(firc_ct_t *ct, firc_ct_want_fn want, void *ud, size_t *deleted);
 
+typedef struct {
+    uint32_t id, mark;
+    uint8_t family, proto;
+    bool counted;
+    uint16_t sport, dport, reply_sport, reply_dport;
+    uint8_t src[16], dst[16], reply_src[16], reply_dst[16];
+    uint64_t up, down;
+} firc_ct_conn_t;
+
+firc_err_t firc_ct_list_open(firc_ct_t *ct, firc_ct_conn_t **out, size_t *n, int *code, bool *partial);
+
 /* A prefix a group reaches and the mark field it holds now. */
 typedef struct {
     uint8_t family;

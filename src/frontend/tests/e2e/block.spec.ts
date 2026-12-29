@@ -118,14 +118,14 @@ test.describe("A group blocked by DNS", () => {
     await setup(page, [group("0a000001", "Ads", { interface: "block", block: "refused" })]);
     await expect(badge(page)).toHaveText("DNS: блокировка · REFUSED");
     await answer(page).click();
-    await expect(editor(page)).toContainText("Чем отвечать на имена группы");
+    await expect(editor(page)).toContainText("Чем отвечать на запросы доменов группы");
     const warning = choice(page, "REFUSED").locator(".block-answer-hint");
     await expect(warning).toHaveText(
       "Android и браузеры со своим DoH могут спросить другой DNS и обойти блокировку",
     );
     await expect(warning).toHaveCSS("color", "rgb(253, 151, 31)");
     const plain = choice(page, "NXDOMAIN").locator(".block-answer-hint");
-    await expect(plain).toHaveText("«такого имени нет»");
+    await expect(plain).toHaveText("«такого домена нет»");
     await expect(plain).not.toHaveCSS("color", "rgb(253, 151, 31)");
     await expect(choice(page, "0.0.0.0")).toContainText(
       "адрес-заглушка: соединение не начнётся, повторов нет",

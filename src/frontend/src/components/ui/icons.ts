@@ -52,6 +52,7 @@ export { default as SortDesc } from "@lucide/svelte/icons/arrow-down-a-z";
 export { default as SortAsc } from "@lucide/svelte/icons/arrow-up-a-z";
 export { default as SortNeutral } from "@lucide/svelte/icons/arrow-up-down";
 export { default as Refresh } from "@lucide/svelte/icons/refresh-cw";
+export { default as ExternalLink } from "@lucide/svelte/icons/external-link";
 export { default as Link } from "@lucide/svelte/icons/link";
 export { default as Type } from "@lucide/svelte/icons/type";
 export { default as Network } from "@lucide/svelte/icons/network";

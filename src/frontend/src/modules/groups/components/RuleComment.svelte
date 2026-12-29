@@ -25,14 +25,17 @@
   let open = $state(false);
   let draft = $state("");
   let cut = $state(false);
+  let lineAtOpen = $state(false);
   let original: string | undefined;
   const hintId = $props.id();
 
+  const asLine = $derived(open ? lineAtOpen : Boolean(comment));
   const label = $derived(comment ? `${t("Comment")}: ${comment}` : t("Comment"));
 
   function onOpenChange(next: boolean) {
     if (!next) return;
     original = comment;
+    lineAtOpen = Boolean(comment);
     draft = comment ?? "";
     cut = false;
   }
@@ -74,20 +77,26 @@
 </script>
 
 <Popover.Root bind:open {onOpenChange}>
-  <Tooltip value={comment ?? t("Comment")}>
-    <Popover.Trigger
-      class={comment ? "rule-comment set" : "rule-comment"}
-      aria-label={label}
-      data-search-match={matched ? "true" : undefined}
-    >
-      <Comment size={18} />
-    </Popover.Trigger>
-  </Tooltip>
+  <div class="comment-slot" class:line={asLine}>
+    <Tooltip value={comment ?? t("Comment")}>
+      <Popover.Trigger
+        class={asLine ? "rule-comment set" : "rule-comment"}
+        aria-label={label}
+        data-search-match={matched ? "true" : undefined}
+      >
+        {#if asLine}
+          <span class="rule-comment-text">{comment}</span>
+        {:else}
+          <Comment size={18} />
+        {/if}
+      </Popover.Trigger>
+    </Tooltip>
+  </div>
   <Popover.Portal>
     <Popover.Content
       class="rule-comment-editor"
       side="bottom"
-      align="end"
+      align={asLine ? "start" : "end"}
       sideOffset={6}
       collisionPadding={8}
       onEscapeKeydown={() => apply(original)}
@@ -112,6 +121,28 @@
 </Popover.Root>
 
 <style>
+  .comment-slot {
+    grid-column: 4;
+    grid-row: 1;
+    justify-self: start;
+    align-self: center;
+    display: flex;
+    box-sizing: border-box;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .comment-slot.line {
+    grid-column: 3 / 5;
+    grid-row: 2;
+    margin-top: -0.5rem;
+    padding-bottom: 0.15rem;
+  }
+
+  .comment-slot.line > :global(div) {
+    min-width: 0;
+  }
+
   :global(.rule-comment) {
     display: inline-flex;
     align-items: center;
@@ -130,12 +161,37 @@
     background-color: var(--bg-light);
   }
 
-  :global(.rule-comment.set),
-  :global(.rule-comment.set:hover) {
-    color: var(--accent);
+  :global(.rule-comment:focus-visible) {
+    outline: 2px solid var(--accent);
+  }
+
+  :global(.rule-comment.set) {
+    min-width: 0;
+    margin-left: -0.2rem;
+    padding: 0 0.3rem;
+    border-radius: 0.3rem;
+    color: var(--text-2);
+    font-family: var(--font);
+    font-size: 0.8rem;
+    line-height: 1.3;
+  }
+
+  :global(.rule-comment.set:hover),
+  :global(.rule-comment.set:focus-visible) {
+    color: var(--text);
+  }
+
+  .rule-comment-text {
+    min-width: 1rem;
+    min-height: 1.3em;
+    overflow: hidden;
+    text-align: left;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   :global(.rule-comment[data-search-match="true"]) {
+    color: var(--text);
     background: color-mix(in oklab, var(--yellow) 34%, transparent);
   }
 
@@ -181,5 +237,22 @@
   .rule-comment-hint {
     color: var(--text-2);
     font-size: 0.75rem;
+  }
+
+  @media (max-width: 700px) {
+    .comment-slot {
+      grid-column: 3;
+    }
+
+    .comment-slot.line {
+      grid-column: 2 / 4;
+      grid-row: 3;
+      margin-top: -0.2rem;
+      padding: 0 0 0 3.65rem;
+    }
+
+    :global(.rule-row:has(.duplicate-indicator-slot:not(.is-empty))) > .comment-slot.line {
+      padding-right: 2rem;
+    }
   }
 </style>

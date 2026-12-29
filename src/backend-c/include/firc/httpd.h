@@ -97,6 +97,7 @@ firc_http_stream_t *firc_http_res_hold(firc_http_res_t *res, void (*on_close)(vo
 /* FIRC_ERR_NOENT for a NULL handle or a gone client (on_close already ran); FIRC_ERR_LIMIT/NOMEM close the same
  * way. A handle must be dropped inside on_close: a stream already ended cannot otherwise be detected. */
 firc_err_t firc_http_stream_write(firc_http_stream_t *s, const void *buf, size_t len);
+firc_err_t firc_http_stream_write_prompt(firc_http_stream_t *s, const void *buf, size_t len);
 
 /* ends the body and closes once it drains; on_close is NOT called */
 void firc_http_stream_close(firc_http_stream_t *s);

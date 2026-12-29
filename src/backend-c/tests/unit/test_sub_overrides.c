@@ -258,6 +258,27 @@ TEST an_override_does_not_reach_a_rule_that_merely_starts_the_same(void) {
     PASS();
 }
 
+TEST a_dropped_override_gives_the_rule_back_to_the_list(void) {
+    firc_group_list_t *l = firc_group_list_new();
+    ASSERT(l != NULL);
+    bool off = false;
+    ASSERT_EQ(FIRC_OK, firc_sub_rules_push(&l->rules, "a.example", FIRC_RULE_NAMESPACE, true, test_random_id()));
+    ASSERT_EQ(FIRC_OK, firc_sub_rules_push(&l->rules, "b.example", FIRC_RULE_NAMESPACE, true, test_random_id()));
+    ASSERT_EQ(FIRC_OK, firc_group_list_set_override(l, &(firc_sub_rule_key_t){.text = "a.example"}, "domain", &off));
+    firc_sub_apply_overrides(l, &l->rules);
+    ASSERT_STR_EQ("domain", firc_sub_rules_type(&l->rules, 0));
+    ASSERT_FALSE(firc_sub_rules_enable(&l->rules, 0));
+    ASSERT_STR_EQ("namespace", firc_sub_rules_type(&l->rules, 1));
+    bool on = true;
+    ASSERT_EQ(FIRC_OK, firc_group_list_set_override(l, &(firc_sub_rule_key_t){.text = "a.example"}, "", &on));
+    ASSERT_EQ_FMT((size_t)0, l->n_overrides, "%zu");
+    firc_sub_apply_overrides(l, &l->rules);
+    ASSERT_STR_EQ("namespace", firc_sub_rules_type(&l->rules, 0));
+    ASSERT(firc_sub_rules_enable(&l->rules, 0));
+    firc_group_list_free(l);
+    PASS();
+}
+
 /* Catches: an empty edit removing another rule's entry instead of its own. */
 TEST an_empty_edit_removes_its_own_entry_and_no_other(void) {
     firc_group_list_t *l = firc_group_list_new();
@@ -320,6 +341,34 @@ TEST a_type_edit_adopts_a_legacy_entry_keeping_its_enable(void) {
     PASS();
 }
 
+TEST a_copy_of_overrides_keeps_every_entry_and_the_stamp(void) {
+    firc_group_list_t *l = firc_group_list_new(), *copy = firc_group_list_new();
+    ASSERT(l != NULL && copy != NULL);
+    bool off = false;
+    ASSERT_EQ(FIRC_OK, firc_group_list_set_override(l, &(firc_sub_rule_key_t){.text = "r", .list_type = "domain"},
+                                                    "wildcard", NULL));
+    ASSERT_EQ(FIRC_OK, firc_group_list_set_override(l, &(firc_sub_rule_key_t){.text = "r"}, NULL, &off));
+    ASSERT_EQ(FIRC_OK, firc_group_list_set_override(
+                           l, &(firc_sub_rule_key_t){.text = "10.0.0.0/8", .proto = "tcp", .ports = "443"}, NULL, &off));
+    ASSERT_EQ(FIRC_OK, firc_group_list_set_override(l, &(firc_sub_rule_key_t){.text = "h", .answer = "10.0.0.1"}, NULL,
+                                                    &off));
+    ASSERT_EQ_FMT((size_t)4, l->n_overrides, "%zu");
+    firc_sub_override_t *typed = l->overrides[0];
+    l->overrides[0] = l->overrides[1];
+    l->overrides[1] = typed;
+
+    ASSERT_EQ(FIRC_OK, firc_group_list_copy_overrides(copy, l));
+    ASSERT_EQ_FMT((size_t)4, copy->n_overrides, "%zu");
+    ASSERT_EQ(firc_group_list_overrides_stamp(l), firc_group_list_overrides_stamp(copy));
+    ASSERT_EQ(NULL, copy->overrides[0]->list_type);
+    ASSERT(copy->overrides[0]->has_enable && !copy->overrides[0]->enable);
+    ASSERT_STR_EQ("wildcard", copy->overrides[1]->type);
+    firc_group_list_free(l);
+    ASSERT_STR_EQ("443", copy->overrides[2]->ports);
+    firc_group_list_free(copy);
+    PASS();
+}
+
 /* Catches: find_override returning an earlier entry without list_type over an exact one. */
 TEST find_override_prefers_an_exact_list_type_over_an_earlier_wildcard(void) {
     firc_group_list_t *l = firc_group_list_new();
@@ -365,9 +414,11 @@ int main(int argc, char **argv) {
     RUN_TEST(an_override_only_changes_what_it_carries);
     RUN_TEST(an_override_for_a_missing_line_changes_nothing);
     RUN_TEST(an_override_does_not_reach_a_rule_that_merely_starts_the_same);
+    RUN_TEST(a_dropped_override_gives_the_rule_back_to_the_list);
     RUN_TEST(an_empty_edit_removes_its_own_entry_and_no_other);
     RUN_TEST(a_key_naming_a_type_adopts_a_matching_legacy_entry);
     RUN_TEST(a_type_edit_adopts_a_legacy_entry_keeping_its_enable);
+    RUN_TEST(a_copy_of_overrides_keeps_every_entry_and_the_stamp);
     RUN_TEST(find_override_prefers_an_exact_list_type_over_an_earlier_wildcard);
     GREATEST_MAIN_END();
 }

@@ -741,8 +741,6 @@ int sl_link_param(struct vless_node *n, const char *k, size_t klen, const char *
     else if (klen == 4 && !strncmp(k, "path", 4)) sl_set_pct(n->path, sizeof(n->path), v, vlen);
     else if (klen == 11 && !strncmp(k, "serviceName", 11)) sl_set_pct(n->service, sizeof(n->service), v, vlen);
     else if (klen == 4 && !strncmp(k, "mode", 4)) sl_set_pct(n->mode, sizeof(n->mode), v, vlen);
-    /* host: the Host header of ws and httpupgrade. xhttp links carry it too, but xhttp does not
-     * use it: its :authority is the sni, else the address. */
     else if (klen == 4 && !strncmp(k, "host", 4)) sl_set_pct(n->http_host, sizeof(n->http_host), v, vlen);
     else return 0;
     return 1;

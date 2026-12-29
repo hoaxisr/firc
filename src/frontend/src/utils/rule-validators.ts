@@ -24,6 +24,18 @@ export function isValidNamespace(pattern: string): boolean {
   return isValidDomain(pattern);
 }
 
+export function siteUrl(type: string, pattern: string): string | null {
+  if (type !== "domain" && type !== "namespace") return null;
+  const name = pattern.trim().replace(/\.$/, "").toLowerCase();
+  if (!isValidDomain(name) || !/\.(?![0-9]+$)[^.]+$/.test(name)) return null;
+  try {
+    const url = new URL(`https://${name}/`);
+    return url.hostname === name ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
 export function isValidAnswer(text: string): boolean {
   if (text === "" || /[ \t]/.test(text)) return false;
   if (parseV4(text) !== null || parseV6(text) !== null) return true;

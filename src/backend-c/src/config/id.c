@@ -69,25 +69,6 @@ firc_err_t firc_id_random(firc_id_t *out)
     return FIRC_OK;
 }
 
-firc_err_t firc_id_pool_next(firc_id_pool_t *pool, firc_id_t *out)
-{
-    for (;;) {
-        if (pool->at + sizeof(out->b) > pool->len) {
-            firc_err_t err = firc_random_bytes(pool->bytes, sizeof(pool->bytes));
-            if (err != FIRC_OK) { return err; }
-            pool->at = 0;
-            pool->len = sizeof(pool->bytes);
-        }
-        firc_id_t id;
-        memcpy(id.b, pool->bytes + pool->at, sizeof(id.b));
-        pool->at += sizeof(id.b);
-        if (!firc_id_is_zero(id)) {
-            *out = id;
-            return FIRC_OK;
-        }
-    }
-}
-
 static uint32_t id_word(firc_id_t id)
 {
     return ((uint32_t)id.b[0] << 24) | ((uint32_t)id.b[1] << 16) | ((uint32_t)id.b[2] << 8) |

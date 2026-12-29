@@ -4,9 +4,9 @@
 #include <string.h>
 #include <sys/socket.h>
 
+#include "firc/listindex.h"
 #include "firc/log.h"
 #include "firc/mark.h"
-#include "firc/match.h"
 
 typedef struct {
     firc_ct_chunk_t *v;
@@ -56,96 +56,38 @@ bool firc_stale_group_subnets(const firc_group_t *g, uint32_t field, bool field_
                               size_t *out_n) {
     *out = NULL;
     *out_n = 0;
-    if (g == NULL) { return true; }
+    if (g == NULL || firc_group_no_kernel(g)) { return true; }
     bool unloaded = false;
     for (size_t k = 0; field_kept && k < g->n_lists; k++) {
         if (g->lists[k]->rules.n == 0) { unloaded = true; }
     }
-    if (g->n_rules == 0 && g->n_lists == 0) { return true; }
-    /* Counted first: a long list holds only a handful of subnet rules. */
-    size_t want = unloaded ? 2 : 0;
-    for (size_t i = 0; i < g->n_rules; i++) {
-        const firc_rule_t *r = g->rules[i];
-        if (!r->enable || r->type == NULL || r->rule == NULL) { continue; }
-        if (strcmp(r->type, FIRC_RULE_SUBNET) == 0 || strcmp(r->type, FIRC_RULE_SUBNET6) == 0) {
-            want++;
-        }
+    firc_subnets_t s;
+    if (firc_group_subnets(g, &s) != FIRC_OK) { return false; }
+    size_t n = s.n4 + s.n6 + (unloaded ? 2 : 0);
+    firc_ct_chunk_t *v = n > 0 ? calloc(n, sizeof(*v)) : NULL;
+    size_t k = 0;
+    if (v != NULL && unloaded) {
+        v[k++].family = AF_INET;
+        v[k++].family = AF_INET6;
     }
-    for (size_t k = 0; k < g->n_lists; k++) {
-        const firc_sub_rules_t *lr = &g->lists[k]->rules;
-        for (size_t i = 0; i < lr->n; i++) {
-            if (!firc_sub_rules_enable(lr, i)) { continue; }
-            const char *type = firc_sub_rules_type(lr, i);
-            if (strcmp(type, FIRC_RULE_SUBNET) == 0 || strcmp(type, FIRC_RULE_SUBNET6) == 0) {
-                want++;
-            }
-        }
+    for (size_t i = 0; v != NULL && i < s.n4; i++, k++) {
+        v[k].family = AF_INET;
+        v[k].prefix = s.v4[i].cidr;
+        memcpy(v[k].base, s.v4[i].addr, 4);
     }
-    if (want == 0) { return true; }
-    firc_ct_chunk_t *v = calloc(want, sizeof(*v));
-    if (v == NULL) { return false; }
-
-    size_t n = 0;
-    if (unloaded) {
-        v[0] = (firc_ct_chunk_t){.family = AF_INET, .is_subnet = true, .field = field};
-        v[1] = (firc_ct_chunk_t){.family = AF_INET6, .is_subnet = true, .field = field};
-        n = 2;
+    for (size_t i = 0; v != NULL && i < s.n6; i++, k++) {
+        v[k].family = AF_INET6;
+        v[k].prefix = s.v6[i].cidr;
+        memcpy(v[k].base, s.v6[i].addr, 16);
     }
-    for (size_t i = 0; i < g->n_rules && n < want; i++) {
-        const firc_rule_t *r = g->rules[i];
-        if (!r->enable || r->type == NULL || r->rule == NULL) { continue; }
-        if (strcmp(r->type, FIRC_RULE_SUBNET) == 0) {
-            firc_ipv4_subnet_t s4;
-            if (!firc_rule_parse_subnet4(r->rule, &s4)) { continue; }
-            v[n].family = AF_INET;
-            memcpy(v[n].base, s4.addr, 4);
-            v[n].prefix = s4.cidr;
-        } else if (strcmp(r->type, FIRC_RULE_SUBNET6) == 0) {
-            firc_ipv6_subnet_t s6;
-            if (!firc_rule_parse_subnet6(r->rule, &s6)) { continue; }
-            v[n].family = AF_INET6;
-            memcpy(v[n].base, s6.addr, 16);
-            v[n].prefix = s6.cidr;
-        } else {
-            continue;
-        }
-        v[n].is_subnet = true;
-        v[n].field = field;
-        n++;
+    for (size_t i = 0; i < k; i++) {
+        v[i].is_subnet = true;
+        v[i].field = field;
     }
-    for (size_t k = 0; k < g->n_lists; k++) {
-        const firc_sub_rules_t *lr = &g->lists[k]->rules;
-        for (size_t i = 0; i < lr->n && n < want; i++) {
-            if (!firc_sub_rules_enable(lr, i)) { continue; }
-            const char *type = firc_sub_rules_type(lr, i);
-            const char *text = firc_sub_rules_text(lr, i);
-            if (strcmp(type, FIRC_RULE_SUBNET) == 0) {
-                firc_ipv4_subnet_t s4;
-                if (!firc_rule_parse_subnet4(text, &s4)) { continue; }
-                v[n].family = AF_INET;
-                memcpy(v[n].base, s4.addr, 4);
-                v[n].prefix = s4.cidr;
-            } else if (strcmp(type, FIRC_RULE_SUBNET6) == 0) {
-                firc_ipv6_subnet_t s6;
-                if (!firc_rule_parse_subnet6(text, &s6)) { continue; }
-                v[n].family = AF_INET6;
-                memcpy(v[n].base, s6.addr, 16);
-                v[n].prefix = s6.cidr;
-            } else {
-                continue;
-            }
-            v[n].is_subnet = true;
-            v[n].field = field;
-            n++;
-        }
-    }
-    if (n == 0) {
-        free(v);
-        return true;
-    }
+    firc_subnets_free(&s);
     *out = v;
-    *out_n = n;
-    return true;
+    *out_n = k;
+    return n == 0 || v != NULL;
 }
 
 static bool collect_table(table_t *t, const firc_fakeip_t *pool, const firc_stale_group_t *groups, size_t n_groups,

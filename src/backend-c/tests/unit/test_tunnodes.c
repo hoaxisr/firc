@@ -22,6 +22,8 @@ static const char CLASH_TWO[] =
     "  - name: NL-1\n    type: vless\n    server: nl1.example\n    port: 443\n    uuid: " U "\n"
     "  - {name: DE-1, type: vless, server: de1.example, port: 8443, uuid: " U "}\n";
 
+#define TT_LINK "tt://?AAECARN2cG4uZXhhbXBsZS5pbnZhbGlkBQRkZW1vBglwYXNzOndvcmQCDzE5Mi4wLjIuMTA6ODQ0MwhBezCCAXcwggEdoAMCAQICFGIfe_r_sBn-dfTXCocoofHDhbn0MAoGCCqGSM49BAMCMB4xHDAaBgNVBAMME3Zwbi5leGFtcGxlLmludmFsaWQwHhcNMjYxMjAxMDAwMDAwWhcNMjcxMjAxMDAwMDAwWjAeMRwwGgYDVQQDDBN2cG4uZXhhbXBsZS5pbnZhbGlkMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtYotayiyhTNLOcmqKNlFmbHmJH3J0i3hzamDIiHZq3ejjK3vlTmOpFiVH6sc6doy_4fcAX5mmZo098DAF6zbJaM5MDcwNQYDVR0RBC4wLIITdnBuLmV4YW1wbGUuaW52YWxpZIIVKi52cG4uZXhhbXBsZS5pbnZhbGlkMAoGCCqGSM49BAMCA0gAMEUCIEzYaoMEShLHrlUJjii2l1iJYcLKIeuTORpBn41utQOJAiEA4xcl_Mur46jE6K0cW8M_nWmeGcdozZqlQbiCxWN8hbI"
+
 static firc_tunnels_t g_cfg;
 static firc_tun_nodes_t g_nodes;
 
@@ -119,7 +121,7 @@ TEST a_body_with_a_tt_node_gives_a_row_with_a_link(void)
 {
     const firc_tunnel_t *t = tunnel(SUB_A, "");
     static const char body[] = "vless://u@h.example:443?security=none#v\n"
-                               "tt://?AAECARN2cG4uZXhhbXBsZS5pbnZhbGlkBQRkZW1vBglwYXNzOndvcmQCDzE5Mi4wLjIuMTA6ODQ0MwhBezCCAXcwggEdoAMCAQICFGIfe_r_sBn-dfTXCocoofHDhbn0MAoGCCqGSM49BAMCMB4xHDAaBgNVBAMME3Zwbi5leGFtcGxlLmludmFsaWQwHhcNMjYxMjAxMDAwMDAwWhcNMjcxMjAxMDAwMDAwWjAeMRwwGgYDVQQDDBN2cG4uZXhhbXBsZS5pbnZhbGlkMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtYotayiyhTNLOcmqKNlFmbHmJH3J0i3hzamDIiHZq3ejjK3vlTmOpFiVH6sc6doy_4fcAX5mmZo098DAF6zbJaM5MDcwNQYDVR0RBC4wLIITdnBuLmV4YW1wbGUuaW52YWxpZIIVKi52cG4uZXhhbXBsZS5pbnZhbGlkMAoGCCqGSM49BAMCA0gAMEUCIEzYaoMEShLHrlUJjii2l1iJYcLKIeuTORpBn41utQOJAiEA4xcl_Mur46jE6K0cW8M_nWmeGcdozZqlQbiCxWN8hbI\n";
+                               TT_LINK "\n";
     firc_tun_body_t b = {"https://a.example", 0, body, sizeof body - 1, 0};
     ASSERT_EQ(FIRC_OK, build(t, 0, &b, 1));
     ASSERT_EQ(2u, sendable());
@@ -151,6 +153,101 @@ TEST a_body_of_hysteria2_nodes_gives_rows(void)
     ASSERT(strncmp(g_nodes.v[1].link, "hysteria2://", 12) == 0);
     ASSERT(strncmp(g_nodes.v[2].link, "hysteria2://", 12) == 0);
     ASSERT(strstr(g_nodes.v[2].link, "@h2.example:443") != NULL);
+    PASS();
+}
+
+static const firc_tun_info_t *info_of_body(const firc_tunnel_t *t, const char *body)
+{
+    firc_tun_body_t b = {"https://a.example", 0, body, strlen(body), 0};
+    firc_tun_nodes_free(&g_nodes);
+    memset(&g_nodes, 0, sizeof g_nodes);
+    if (firc_tun_nodes_build_info(t, 0, &b, 1, &g_nodes) != FIRC_OK || g_nodes.n == 0) {
+        return NULL;
+    }
+    return g_nodes.v[0].info;
+}
+
+TEST info_of_a_trusttunnel_node_is_h2(void)
+{
+    const firc_tun_info_t *f = info_of_body(tunnel(SUB_A, ""), TT_LINK "\n");
+    ASSERT(f != NULL);
+    ASSERT_STR_EQ("192.0.2.10", f->host);
+    ASSERT_EQ(8443, f->port);
+    ASSERT_EQ(VLESS_PROTO_TT, f->proto);
+    ASSERT_STR_EQ("h2", f->transport);
+    ASSERT_STR_EQ("h2", f->alpn);
+    ASSERT_STR_EQ("tls", f->security);
+    ASSERT_STR_EQ("vpn.example.invalid", f->sni);
+    ASSERT_STR_EQ("", f->fp);
+    ASSERT(!f->insecure);
+    PASS();
+}
+
+TEST info_of_an_xray_json_node(void)
+{
+    static const char body[] =
+        "{\"outbounds\":[{\"protocol\":\"vless\",\"tag\":\"X\",\"settings\":{\"vnext\":[{\"address\":\"x.example\","
+        "\"port\":443,\"users\":[{\"id\":\"" U "\",\"encryption\":\"none\"}]}]},\"streamSettings\":{\"network\":\"ws\","
+        "\"security\":\"tls\",\"tlsSettings\":{\"serverName\":\"xs.example\",\"allowInsecure\":true},"
+        "\"wsSettings\":{\"path\":\"/w/" U "/x?k=1\",\"host\":\"xh.example\"}}}]}";
+    const firc_tun_info_t *f = info_of_body(tunnel(SUB_A, ""), body);
+    ASSERT(f != NULL);
+    ASSERT_STR_EQ("x.example", f->host);
+    ASSERT_EQ(443, f->port);
+    ASSERT_STR_EQ("ws", f->transport);
+    ASSERT_STR_EQ("/w/•••/x", f->path);
+    ASSERT_STR_EQ("xh.example", f->host_header);
+    ASSERT_STR_EQ("xs.example", f->sni);
+    ASSERT_STR_EQ("http/1.1", f->alpn);
+    ASSERT(f->insecure);
+    PASS();
+}
+
+TEST info_of_a_clash_node(void)
+{
+    const firc_tun_info_t *f = info_of_body(tunnel(SUB_A, ""), CLASH_TWO);
+    ASSERT(f != NULL);
+    ASSERT_STR_EQ("nl1.example", f->host);
+    ASSERT_EQ(443, f->port);
+    ASSERT_EQ(0, f->proto);
+    ASSERT_STR_EQ("tcp", f->transport);
+    ASSERT_STR_EQ("none", f->security);
+    ASSERT_STR_EQ("", f->alpn);
+    PASS();
+}
+
+TEST info_insecure_only_when_the_check_is_off(void)
+{
+    static const char reality[] = "vless://" U "@r.example:443?security=reality&pbk=K&sni=x.com&allowInsecure=1#r\n";
+    static const char tls[] = "vless://" U "@t.example:443?security=tls&sni=x.com#t\n";
+    static const char none[] = "vless://" U "@n.example:443?security=none&allowInsecure=1#n\n";
+    const char *own = "    advanced:\n      insecure: true\n";
+    const firc_tun_info_t *f = info_of_body(tunnel(SUB_A, ""), reality);
+    ASSERT(f != NULL && !f->insecure);
+    f = info_of_body(tunnel(SUB_A, own), reality);
+    ASSERT(f != NULL && !f->insecure);
+    f = info_of_body(tunnel(SUB_A, ""), none);
+    ASSERT(f != NULL && !f->insecure);
+    f = info_of_body(tunnel(SUB_A, ""), tls);
+    ASSERT(f != NULL && !f->insecure);
+    f = info_of_body(tunnel(SUB_A, own), tls);
+    ASSERT(f != NULL && f->insecure);
+    PASS();
+}
+
+TEST info_path_drops_its_query_and_masks_the_uuid(void)
+{
+    const firc_tun_info_t *f =
+        info_of_body(tunnel(SUB_A, ""), "vless://" U "@q.example:443?type=ws&path=%2Fq%3Ftoken%3Dabc&security=none#q\n");
+    ASSERT(f != NULL);
+    ASSERT_STR_EQ("/q", f->path);
+    f = info_of_body(tunnel(SUB_A, ""), "vless://" U "@u.example:443?type=ws&path=%2Fu%2F" U "%2Fx&host=" U
+                                        ".example&security=none#u\n");
+    ASSERT(f != NULL);
+    ASSERT_STR_EQ("/u/•••/x", f->path);
+    ASSERT_STR_EQ("•••.example", f->host_header);
+    f = info_of_body(tunnel(SUB_A, ""), "vless://a@b@h.example:443?security=none#ab\n");
+    ASSERT(f == NULL);
     PASS();
 }
 
@@ -997,6 +1094,11 @@ int main(int argc, char **argv)
     RUN_TEST(a_body_of_hysteria2_nodes_gives_rows);
     RUN_TEST(a_body_with_a_tt_node_gives_a_row_with_a_link);
     RUN_TEST(an_xray_hop_node_keeps_its_mode);
+    RUN_TEST(info_of_a_trusttunnel_node_is_h2);
+    RUN_TEST(info_of_an_xray_json_node);
+    RUN_TEST(info_of_a_clash_node);
+    RUN_TEST(info_insecure_only_when_the_check_is_off);
+    RUN_TEST(info_path_drops_its_query_and_masks_the_uuid);
     RUN_TEST(a_clash_body_gives_its_two_nodes);
     RUN_TEST(order_pins_its_keys_first);
     RUN_TEST(an_excluded_node_is_listed_but_not_sent);

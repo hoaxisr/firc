@@ -8,10 +8,11 @@
 #include "firc/log.h"
 #include "firc/logrep.h"
 
-/* Folds a firmware burst (one event per table) into one pass. */
-#define FIRC_NFCOMMIT_DELAY_MS 150u
 /* Backoff ceiling for hard failures; races never back off. */
 #define FIRC_NFCOMMIT_MAX_DELAY_MS 5000u
+#define FIRC_NFCOMMIT_GAP_MS 150u
+#define FIRC_NFCOMMIT_LEAD_MS 25u
+#define FIRC_NFCOMMIT_OWED_WATCHES 5u
 /* Hard refusals in a row before a WARN; a lost COMMIT race is one and its retry usually fixes it. */
 #define FIRC_NFCOMMIT_WARN_AFTER 3u
 #define FIRC_NFCOMMIT_ERROR_AFTER_MS 60000u
@@ -32,16 +33,18 @@ struct firc_nfcommit {
     bool stopping;
     bool pending;
     bool full_owed;
-    bool long_owed;
+    bool chain_owed;
+    bool look;
+    uint64_t owed_ms;
     size_t n_requests;
     bool running;
     uint64_t passes;
     uint64_t last_ok;
 
-    unsigned delay_ms;
+    unsigned gap_ms;
     unsigned max_delay_ms;
-    unsigned addr_delay_ms;
-    unsigned addr_idle_ms;
+    unsigned lead_ms;
+    unsigned pass_ms;
     uint64_t last_end_ms;
 
     /* 0: no failing run. Guarded by mu. */
@@ -148,10 +151,9 @@ firc_nfcommit_t *firc_nfcommit_new(firc_nfcommit_rebuild_fn fn, void *ud) {
     c->rebuild = fn;
     c->ud = ud;
     c->full_owed = true;
-    c->delay_ms = FIRC_NFCOMMIT_DELAY_MS;
+    c->gap_ms = FIRC_NFCOMMIT_GAP_MS;
     c->max_delay_ms = FIRC_NFCOMMIT_MAX_DELAY_MS;
-    c->addr_delay_ms = FIRC_NFCOMMIT_ADDR_DELAY_MS;
-    c->addr_idle_ms = FIRC_NFCOMMIT_ADDR_IDLE_MS;
+    c->lead_ms = FIRC_NFCOMMIT_LEAD_MS;
     c->failing_after_ms = FIRC_NFCOMMIT_FAILING_AFTER_MS;
     return c;
 }
@@ -166,18 +168,13 @@ size_t firc_nfcommit_requests_for_test(firc_nfcommit_t *c) {
 
 void firc_nfcommit_set_delays_for_test(firc_nfcommit_t *c, unsigned delay_ms, unsigned max_delay_ms) {
     if (!c) { return; }
-    c->delay_ms = delay_ms;
+    c->gap_ms = delay_ms;
     c->max_delay_ms = max_delay_ms;
 }
 
-void firc_nfcommit_set_addr_delay_for_test(firc_nfcommit_t *c, unsigned ms) {
+void firc_nfcommit_set_lead_for_test(firc_nfcommit_t *c, unsigned ms) {
     if (!c) { return; }
-    c->addr_delay_ms = ms;
-}
-
-void firc_nfcommit_set_addr_idle_for_test(firc_nfcommit_t *c, unsigned ms) {
-    if (!c) { return; }
-    c->addr_idle_ms = ms;
+    c->lead_ms = ms;
 }
 
 void firc_nfcommit_set_failing_after_for_test(firc_nfcommit_t *c, unsigned ms) {
@@ -220,6 +217,22 @@ uint64_t firc_nfcommit_last_completed_pass(const firc_nfcommit_t *c) {
     return n;
 }
 
+static unsigned paced_ms(const firc_nfcommit_t *c) { return c->pass_ms < c->gap_ms ? c->pass_ms : c->gap_ms; }
+
+static unsigned rest_ms(const firc_nfcommit_t *c) {
+    unsigned ms = paced_ms(c);
+    return ms < c->lead_ms ? c->lead_ms : ms;
+}
+
+unsigned firc_nfcommit_round_ms(const firc_nfcommit_t *c) {
+    if (!c) { return 0; }
+    firc_nfcommit_t *m = (firc_nfcommit_t *)c;
+    pthread_mutex_lock(&m->mu);
+    unsigned ms = paced_ms(m) + rest_ms(m);
+    pthread_mutex_unlock(&m->mu);
+    return ms;
+}
+
 void firc_nfcommit_request(firc_nfcommit_t *c) {
     if (!c) { return; }
 
@@ -238,20 +251,35 @@ void firc_nfcommit_request_more(firc_nfcommit_t *c) {
 
     pthread_mutex_lock(&c->mu);
     c->pending = true;
-    c->long_owed = true;
+    c->chain_owed = true;
     pthread_cond_signal(&c->cv);
     pthread_mutex_unlock(&c->mu);
     /* No raise: the pass in flight finishes and `pending` makes another follow. */
 }
 
-void firc_nfcommit_request_addresses(firc_nfcommit_t *c) {
+void firc_nfcommit_request_now(firc_nfcommit_t *c) {
     if (!c) { return; }
 
     pthread_mutex_lock(&c->mu);
     c->pending = true;
-    if (c->running || (c->last_end_ms != 0 && mono_ms() - c->last_end_ms < (uint64_t)c->addr_idle_ms)) {
-        c->long_owed = true;
-    }
+    pthread_cond_signal(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+}
+
+void firc_nfcommit_owe_full(firc_nfcommit_t *c) {
+    if (!c) { return; }
+
+    pthread_mutex_lock(&c->mu);
+    if (c->owed_ms == 0) { c->owed_ms = mono_ms(); }
+    pthread_mutex_unlock(&c->mu);
+}
+
+void firc_nfcommit_look(firc_nfcommit_t *c) {
+    if (!c) { return; }
+
+    pthread_mutex_lock(&c->mu);
+    c->look = true;
+    if (c->owed_ms == 0) { c->owed_ms = mono_ms(); }
     pthread_cond_signal(&c->cv);
     pthread_mutex_unlock(&c->mu);
 }
@@ -283,18 +311,30 @@ static struct timespec deadline_after(unsigned delay_ms) {
     return deadline;
 }
 
-/* Returns false on exit; a new request does not cut the wait short. */
-static bool settle(firc_nfcommit_t *c, unsigned delay_ms) {
-    struct timespec deadline = deadline_after(delay_ms);
+static uint64_t pass_due(const firc_nfcommit_t *c, uint64_t from, unsigned hold_ms) {
+    uint64_t due = from + hold_ms;
+    if (!c->full_owed && !c->chain_owed) { return due; }
+    uint64_t lead = from + c->lead_ms, rested = c->last_end_ms + rest_ms(c);
+    if (due < lead) { due = lead; }
+    return due < rested ? rested : due;
+}
 
-    pthread_mutex_lock(&c->mu);
+static void settle(firc_nfcommit_t *c, unsigned hold_ms) {
+    uint64_t from = mono_ms();
     while (!c->stopping) {
-        int rc = pthread_cond_timedwait(&c->cv, &c->mu, &deadline);
-        if (rc == ETIMEDOUT) { break; }
+        uint64_t due = pass_due(c, from, hold_ms), now = mono_ms();
+        if (now >= due) { return; }
+        struct timespec deadline = deadline_after((unsigned)(due - now));
+        (void)pthread_cond_timedwait(&c->cv, &c->mu, &deadline);
     }
-    bool go_on = !c->stopping;
-    pthread_mutex_unlock(&c->mu);
-    return go_on;
+}
+
+static bool take_owed(firc_nfcommit_t *c, bool quiet) {
+    if (c->owed_ms == 0) { return false; }
+    if (!quiet && mono_ms() - c->owed_ms < (uint64_t)c->watch_ms * FIRC_NFCOMMIT_OWED_WATCHES) { return false; }
+    c->owed_ms = 0;
+    c->full_owed = true;
+    return true;
 }
 
 static void wait_for_work(firc_nfcommit_t *c) {
@@ -304,67 +344,65 @@ static void wait_for_work(firc_nfcommit_t *c) {
             pthread_cond_wait(&c->cv, &c->mu);
             continue;
         }
-        if (pthread_cond_timedwait(&c->cv, &c->mu, &deadline) != ETIMEDOUT) { continue; }
+        bool quiet = !c->look;
+        if (quiet && pthread_cond_timedwait(&c->cv, &c->mu, &deadline) != ETIMEDOUT) { continue; }
+        c->look = false;
         pthread_mutex_unlock(&c->mu);
         bool moved = c->watch(c->ud);
         pthread_mutex_lock(&c->mu);
         if (moved) {
-            FIRC_DEBUG("a netfilter table changed with no hook, writing it again");
+            FIRC_DEBUG("a netfilter table changed, writing it again");
             c->pending = true;
-            c->full_owed = true;
+            c->chain_owed = true;
+        } else if (!c->pending) {
+            c->pending = take_owed(c, quiet && !c->look);
         }
         deadline = deadline_after(c->watch_ms);
     }
+    (void)take_owed(c, false);
 }
 
 static void *committer_main(void *arg) {
     firc_nfcommit_t *c = arg;
     unsigned backoff_ms = 0;
+    unsigned hold_ms = 0;
 
     for (;;) {
         pthread_mutex_lock(&c->mu);
         wait_for_work(c);
-        bool stopping = c->stopping;
-        pthread_mutex_unlock(&c->mu);
-        if (stopping) { break; }
-
-        unsigned short_ms = c->addr_delay_ms < c->delay_ms ? c->addr_delay_ms : c->delay_ms;
-        if (!settle(c, backoff_ms != 0 ? backoff_ms : short_ms)) { break; }
-
-        pthread_mutex_lock(&c->mu);
-        if (backoff_ms == 0 && short_ms < c->delay_ms && !c->stopping && (c->long_owed || c->full_owed)) {
-            pthread_mutex_unlock(&c->mu);
-            if (!settle(c, c->delay_ms - short_ms)) { break; }
-            pthread_mutex_lock(&c->mu);
-        }
+        settle(c, hold_ms);
         if (c->stopping) {
             pthread_mutex_unlock(&c->mu);
             break;
         }
         c->pending = false;
         bool full = c->full_owed;
-        bool was_long = c->long_owed || full;
+        bool chain = c->chain_owed;
         c->full_owed = false;
-        c->long_owed = false;
-        /* Cleared before `running` is published, under mu, or a raise in the gap is lost. */
+        c->chain_owed = false;
         firc_cancel_clear(c->cancel);
         c->running = true;
         uint64_t ordinal = ++c->passes;
         pthread_mutex_unlock(&c->mu);
 
+        uint64_t began = mono_ms();
         firc_err_t err = c->rebuild(c->ud, c->cancel, full);
 
         pthread_mutex_lock(&c->mu);
         c->running = false;
         c->last_end_ms = mono_ms();
-        if (err == FIRC_OK) { c->last_ok = ordinal; }
+        if (err == FIRC_OK) {
+            c->last_ok = ordinal;
+            c->pass_ms = (unsigned)(c->last_end_ms - began);
+        }
         uint64_t after = 0;
         note_say_t say = note_result(c, err, &after);
-        stopping = c->stopping;
+        bool stopping = c->stopping;
         pthread_mutex_unlock(&c->mu);
         say_note(c, say, err, after);
         if (stopping) { break; }
 
+        hold_ms = 0;
         if (err == FIRC_OK) {
             backoff_ms = 0;
             continue;
@@ -373,20 +411,22 @@ static void *committer_main(void *arg) {
         if (err == FIRC_ERR_CANCELED) {
             FIRC_DEBUG("netfilter table rebuild interrupted, starting over");
             backoff_ms = 0;
+            hold_ms = c->lead_ms;
         } else if (err == FIRC_ERR_AGAIN) {
             FIRC_DEBUG("netfilter table changed during rebuild, starting over");
             backoff_ms = 0;
-            was_long = true;
+            hold_ms = c->gap_ms;
         } else {
             FIRC_DEBUG("failed to rebuild netfilter table (%s), starting over", firc_err_str(err));
-            unsigned base = backoff_ms != 0 ? backoff_ms : c->delay_ms;
+            unsigned base = backoff_ms != 0 ? backoff_ms : c->gap_ms;
             backoff_ms = base * 2 < c->max_delay_ms ? base * 2 : c->max_delay_ms;
+            hold_ms = backoff_ms;
         }
 
         pthread_mutex_lock(&c->mu);
         c->pending = true;
         c->full_owed = c->full_owed || full;
-        c->long_owed = c->long_owed || was_long;
+        c->chain_owed = c->chain_owed || chain;
         pthread_mutex_unlock(&c->mu);
     }
 

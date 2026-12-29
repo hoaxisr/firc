@@ -119,6 +119,7 @@ static int parse_line(char *l, struct ib_cfg *c, struct ctln_ref *r) {
     memset(c, 0, sizeof(*c));
     if (endpoint(f[0], len[0], c) != 0) return malformed(r);
     if (field(f[1], len[1], c->user) != 0 || field(f[2], len[2], c->pass) != 0) return malformed(r);
+    if (!c->user[0] != !c->pass[0]) return malformed(r);
     if (len[3] == 1 && f[3][0] == '-') {
         c->node = -1;
         return 0;

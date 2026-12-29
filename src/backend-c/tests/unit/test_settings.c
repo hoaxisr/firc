@@ -42,7 +42,7 @@ static const char EVERY_FIELD[] =
     "  check: {url: 'https://check.example/204', wanUrl: 'http://wan.example/204', interval: 45s, timeout: 3s, serviceInterval: 10m}\n"
     "  autolist: {enabled: true, group: 0a0b0c0d, failThreshold: 5, failTime: 2m, retransThreshold: 4,\n"
     "             exclude: [example.com], recheck: true, recheckInterval: 2h,\n"
-    "             checkInterface: ppp0, mode: add}\n"
+    "             checkInterface: ppp0, mode: add, keepSubdomains: true}\n"
     "  speedtest: {host: iperf.example.net, ports: 5300-5310}\n";
 
 static char *emit_settings(const firc_app_config_t *app) {
@@ -518,6 +518,7 @@ TEST each_row_has_the_specs_class_and_apply(void) {
         {"app.autolist.recheckInterval", FIRC_APPLY_AUTOLIST},
         {"app.autolist.checkInterface", FIRC_APPLY_AUTOLIST},
         {"app.autolist.mode", FIRC_APPLY_AUTOLIST},
+        {"app.autolist.keepSubdomains", FIRC_APPLY_AUTOLIST},
         {"app.autolist.failTime", FIRC_APPLY_AUTOLIST},
         {"app.autolist.retransThreshold", FIRC_APPLY_AUTOLIST},
         {"app.speedtest.host", FIRC_APPLY_NONE},
@@ -683,6 +684,7 @@ static const field_t NUMERIC[] = {
     FIELD("app.autolist.failThreshold", autolist.fail_threshold),
     FIELD("app.autolist.failTime", autolist.fail_time),
     FIELD("app.autolist.retransThreshold", autolist.retrans_threshold),
+    FIELD("app.autolist.keepSubdomains", autolist.keep_subdomains),
     FIELD("app.autolist.recheck", autolist.recheck),
     FIELD("app.autolist.recheckInterval", autolist.recheck_interval),
 };

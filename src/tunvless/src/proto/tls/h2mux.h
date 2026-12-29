@@ -62,7 +62,7 @@ struct h2m {
     uint16_t st_cap;
     uint16_t open_n;
     uint32_t next_sid;
-    int32_t send_win_conn;
+    int32_t send_win_conn, send_win_top;
     struct h2m_in in_conn;
     int32_t peer_init_win;
     uint32_t peer_max_streams, peer_hdr_list;

@@ -71,6 +71,8 @@ struct dsy_mem {
     int nident;
     uint64_t own_at[DSY_USER_MAX];
     uint8_t unfit[DSY_USER_MAX], unplayable[DSY_USER_MAX];
+    int ordered;
+    uint8_t okey[DSY_USER_MAX];
     int max_conc;
     int total_active;
     struct { char sni[264]; int n; } act[DSYMEM_ACT_MAX];
@@ -513,13 +515,37 @@ static int own_untried(struct dsy_mem *m, const struct keys *ks, int id, uint64_
     return (at == 0 || day_passed(at, now_s)) && !result(m, ks, id, now_s, &level);
 }
 
+static int below(const struct dsy_mem *m, int id) {
+    return m->ordered && id >= OWN_FIRST && m->okey[id - OWN_FIRST] >= DSY_ORDER_BELOW;
+}
+
+void dsymem_set_order(struct dsy_mem *m, const uint8_t *key) {
+    if (!m) return;
+    pthread_mutex_lock(&m->mu);
+    m->ordered = key != NULL;
+    if (key) memcpy(m->okey, key, sizeof m->okey);
+    pthread_mutex_unlock(&m->mu);
+}
+
+static const struct entry *host_entry(struct dsy_mem *m, const struct keys *ks, uint64_t now_s) {
+    const struct entry *e = find(m, ks->k[0], fnv(ks->k[0]));
+    return e && !expired(e, now_s) ? e : NULL;
+}
+
+static int ordered_leads(struct dsy_mem *m, const struct keys *ks, int id, uint64_t now_s) {
+    const struct entry *he = host_entry(m, ks, now_s);
+    if (id < OWN_FIRST || below(m, id)) return 0;
+    if (he && ((he->slot[id].n > 0 && he->slot[id].s == 0) || frozen(&he->slot[id], now_s))) return 0;
+    return !frozen_nearby(m, ks, id, now_s);
+}
+
 int dsymem_own_leads(struct dsy_mem *m, const char *sni, uint8_t id, uint64_t now_s) {
     char host[SNI_MAX + 1];
     if (!m || id >= DSY_MEM_MAX || normalize(sni, host) < 0) return 0;
     struct keys ks;
     pthread_mutex_lock(&m->mu);
     build_keys(m, DSY_TCP, host, &ks);
-    int leads = own_untried(m, &ks, id, now_s);
+    int leads = m->ordered ? ordered_leads(m, &ks, id, now_s) : own_untried(m, &ks, id, now_s);
     pthread_mutex_unlock(&m->mu);
     return leads;
 }
@@ -535,12 +561,7 @@ int dsymem_peek(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t id
     return 0;
 }
 
-static const struct entry *host_entry(struct dsy_mem *m, const struct keys *ks, uint64_t now_s) {
-    const struct entry *e = find(m, ks->k[0], fnv(ks->k[0]));
-    return e && !expired(e, now_s) ? e : NULL;
-}
-
-enum { TIER_WON, TIER_PLAIN, TIER_UNTRIED_OWN, TIER_REST, TIER_FROZEN, TIER_LOST };
+enum { TIER_WON, TIER_PLAIN, TIER_UNTRIED_OWN, TIER_REST, TIER_BELOW, TIER_FROZEN, TIER_LOST };
 
 static int in_turn(int i, int last) { return i == 1 ? last : i > 1 && i <= last ? i - 1 : i; }
 
@@ -552,10 +573,31 @@ static int warms_unproved(struct dsy_mem *m, const struct keys *ks, int id, uint
     return level == ks->n - 1 && dsystrat_tcp(id, &p) == 0 && dsy_warms(&p);
 }
 
+static int known_win(struct dsy_mem *m, const struct keys *ks, int id, uint64_t now_s) {
+    int level;
+    const struct slot *sl = result(m, ks, id, now_s, &level);
+    return sl && sl->s > 0 && level < ks->n - 1;
+}
+
+static int placed_tier(int tier) { return tier == TIER_UNTRIED_OWN || tier == TIER_BELOW; }
+
+static int ranks_after(const struct dsy_mem *m, int ordered, const uint8_t *tier, const double *w, int a, int b) {
+    if (tier[a] != tier[b]) return tier[a] > tier[b];
+    if (ordered && placed_tier(tier[a])) return m->okey[a - OWN_FIRST] > m->okey[b - OWN_FIRST];
+    return w[a] < w[b];
+}
+
+static int ordered_tier(struct dsy_mem *m, const struct keys *ks, int id, uint64_t now_s) {
+    if (known_win(m, ks, id, now_s)) return TIER_WON;
+    if (id == 0) return TIER_PLAIN;
+    if (id < OWN_FIRST) return TIER_REST;
+    return below(m, id) ? TIER_BELOW : TIER_UNTRIED_OWN;
+}
+
 static int rank_locked(struct dsy_mem *m, enum dsy_proto p, const struct keys *ks, uint8_t *all, int top, uint64_t now_s) {
     double w[DSY_MEM_MAX];
     uint8_t tier[DSY_MEM_MAX];
-    int own = 0;
+    int own = 0, ordered = ks && m->ordered;
     if (ks) thaw(find(m, ks->k[0], fnv(ks->k[0])), now_s);
     const struct entry *he = ks ? host_entry(m, ks, now_s) : NULL;
     for (int id = 0; id <= top; id++) {
@@ -566,6 +608,8 @@ static int rank_locked(struct dsy_mem *m, enum dsy_proto p, const struct keys *k
             tier[id] = TIER_FROZEN;
         } else if (he && he->slot[id].n > 0 && !won) {
             tier[id] = TIER_LOST;
+        } else if (ordered) {
+            tier[id] = (uint8_t)ordered_tier(m, ks, id, now_s);
         } else if (ks && dsystrat_has(p, id) && own_untried(m, ks, id, now_s)) {
             tier[id] = TIER_UNTRIED_OWN;
             own = 1;
@@ -580,18 +624,20 @@ static int rank_locked(struct dsy_mem *m, enum dsy_proto p, const struct keys *k
         int id = in_turn(i, p == DSY_QUIC ? DSY_QCAT_MAX : WARM_SLOT - 1);
         if (!dsystrat_has(p, id)) continue;
         int j = n++;
-        while (j > 0 && (tier[all[j - 1]] > tier[id] || (tier[all[j - 1]] == tier[id] && w[all[j - 1]] < w[id]))) {
+        while (j > 0 && ranks_after(m, ordered, tier, w, all[j - 1], id)) {
             all[j] = all[j - 1];
             j--;
         }
         all[j] = (uint8_t)id;
     }
     if (ks && ks->video && tier[WARM_SLOT] != TIER_FROZEN && !(he && he->slot[WARM_SLOT].n > 0)) {
-        int at = 0;
+        int at = 0, to = 1;
+        for (int i = 0; ordered && i < n; i++)
+            if (tier[all[i]] == TIER_UNTRIED_OWN) to = i + 1;
         while (at < n && all[at] != WARM_SLOT) at++;
-        if (at > 1 && at < n) {
-            memmove(all + 2, all + 1, (size_t)(at - 1));
-            all[1] = WARM_SLOT;
+        if (at > to && at < n) {
+            memmove(all + to + 1, all + to, (size_t)(at - to));
+            all[to] = WARM_SLOT;
         }
     }
     return n;

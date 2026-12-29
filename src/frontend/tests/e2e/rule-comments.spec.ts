@@ -318,3 +318,107 @@ test("a long comment is shown whole in its editor on a phone", async ({ page }) 
   expect(m.sw).toBeLessThanOrEqual(m.cw);
   expect(m.sh).toBeLessThanOrEqual(m.ch);
 });
+
+const LONG = "Через туннель: видео и картинки CDN, проверено вручную 26.10, не трогать без нужды";
+const rowAt = (page: Page, index: number) =>
+  page.locator(".group-wrapper").first().locator(".rule").nth(index);
+const heightOf = async (page: Page, index: number) =>
+  (await rowAt(page, index).boundingBox())!.height;
+
+test.describe("The comment line of a rule", () => {
+  for (const width of [1280, 390, 320]) {
+    test(`at ${width} it adds one cut line under the pattern and only where a comment is`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width, height: 844 });
+      const { groupsPage } = await setup(page, [
+        group("0a000001", "Meta", [
+          rule("0b000001", "a.example.com", LONG.repeat(2)),
+          rule("0b000002", "b.example.com"),
+          rule("0b000003", "c.example.com", "CDN"),
+        ]),
+      ]);
+      await groupsPage.expandGroup(0);
+
+      await expect(icon(page, 0)).toHaveText(LONG.repeat(2));
+      await expect(icon(page, 2)).toHaveText("CDN");
+      await expect(icon(page, 1)).toHaveText("");
+      await expect(icon(page, 1).locator("svg")).toBeVisible();
+      await expect(rowAt(page, 0).locator(".rule-comment svg")).toHaveCount(0);
+
+      const plain = await heightOf(page, 1);
+      const short = await heightOf(page, 2);
+      expect(await heightOf(page, 0)).toBeCloseTo(short, 0);
+      expect(short - plain).toBeGreaterThan(8);
+      expect(short - plain).toBeLessThan(28);
+
+      const line = (await icon(page, 0).boundingBox())!;
+      const pattern = (await rowAt(page, 0).locator(".pattern-input").boundingBox())!;
+      expect(line.y).toBeGreaterThanOrEqual(pattern.y + pattern.height - 1);
+      for (const index of [0, 2]) {
+        const text = (await icon(page, index).locator(".rule-comment-text").boundingBox())!;
+        expect(Math.abs(text.x - pattern.x)).toBeLessThan(2);
+      }
+      expect(line.x + line.width).toBeLessThanOrEqual(width);
+      expect(
+        await icon(page, 0)
+          .locator(".rule-comment-text")
+          .evaluate((el) => el.scrollWidth > el.clientWidth),
+      ).toBe(true);
+    });
+  }
+
+  test("a click on it opens the editor and Esc gives the focus back", async ({ page }) => {
+    const { groupsPage } = await setup(page, [
+      group("0a000001", "G", [rule("0b000001", "a.example.com", "kept")]),
+    ]);
+    await groupsPage.expandGroup(0);
+    await page.getByText("kept", { exact: true }).click();
+    await expect(editor(page).locator(".rule-comment-input")).toHaveValue("kept");
+    await page.keyboard.press("Escape");
+    await expect(icon(page)).toBeFocused();
+    await expect(icon(page)).toHaveText("kept");
+  });
+
+  test("the row keeps its look while the editor is open", async ({ page }) => {
+    const { groupsPage } = await setup(page, [
+      group("0a000001", "G", [
+        rule("0b000001", "a.example.com"),
+        rule("0b000002", "b.example.com", "old"),
+      ]),
+    ]);
+    await groupsPage.expandGroup(0);
+    const input = editor(page).locator(".rule-comment-input");
+
+    const plain = await heightOf(page, 0);
+    await icon(page, 0).click();
+    await input.fill("new");
+    expect(await heightOf(page, 0)).toBe(plain);
+    await input.press("Enter");
+    await expect(icon(page, 0)).toHaveText("new");
+    await expect(icon(page, 0)).toBeFocused();
+
+    const tall = await heightOf(page, 1);
+    await icon(page, 1).click();
+    await input.fill("");
+    expect(await heightOf(page, 1)).toBe(tall);
+    await input.press("Enter");
+    await expect(icon(page, 1).locator("svg")).toBeVisible();
+    expect(await heightOf(page, 1)).toBe(plain);
+  });
+
+  test("on a phone the line leaves room for the duplicate mark", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const { groupsPage } = await setup(page, [
+      group("0a000001", "G", [
+        rule("0b000001", "a.example.com"),
+        rule("0b000002", "a.example.com", LONG),
+      ]),
+    ]);
+    await groupsPage.expandGroup(0);
+    const mark = rowAt(page, 1).locator(".duplicate-indicator");
+    await expect(mark).toBeVisible();
+    const line = (await icon(page, 1).boundingBox())!;
+    expect(line.x + line.width).toBeLessThanOrEqual((await mark.boundingBox())!.x + 0.5);
+  });
+});

@@ -23,6 +23,7 @@ import { overlay, toast } from "../../utils/events";
 import { fetcher, HttpError, onWrite } from "../../utils/fetcher";
 import { counted } from "../../utils/plural";
 import { randomId } from "../../utils/random-id";
+import { cleanComment } from "../../utils/rule-comment";
 import { type SortDirection } from "../../utils/rule-sorter";
 import {
   isSinkAnswer,
@@ -34,6 +35,7 @@ import {
   cloneGroupsWithNewIds as cloneGroupsWithNewIdsData,
   cloneGroupWithNewIds as cloneGroupWithNewIdsData,
   effectiveFetchVia,
+  lostByMove,
   prependGroups as prependGroupsData,
   prependRules as prependRulesData,
   restoreGroupRulesOrder as restoreGroupRulesOrderData,
@@ -1603,6 +1605,7 @@ export class GroupsStore {
     for (const group of groups) {
       for (const rule of group.rules) {
         ruleById.set(rule.id, rule);
+        if (!group.enable || !rule.enable) continue;
         if (rule.rule.trim()) copies.set(ruleKey(rule), (copies.get(ruleKey(rule)) ?? 0) + 1);
       }
     }
@@ -1920,6 +1923,7 @@ export class GroupsStore {
 
     if (!isSameGroup) {
       this.moveForcedRule(sourceGroup.id, targetGroup.id, movedRule.id);
+      this.#warnOfLosses([movedRule], sourceGroup, targetGroup);
     }
 
     let anchorIndex =
@@ -1942,6 +1946,40 @@ export class GroupsStore {
     insertIndex = clamp(insertIndex, 0, targetRules.length);
     targetRules.splice(insertIndex, 0, movedRule);
 
+    this.markDataRevision();
+  }
+
+  moveRules(fromGroupId: string, ruleIds: ReadonlySet<string>, toGroupId: string) {
+    const from = this.data.find((g) => g.id === fromGroupId);
+    const to = this.data.find((g) => g.id === toGroupId);
+    if (!from || !to || fromGroupId === toGroupId) return 0;
+    const all = from.rules.splice(0);
+    const moved = all.filter((rule) => ruleIds.has(rule.id));
+    from.rules.splice(0, 0, ...all.filter((rule) => !ruleIds.has(rule.id)));
+    to.rules.push(...moved);
+    for (const rule of moved) this.moveForcedRule(fromGroupId, toGroupId, rule.id);
+    this.#warnOfLosses(moved, from, to);
+    this.markDataRevision();
+    return moved.length;
+  }
+
+  #warnOfLosses(rules: Rule[], from: Group, to: Group) {
+    const lost = lostByMove(rules, from, to);
+    if (lost.rules === 0) return;
+    const names = { answer: t("answer"), strategy: t("strategy") };
+    toast.warning(
+      t("On save «{group}» drops from the moved rules ({n}): {what}")
+        .replace("{n}", String(lost.rules))
+        .replace("{what}", lost.fields.map((field) => names[field]).join(", "))
+        .replace("{group}", () => groupTitle(to)),
+    );
+  }
+
+  setRulesComment(groupId: string, ruleIds: ReadonlySet<string>, comment: string) {
+    const value = cleanComment(comment);
+    for (const rule of this.data.find((g) => g.id === groupId)?.rules ?? []) {
+      if (ruleIds.has(rule.id)) rule.comment = value;
+    }
     this.markDataRevision();
   }
 

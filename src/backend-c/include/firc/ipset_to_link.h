@@ -11,6 +11,7 @@
 #include "firc/iptables.h"
 #include "firc/conntrack.h"
 #include "firc/rtnl.h"
+#include "firc/ifaddr.h"
 
 #define FIRC_IPSET_TO_LINK_BLACKHOLE "blackhole"
 
@@ -96,14 +97,7 @@ uint32_t firc_ipset_to_link_mark_field(const firc_ipset_to_link_t *l);
 
 bool firc_ipset_to_link_has_iface_route(const firc_ipset_to_link_t *l, int family);
 
-/* Takes a copy of the subnet rules; call under the netfilter lock. *changed is nullable. */
-firc_err_t firc_ipset_to_link_set_subnets(firc_ipset_to_link_t *l, const firc_ipv4_subnet_t *v4,
-                                          size_t n4, const firc_ipv6_subnet_t *v6, size_t n6,
-                                          bool *changed);
-
-firc_err_t firc_ipset_to_link_take_subnets(firc_ipset_to_link_t *l, firc_ipv4_subnet_t **v4,
-                                           size_t n4, firc_ipv6_subnet_t **v6, size_t n6,
-                                           bool *changed);
+void firc_ipset_to_link_take_subnets(firc_ipset_to_link_t *l, firc_subnets_t *s, bool *changed);
 
 typedef struct firc_nf_prefix {
     uint8_t family;
@@ -116,6 +110,17 @@ typedef struct firc_nf_prefixes {
     size_t n;
 } firc_nf_prefixes_t;
 
+#define FIRC_NF_NETS_MAX 64
+typedef struct firc_nf_nets {
+    firc_nf_prefix_t v[FIRC_NF_NETS_MAX];
+    size_t n;
+} firc_nf_nets_t;
+bool firc_nf_wide(const firc_nf_nets_t *nets, uint8_t family, const uint8_t *addr, uint8_t cidr);
+typedef bool (*firc_nf_own_fn)(void *ud, const char *iface, bool peer);
+firc_err_t firc_nf_nets_from(const firc_ifaddr_t *addrs, size_t n, firc_nf_own_fn own, void *ud,
+                             const firc_fakeip_t *pool, firc_nf_nets_t *out, bool *fit);
+void firc_ipset_to_link_set_nets(firc_ipset_to_link_t *l, const firc_nf_nets_t *nets);
+
 #define FIRC_SET_NAME_MAX 32
 
 typedef struct firc_nf_print {
@@ -126,14 +131,11 @@ typedef struct firc_nf_print {
 /* The prefixes of the subnets, proto and ports dropped; out is overwritten, FIRC_ERR_NOMEM leaves it empty. */
 firc_err_t firc_nf_prefixes_of(const firc_ipv4_subnet_t *v4, size_t n4, const firc_ipv6_subnet_t *v6, size_t n6,
                                firc_nf_prefixes_t *out);
-/* firc_nf_prefixes_of the subnets set_subnets last took. */
 firc_err_t firc_ipset_to_link_prefixes(const firc_ipset_to_link_t *l, firc_nf_prefixes_t *out);
 void firc_ipset_to_link_subnets(const firc_ipset_to_link_t *l, const firc_ipv4_subnet_t **v4, size_t *n4,
                                 const firc_ipv6_subnet_t **v6, size_t *n6);
-/* True for a rule with no protocol and a length of at least 1: what a hash:net member can say. */
-bool firc_subnet4_is_bare(const firc_ipv4_subnet_t *s);
-bool firc_subnet6_is_bare(const firc_ipv6_subnet_t *s);
-/* The print of the bare prefixes of family 4 or 6, taken when set_subnets stored them; n 0 when none. */
+bool firc_subnet4_is_bare(const firc_ipv4_subnet_t *s, const firc_nf_nets_t *nets);
+bool firc_subnet6_is_bare(const firc_ipv6_subnet_t *s, const firc_nf_nets_t *nets);
 firc_nf_print_t firc_ipset_to_link_bare_print(const firc_ipset_to_link_t *l, uint8_t family);
 /* Test seam: how many times firc_ipset_to_link_bare built a list. */
 size_t firc_ipset_to_link_bare_builds_for_test(void);
@@ -146,7 +148,7 @@ firc_err_t firc_ipset_to_link_set_name_of(const char *chain, uint8_t family, boo
 /* The chain name the link was made with. */
 const char *firc_ipset_to_link_chain(const firc_ipset_to_link_t *l);
 firc_err_t firc_nf_prefixes_bare(const firc_ipv4_subnet_t *v4, size_t n4, const firc_ipv6_subnet_t *v6, size_t n6,
-                                 uint8_t family, firc_nf_prefixes_t *out);
+                                 uint8_t family, const firc_nf_nets_t *nets, firc_nf_prefixes_t *out);
 void firc_nf_prefixes_lengths(const firc_nf_prefixes_t *now, bool present[2][129]);
 bool firc_nf_prefixes_cover(const firc_nf_prefixes_t *now, bool present[2][129], const firc_nf_prefix_t *w);
 /* Whether a prefix of `was` is covered by no prefix of `now` in its family. */
@@ -181,7 +183,8 @@ firc_err_t firc_ipset_to_link_build_subnet_rules(firc_ipt_t *ipt, const char *ch
 firc_err_t firc_ipset_to_link_build_subnet_rules_dev(firc_ipt_t *ipt, const char *chain_name, uint32_t mark,
                                                      const firc_ipv4_subnet_t *v4, size_t n4,
                                                      const firc_ipv6_subnet_t *v6, size_t n6,
-                                                     const firc_nf_devices_t *dev, const firc_nf_wans_t *wans);
+                                                     const firc_nf_devices_t *dev, const firc_nf_wans_t *wans,
+                                                     const firc_nf_nets_t *nets);
 
 /* Routes and ip rules only; the chains are the next pass's. On failure *step (nullable) names what failed and everything put in is taken back. */
 firc_err_t firc_ipset_to_link_enable(firc_ipset_to_link_t *l, const char **step);

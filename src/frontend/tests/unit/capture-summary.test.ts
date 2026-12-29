@@ -27,7 +27,7 @@ describe("the capture summary in Russian", () => {
   // Catches the no-name sentence from the issue left in English or the singular form missed.
   it("puts the no-name sentence in Russian in both numbers", () => {
     const want = (n: number) =>
-      `Пакетов без имени сервера, которое удалось бы прочитать: ${n}. ClientHello, разбитый на несколько сегментов, выглядит так же, как клиент, не приславший имени.`;
+      `Пакетов без домена сервера, который удалось бы прочитать: ${n}. ClientHello, разбитый на несколько сегментов, выглядит так же, как клиент, не приславший домена.`;
     const tail =
       "carried no server name this reader could take: a hello spanning segments reads the same as a client that sent none.";
     assert.strictEqual(say(`6 packets ${tail}`), want(6));

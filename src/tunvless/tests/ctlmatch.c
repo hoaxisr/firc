@@ -4,12 +4,20 @@
 #include "dsymem.h"
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
 static void up_a(void) { ctl_emit_node_up("A", 4); }
-static void down_a(void) { ctl_emit_node_down("A", 4, "x"); }
+static void down_a(void) { ctl_emit_node_down("A", 4, "x", NULL); }
+static struct ck g_dk;
+static void down_ck(void) { ctl_emit_node_down("A", 4, "x", &g_dk); }
+static char g_bad[301];
+static void down_bad(void) { ctl_emit_node_down(g_bad, 4, g_bad, &g_dk); }
+static void check_bad(void) { ctl_emit_check(g_bad, 4, 0, -1, -1, g_bad, &g_dk); }
+static void ready_bad(void) { ctl_emit_ready(g_bad, g_bad, 0, 0); }
 static void ack_nodes(void) { ctl_emit_nodes(&(struct ctln_ack){ 5, 3, 1, 7 }); }
 static void ack_inbounds(void) { ctl_emit_inbounds(&(struct ctln_ack){ 4, 2, 2, 8 }); }
 static void refused_plain(void) { ctl_emit_refused(2, "unusable", "transport kcp is not supported"); }
@@ -17,10 +25,10 @@ static void refused_odd(void) { ctl_emit_refused(1, "parse", "a\"b\\c\x01"); }
 static char g_long_why[401];
 static void refused_long(void) { ctl_emit_refused(4096, "parse", g_long_why); }
 static void full(void) { ctl_emit_pins_full(); }
-static void ready0(void) { ctl_emit_ready("tv0", 0, 0); }
-static void ready_odd(void) { ctl_emit_ready("t\"v\\0", 1, 0); }
-static void ready3600(void) { ctl_emit_ready("tv0", 3600, 0); }
-static void ready_both(void) { ctl_emit_ready("tv0", 3600, 3601); }
+static void ready0(void) { ctl_emit_ready("tv0", "dev", 0, 0); }
+static void ready_odd(void) { ctl_emit_ready("t\"v\\0", "dev", 1, 0); }
+static void ready3600(void) { ctl_emit_ready("tv0", "dev", 3600, 0); }
+static void ready_both(void) { ctl_emit_ready("tv0", "dev", 3600, 3601); }
 static void map3(void) { ctl_emit_map(3); }
 static void close2(void) { ctl_emit_close(2); }
 static void miss1(void) { ctl_emit_miss("198.18.0.1"); }
@@ -52,6 +60,51 @@ static void *row_flood(void *arg) {
         ok += ctl_emit_dsyrow(1, "a.example", "golden:7", 1, 2, 3, 4, false, false, "desync", false, 0);
     g_row_ok = ok;
     return NULL;
+}
+
+static void on_usr1(int s) { (void)s; }
+static pthread_t g_writer;
+static int g_rd;
+static char *g_got;
+
+static void *poke_then_drain(void *arg) {
+    (void)arg;
+    usleep(100000);
+    pthread_kill(g_writer, SIGUSR1);
+    usleep(100000);
+    size_t n = 0;
+    ssize_t r;
+    while (n < (1u << 20) - 1 && (r = read(g_rd, g_got + n, (1u << 20) - 1 - n)) > 0) n += (size_t)r;
+    g_got[n] = 0;
+    return NULL;
+}
+
+static void a_signal_mid_write_loses_no_line(void) {
+    int p[2];
+    if (pipe(p) != 0) return;
+    struct sigaction sa = { .sa_handler = on_usr1 };
+    sigaction(SIGUSR1, &sa, NULL);
+    fcntl(p[1], F_SETFL, O_NONBLOCK);
+    char fill[4096];
+    memset(fill, 'x', sizeof fill);
+    while (write(p[1], fill, sizeof fill) > 0) {}
+    while (write(p[1], fill, 1) > 0) {}
+    fcntl(p[1], F_SETFL, 0);
+    int saved = dup(1);
+    dup2(p[1], 1);
+    close(p[1]);
+    g_got = malloc(1u << 20);
+    g_rd = p[0];
+    g_writer = pthread_self();
+    pthread_t t;
+    pthread_create(&t, NULL, poke_then_drain, NULL);
+    ctl_emit_node_up("A", 4);
+    dup2(saved, 1);
+    close(saved);
+    pthread_join(t, NULL);
+    close(p[0]);
+    check("a signal while the pipe is full loses no line", 1, strstr(g_got, "{\"type\":\"node_up\",\"node\":\"A\",\"index\":4}\n") != NULL);
+    free(g_got);
 }
 
 static void a_long_list_leaves_room_in_the_pipe(void) {
@@ -123,6 +176,7 @@ static char g_node[301], g_why[301];
 static void check_ok(void) { ctl_emit_check("A", 4, 1, 120, 340, "", NULL); }
 static void check_ok_code(void) { ctl_emit_check("A", 4, 1, 120, 340, "", &g_k); }
 static void check_fail(void) { ctl_emit_check("A\"q", 5, 0, -1, -1, "timed out", NULL); }
+static void check_hand(void) { ctl_emit_check_as("n", 3, 0, -1, -1, "timed out", &g_k, 1); }
 static void check_note(void) { ctl_emit_check("B", 0, 1, 7, -1, "u failed (x), 1.1.1.1 answered", NULL); }
 static void check_code(void) { ctl_emit_check("n", 3, 0, -1, -1, "the check URL answered 403, not 204", &g_k); }
 static void check_big(void) { ctl_emit_check(g_node, 1, 0, -1, -1, g_why, &g_k); }
@@ -206,8 +260,56 @@ int main(void) {
               (capture(ev, sizeof ev, svc_bad), ev));
     check_str("node_up with index", "{\"type\":\"node_up\",\"node\":\"A\",\"index\":4}\n",
               (capture(ev, sizeof ev, up_a), ev));
-    check_str("node_down with index", "{\"type\":\"node_down\",\"node\":\"A\",\"index\":4,\"why\":\"x\"}\n",
+    check_str("node_down without a known code has none", "{\"type\":\"node_down\",\"node\":\"A\",\"index\":4,\"why\":\"x\"}\n",
               (capture(ev, sizeof ev, down_a), ev));
+    ck_fill(&g_dk, CK_TCP_TIMEOUT, NULL);
+    check_str("node_down carries the check's code", "{\"type\":\"node_down\",\"node\":\"A\",\"index\":4,\"why\":\"x\",\"code\":\"tcp_timeout\"}\n",
+              (capture(ev, sizeof ev, down_ck), ev));
+    ck_fill(&g_dk, CK_CHECK_URL, "403");
+    check_str("node_down carries the check's code and arg", "{\"type\":\"node_down\",\"node\":\"A\",\"index\":4,\"why\":\"x\",\"code\":\"check_url\",\"arg\":\"403\"}\n",
+              (capture(ev, sizeof ev, down_ck), ev));
+    {
+        static const struct { const char *in, *out, *name; } u8[] = {
+            { "a\xff" "b", "\"a\xef\xbf\xbd" "b\"", "a stray byte becomes U+FFFD" },
+            { "\xc3\xa9", "\"\xc3\xa9\"", "a valid letter is kept" },
+            { "\xf0\x9f\x98\x80", "\"\xf0\x9f\x98\x80\"", "a valid 4-byte letter is kept" },
+            { "x\xc3", "\"x\xef\xbf\xbd\"", "a cut letter at the end becomes U+FFFD" },
+            { "\xc3x", "\"\xef\xbf\xbd" "x\"", "a lead byte without its tail becomes U+FFFD" },
+            { "\xc0\xaf", "\"\xef\xbf\xbd\xef\xbf\xbd\"", "an overlong form is two U+FFFD" },
+            { "\xed\xa0\x80", "\"\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\"", "a surrogate is three U+FFFD" },
+            { "\xf4\x90\x80\x80", "\"\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\"", "past U+10FFFF is four U+FFFD" },
+            { "\xe0\x80\x80", "\"\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\"", "an overlong 3-byte form is three U+FFFD" },
+        };
+        for (size_t i = 0; i < sizeof u8 / sizeof u8[0]; i++) {
+            char o[64];
+            ctl_json_str(o, sizeof o, u8[i].in);
+            check_str(u8[i].name, u8[i].out, o);
+        }
+        char o[8];
+        check("a U+FFFD that just fits is taken", 7, (long)ctl_json_str(o, 8, "ab\xff"));
+        check("a U+FFFD one byte short is refused", 0, (long)ctl_json_str(o, 7, "ab\xff"));
+    }
+    {
+        memset(g_bad, 0xff, 300);
+        g_bad[300] = 0;
+        ck_fill(&g_dk, CK_QUIC_CLOSED, "\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff");
+        void (*fs[])(void) = { down_bad, check_bad, ready_bad };
+        static const char *const what[] = { "node_down", "check", "ready" };
+        for (int f = 0; f < 3; f++) {
+            char l[2048], name[96];
+            capture(l, sizeof l, fs[f]);
+            size_t ln = strlen(l);
+            int rep = 0, raw = 0;
+            for (size_t i = 0; i + 2 < ln; i++) rep += !memcmp(l + i, "\xef\xbf\xbd", 3);
+            for (size_t i = 0; i < ln; i++) raw += (unsigned char)l[i] == 0xff;
+            snprintf(name, sizeof name, "invalid bytes in %s: one line within 1024 bytes", what[f]);
+            check(name, 1, ln > 0 && ln <= 1024 && l[ln - 1] == '\n' && memchr(l, '\n', ln - 1) == NULL);
+            snprintf(name, sizeof name, "invalid bytes in %s: no raw byte left", what[f]);
+            check(name, 0, raw);
+            snprintf(name, sizeof name, "invalid bytes in %s: replaced", what[f]);
+            check(name, 1, rep >= 90);
+        }
+    }
     check_str("nodes ack carries lines, count, refused and next",
               "{\"type\":\"nodes\",\"lines\":5,\"count\":3,\"refused\":1,\"next\":7}\n",
               (capture(ev, sizeof ev, ack_nodes), ev));
@@ -231,13 +333,13 @@ int main(void) {
                   (capture(got, sizeof got, refused_long), got));
     }
     check_str("pins full", "{\"type\":\"pins_full\"}\n", (capture(ev, sizeof ev, full), ev));
-    check_str("ready with port 0", "{\"type\":\"ready\",\"dev\":\"tv0\",\"tcpPort\":0,\"tcpPort6\":0}\n",
+    check_str("ready with port 0", "{\"type\":\"ready\",\"proto\":1,\"version\":\"dev\",\"dev\":\"tv0\",\"tcpPort\":0,\"tcpPort6\":0}\n",
               (capture(ev, sizeof ev, ready0), ev));
-    check_str("ready escapes the device", "{\"type\":\"ready\",\"dev\":\"t\\\"v\\\\0\",\"tcpPort\":1,\"tcpPort6\":0}\n",
+    check_str("ready escapes the device", "{\"type\":\"ready\",\"proto\":1,\"version\":\"dev\",\"dev\":\"t\\\"v\\\\0\",\"tcpPort\":1,\"tcpPort6\":0}\n",
               (capture(ev, sizeof ev, ready_odd), ev));
-    check_str("ready with a port", "{\"type\":\"ready\",\"dev\":\"tv0\",\"tcpPort\":3600,\"tcpPort6\":0}\n",
+    check_str("ready with a port", "{\"type\":\"ready\",\"proto\":1,\"version\":\"dev\",\"dev\":\"tv0\",\"tcpPort\":3600,\"tcpPort6\":0}\n",
               (capture(ev, sizeof ev, ready3600), ev));
-    check_str("ready with both ports", "{\"type\":\"ready\",\"dev\":\"tv0\",\"tcpPort\":3600,\"tcpPort6\":3601}\n",
+    check_str("ready with both ports", "{\"type\":\"ready\",\"proto\":1,\"version\":\"dev\",\"dev\":\"tv0\",\"tcpPort\":3600,\"tcpPort6\":3601}\n",
               (capture(ev, sizeof ev, ready_both), ev));
     check_str("map ack", "{\"type\":\"map\",\"count\":3}\n", (capture(ev, sizeof ev, map3), ev));
     check_str("close ack", "{\"type\":\"close\",\"count\":2}\n", (capture(ev, sizeof ev, close2), ev));
@@ -284,6 +386,7 @@ int main(void) {
               "{\"type\":\"dsy\",\"gone\":true,\"key\":\"a.example\",\"proto\":\"quic\",\"keys\":0}\n",
               (capture(ev, sizeof ev, dsygone_quic), ev));
     a_long_list_leaves_room_in_the_pipe();
+    a_signal_mid_write_loses_no_line();
     a_reader_that_stopped_ends_the_list();
 
     check_str("dsy_line_carries_via_learning_and_retry_at: after closed, before keys",
@@ -350,6 +453,9 @@ int main(void) {
     check_str("check failed without an arg has no arg key",
               "{\"type\":\"check\",\"node\":\"n\",\"index\":3,\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,\"why\":\"the check URL answered 403, not 204\",\"code\":\"tcp_refused\"}\n",
               (capture(ev, sizeof ev, check_code), ev));
+    check_str("a hand check ends with hand true",
+              "{\"type\":\"check\",\"node\":\"n\",\"index\":3,\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,\"why\":\"timed out\",\"code\":\"tcp_refused\",\"hand\":true}\n",
+              (capture(ev, sizeof ev, check_hand), ev));
     check_str("check failed carries why, escapes the name and is other without a ck",
               "{\"type\":\"check\",\"node\":\"A\\\"q\",\"index\":5,\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,\"why\":\"timed out\",\"code\":\"other\"}\n",
               (capture(ev, sizeof ev, check_fail), ev));

@@ -177,7 +177,7 @@ int h2m_start_conf(struct h2m *m, const struct h2m_cb *cb, const struct h2m_conf
     }
     m->st_cap = ST_FIRST;
     m->next_sid = 1;
-    m->send_win_conn = 65535;
+    m->send_win_conn = m->send_win_top = 65535;
     m->peer_init_win = 65535;
     m->in_conn.avail = 65535 + (int32_t)c->conn_inc;
     m->f_slot = NO_SLOT;
@@ -476,6 +476,7 @@ static int window_update(struct h2m *m) {
     if (m->f_sid == 0) {
         if ((int64_t)m->send_win_conn + inc > WIN_MAX) return H2_EFLOW;
         m->send_win_conn += (int32_t)inc;
+        if (m->send_win_conn > m->send_win_top) m->send_win_top = m->send_win_conn;
         m->cb.room(m->cb.ctx, NO_SLOT);
         return 0;
     }

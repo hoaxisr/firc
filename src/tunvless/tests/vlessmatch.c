@@ -69,6 +69,9 @@
 #include "../src/proto/tls/roots.c"
 #include "../src/proto/transport/trsec.c"
 #include "../src/proto/tls/certverify.c"
+#define now_ms venc_now_ms
+#include "../src/proto/transport/trvenc.c"
+#undef now_ms
 #include "fmrelay.h"
 #include "client.h"
 
@@ -2207,6 +2210,153 @@ static void t_lk_err_unmasked(void) {
     errno = EPROTO;
     check("unmasked link, EPROTO: a plain I/O error", TR_EIO, tr_lk_err(&l, -1));
     check("unmasked link, EOF: closed", TR_ECLOSED, tr_lk_err(&l, 0));
+    l.tls.fm = fm_link_tail();
+    errno = EPROTO;
+    check("link with a send tail, EPROTO: a plain I/O error", TR_EIO, tr_lk_err(&l, -1));
+    fm_link_free(l.tls.fm);
+}
+
+static unsigned char g_lt[65536];
+
+static size_t lt_take(struct transport *t, int fd, unsigned char *x, size_t *bad) {
+    static unsigned char b[262144];
+    size_t got = 0;
+    int next = 0;
+    for (int i = 0; i < 100000 && next >= 0; i++) {
+        ssize_t r = recv(fd, b, sizeof b, MSG_DONTWAIT);
+        for (ssize_t j = 0; j < r; j++) *bad += b[j] != (unsigned char)((*x)++ * 3);
+        if (r > 0) got += (size_t)r;
+        if (transport_due(t, tr_mono_ms(), &next)) return 0;
+        if (next == 0 && r <= 0) usleep(200);
+    }
+    ssize_t r;
+    while ((r = recv(fd, b, sizeof b, 0)) > 0) {
+        for (ssize_t j = 0; j < r; j++) *bad += b[j] != (unsigned char)((*x)++ * 3);
+        got += (size_t)r;
+    }
+    return got;
+}
+
+static struct tr_node tk_node(void) {
+    return (struct tr_node){ .encryption = "k", .host = "h", .sni = "s", .http_host = "hh", .path = "/p", .service = "g",
+                             .port = 443 };
+}
+
+static void t_ticket_key(void) {
+    unsigned char id[32], other[32];
+    struct tr_node n = tk_node(), m = tk_node();
+    tk_id_of(&n, id);
+    tk_id_of(&m, other);
+    check("ticket key: the same server, the same key", 0, memcmp(id, other, 32));
+#define TK_DIFFERS(what, set) \
+    do { \
+        m = tk_node(); \
+        set; \
+        tk_id_of(&m, other); \
+        check("ticket key: another " what, 1, memcmp(id, other, 32) != 0); \
+    } while (0)
+    TK_DIFFERS("encryption key", m.encryption = "l");
+    TK_DIFFERS("host", m.host = "i");
+    TK_DIFFERS("sni", m.sni = "t");
+    TK_DIFFERS("HTTP host", m.http_host = "hi");
+    TK_DIFFERS("path", m.path = "/q");
+    TK_DIFFERS("service", m.service = "f");
+    TK_DIFFERS("port", m.port = 444);
+    TK_DIFFERS("field with the same text", (m.sni = "h", m.host = "s"));
+#undef TK_DIFFERS
+}
+
+static int tk_has(int i) {
+    unsigned char id[32] = { (unsigned char)i, (unsigned char)(i >> 8), 1 }, pfs[64], tk[16];
+    return tk_get(id, pfs, tk) && pfs[0] == (unsigned char)i && tk[0] == (unsigned char)(i >> 8);
+}
+
+static void tk_add(int i, unsigned seconds) {
+    unsigned char id[32] = { (unsigned char)i, (unsigned char)(i >> 8), 1 }, pfs[64] = { (unsigned char)i },
+                  tk[16] = { (unsigned char)(i >> 8) };
+    tk_put(id, pfs, tk, seconds);
+}
+
+static void t_ticket_table(void) {
+    memset(g_tk, 0, sizeof g_tk);
+    for (int i = 0; i < 200; i++) tk_add(i, 600);
+    int have = 0;
+    for (int i = 0; i < 200; i++) have += tk_has(i);
+    check("tickets: 200 servers keep theirs", 200, have);
+    for (int i = 200; i < TICKETS; i++) tk_add(i, 600);
+    tk_add(7, 300);
+    tk_add(5, 400);
+    tk_add(1000, 600);
+    check("tickets: a full table drops the one that expires first", 1, tk_has(1000) && !tk_has(7) && tk_has(5));
+    tk_add(1001, 600);
+    check("tickets: then the next to expire", 1, tk_has(1000) && tk_has(1001) && !tk_has(5));
+    have = 0;
+    for (int i = 0; i < TICKETS; i++) have += tk_has(i);
+    check("tickets: the others stay", TICKETS - 2, have);
+    memset(g_tk, 0, sizeof g_tk);
+}
+
+static void t_loop_tail(void) {
+    int sv[2];
+    if (tcp_pair(sv)) { check("loop tail: a tcp pair", 0, 1); return; }
+    struct timeval tv = { .tv_usec = 200000 };
+    setsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    for (size_t i = 0; i < sizeof g_lt; i++) g_lt[i] = (unsigned char)(i * 3);
+    static struct transport t;
+    memset(&t, 0, sizeof t);
+    t.fr = &tr_tcp;
+    t.link.fd = sv[0];
+    t.link.plain = 1;
+    transport_set_loop(&t);
+    check("loop tail: a megabyte of room", 1048576, transport_mask_room(&t));
+    size_t sent = 0;
+    int rc = 0;
+    uint64_t t0 = tr_mono_ms();
+    while (!rc && transport_mask_room(&t) >= 65536 && sent < (64u << 20)) {
+        rc = transport_write(&t, g_lt, sizeof g_lt);
+        sent += sizeof g_lt;
+    }
+    check("loop tail: every write is taken", 0, rc);
+    check("loop tail: until the room ends", 1, sent < (64u << 20) && transport_mask_room(&t) < 65536);
+    check("loop tail: without waiting", 1, tr_mono_ms() - t0 < 1000);
+    check("loop tail: a datagram would not fit", 1, transport_full(&t, 1));
+    check("loop tail: tcp goes on", 0, transport_full(&t, 0));
+    unsigned char x = 0;
+    size_t bad = 0;
+    check("loop tail: all of it arrives", (long)sent, (long)lt_take(&t, sv[1], &x, &bad));
+    check("loop tail: in order", 0, (long)bad);
+    check("loop tail: the room is back", 1048576, transport_mask_room(&t));
+    transport_close(&t);
+    close(sv[1]);
+
+    if (tcp_pair(sv)) { check("loop mask: a tcp pair", 0, 1); return; }
+    setsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    memset(&t, 0, sizeof t);
+    t.fr = &tr_tcp;
+    t.link.fd = sv[0];
+    t.link.plain = 1;
+    fm_use(&FMT_X55, 0);
+    struct fm_link *fm = t.link.tls.fm = g_fm_new(NULL);
+    fm_use(NULL, 0);
+    transport_set_loop(&t);
+    check("loop mask: the mask stays", 1, t.link.tls.fm == fm && fm_masked(fm));
+    for (sent = 0; !transport_full(&t, 1) && sent < (64u << 20); sent += 1024) rc = transport_write(&t, g_lt, 1024);
+    check("loop mask: a datagram is refused past 64 KiB", 1, transport_full(&t, 1) && transport_mask_room(&t) == 0);
+    check("loop mask: the link lives", 0, rc);
+    int next = 0;
+    static unsigned char b[262144];
+    size_t got = 0;
+    for (int i = 0; i < 100000 && next >= 0 && !rc; i++) {
+        ssize_t r = recv(sv[1], b, sizeof b, MSG_DONTWAIT);
+        if (r > 0) got += (size_t)r;
+        rc = transport_due(&t, tr_mono_ms(), &next);
+    }
+    check("loop mask: and takes datagrams again", 0, rc || transport_full(&t, 1) || transport_write(&t, g_lt, 1024));
+    for (ssize_t r; (r = recv(sv[1], b, sizeof b, 0)) > 0;) got += (size_t)r;
+    check("loop mask: nothing lost", (long)sent + 1024, (long)got);
+    transport_close(&t);
+    close(sv[1]);
+    check("loop tail: nothing left on the heap", 0, LEAK_CHECK());
 }
 
 /* catches: tr_link_read passing direct=0, or bypassing a non-splice layer */
@@ -3215,6 +3365,9 @@ int main(void) {
 
     t_fm_x55();
     t_lk_err_unmasked();
+    t_ticket_key();
+    t_ticket_table();
+    t_loop_tail();
     t_fm_direct();
     t_tx_direct();
     t_fm_free_paths();

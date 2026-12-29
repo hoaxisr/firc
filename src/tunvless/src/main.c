@@ -134,7 +134,7 @@ static void usage(FILE *f) {
 "Failover (the first candidate that answers is active at startup; a dead active node\n"
 "is replaced by the next candidate that answers, without a restart):\n"
 "  -A, --active N         keep N nodes active at once and spread new connections over\n"
-"                         them (default 1, at most %d)\n"
+"                         them (default 1, at most %d; at most %d with --control)\n"
 "      --by MODE          how connections are spread: connection (each to a random\n"
 "                         active node), site (by destination address), site-client\n"
 "                         (by client and destination); default connection\n"
@@ -180,7 +180,7 @@ static void usage(FILE *f) {
 "      --no-retry         exit when no candidate resolves or none answers at startup,\n"
 "                         instead of retrying\n"
 "  -V, --version\n"
-"  -h, --help\n", ACTIVE_MAX, POOL_INTERVAL_S, POOL_TOLERANCE_MS);
+"  -h, --help\n", ACTIVE_MAX, CTL_ACTIVE_MAX, POOL_INTERVAL_S, POOL_TOLERANCE_MS);
 }
 
 static int parse_uint(const char *s, uint32_t *out) {
@@ -883,13 +883,14 @@ static int pool_reach(const void *const *nodes, size_t n, int timeout_ms, char *
     return rc;
 }
 
-/* The pool's view of a node. */
 static int pool_probe(const void *node, int timeout_s, char *why, size_t why_n, int *hs, int *ttfb) {
     const struct vless_node *v = node;
     if (g.check_url_strict) {
         probe_fell_back_clear();
-        return urlcheck_node_with(svc_open_url, v, g.check_urls, g.check_urls_n, &g.check_status,
-                                  timeout_s, NULL, NULL, hs, ttfb, why, why_n);
+        int rc = urlcheck_node_with(svc_open_url, v, g.check_urls, g.check_urls_n, &g.check_status,
+                                    timeout_s, NULL, NULL, hs, ttfb, why, why_n);
+        if (rc == 0 && why_n) why[0] = 0;
+        return rc;
     }
     if (v->proto == VLESS_PROTO_TT && g.select != POOL_SELECT_LATENCY) {
         int rc = tt_probe_ping(v, 0, timeout_s, why, why_n, hs);
@@ -1185,7 +1186,8 @@ static void ctl_start(void) {
     static const struct ctln_hooks h = {
         .select = pool_select, .ack = ctl_emit_nodes, .pins_full = ctl_emit_pins_full,
         .resolve_ms = CTL_RESOLVE_MS, .map_ack = ctl_emit_map, .wake = pool_wake, .net = pool_net,
-        .refused = ctl_emit_refused, .svc = ctl_svc,
+        .refused = ctl_emit_refused, .svc = ctl_svc, .first = pool_first, .first_lost = pool_first_lost,
+        .flows = stack_flows,
     };
     int err = ctln_start(&h);
     pthread_attr_t a;
@@ -1215,7 +1217,8 @@ static void ctl_start_map(void) {
         .select = noop_select, .ack = noop_ack, .resolve_ms = CTL_RESOLVE_MS, .map_ack = ctl_emit_map,
         .epoch = desync_tunnel_epoch, .clear = desync_tunnel_clear, .fallback = desync_tunnel_fallback,
         .names_cmd = dsypin_read_cmd, .names_ack = pins_ack,
-        .list = desync_tunnel_list, .forget = desync_tunnel_forget,
+        .list = desync_tunnel_list, .forget = desync_tunnel_forget, .order = desync_tunnel_order,
+        .flows = stack_flows,
     };
     int err = ctln_start(&h);
     pthread_attr_t a;
@@ -1244,7 +1247,7 @@ static void on_ready(void *arg, const char *dev) {
     if (g.routes_n)
         fprintf(stderr, LOG_I "%s: %d of %d routes added%s\n", dev, ok, g.routes_n,
                 g.table ? " (table set with --table)" : "");
-    ctl_emit_ready(dev, stack_tcp_port(), stack_tcp_port6());
+    ctl_emit_ready(dev, TUNVLESS_VERSION, stack_tcp_port(), stack_tcp_port6());
     if (g.control) ctl_start();
 }
 
@@ -1309,7 +1312,7 @@ static void stop_on_signals(void) {
 
 static void desync_ready(void *arg, const char *dev) {
     (void)arg;
-    ctl_emit_ready(dev, stack_tcp_port(), stack_tcp_port6());
+    ctl_emit_ready(dev, TUNVLESS_VERSION, stack_tcp_port(), stack_tcp_port6());
     desync_tunnel_snapshot();
     if (g.control) ctl_start_map();
 }
@@ -1335,7 +1338,11 @@ int main(int argc, char **argv) {
     if (g.control) {
         ctl_close_inherited_fds();
         prctl(PR_SET_PDEATHSIG, SIGTERM);
-        if (getppid() == 1) _exit(1);
+        if (getppid() == 1) {
+            fprintf(stderr, LOG_E "--control: the parent is PID 1 (it has exited, or tunvless runs under init), "
+                            "so nothing reads the events — exiting\n");
+            _exit(1);
+        }
     }
     ctlmap_init(&g.pool4, g.pool4_len, &g.pool6, g.pool6_len);
     if (ctlinb_init() != 0)

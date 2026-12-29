@@ -30,7 +30,7 @@ static firc_rule_t *make_rule(firc_id_t id, const char *type, const char *rule,
 {
     firc_rule_t *r = firc_rule_new();
     r->id = id;
-    firc_strset(&r->type, type);
+    firc_rule_set_type(r, type);
     firc_strset(&r->rule, rule);
     r->enable = enable;
     return r;

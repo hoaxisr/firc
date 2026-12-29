@@ -57,7 +57,7 @@ test.describe("The dialog that adds strategies", () => {
     await ui.field.fill(PASTE);
     await expect(ui.summary).toHaveText("Нашли 7 стратегий, подходят 3");
     await expect(ui.candidate(1)).toContainText(
-      "поддельное приветствие www.google.com, разрез в начале и в имени сайта",
+      "поддельное приветствие www.google.com, разрез в начале и в домене сайта",
     );
     await expect(ui.candidate(1).locator("input.name")).toHaveValue("strategy-1");
     await expect(ui.candidate(4)).toContainText("Нужен файл tls_sochi.bin");
@@ -437,7 +437,7 @@ test.describe("The dialog that adds strategies", () => {
     await site.fill("1.2.3.4");
     await ui.main.click();
     await expect(ui.dialog.getByRole("alert")).toHaveText(
-      "Это не имя сайта. Введите, например, youtube.com",
+      "Это не домен. Введите, например, youtube.com",
     );
     await expect(site).toBeFocused();
     await expect(site).toHaveAttribute("aria-invalid", "true");

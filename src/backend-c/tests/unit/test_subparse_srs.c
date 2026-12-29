@@ -626,27 +626,6 @@ TEST a_reversed_or_mixed_range_anywhere_refuses_the_body(void) {
     PASS();
 }
 
-TEST a_refresh_reads_a_compiled_body_as_the_parse_does(void) {
-    bytes_t b = read_fixture("names.srs");
-    got_t parsed = parse_n(b.p, b.n);
-    ASSERT_EQ(FIRC_OK, parsed.err);
-    got_t refreshed;
-    memset(&refreshed, 0, sizeof(refreshed));
-    firc_sub_rules_init(&refreshed.rs);
-    firc_sub_rules_t none;
-    firc_sub_rules_init(&none);
-    ASSERT_EQ(FIRC_OK, firc_sub_refresh_rules((const char *)b.p, b.n, &none, &refreshed.rs));
-    char *want = sorted_rows(&parsed), *have = sorted_rows(&refreshed);
-    ASSERT(parsed.rs.n > 0);
-    ASSERT_STR_EQ(want, have);
-    free(want);
-    free(have);
-    free_got(&parsed);
-    free_got(&refreshed);
-    free(b.p);
-    PASS();
-}
-
 TEST only_the_magic_and_a_version_byte_make_a_body_binary(void) {
     ASSERT(firc_sub_body_is_srs("SRS\x01", 4));
     ASSERT(firc_sub_body_is_srs("SRS\x05" "x", 5));
@@ -682,6 +661,5 @@ int main(int argc, char **argv) {
     RUN_TEST(only_the_magic_and_a_version_byte_make_a_body_binary);
     RUN_TEST(a_broken_trie_anywhere_refuses_the_body);
     RUN_TEST(a_reversed_or_mixed_range_anywhere_refuses_the_body);
-    RUN_TEST(a_refresh_reads_a_compiled_body_as_the_parse_does);
     GREATEST_MAIN_END();
 }

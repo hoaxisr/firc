@@ -18,7 +18,8 @@ Object.defineProperty(globalThis, "localStorage", {
   writable: true,
 });
 
-const { StrategySearch, slows } = await import("../../src/modules/tunnels/strategy-search.svelte");
+const { StrategySearch } = await import("../../src/modules/tunnels/strategy-search.svelte");
+const { slows } = await import("../../src/modules/tunnels/strategies.ts");
 const { strategies } = await import("../../src/modules/tunnels/strategies.svelte");
 
 type Json = Record<string, any>;

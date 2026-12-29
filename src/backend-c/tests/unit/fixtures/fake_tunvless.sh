@@ -83,9 +83,9 @@ answer() {
     first=1
     ib=0
     while IFS= read -r l; do
-        case "$l" in 'epoch '* | clear | net | 'fallback '*) printf '%s\n' "$l" >> "$IN"; continue ;; esac
+        case "$l" in 'epoch '* | clear | order | net | 'fallback '*) printf '%s\n' "$l" >> "$IN"; continue ;; esac
         case "$l" in
-        'list '* | 'forget '*)
+        'list '* | 'forget '* | 'flows '*)
             printf '%s\n' "$l" >> "$IN"
             r=${l#* }
             r=${r%% *}
@@ -95,6 +95,8 @@ answer() {
                 die) exit 1 ;;
                 'rows '*) awk -v r="$r" -v c="${x#rows }" 'BEGIN { for (i = 0; i < c; i++)
                     printf "{\"type\":\"dsyrow\",\"req\":%d,\"key\":\"n%d.a-usual-length.example\",\"id\":\"golden:7\",\"wins\":%d,\"losses\":1,\"at\":1700000000,\"seen\":1700000600,\"via\":\"desync\"}\n", r, i, i }' ;;
+                'flows '*) awk -v r="$r" -v a="${x#flows }" 'BEGIN { split(a, p, " "); for (i = 0; i < p[1]; i++)
+                    printf "flow %d tcp 192.168.1.10 %d 198.18.0.5 443 node %d\n", r, 1000 + i, p[2] }' ;;
                 ?*) printf '%s\n' "$x" ;;
                 esac
             done <<EOF
@@ -109,7 +111,7 @@ EOF
             done
             continue ;;
         esac
-        case "$l" in nodes | map | mapall | close | inbounds | wake | pins | pinall) ;; *) continue ;; esac
+        case "$l" in nodes | map | mapall | close | inbounds | wake | first | pins | pinall) ;; *) continue ;; esac
         printf '%s\n' "$l" >> "$IN"
         n=0
         begin
@@ -119,7 +121,11 @@ EOF
             n=$((n + 1))
             case "$l" in nodes) node_line "$x" ;; inbounds) inbound_line "$x" ;; esac
         done
-        [ "$l" != wake ] || continue
+        if [ "$l" = first ] && [ -n "${FAKE_FIRST_EVENTS:-}" ]; then
+            printf '%s\n' "$FAKE_FIRST_EVENTS"
+            FAKE_FIRST_EVENTS=
+        fi
+        case "$l" in wake | first) continue ;; esac
         case "${FAKE_NOACK:-}" in '') noack= ;; inbounds) noack=; [ "$l" != inbounds ] || noack=1 ;; *) noack=1 ;; esac
         if [ -z "$noack" ]; then
             case "$l" in
@@ -166,6 +172,7 @@ ktcp)
         "${FAKE_TCPPORT:-$port}" "${FAKE_TCPPORT6:-$port6}"
     answer ;;
 desync)
+    sleep "${FAKE_SLEEP:-0}"
     port=0
     prev=
     for a in "$@"; do

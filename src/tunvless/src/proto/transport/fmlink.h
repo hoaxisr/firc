@@ -7,6 +7,8 @@
 
 #define FM_Q_MAX 65536
 #define FM_Q_HARD (4 * FM_Q_MAX)
+#define FM_TAIL_MAX (1u << 20)
+#define FM_LOOP_CAP (4u << 20)
 #define FM_HC_MAX 65536
 #define FM_HC_VARS (4 * FM_HC_MAX)
 
@@ -51,6 +53,7 @@ extern const struct fm_ops fm_frag_ops, fm_hc_ops, fm_sd_ops;
 
 const struct fm_cfg *fm_cfg_get(const char *json);
 int     fm_link_open(const char *fm, struct fm_link **out);
+struct fm_link *fm_link_tail(void);
 struct fm_link *fm_link_new_ops(const struct fm_ops *const *ops, const struct fm_mask *const *m, size_t n);
 void    fm_link_free(struct fm_link *l);
 int     fm_link_hs(struct fm_link *l, int fd, int timeout_ms);
@@ -61,6 +64,9 @@ int     fm_pending_any(const struct fm_link *l);
 static inline int fm_pending(const struct fm_link *l) { return l && fm_pending_any(l); }
 void    fm_set_loop(struct fm_link *l, int on);
 int     fm_kick(struct fm_link *l, int fd, uint64_t now_ms, int *next_ms);
+int     fm_masked(const struct fm_link *l);
+int     fm_waits(const struct fm_link *l);
+int     fm_full(const struct fm_link *l, int udp);
 size_t  fm_room(const struct fm_link *l);
 unsigned fm_grow(const struct fm_link *l);
 const char *fm_last_why(void);

@@ -91,18 +91,9 @@ static firc_group_list_t *list_config_copy(const firc_group_list_t *src) {
     snprintf(list->fetch_via, sizeof list->fetch_via, "%s", src->fetch_via);
     list->interval = src->interval;
     list->last_update = src->last_update;
-    for (size_t i = 0; i < src->n_overrides; i++) {
-        const firc_sub_override_t *o = src->overrides[i];
-        firc_sub_rule_key_t key = {.text = o->rule,
-                                   .list_type = o->list_type,
-                                   .proto = o->proto,
-                                   .ports = o->ports,
-                                   .answer = o->answer};
-        if (firc_group_list_set_override(list, &key, o->type,
-                                         o->has_enable ? &o->enable : NULL) != FIRC_OK) {
-            firc_group_list_free(list);
-            return NULL;
-        }
+    if (firc_group_list_copy_overrides(list, src) != FIRC_OK) {
+        firc_group_list_free(list);
+        return NULL;
     }
     return list;
 }
@@ -186,18 +177,9 @@ static firc_err_t list_from_req(const cJSON *list_j, const cJSON *lists_j, const
             firc_group_list_free(list);
             return FIRC_ERR_NOMEM;
         }
-        for (size_t i = 0; i < paired->n_overrides; i++) {
-            const firc_sub_override_t *o = paired->overrides[i];
-            firc_sub_rule_key_t key = {.text = o->rule,
-                                       .list_type = o->list_type,
-                                       .proto = o->proto,
-                                       .ports = o->ports,
-                                       .answer = o->answer};
-            if (firc_group_list_set_override(list, &key, o->type,
-                                             o->has_enable ? &o->enable : NULL) != FIRC_OK) {
-                firc_group_list_free(list);
-                return FIRC_ERR_NOMEM;
-            }
+        if (firc_group_list_copy_overrides(list, paired) != FIRC_OK) {
+            firc_group_list_free(list);
+            return FIRC_ERR_NOMEM;
         }
     }
     *out = list;
@@ -268,7 +250,7 @@ static const char *locate_rule(char *buf, size_t len, const char *group_name, co
 
 static firc_err_t fill_rule_fields(firc_rule_t *rule, const cJSON *req, const char **why) {
     if (why != NULL) { *why = NULL; }
-    if (firc_strset(&rule->type, get_string(req, "type")) != FIRC_OK) { return FIRC_ERR_NOMEM; }
+    if (firc_rule_set_type(rule, get_string(req, "type")) != FIRC_OK) { return FIRC_ERR_NOMEM; }
     if (firc_strset(&rule->rule, get_string(req, "rule")) != FIRC_OK) { return FIRC_ERR_NOMEM; }
     bool bad = false;
     const char *proto = get_opt_string(req, "proto", &bad);

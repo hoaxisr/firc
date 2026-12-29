@@ -20,7 +20,7 @@
 
 typedef struct firc_rule {
     firc_id_t id;
-    char *type;
+    const char *type;
     char *rule;
     bool enable;
     char *proto;
@@ -143,7 +143,8 @@ typedef struct firc_sub_rule_ref {
 } firc_sub_rule_ref_t;
 _Static_assert(sizeof(firc_sub_rule_ref_t) == 12, "a list rule's reference is twelve bytes");
 
-/* one text arena plus one ref per rule; the matcher borrows text+off, so the arena never moves once built */
+struct firc_list_index;
+
 typedef struct firc_sub_rules {
     char *text;
     size_t text_len;
@@ -151,6 +152,9 @@ typedef struct firc_sub_rules {
     firc_sub_rule_ref_t *v;
     size_t n;
     size_t cap;
+    uint64_t digest;
+    uint64_t stamp;
+    struct firc_list_index *index;
 } firc_sub_rules_t;
 
 /* What changed about a fetched rule; keyed by rule text + list type + proto/ports, never by id. */
@@ -290,6 +294,7 @@ typedef struct firc_app_config {
         firc_duration_t recheck_interval;
         char *check_iface;
         char *mode;
+        bool keep_subdomains;
     } autolist;
     struct {
         char *host;
@@ -338,6 +343,7 @@ const char *firc_rule_type_intern(const char *type);
 /* The same names by index: 0 is "", 1..6 the six types. */
 uint8_t firc_rule_type_index(const char *type);
 const char *firc_rule_type_name(uint8_t index);
+firc_err_t firc_rule_set_type(firc_rule_t *r, const char *type);
 
 void firc_sub_rules_init(firc_sub_rules_t *rs);
 void firc_sub_rules_free(firc_sub_rules_t *rs); /* the members; `rs` itself is the caller's */
@@ -403,7 +409,9 @@ firc_err_t firc_group_list_set_override(firc_group_list_t *l, const firc_sub_rul
 const firc_sub_override_t *firc_group_list_find_override(const firc_group_list_t *l,
                                                          const firc_sub_rule_key_t *key);
 
-/* Stamps l's overrides onto a freshly derived rule array, by text. */
+firc_err_t firc_group_list_copy_overrides(firc_group_list_t *dst, const firc_group_list_t *src);
+
+uint64_t firc_group_list_overrides_stamp(const firc_group_list_t *l);
 void firc_sub_apply_overrides(const firc_group_list_t *l, firc_sub_rules_t *rules);
 
 /* Initialize with DefaultAppConfig values (allocates strings). */

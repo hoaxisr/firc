@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "firc/pages.h"
+
 #define FLAG_CD 0x0010u
 #define MALLOC_OVERHEAD 16u
 #define MAX_TTL_WIRE 0x7fffffffu
@@ -196,7 +198,7 @@ firc_anscache_t *firc_anscache_new(size_t max_entries, size_t max_bytes)
     if (c == NULL) { return NULL; }
     size_t n = 1;
     while (n < max_entries) { n <<= 1; }
-    c->buckets = calloc(n, sizeof(*c->buckets));
+    c->buckets = firc_pages_new(n, sizeof(*c->buckets));
     if (c->buckets == NULL) {
         free(c);
         return NULL;
@@ -216,7 +218,7 @@ void firc_anscache_free(firc_anscache_t *c)
         free(e);
         e = next;
     }
-    free(c->buckets);
+    firc_pages_free(c->buckets);
     free(c);
 }
 

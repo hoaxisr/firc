@@ -60,6 +60,7 @@ firc_err_t firc_ifaddr_list(firc_ifaddr_t **out, size_t *n) {
         if (addr == NULL || (a->ifa_flags & IFF_LOOPBACK) != 0) { continue; }
         snprintf(v[k].iface, sizeof(v[k].iface), "%.*s", (int)strcspn(a->ifa_name, ":"), a->ifa_name);
         v[k].family = (uint8_t)a->ifa_addr->sa_family;
+        v[k].down = (a->ifa_flags & IFF_UP) == 0;
         memcpy(v[k].addr, addr, len);
         v[k].prefix = (uint8_t)(len * 8);
         if (mask != NULL && mlen == len) {

@@ -4272,7 +4272,7 @@ static bool name_matched(harness_t *h, const char *domain) {
 
 static firc_rule_t *made_rule(const char *type, const char *text) {
     firc_rule_t *r = firc_rule_new();
-    if (r == NULL || firc_id_random(&r->id) != FIRC_OK || firc_strset(&r->type, type) != FIRC_OK ||
+    if (r == NULL || firc_id_random(&r->id) != FIRC_OK || firc_rule_set_type(r, type) != FIRC_OK ||
         firc_strset(&r->rule, text) != FIRC_OK) {
         abort();
     }

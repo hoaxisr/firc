@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { answerConfirm } from "./pages/confirm";
 import { GroupsPage } from "./pages/GroupsPage";
@@ -547,6 +547,32 @@ test.describe("Groups Management", () => {
   });
 });
 
+async function paintedShare(page: Page, text: Locator) {
+  const shown = await text.screenshot();
+  const hide = await page.addStyleTag({ content: "mark { color: transparent !important; }" });
+  const hidden = await text.screenshot();
+  await hide.evaluate((el) => (el as Element).remove());
+  return page.evaluate(
+    async (shots) => {
+      const [a, b] = await Promise.all(
+        shots.map(async (shot) => {
+          const image = await createImageBitmap(
+            await (await fetch(`data:image/png;base64,${shot}`)).blob(),
+          );
+          const ctx = new OffscreenCanvas(image.width, image.height).getContext("2d")!;
+          ctx.drawImage(image, 0, 0);
+          return ctx.getImageData(0, 0, image.width, image.height);
+        }),
+      );
+      const columns = Array.from(a.data).flatMap((v, i) =>
+        Math.abs(v - b.data[i]) > 40 ? [((i / 4) | 0) % a.width] : [],
+      );
+      return columns.length ? (Math.max(...columns) - Math.min(...columns) + 1) / a.width : 0;
+    },
+    [shown.toString("base64"), hidden.toString("base64")],
+  );
+}
+
 test.describe("Groups layout", () => {
   const rule = (id: string, type: string, text: string, extra: Record<string, unknown> = {}) => ({
     id,
@@ -622,8 +648,7 @@ test.describe("Groups layout", () => {
     [390, "ru"],
     [360, "en"],
   ] as const) {
-    // Catches the actions column eating the pattern field on a phone, and the comment icon floating between the lines.
-    test(`at ${width} ${locale} the pattern gets the row's width and the comment sits with the actions`, async ({
+    test(`at ${width} ${locale} the pattern gets the row's width and the comment icon sits with the actions`, async ({
       page,
     }) => {
       await openGroups(page, width, [ruleGroup], { locale });
@@ -644,16 +669,22 @@ test.describe("Groups layout", () => {
             type: box(".type"),
             pattern: box(".pattern"),
             comment: box(".rule-comment"),
+            commented: Boolean(r.querySelector(".rule-comment.set")),
             switch: box('[role="switch"]'),
           };
         }),
       );
+      expect(boxes.map((b) => b.commented)).toEqual([true, false, false]);
       for (const b of boxes) {
         expect(b.input.width).toBeGreaterThan(b.row * 0.6);
         expect(b.inputCut).toBe(false);
         expect(b.typeCut).toBe(false);
         expect(b.labelCut).toBe(false);
         expect(b.label.right).toBeLessThanOrEqual(b.input.left + 0.5);
+        if (b.commented) {
+          expect(b.comment.top).toBeGreaterThanOrEqual(b.input.bottom - 0.5);
+          continue;
+        }
         const mid = b.comment.top + b.comment.height / 2;
         expect(mid).toBeGreaterThanOrEqual(b.type.top);
         expect(mid).toBeLessThanOrEqual(b.type.bottom);
@@ -852,36 +883,62 @@ test.describe("Groups layout", () => {
     });
   }
 
-  // Catches a match deep in a long pattern left behind the ellipsis, also once the field narrows after the search.
-  test("a match deep in a long pattern is scrolled into view at any width", async ({ page }) => {
-    const pattern =
-      "^([a-z0-9-]+\\.)*(cdn-assets-prefix|static-content-mirror|googlevideo|youtube)\\.(com|net)$";
+  for (const [name, type, pattern, widths] of [
+    [
+      "deep in a long pattern",
+      "regex",
+      "^([a-z0-9-]+\\.)*(cdn-assets-prefix|static-content-mirror|googlevideo|youtube)\\.(com|net)$",
+      [1440, 768, 360],
+    ],
+    [
+      "at the edge of its field",
+      "domain",
+      "static-content-mirror.youtube.cdn-provider.example.com",
+      Array.from({ length: 13 }, (_, i) => 360 + i * 6),
+    ],
+  ] as const) {
+    test(`the matched text ${name} is painted whole under its highlight`, async ({ page }) => {
+      await openGroups(
+        page,
+        widths[0],
+        [{ ...ruleGroup, rules: [...ruleGroup.rules, rule("bbbbbbb9", type, pattern)] }],
+        { expand: false },
+      );
+      await new GroupsPage(page).search("youtube");
+      await page.locator("[data-collapsible-trigger]").click();
+      const overlay = page.locator(".rule[data-uuid='bbbbbbb9'] .search-highlight-overlay");
+      const mark = overlay.locator("mark");
+      await expect(mark).toHaveText("youtube");
+      for (const width of widths) {
+        await page.setViewportSize({ width, height: 900 });
+        await expect
+          .poll(() => paintedShare(page, mark), { message: `at ${width}` })
+          .toBeGreaterThan(0.85);
+        const [m, o] = [(await mark.boundingBox())!, (await overlay.boundingBox())!];
+        expect(m.x).toBeGreaterThanOrEqual(o.x - 0.5);
+        expect(m.x + m.width).toBeLessThanOrEqual(o.x + o.width + 0.5);
+      }
+    });
+  }
+
+  test("a long pattern keeps its ellipsis while the match is at its start", async ({ page }) => {
     await openGroups(
       page,
-      1440,
-      [{ ...ruleGroup, rules: [...ruleGroup.rules, rule("bbbbbbb9", "regex", pattern)] }],
-      {
-        expand: false,
-      },
+      360,
+      [
+        {
+          ...ruleGroup,
+          rules: [rule("bbbbbbb9", "domain", `youtube.${"cdn-provider.".repeat(5)}com`)],
+        },
+      ],
+      { expand: false },
     );
     await new GroupsPage(page).search("youtube");
     await page.locator("[data-collapsible-trigger]").click();
-    const markShown = () =>
-      page.evaluate(() => {
-        const overlay = document.querySelector(
-          ".rule[data-uuid='bbbbbbb9'] .search-highlight-overlay",
-        )!;
-        const m = overlay.querySelector("mark")!.getBoundingClientRect();
-        const o = overlay.getBoundingClientRect();
-        return o.width > 0 && m.left >= o.left - 0.5 && m.right <= o.right + 0.5;
-      });
-    const mark = page.locator(".rule[data-uuid='bbbbbbb9'] .search-highlight-overlay mark");
-    await expect(mark).toHaveCount(1);
-    await expect.poll(markShown).toBe(true);
-    for (const width of [768, 360]) {
-      await page.setViewportSize({ width, height: 900 });
-      await expect.poll(markShown).toBe(true);
-    }
+    const overlay = page.locator(".search-highlight-overlay");
+    await expect(overlay.locator("mark")).toHaveText("youtube");
+    await expect(overlay).toHaveCSS("text-overflow", "ellipsis");
+    expect(await overlay.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
   });
 
   for (const width of [360, 390]) {

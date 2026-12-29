@@ -79,6 +79,8 @@ firc_err_t firc_app_republish_dns_snapshot(firc_app_t *app);
 void firc_app_republish_resolve_routes(firc_app_t *app);
 
 const firc_fakeip_t *firc_app_pool(const firc_app_t *app);
+const firc_recall_t *firc_app_recall(const firc_app_t *app);
+const firc_recall_t *firc_app_seen(const firc_app_t *app);
 
 typedef struct firc_app_resolver_info {
     firc_resolve_source_t source;
@@ -93,8 +95,11 @@ void firc_app_group_resolver(const firc_app_t *app, const firc_group_t *g, firc_
 /* loop thread only; takes the netfilter lock so a publish cannot land mid-pass; call after a pool change */
 firc_err_t firc_app_refresh_pool_snapshot(firc_app_t *app);
 
-/* publishes a fresh pool snapshot and asks for a pass that does not abort one in flight; loop thread */
 void firc_app_pool_changed(firc_app_t *app);
+
+void firc_app_pool_grew(firc_app_t *app);
+
+void firc_app_tables_rewritten(firc_app_t *app);
 
 /* a pass that wrote snapshot generation gen completed: tells the pool, releases every held answer now in the kernel */
 void firc_app_pass_committed(firc_app_t *app, uint64_t gen);
@@ -481,6 +486,7 @@ firc_err_t firc_app_capture_start(firc_app_t *app, int64_t now_unix,
 firc_err_t firc_app_capture_stop(firc_app_t *app, const char *token);
 
 void firc_app_capture_status(const firc_app_t *app, firc_capture_status_t *out); /* out is always filled */
+uint64_t firc_app_capture_stamp(const firc_app_t *app);
 
 /* the resolvers a policy-named selector is answered with, for the capture's judgement; must match the DNS pipeline's */
 void firc_app_set_policy_resolver(firc_app_t *app, firc_devsel_policy_fn policy,
@@ -500,6 +506,7 @@ void firc_app_set_policies_read(firc_app_t *app, bool (*read)(void *ud));
 void firc_app_devices_changed(firc_app_t *app);
 
 bool firc_app_refresh_wans(firc_app_t *app);
+void firc_app_take_levels(firc_app_t *app, firc_kn_aliases_t *levels);
 
 /* stages the capture's chain when one runs; every pass does this */
 firc_err_t firc_app_stage_tap(firc_app_t *app);
@@ -544,6 +551,7 @@ typedef struct firc_autolist_status {
 
 /* Loop thread; the status is large, keep it off the stack. */
 void firc_app_autolist_status(const firc_app_t *app, firc_autolist_status_t *out);
+uint64_t firc_app_autolist_stamp(const firc_app_t *app);
 
 /* Queues a user probe: STATE not running, CLOSED check interface in the group, INVAL bad name, LIMIT queue full;
  * otherwise OK with *ask BUSY or FULL (the hour spent). */

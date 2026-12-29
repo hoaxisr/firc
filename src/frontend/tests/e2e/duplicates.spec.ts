@@ -312,6 +312,27 @@ test.describe("Duplicate Indicators - recompute on change", () => {
     await expect(headers.nth(1).locator(".group-duplicate-indicator")).toHaveCount(0);
   });
 
+  test("a lower copy loses its mark while it is off and gets it back when on", async ({ page }) => {
+    await stubGroups(page, [unscoped("g1", "One", "95000001"), unscoped("g2", "Two", "96000001")]);
+    const header = page.locator(".group-header").nth(1);
+    const mark = page.locator('.rule[data-uuid="96000001"] .duplicate-indicator');
+    const menu = header.locator(".group-duplicate-indicator");
+    await header.locator("[data-collapsible-trigger]").click();
+    await expect(mark).toBeVisible();
+    await expect(menu).toBeVisible();
+
+    const ruleSwitch = page.locator('.rule[data-uuid="96000001"] [role="switch"]');
+    await ruleSwitch.click();
+    await expect(mark).toHaveCount(0);
+    await expect(menu).toHaveCount(0);
+    await ruleSwitch.click();
+    await expect(mark).toBeVisible();
+
+    await header.locator(".enable-group").click();
+    await expect(mark).toHaveCount(0);
+    await expect(menu).toHaveCount(0);
+  });
+
   // Catches the devices dialog closing without recomputing the marks.
   test("widening the lower selector flips shadowed to split", async ({ page }) => {
     await stubGroups(page, [

@@ -218,7 +218,7 @@ TEST a_new_handshake_on_a_reused_port_starts_its_own_count(void) {
 
 TEST the_thresholds_can_be_set(void) {
     firc_autolist_t *a = firc_autolist_new();
-    firc_autolist_params_t p = {1, 0, 1};
+    firc_autolist_params_t p = {1, 0, 1, false};
     firc_autolist_set_params(a, &p);
     firc_autolist_flow_t f = flow(10, 50000);
     firc_autolist_failure_t out;
@@ -719,7 +719,12 @@ static firc_autolist_flow_t flow_at(uint16_t client_port, uint8_t server_last) {
 }
 
 static void set_threshold(firc_autolist_t *a, uint32_t threshold) {
-    firc_autolist_params_t p = {threshold, 0, 0};
+    firc_autolist_params_t p = {threshold, 0, 0, false};
+    firc_autolist_set_params(a, &p);
+}
+
+static void keep_subdomains(firc_autolist_t *a) {
+    firc_autolist_params_t p = {0, 0, 0, true};
     firc_autolist_set_params(a, &p);
 }
 
@@ -1912,6 +1917,62 @@ TEST the_configured_pool_is_local(void) {
     PASS();
 }
 
+TEST kept_subdomains_count_failures_for_the_host_alone(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    keep_subdomains(a);
+    firc_autolist_failure_t out;
+    ASSERT(failed_on(a, "rr1.googlevideo.com", 50001, 1, 100, &out));
+    ASSERT(failed_on(a, "rr2.googlevideo.com", 50002, 2, 105, &out));
+    ASSERT(failed_on(a, "rr3.googlevideo.com", 50003, 3, 110, &out));
+    ASSERT_FALSE(out.listed);
+    ASSERT_EQ(1u, out.fails);
+    ASSERT(failed_on(a, "rr1.googlevideo.com", 50004, 1, 115, &out));
+    ASSERT_FALSE(out.listed);
+    ASSERT_EQ(2u, out.fails);
+    ASSERT(failed_on(a, "rr1.googlevideo.com", 50005, 1, 120, &out));
+    ASSERT(out.listed);
+    ASSERT_EQ(3u, out.fails);
+    ASSERT_STR_EQ("rr1.googlevideo.com", out.host);
+    ASSERT_STR_EQ("", out.domain);
+    ASSERT_EQ(5u, firc_autolist_failures_day(a, 120));
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST kept_subdomains_nominate_a_host_by_its_own_notes(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    keep_subdomains(a);
+    firc_autolist_nomination_t nom;
+    ASSERT_FALSE(stalled_on(a, "a.freeze.test", 50001, 100, &nom));
+    ASSERT_FALSE(stalled_on(a, "b.freeze.test", 50002, 120, &nom));
+    ASSERT(stalled_on(a, "b.freeze.test", 50003, 140, &nom));
+    ASSERT_STR_EQ("b.freeze.test", nom.host);
+    ASSERT_STR_EQ("", nom.domain);
+    ASSERT_FALSE(unanswered_on(a, "a.silent.test", 50011, 1, 200, &nom));
+    ASSERT_FALSE(unanswered_on(a, "b.silent.test", 50012, 2, 205, &nom));
+    ASSERT_FALSE(unanswered_on(a, "c.silent.test", 50013, 3, 210, &nom));
+    ASSERT_FALSE(unanswered_on(a, "c.silent.test", 50014, 3, 215, &nom));
+    ASSERT(unanswered_on(a, "c.silent.test", 50015, 3, 220, &nom));
+    ASSERT_STR_EQ("c.silent.test", nom.host);
+    ASSERT_STR_EQ("", nom.domain);
+    firc_autolist_free(a);
+    PASS();
+}
+
+TEST kept_subdomains_leave_a_flow_without_a_host_ambiguous(void) {
+    firc_autolist_t *a = firc_autolist_new();
+    keep_subdomains(a);
+    firc_autolist_nomination_t nom;
+    for (uint16_t i = 0; i < 3; i++) {
+        ASSERT_FALSE(unanswered_pair(a, "www.instagram.com", "i.instagram.com", (uint16_t)(50001 + i), 100 + i * 10,
+                                     &nom));
+    }
+    ASSERT_EQ(3u, firc_autolist_ambiguous_day(a, 130));
+    ASSERT_EQ(0u, (unsigned)firc_autolist_addresses(a, 130, NULL, 4));
+    firc_autolist_free(a);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -2027,6 +2088,9 @@ int main(int argc, char **argv) {
     RUN_TEST(a_domain_nomination_keeps_failures_counted_on_other_hosts);
     RUN_TEST(a_domain_listing_forgets_which_host_failed_most);
     RUN_TEST(a_domain_nomination_forgets_its_host_less_counts);
+    RUN_TEST(kept_subdomains_count_failures_for_the_host_alone);
+    RUN_TEST(kept_subdomains_nominate_a_host_by_its_own_notes);
+    RUN_TEST(kept_subdomains_leave_a_flow_without_a_host_ambiguous);
     RUN_TEST(local_v4_ranges_end_where_they_should);
     RUN_TEST(local_v6_ranges_end_where_they_should);
     RUN_TEST(the_configured_pool_is_local);

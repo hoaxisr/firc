@@ -122,6 +122,23 @@ Set by a tunnel's `bandwidth.url`; it needs latency mode (`tconfig.c`, `pool_bw.
 | does not answer | kept | reset | reset | reset |
 | left the list | kept | kept | kept | reset |
 
+## Control mode
+
+`tunvless --control`, as fircd runs it (`docs/control.md`).
+
+| what | where | value | when it is reached |
+|---|---|---|---|
+| active nodes | `CTL_ACTIVE_MAX`, `opts.h` | 8 (64 without `--control`) | exit 2 |
+| one node list or `nodes` command | `VLESS_CTL_NODES_MAX`, `vlink.h` | 4 MiB of lines | the later lines are refused `too_long` |
+| `refused` events per list or command | `CTLN_REFUSED_MAX`, `ctlnodes.h` | 4096 | the rest are not sent; the ack's count stays exact |
+| node numbers per process | `NODES_CHUNK` × `NODES_CHUNKS`, `nodes.c` | 1 048 576 | refused `no_room`; numbers are never freed |
+| resolved host names per process | `PIN_MAX`, `trdial.c` | 1024 | one `pins_full`; nodes with new names are left out until a restart |
+| inbounds | `IB_MAX`, `ctlinb.h` | 16 | refused `limit` |
+| inbound user and password | `ctlinb.c` | 255 bytes each, decoded | refused `malformed`, as is a line with only one of them |
+| lines of one `inbounds` command | `IB_LINES`, `ctlinb.c` | 4096 | refused `too_long` |
+| check URLs | `URLCHECK_MAX_URLS`, `urlcheck.h` | 8 | exit 2 |
+| one event line | `control.c` | 1024 bytes with the newline | strings are cut first (names to 100 bytes on input, a code's arg to 63, `refused.why` to 127, others to 255, then each JSON string to about 300 bytes); a line still too long is not sent |
+
 ## Subnet rules
 
 | what | where | value | when it is reached |

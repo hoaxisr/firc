@@ -75,25 +75,14 @@ describe("which repeated rule is marked, and how", () => {
     );
   });
 
-  // Catches a disabled group or rule marking, or a disabled later copy left unmarked.
-  it("a disabled group or rule marks nothing, a disabled later copy is still marked", () => {
-    assert.strictEqual(
-      computeOverlaps([group("a", [], [], undefined, false), group("b")]).get("rb"),
-      undefined,
-    );
-    assert.strictEqual(
-      computeOverlaps([group("a", [], [], [rule("ra", "meta.com", false)]), group("b")]).get("rb"),
-      undefined,
-    );
-    assert.strictEqual(
-      computeOverlaps([group("a"), group("b", [], [], [rule("rb", "meta.com", false)])]).get("rb")
-        ?.kind,
-      "shadowed",
-    );
-    assert.strictEqual(
-      computeOverlaps([group("a"), group("b", [], [], undefined, false)]).get("rb")?.kind,
-      "shadowed",
-    );
+  it("a copy that is off neither marks nor is marked", () => {
+    const off = [rule("rx", "meta.com", false)];
+    const marked = (groups: OverlapGroup[]) => [...computeOverlaps(groups).keys()];
+    assert.deepStrictEqual(marked([group("a", [], [], undefined, false), group("b")]), []);
+    assert.deepStrictEqual(marked([group("a", [], [], off), group("b")]), []);
+    assert.deepStrictEqual(marked([group("a"), group("b", [], [], off)]), []);
+    assert.deepStrictEqual(marked([group("a"), group("b", [], [], undefined, false)]), []);
+    assert.deepStrictEqual(marked([group("a"), group("b", [], [], off), group("c")]), ["rc"]);
   });
 
   // Catches the first earlier copy named although a later earlier group shadows.

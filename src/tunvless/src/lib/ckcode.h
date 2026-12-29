@@ -46,6 +46,7 @@ enum ck_code {
     CK_BW_INCOMPLETE,
     CK_BW_FAILED,
     CK_BW_TLS,
+    CK_SERVICE,
     CK_N
 };
 

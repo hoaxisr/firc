@@ -120,6 +120,153 @@ definitions:
       entries:
         type: integer
     type: object
+  types.CodedErrorRes:
+    properties:
+      error:
+        example: Operation not permitted
+        type: string
+      code:
+        example: conntrack-denied
+        type: string
+    type: object
+  types.ConnectionsRes:
+    properties:
+      firc:
+        description: 'Open connections firc steers: in a group, or to a fake address'
+        example: 214
+        type: integer
+      past:
+        description: 'Open connections that go past firc'
+        example: 1730
+        type: integer
+      shown:
+        description: 'Rows in connections'
+        example: 214
+        type: integer
+      tookMs:
+        description: 'How long the table read took'
+        example: 38
+        type: integer
+      at:
+        description: 'Monotonic milliseconds at which the table read began'
+        example: 81234567
+        type: integer
+      partial:
+        description: 'Present and true when the read stopped short'
+        example: true
+        type: boolean
+      connections:
+        items:
+          $ref: '#/definitions/types.Connection'
+        type: array
+    type: object
+  types.Connection:
+    properties:
+      id:
+        example: 3735928559
+        type: integer
+      proto:
+        enum:
+        - tcp
+        - udp
+        type: string
+      family:
+        enum:
+        - 4
+        - 6
+        type: integer
+      client:
+        example: 192.168.1.10
+        type: string
+      port:
+        description: 'The client''s port'
+        example: 50001
+        type: integer
+      mac:
+        description: 'The client device, as in /system/hosts; absent when the router does not know it'
+        example: 50:ff:20:00:00:01
+        type: string
+      dstPort:
+        example: 443
+        type: integer
+      real:
+        description: 'Absent for a fake address with no real one yet'
+        example: 93.184.216.34
+        type: string
+      fake:
+        description: 'Present when the client connected to a fake address'
+        example: 198.18.0.1
+        type: string
+      name:
+        description: 'The fake address''s name, else a name last seen resolving to the real address'
+        example: example.com
+        type: string
+      group:
+        $ref: '#/definitions/types.ConnectionGroup'
+      interface:
+        description: 'The group''s way out now; present with group'
+        example: tunvless0
+        type: string
+      tunnel:
+        $ref: '#/definitions/types.ConnectionTunnel'
+      up:
+        example: 1500
+        type: integer
+      down:
+        example: 64000
+        type: integer
+    type: object
+  types.ConnectionRuleRes:
+    properties:
+      rule:
+        example: video.example
+        type: string
+      type:
+        enum:
+        - domain
+        - namespace
+        - wildcard
+        - regex
+        type: string
+      list:
+        description: 'The list the rule came from; absent for a hand rule'
+        example: 0a1b2c3d
+        type: string
+    type: object
+  types.ConnectionGroup:
+    properties:
+      id:
+        example: 0a1b2c3d
+        type: string
+      name:
+        example: video
+        type: string
+    type: object
+  types.ConnectionTunnel:
+    description: 'Present when the group''s interface is a tunnel; node, strategy or fallback when the tunnel listed the connection'
+    properties:
+      id:
+        example: t1
+        type: string
+      node:
+        $ref: '#/definitions/types.ConnectionNode'
+      strategy:
+        description: 'The bypass strategy playing the connection'
+        example: golden:7
+        type: string
+      fallback:
+        description: 'The bypass tunnel gave the connection to its fallback'
+        example: true
+        type: boolean
+    type: object
+  types.ConnectionNode:
+    properties:
+      key:
+        type: string
+      name:
+        example: Frankfurt 1
+        type: string
+    type: object
   types.PoolGroup:
     properties:
       id:
@@ -173,7 +320,14 @@ definitions:
           names never added (each with its subdomains), mode is candidates
           (the default) or add. Turning enabled on needs a group and
           app.dnsProxy.unmatchedTtl above 0. What is added is the
-          host's registrable domain as a namespace rule. app.autolist.recheck
+          host's registrable domain as a namespace rule; with
+          app.autolist.keepSubdomains (false by default) it is the host
+          itself: failures count for that host alone, a connection that
+          several hosts of a domain could own names nothing, and a host an
+          enabled rule of the group matches is not proposed. Candidates and
+          rules made before the switch stay. In either position a host that
+          cannot be a rule (a label may hold only a-z, 0-9, - and _) is not
+          proposed, and neither is its domain. app.autolist.recheck
           (false by default) queues a probe of each enabled rule's autolist
           host every recheckInterval (600 s to 7 days, 6 h by default); every
           probe goes through checkInterface ("" is the default route), one at
@@ -205,6 +359,7 @@ definitions:
           app.autolist.enabled: false
           app.autolist.group: ""
           app.autolist.mode: candidates
+          app.autolist.keepSubdomains: false
           app.autolist.failThreshold: 3
           app.autolist.failTime: 60
           app.autolist.retransThreshold: 3
@@ -666,12 +821,28 @@ definitions:
             example: media
             type: string
         type: object
-      fake:
-        description: 'Fake address from the pool, if one was issued (present only when kind=dns and an address was issued)'
-        example: fd00::1:5
-        type: string
+      fakes:
+        description: >-
+          The fake addresses put in the answer, in its order -- always present
+          when kind=dns, empty when none was issued. When both lists hold
+          something, `fakes[i]` leads to `reals[i]`; a fake address no address
+          of this answer is behind comes with an empty `reals`.
+        example: ['198.18.0.5', '198.18.0.6']
+        items:
+          type: string
+        type: array
+      more:
+        description: >-
+          How many addresses of the answer are left out of the lists: an event
+          holds 8 pairs of IPv4 addresses or 4 of IPv6 (present only when
+          kind=dns and some are left out)
+        example: 4
+        type: integer
       reals:
-        description: 'The real addresses the name resolved to -- always present when kind=dns, may be empty'
+        description: >-
+          The real addresses of the answer, 8 at most -- always present when
+          kind=dns, may be empty
+        example: ['1.1.1.1', '1.0.0.1']
         items:
           type: string
         type: array
@@ -1474,7 +1645,7 @@ definitions:
   types.AutolistCandidate:
     properties:
       domain:
-        description: 'The registrable domain that would be added'
+        description: 'What would be added: the registrable domain, or the host itself when it was found with app.autolist.keepSubdomains on'
         example: example.com
         type: string
       host:
@@ -2367,7 +2538,8 @@ definitions:
           cert_pin, decoy, upgrade_status, upgrade_timeout, upgrade, h2_refused, h2_status, venc_keys,
           vless_no_data, hy2_no_answer, hy2_auth, hy2_auth_timeout, quic_closed, tt_auth, tt_connect_timeout,
           target_unreachable, target_no_data, check_url, check_url_not_http, check_url_no_tls, closed,
-          bad_link, unproven, probe_timeout, tls, h2, finalmask, venc, quic, local.
+          bad_link, unproven, probe_timeout, tls, h2, finalmask, venc, quic, local, service.
+          service is a hand choice that failed again a service URL it had failed before.
           other means the why says it. A newer tunvless may send a code not in this list:
           a client shows the why for a code it does not know.
         example: tcp_refused
@@ -2458,6 +2630,13 @@ definitions:
           The last check tunvless made of the node since the tunnel was turned on;
           null when none was made (reserve nodes are rarely checked)
         x-nullable: true
+      hand:
+        allOf:
+        - $ref: '#/definitions/types.TunnelNodeCheck'
+        description: >-
+          The check of the tunnel's latest hand choice (POST /tunnels/{id}/nodes/first), on that node only;
+          absent until the check of the latest choice comes. It stays as it was while later checks
+          replace check, until the next choice
       key:
         example: 0000000a:NL-1
         type: string
@@ -2719,6 +2898,8 @@ definitions:
       excluded:
         example: false
         type: boolean
+      info:
+        $ref: '#/definitions/types.TunnelNodeInfo'
       isNew:
         description: 'Not named in order'
         example: true
@@ -2741,6 +2922,111 @@ definitions:
         type: string
       speed:
         $ref: '#/definitions/types.TunnelSpeed'
+    type: object
+  types.TunnelNodeInfo:
+    description: 'What the node''s link says, from the parse that made the row; absent when the link did not parse. Empty strings are left out; never a secret of the link (uuid, passwords, pbk, sid, pqv, encryption, pins, ech, header values)'
+    properties:
+      alpn:
+        description: 'The ALPN firc offers for this transport (h2, http/1.1, h3), not the link''s alpn'
+        example: h2
+        type: string
+      flow:
+        example: xtls-rprx-vision
+        type: string
+      fp:
+        example: chrome
+        type: string
+      host:
+        example: nl.example.com
+        type: string
+      hostHeader:
+        description: 'The Host header of ws and httpupgrade'
+        example: cdn.example.com
+        type: string
+      insecure:
+        description: 'Present, true, only when the certificate check is really off: security tls with the link''s allowInsecure or the tunnel''s own insecure; never for reality or none'
+        example: true
+        type: boolean
+      mode:
+        description: 'The xhttp mode'
+        example: packet-up
+        type: string
+      obfs:
+        description: 'Hysteria2 obfuscation type, or the finalmask types joined by ", "'
+        example: fragment, sudoku
+        type: string
+      path:
+        description: 'Without its query; any part that holds the node''s uuid or password reads •••, as in every field here'
+        example: /xp
+        type: string
+      port:
+        example: 443
+        type: integer
+      ports:
+        description: 'Hysteria2 port hopping'
+        example: 443,20000-20002
+        type: string
+      proto:
+        enum:
+        - vless
+        - hysteria2
+        - trusttunnel
+        example: vless
+        type: string
+      security:
+        enum:
+        - none
+        - tls
+        - reality
+        example: reality
+        type: string
+      service:
+        description: 'The gRPC service name'
+        example: grpc
+        type: string
+      sni:
+        example: www.example.com
+        type: string
+      transport:
+        example: xhttp
+        type: string
+    type: object
+  types.TunnelFirstReq:
+    properties:
+      key:
+        description: 'The node key, <source id>:<name>'
+        example: 0000000a:NL-1
+        type: string
+    type: object
+  types.TunnelFirstRes:
+    properties:
+      active:
+        description: 'The node already held a slot'
+        example: false
+        type: boolean
+      order:
+        description: 'The saved order as tunnels.yaml holds it: the chosen key, then the earlier order without it, then the nodes it did not name'
+        items:
+          type: string
+        type: array
+    type: object
+  types.TunnelRefusalRes:
+    properties:
+      code:
+        enum:
+        - unknown
+        - excluded
+        - skipped
+        - full
+        - latency
+        - off
+        - desync
+        - down
+        example: excluded
+        type: string
+      error:
+        example: the node is excluded
+        type: string
     type: object
   types.TunnelSpeed:
     description: 'The node''s last iperf3 test, in memory only (the last 32); shown while the node''s link and the tunnel''s dialling options are as measured'
@@ -2912,6 +3198,29 @@ definitions:
       running:
         description: 'A desync tunnel has a running process, so stats can grow'
         type: boolean
+      order:
+        $ref: '#/definitions/types.StrategyOrder'
+    type: object
+  types.StrategyOrder:
+    description: 'Absent when the order is automatic: no file, one that names no strategy, or one that cannot be read. In GET: every own file whose name follows the naming rule, a refused one too, once; files the saved order does not name stand first in above, in name order'
+    properties:
+      above:
+        description: 'Own strategies tried before the built-in ones, in this order; each one is played first on every new name, not where it lost or froze'
+        example:
+        - mine
+        items:
+          type: string
+        type: array
+      below:
+        description: 'Own strategies tried only after the built-in ones, in this order; never played before the fallback'
+        example:
+        - harsh
+        items:
+          type: string
+        type: array
+    required:
+    - above
+    - below
     type: object
   types.StrategyAddReq:
     properties:
@@ -3173,6 +3482,8 @@ definitions:
         - files_full
         - no_doh
         - no_uplink
+        - twice
+        - unknown
         example: argument
         type: string
       error:
@@ -4481,6 +4792,104 @@ paths:
       summary: 'Group list sync events'
       tags:
       - groups
+  /api/v1/system/changes:
+    get:
+      description: >-
+        Tells a page which part of the state changed, `text/event-stream`, so
+        that it reads that part again by its own route instead of polling. An
+        event has no name and one JSON line, `data:
+        {"changed":["groups","tunnels"]}`: part names only, never a name, an
+        address, a link or an id.
+
+
+        The parts:
+
+
+        `groups` -- the groups and all their settings, `live` and
+        `liveReason`, the active interface, the states of an interface list,
+        the resolver and why it last failed, the progress and result of a
+        list sync, and, while a rule has a strategy, what its `strategyError`
+        depends on: the desync tunnels, the strategies they lost and, for a
+        `user:` strategy, any change of the strategy files.
+
+
+        `tunnels` -- the tunnels' configuration and status, nodes up and down,
+        the active nodes, the end of a node check asked for, a periodic check
+        whose verdict, reason or speed differs from the last one, the refresh
+        of a source, and the names of the groups a tunnel lists.
+
+
+        `autolist` -- a name or an address found, added, dismissed or judged
+        otherwise, the name found for an address, and a check started or
+        ended.
+
+
+        `journal` -- there are new events.
+
+
+        `capture` -- a capture started or ended.
+
+
+        `speedtest` -- a speed test started, moved to its next phase or
+        ended.
+
+
+        `strategies` -- the saved strategies, their order or their files
+        changed; the groups that play them; whether a desync tunnel runs; a
+        strategy check or search started, moved or ended.
+
+
+        `settings` -- a setting was saved or applied, which includes what
+        waits for a restart; the DNS port was opened or found taken.
+
+
+        More parts may be added: a client must skip a name it does not know.
+        Traffic, byte counts, ages and the measured delays of nodes are not
+        changes, and neither are the counts of a desync tunnel's learned names
+        (`desyncKeys`), of a strategy's tries and wins, of the automatic
+        list's failures and probes, and of a resolver's queries, the groups
+        that cover an address of the automatic list, and whether iperf3 is
+        installed; a page that shows them asks for them itself. A time or a
+        size inside the text of an error is not a change either.
+
+
+        The first event comes right after connecting and is
+        `{"changed":[]}`. Nothing from before is replayed: after a reconnect
+        read everything once. Events come at most once a second, and the
+        changes in between fold into one. A line starting with `:` is a
+        comment; one is sent after 25 seconds without an event to keep the
+        connection open through a proxy.
+
+
+        At most 8 clients at a time. A client that does not read its events is
+        disconnected, not buffered for. The stream ends when the daemon stops.
+      parameters:
+      - description: >-
+          Part names separated by commas: only these are looked at and sent.
+          Unknown names are skipped. Without it every part is sent.
+        in: query
+        name: parts
+        type: string
+      produces:
+      - text/event-stream
+      responses:
+        "200":
+          description: OK
+        "401":
+          description: 'Unauthorized -- the route sits behind the same authentication as the rest'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "500":
+          description: 'Internal Server Error -- out of memory'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "503":
+          description: 'Service Unavailable -- 8 clients are connected already'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+      summary: 'Which part of the state changed'
+      tags:
+      - system
   /api/v1/system/config/save:
     post:
       description: 'Saves the current configuration to persistent storage'
@@ -4853,6 +5262,116 @@ paths:
       summary: 'Address pool usage'
       tags:
       - system
+  /api/v1/system/connections:
+    get:
+      description: >-
+        The connections open through the router now, read from its connection
+        table at each request: TCP connections that are established and UDP
+        ones that have had an answer, IPv4 and IPv6. The router's own traffic
+        is left out (its DNS proxy, tunnel uplinks, connections to a tunnel's
+        inbound ports, loopback, this API), but a client's TCP connection a
+        tunnel took over is the client's. Nothing is kept between requests and
+        nothing runs while nobody asks: a request made while a read runs gets
+        that read's answer, and one made soon after gets the same answer again
+        (for ten times tookMs, at least 2 seconds). Rows come busiest first
+        (bytes up and down), at most 500; firc and past count every open
+        connection read all the same. id is the table's own handle for the
+        connection, the same in two answers while it lives (the table may give
+        it to a new connection after this one ends); up and down are bytes so
+        far, present only when the router counts bytes per connection. name is
+        the fake address's name, else a name last seen resolving to the real
+        address, absent when neither is known. Only tunnels that some group
+        goes out through (now or on fallback) are asked for their node or
+        bypass strategy, all at once with 300 ms to answer; a connection the
+        tunnel did not list in that time gives only the tunnel's id. The rule
+        that matched a name is at /system/connections/rule. tookMs is how long
+        the table read took and at the monotonic millisecond it began: two
+        answers with the same at are one read. A connection the table listed
+        twice in one read (it can move while being read) is counted once.
+        partial is true when the read stopped short (out of time, past 65536
+        connections, or one family could not be read): the rows and counts
+        cover what was read.
+      parameters:
+      - description: 'firc (default): only connections firc steers; all: past firc too'
+        enum:
+        - firc
+        - all
+        in: query
+        name: scope
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/types.ConnectionsRes'
+        "400":
+          description: 'Bad Request -- scope is neither firc nor all'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "500":
+          description: 'Internal Server Error -- out of memory, or the read could not start'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "503":
+          description: >-
+            Service Unavailable -- nothing could be read from the connection
+            table; code says why: conntrack-denied (the kernel refused the
+            read), conntrack-timeout (no answer within the read's time),
+            conntrack-overflow (the table changed faster than it could be
+            read), conntrack-failed (any other failure)
+          schema:
+            $ref: '#/definitions/types.CodedErrorRes'
+      summary: 'Open connections'
+      tags:
+      - system
+  /api/v1/system/connections/rule:
+    get:
+      description: >-
+        The rule of a group that matches a name now: a hand rule first, then
+        the group's lists in their order. Hand rules and a list's domain and
+        namespace rules are looked at during the request; a list's wildcard
+        and regex rules are copied and matched apart from the daemon's work:
+        one such lookup runs and one more waits, and a request for the group
+        and name of one of them shares its answer.
+      parameters:
+      - description: 'The group id'
+        in: query
+        name: group
+        required: true
+        type: string
+      - description: 'The name, 1 to 253 bytes'
+        in: query
+        name: name
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/types.ConnectionRuleRes'
+        "400":
+          description: 'Bad Request -- group is not a group id, or name is missing or too long'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "404":
+          description: 'Not Found -- no such group, or no rule of the group matches the name'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "429":
+          description: 'Too Many Requests -- one rule lookup runs and another waits'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "500":
+          description: 'Internal Server Error -- out of memory, or the lookup could not start'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+      summary: 'The rule a name matches'
+      tags:
+      - system
   /api/v1/system/policies:
     get:
       description: >-
@@ -4923,9 +5442,13 @@ paths:
         and again with no answer, or a reset before the server answers, is a
         failure. A host that fails failThreshold times in a row becomes a
         candidate under its registrable domain (cdn.example.com ->
-        example.com); in mode add the domain is also added to the group as a
+        example.com), or under its own name with app.autolist.keepSubdomains
+        on; in mode add that name is also added to the group as a
         namespace rule, at most 30 an hour, and written to groups.yaml over
         the groups as last saved: other unsaved changes stay unsaved. A host
+        that cannot be a rule (a label may hold only a-z, 0-9, - and _) is not
+        proposed, and neither is its domain, whatever
+        app.autolist.keepSubdomains says. A host
         whose connections stall twice is queued for a probe from the router;
         a blocked probe makes it a candidate (or adds it). Candidates,
         probe results and the counts live in memory only and are empty after
@@ -5047,8 +5570,9 @@ paths:
         Queues a probe of https://host/ from the router through
         app.autolist.checkInterface ahead of every other queued probe and
         answers the state. One probe runs at a time, 30 an hour in all; a
-        blocked verdict makes the host's domain a candidate, or adds it in
-        mode add. While checkInterface is an entry of the target group's
+        blocked verdict makes the host's domain (the host itself with
+        app.autolist.keepSubdomains on) a candidate, or adds it in mode add.
+        While checkInterface is an entry of the target group's
         interface list no probe runs at all and nothing of the budget is
         spent. A request may push a queued recheck out of a full queue.
       parameters:
@@ -5609,6 +6133,64 @@ paths:
       summary: 'Restart a tunnel'
       tags:
       - tunnels
+  /api/v1/tunnels/{id}/nodes/first:
+    post:
+      consumes:
+      - application/json
+      description: >-
+        Puts the node first in the tunnel's order, writes tunnels.yaml and
+        applies it like PUT /tunnels. An order that was empty or did not name
+        every node is first written as the current one, so no other node moves.
+        The running tunvless then probes the node once and, if it answers
+        and passes again every service URL it failed before, gives it the
+        slot of the worst active node; open connections finish on the old
+        node. Otherwise nothing moves. Either way the node in
+        GET /tunnels/state gets hand, the check of this choice: success is
+        the node becoming active, failure a hand that is not ok. A process still starting gets the choice once it
+        is ready; a node whose name does not resolve ends with a failed hand
+        check, code dns.
+      parameters:
+      - description: 'Tunnel ID'
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: 'Request body'
+        in: body
+        name: json
+        required: true
+        schema:
+          $ref: '#/definitions/types.TunnelFirstReq'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/types.TunnelFirstRes'
+        "400":
+          description: 'Bad Request -- code says why: unknown (no such node), excluded, skipped (unusable), full (past the node cap), latency (the tunnel picks by latency), off, desync; or, without a code, a TunnelErrorRes with field and tunnel: field key, the key is not a string, or the saved set is refused as PUT /tunnels refuses it'
+          schema:
+            $ref: '#/definitions/types.TunnelRefusalRes'
+        "404":
+          description: 'Not Found -- no such tunnel'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "409":
+          description: 'Conflict -- code down: the tunnel has no process (its uplink is down, or it is between restarts); nothing saved'
+          schema:
+            $ref: '#/definitions/types.TunnelRefusalRes'
+        "500":
+          description: 'Internal Server Error -- tunnels.yaml not written (nothing changed), saved but not applied, or saved but the choice could not be sent to the process'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+        "503":
+          description: 'Service Unavailable -- tunnels are not running'
+          schema:
+            $ref: '#/definitions/types.ErrorRes'
+      summary: 'Choose a node by hand'
+      tags:
+      - tunnels
   /api/v1/tunnels/{id}/desync:
     get:
       description: 'Returns what the desync tunnel has learned: one row per name and protocol, at most 32 for both protocols together, the names last used first, rows that open without desync (id 0 with a win, not via fallback) after the rest; an empty list while the tunnel has no process. With all=1, every row on the current route instead, at most 1024, in no order: the tunnel''s process is asked, so without one there is no answer'
@@ -5814,9 +6396,37 @@ paths:
       summary: 'Parse a paste of strategies'
       tags:
       - tunnels
+  /api/v1/strategies/order:
+    put:
+      consumes:
+      - application/json
+      description: 'Replaces the order of own strategies and tells every running desync tunnel, which keeps its memory; both lists empty make it automatic again. A file left out counts as new: first in above'
+      parameters:
+      - description: 'The names GET /api/v1/strategies lists'
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/types.StrategyOrder'
+      produces:
+      - application/json
+      responses:
+        "204":
+          description: 'No Content'
+        "400":
+          description: 'Bad Request -- arg is the name that breaks the naming rule (name), is given twice (twice) or has no file (unknown); arg order (value) for more than 256 names (at most 256 names), a zero byte in a name (a zero byte in the text), a body that is not JSON (not a JSON body) or not two lists of strings (order is above and below, lists of names); nothing is written'
+          schema:
+            $ref: '#/definitions/types.StrategyErrorRes'
+        "500":
+          description: 'Internal Server Error -- the order or the strategies cannot be read or written (io, the system error as text) or memory ran out (io or other, out of memory), arg empty; the old order stays and no tunnel is told'
+          schema:
+            $ref: '#/definitions/types.StrategyErrorRes'
+      summary: 'Order own strategies'
+      tags:
+      - tunnels
   /api/v1/strategies/{name}:
     delete:
-      description: 'Removes a user strategy file and restarts every running desync tunnel when another set of strategies can be played after it, not for a file that could not be played; refused while a group''s rule is pinned to it'
+      description: 'Removes a user strategy file and its line of the order, the whole order with its last name, and restarts every running desync tunnel when another set of strategies can be played after it, not for a file that could not be played; refused while a group''s rule is pinned to it'
       parameters:
       - description: 'File name of the strategy'
         in: path

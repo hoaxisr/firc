@@ -17,6 +17,7 @@
 #include "firc/app.h"
 #include "firc/dnspipeline.h"
 #include "firc/ktcp.h"
+#include "firc/listindex.h"
 #include "firc/log.h"
 #include "firc/rulesnap.h"
 #include "firc/ruleset.h"
@@ -33,6 +34,7 @@
 #include "fake_nflog.h"
 #include "fake_conntrack.h"
 #include "fake_rtnl.h"
+#include "firc/events.h"
 #include "firc/fakeip.h"
 #include "firc/tpins.h"
 #include <net/if.h>
@@ -196,47 +198,6 @@ TEST a_failure_never_shortens_the_list_silently(void) {
     PASS();
 }
 
-static void typeless(firc_sub_rules_t *rs, const char *pattern, uint8_t id_byte, bool enable) {
-    firc_sub_rules_push(rs, pattern, "", enable, (firc_id_t){{id_byte, 0, 0, 0}});
-}
-
-TEST a_comparison_that_could_not_be_made_is_neither_answer(void) {
-    firc_sub_rules_t a, b, c;
-    firc_sub_rules_init(&a);
-    firc_sub_rules_init(&b);
-    firc_sub_rules_init(&c);
-    static const char *pat[] = {"a.example.com", "^ok\\.example\\.com$", "10.0.0.0/8"};
-    for (size_t i = 0; i < 3; i++) {
-        typeless(&a, pat[i], (uint8_t)(i + 1), true);
-        typeless(&b, pat[i], (uint8_t)(i + 1), true);
-    }
-    for (size_t i = 0; i < 3; i++) { typeless(&c, pat[i], (uint8_t)(i + 1), i != 1); }
-    ASSERT(a.n == 3 && b.n == 3 && c.n == 3);
-
-    long said_changed = -1, said_same = -1;
-    for (long at = 0; at < 300; at++) {
-        bool same = false;
-        arm(at);
-        firc_err_t err = firc_sub_same_rules_checked(&a, &b, &same);
-        long seen = intercepted();
-        disarm();
-        ASSERTm("the allocator seam intercepted nothing -- the test proves nothing", seen > 0);
-        if (err == FIRC_OK && !same && said_changed < 0) { said_changed = at; }
-
-        arm(at);
-        err = firc_sub_same_rules_checked(&a, &c, &same);
-        disarm();
-        if (err == FIRC_OK && same && said_same < 0) { said_same = at; }
-        if (said_changed >= 0 && said_same >= 0) { break; }
-    }
-    firc_sub_rules_free(&a);
-    firc_sub_rules_free(&b);
-    firc_sub_rules_free(&c);
-    ASSERT_EQ_FMTm("an allocation failure came back as a rules change", -1L, said_changed, "%ld");
-    ASSERT_EQ_FMTm("an allocation failure hid a real rules change", -1L, said_same, "%ld");
-    PASS();
-}
-
 typedef struct {
     char buf[2048];
     size_t len;
@@ -391,6 +352,45 @@ TEST a_snapshot_never_outlives_the_list_it_borrows(void) {
         if (seen == 0 && at > 0) { break; }
     }
     ASSERTm("the allocator seam intercepted nothing -- the test proves nothing", seen_any > 0);
+    PASS();
+}
+
+TEST a_patch_whose_republish_fails_leaves_no_snapshot_on_the_dropped_index(void) {
+    long failed = 0;
+    for (long at = 0; at < 200; at++) {
+        firc_config_t cfg;
+        if (firc_config_init_defaults(&cfg) != FIRC_OK) { continue; }
+        firc_dns_pipeline_t *p = firc_dns_pipeline_create();
+        firc_app_deps_t deps = {.cfg = &cfg, .pipeline = p};
+        firc_app_t *app = firc_app_create(&deps);
+        ASSERT(app != NULL);
+        firc_group_t *g = published_list_group(app, p);
+        ASSERT(g != NULL);
+        firc_sub_rules_t *rules = &g->lists[0]->rules;
+        ASSERT(rules->index != NULL);
+        firc_list_rule_edit_t edit = {.rule = rules->v[0].id, .has_enable = true, .enable = false};
+        char msg[256];
+
+        arm_from(at);
+        (void)firc_app_patch_list_rules(app, g->id, g->lists[0]->id, &edit, 1, msg, sizeof(msg));
+        long seen = intercepted();
+        disarm();
+
+        const firc_ruleset_snapshot_t *snap = firc_dns_pipeline_snapshot(p);
+        bool dangling = snap != NULL && rules->index == NULL;
+        if (snap == NULL) { failed++; }
+        if (!dangling && snap != NULL) {
+            const firc_group_snapshot_t *owner =
+                firc_ruleset_snapshot_owner(snap, "a.ads.example.com", NULL, NULL, NULL, NULL, NULL);
+            ASSERT_EQ(firc_sub_rules_enable(rules, 0), owner != NULL);
+        }
+        firc_app_destroy(app);
+        firc_dns_pipeline_destroy(p);
+        firc_config_clear(&cfg);
+        ASSERT_FALSEm("the snapshot reads an index that is gone", dangling);
+        if (seen <= at) { break; }
+    }
+    ASSERTm("fixture: some republish failed", failed > 0);
     PASS();
 }
 
@@ -1293,7 +1293,7 @@ TEST pinned_names_that_ran_out_of_memory_keep_the_last_table(void) {
 TEST a_rule_copy_that_ran_out_of_memory_hands_out_nothing(void) {
     firc_rule_t *r = firc_rule_new();
     ASSERT(r != NULL);
-    ASSERT_EQ(FIRC_OK, firc_strset(&r->type, "domain"));
+    ASSERT_EQ(FIRC_OK, firc_rule_set_type(r, "domain"));
     ASSERT_EQ(FIRC_OK, firc_strset(&r->rule, "a.example"));
     ASSERT_EQ(FIRC_OK, firc_strset(&r->proto, "tcp"));
     ASSERT_EQ(FIRC_OK, firc_strset(&r->ports, "443"));
@@ -1318,47 +1318,39 @@ TEST a_rule_copy_that_ran_out_of_memory_hands_out_nothing(void) {
         ASSERT(d == sentinel);
         failed++;
     }
-    ASSERT_EQ_FMTm("a copy needs the rule and six strings", 7L, failed, "%ld");
+    ASSERT_EQ_FMTm("a copy needs the rule and five strings", 6L, failed, "%ld");
     firc_rule_free(r);
     PASS();
 }
 
-TEST taking_subnets_keeps_both_families_on_allocation_failure(void) {
-    firc_ipset_to_link_t *l = firc_ipset_to_link_new("FIRC_g1", "nwg0", NULL, NULL, NULL,
-                                                     100, NULL, "g1", NULL, NULL);
-    ASSERT(l != NULL);
-    const firc_ipv4_subnet_t old4 = {.addr = {10}, .cidr = 8};
-    const firc_ipv6_subnet_t old6 = {.addr = {0x20, 1}, .cidr = 16};
-    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_set_subnets(l, &old4, 1, &old6, 1, NULL));
-    firc_nf_print_t print4 = firc_ipset_to_link_bare_print(l, 4);
-    firc_nf_print_t print6 = firc_ipset_to_link_bare_print(l, 6);
-
-    firc_ipv4_subnet_t *new4 = malloc(sizeof(*new4));
-    firc_ipv6_subnet_t *new6 = malloc(sizeof(*new6));
-    ASSERT(new4 != NULL && new6 != NULL);
-    *new4 = (firc_ipv4_subnet_t){.addr = {11}, .cidr = 8};
-    *new6 = (firc_ipv6_subnet_t){.addr = {0x20, 2}, .cidr = 16};
-    firc_ipv4_subnet_t *owned4 = new4;
-    firc_ipv6_subnet_t *owned6 = new6;
-    for (long i = 0; i < 2; i++) {
-        bool changed = true;
+TEST a_groups_subnets_need_every_allocation(void) {
+    firc_group_t *g = firc_group_new();
+    firc_group_list_t *l = test_group_add_list_at(g, "http://a.test/l");
+    firc_rule_t *r = firc_rule_new();
+    ASSERT(g != NULL && l != NULL && r != NULL);
+    r->enable = true;
+    ASSERT(firc_rule_set_type(r, "subnet") == FIRC_OK && firc_strset(&r->rule, "10.0.0.0/8") == FIRC_OK &&
+           firc_strset(&r->proto, "tcp") == FIRC_OK && firc_strset(&r->ports, "443") == FIRC_OK);
+    ASSERT_EQ(FIRC_OK, firc_group_add_rule(g, r));
+    ASSERT_EQ(FIRC_OK, firc_sub_rules_push(&l->rules, "2001:db8::/32", "subnet6", true, (firc_id_t){{1, 0, 0, 0}}));
+    long failed = 0;
+    for (long i = 0;; i++) {
+        firc_subnets_t s;
+        firc_list_index_drop(&l->rules);
         arm(i);
-        firc_err_t err = firc_ipset_to_link_take_subnets(l, &new4, 1, &new6, 1, &changed);
+        firc_err_t err = firc_group_subnets(g, &s);
         disarm();
+        if (err == FIRC_OK) {
+            ASSERT(s.n4 == 1 && s.n6 == 1);
+            firc_subnets_free(&s);
+            break;
+        }
         ASSERT_EQ(FIRC_ERR_NOMEM, err);
-        ASSERT(!changed && new4 == owned4 && new6 == owned6);
-        ASSERT(firc_ipset_to_link_bare_print(l, 4).hash == print4.hash);
-        ASSERT(firc_ipset_to_link_bare_print(l, 6).hash == print6.hash);
+        ASSERT(s.v4 == NULL && s.v6 == NULL && s.text == NULL);
+        failed++;
     }
-    firc_nf_prefixes_t stored = {0};
-    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_prefixes(l, &stored));
-    ASSERT_EQ(2u, stored.n);
-    ASSERT_EQ(10, stored.v[0].addr[0]);
-    ASSERT_EQ(1, stored.v[1].addr[1]);
-    firc_nf_prefixes_clear(&stored);
-    free(new4);
-    free(new6);
-    firc_ipset_to_link_free(l);
+    ASSERT_EQ_FMTm("the index, its matcher and its IPv6; then both families and the ports", 6L, failed, "%ld");
+    firc_group_free(g);
     PASS();
 }
 
@@ -1393,7 +1385,7 @@ static firc_group_t *oom_answer_group(firc_config_t *cfg, const char *iface, uin
     g->id.b[3] = id;
     firc_rule_t *r = firc_rule_new();
     r->id = test_random_id();
-    firc_strset(&r->type, "domain");
+    firc_rule_set_type(r, "domain");
     firc_strset(&r->rule, name);
     firc_strset(&r->answer, answer);
     r->enable = true;
@@ -1797,6 +1789,26 @@ TEST a_list_target_tell_that_ran_out_of_memory_is_told_again(void) {
     PASS();
 }
 
+TEST an_event_without_memory_leaves_no_gap_for_the_reader(void) {
+    firc_event_reset_for_test();
+    firc_event_t e = {.kind = FIRC_EVENT_DNS}, out[4];
+    firc_event_put(&e);
+    uint64_t since = firc_event_last(), next = 0, dropped = 7;
+    arm(0);
+    firc_event_put(&e);
+    long seen = intercepted();
+    disarm();
+    ASSERT_EQ(1, seen);
+    ASSERT_EQ(0, firc_event_read(since, out, 4, &next, &dropped));
+    ASSERT_EQ(0, dropped);
+    firc_event_put(&e);
+    ASSERT_EQ(1, firc_event_read(since, out, 4, &next, &dropped));
+    ASSERT_EQ(0, dropped);
+    ASSERT_EQ(since + 1, out[0].seq);
+    firc_event_reset_for_test();
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -1809,12 +1821,12 @@ int main(int argc, char **argv) {
     RUN_TEST(a_pin_build_or_diff_that_ran_out_of_memory_leaves_its_output);
     RUN_TEST(pinned_names_that_ran_out_of_memory_keep_the_last_table);
     RUN_TEST(an_answer_with_many_desync_groups_allocates_nothing);
-    RUN_TEST(taking_subnets_keeps_both_families_on_allocation_failure);
+    RUN_TEST(a_groups_subnets_need_every_allocation);
     RUN_TEST(an_override_is_never_dropped_because_memory_ran_out);
     RUN_TEST(a_snapshot_never_outlives_the_list_it_borrows);
+    RUN_TEST(a_patch_whose_republish_fails_leaves_no_snapshot_on_the_dropped_index);
     RUN_TEST(a_replace_that_drops_a_list_never_leaves_a_snapshot_on_it);
     RUN_TEST(a_failure_never_shortens_the_list_silently);
-    RUN_TEST(a_comparison_that_could_not_be_made_is_neither_answer);
     RUN_TEST(a_flow_that_cannot_be_remembered_is_reported_anyway);
     RUN_TEST(a_capture_that_could_not_be_staged_leaves_no_chain);
     RUN_TEST(a_job_that_ran_out_of_memory_says_so);
@@ -1831,5 +1843,6 @@ int main(int argc, char **argv) {
     RUN_TEST(a_list_target_tell_that_ran_out_of_memory_is_told_again);
     RUN_TEST(a_lasting_resolver_shortage_retries_only_the_rebuild_and_says_so_once);
     RUN_TEST(a_resolver_shortage_never_leaves_a_retired_mark_unforgotten);
+    RUN_TEST(an_event_without_memory_leaves_no_gap_for_the_reader);
     GREATEST_MAIN_END();
 }

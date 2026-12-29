@@ -8,8 +8,11 @@
   import {
     fileFailure,
     loadStrategies,
+    ordering,
     removeStrategy,
     removeStrategyFile,
+    saveOrder,
+    shownOrder,
     strategies,
     strategyFailure,
     strategyFiles,
@@ -18,14 +21,28 @@
   import { search, type SearchTunnel } from "../strategy-search.svelte";
   import AddStrategiesDialog from "./AddStrategiesDialog.svelte";
   import FindStrategiesDialog from "./FindStrategiesDialog.svelte";
+  import OrderGrip from "./OrderGrip.svelte";
   import OwnStrategy from "./StrategyRow.svelte";
 
   import { ChevronRight } from "../../../components/ui/icons";
+  import { draggable, droppable, type Edge } from "../../../lib/dnd";
   import type { StrategyFile, StrategyRow } from "../../../types";
   import { HttpError } from "../../../utils/fetcher";
   import { strategyLabel } from "../desync";
-  import { describe, shortDate, statusOf, strategyGroups, withKeys } from "../strategies";
+  import {
+    BUILT_IN,
+    describe,
+    orderOf,
+    placed,
+    placeText,
+    shortDate,
+    statusOf,
+    stepped,
+    strategyGroups,
+    withKeys,
+  } from "../strategies";
   import { searchEnded, searchLine } from "../strategy-check-text";
+  import { orderAfterDrop } from "../tunnel-editor";
 
   const SAID_MS = 5000;
 
@@ -50,6 +67,7 @@
     untrack(() => {
       failure = none;
       said = "";
+      ordering.failed = "";
       void loadStrategies(true, true);
     });
     return () => search.close();
@@ -109,6 +127,43 @@
 
   const own = $derived(withKeys(groups.own, (row) => row.id || `file:${row.name}`));
   const files = $derived(withKeys(strategyFiles.list, (file) => `blob:${file.name}`));
+  const ordered = $derived(groups.own.length > 0 && shownOrder() !== undefined);
+  const places = $derived(
+    placed([...new Set(groups.own.filter((row) => row.id).map((row) => row.name))], shownOrder()),
+  );
+  const line = $derived([
+    ...own.filter(({ item }) => !item.id),
+    ...places.flatMap((name): { key: string; item: StrategyRow | null }[] =>
+      name === BUILT_IN
+        ? [{ key: BUILT_IN, item: null }]
+        : own.filter(({ item }) => item.id && item.name === name),
+    ),
+  ]);
+  const below = $derived(places.at(-1) !== BUILT_IN);
+
+  function reorder(next: string[], moved: string) {
+    if (next.join("\n") === places.join("\n")) return false;
+    void saveOrder(orderOf(next));
+    said = placeText(next, moved, t);
+    return true;
+  }
+
+  const drop = (moved: string, target: string, edge: Edge) =>
+    reorder(orderAfterDrop(places, moved, target, edge), moved);
+
+  async function step(item: string, by: -1 | 1) {
+    if (!reorder(stepped(places, item, by), item)) return;
+    await tick();
+    section
+      ?.querySelector<HTMLElement>(`[data-order-grip="${CSS.escape(item)}"]`)
+      ?.focus({ preventScroll: true });
+  }
+
+  async function automatic() {
+    const was = held();
+    void saveOrder(undefined);
+    await refocus(was, () => section?.querySelector<HTMLElement>("[data-order-grip]"));
+  }
 
   function causeOf(key: string): string {
     const row = own.find((r) => r.key === key)?.item;
@@ -319,6 +374,11 @@
   {/if}
 {/snippet}
 
+{#snippet builtins()}
+  {@render builtin("sites", t("Built-in for sites: {n}"))}
+  {@render builtin("quic", t("Built-in for QUIC: {n}"))}
+{/snippet}
+
 {#snippet unloaded(text: string)}
   <div class="refusal" role="alert">
     {text}
@@ -350,7 +410,11 @@
         </button>
       </h3>
       <p data-strategies-about>
-        {#if open || !strategies.loaded}
+        {#if (open || !strategies.loaded) && ordered}
+          {t(
+            "For a new domain the tunnel tries them from top to bottom. It remembers what worked and uses it right away after that",
+          )}
+        {:else if open || !strategies.loaded}
           {t("The tunnel tries your new strategies first and remembers what worked")}
         {:else}
           {t("Yours: {n} · built-in: {m}")
@@ -358,6 +422,11 @@
             .replace("{m}", String(groups.sites.length + groups.quic.length))}
         {/if}
       </p>
+      {#if open && ordered}
+        <button type="button" class="auto" onclick={() => void automatic()} data-order-auto>
+          {t("Back to the automatic order")}
+        </button>
+      {/if}
     </div>
     <div class="top-acts">
       <Button
@@ -414,22 +483,73 @@
   {#if refused}
     <div class="refusal" role="alert" data-add-refused>{refused}</div>
   {/if}
+  {#if ordering.failed}
+    <div class="refusal" role="alert" data-order-refused>
+      {t("The order was not saved. {reason}").replace("{reason}", () => ordering.failed)}
+    </div>
+  {/if}
 
   {#if open}
-    <div id="strategies-body">
+    <div id="strategies-body" class:placing={groups.own.length > 0}>
       {#if strategies.loaded}
         {#if groups.own.length > 0}
           <ul data-strategies-own>
-            {#each own as { key, item: row } (key)}
-              <OwnStrategy
-                {row}
-                running={strategies.running}
-                {busy}
-                failure={failure.key === key ? failure.text : ""}
-                oncheck={() => (dialog = { saved: row })}
-                onremove={() => void remove(key, row)}
-                onupload={(wanted, file) => void upload(key, row, wanted, file)}
-              />
+            {#each line as { key, item: row } (key)}
+              {#if row}
+                <OwnStrategy
+                  {row}
+                  running={strategies.running}
+                  {busy}
+                  failure={failure.key === key ? failure.text : ""}
+                  oncheck={() => (dialog = { saved: row })}
+                  onremove={() => void remove(key, row)}
+                  onupload={(wanted, file) => void upload(key, row, wanted, file)}
+                  onstep={(by) => void step(row.name, by)}
+                  ondrop={(moved, edge) => drop(moved, row.name, edge)}
+                />
+              {:else}
+                <li
+                  class="builtins"
+                  data-strategies-builtins
+                  use:draggable={{
+                    data: { key: BUILT_IN },
+                    scope: "strategy-order",
+                    handle: ".grip",
+                    chip: () => ({ parts: [t("Built-in strategies")] }),
+                  }}
+                  use:droppable={{
+                    data: { key: BUILT_IN },
+                    scope: "strategy-order",
+                    canDrop: (source: { key: string }) => source.key !== BUILT_IN,
+                    onDrop: (source: { key: string }, _target, edge) =>
+                      drop(source.key, BUILT_IN, edge),
+                  }}
+                >
+                  <div class="builtins-head">
+                    <OrderGrip
+                      label={t("Move the built-in strategies")}
+                      item={BUILT_IN}
+                      onstep={(by) => void step(BUILT_IN, by)}
+                    />
+                    <div class="builtins-told">
+                      <div class="builtins-title">
+                        {t("Built-in strategies: {n}").replace(
+                          "{n}",
+                          String(groups.sites.length + groups.quic.length),
+                        )}
+                      </div>
+                      {#if below}
+                        <div class="about">
+                          {t(
+                            "The strategies below are tried only if the built-in ones did not open the domain",
+                          )}
+                        </div>
+                      {/if}
+                    </div>
+                  </div>
+                  {@render builtins()}
+                </li>
+              {/if}
             {/each}
           </ul>
         {:else}
@@ -438,9 +558,8 @@
               "Found a strategy in a chat, on a forum or in an old nfqws2 config? Add it here and the tunnel will try it first.",
             )}
           </p>
+          {@render builtins()}
         {/if}
-        {@render builtin("sites", t("Built-in for sites: {n}"))}
-        {@render builtin("quic", t("Built-in for QUIC: {n}"))}
       {/if}
 
       {#if strategyFiles.list.length > 0}
@@ -644,7 +763,7 @@
     align-items: center;
     gap: 8px;
     width: 100%;
-    padding: 10px 14px;
+    padding: 10px 14px 10px calc(var(--edge, 42px) - 28px);
     border: 0;
     border-top: 1px solid var(--border-light);
     background: none;
@@ -676,11 +795,17 @@
     justify-content: center;
     width: 20px;
   }
+  #strategies-body {
+    --edge: 42px;
+  }
+  #strategies-body.placing {
+    --edge: 64px;
+  }
   .builtin {
-    padding: 0 14px 10px;
+    padding: 0 14px 10px calc(var(--edge) - 28px);
   }
   .files {
-    padding: 0 14px 10px 42px;
+    padding: 0 14px 10px var(--edge);
   }
   .line {
     display: grid;
@@ -725,6 +850,43 @@
     line-height: 1.5;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+  .auto {
+    position: relative;
+    z-index: 1;
+    margin: 4px 0 0 28px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    font-size: 0.85rem;
+    cursor: pointer;
+  }
+  .auto:hover {
+    text-decoration: underline;
+  }
+  .auto:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+  .builtins {
+    border-top: 1px solid var(--border-light);
+    background: var(--bg-medium);
+  }
+  .builtins-head {
+    display: grid;
+    grid-template-columns: 24px minmax(0, 1fr);
+    align-items: center;
+    gap: 0 36px;
+    padding: 10px 14px 10px 4px;
+  }
+  .builtins-title {
+    font-size: 0.95rem;
+  }
+  .builtins pre {
+    background: var(--bg-dark);
   }
   .files li {
     display: flex;

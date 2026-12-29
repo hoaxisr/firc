@@ -17,6 +17,7 @@
   import GroupDialog from "./dialogs/GroupDialog.svelte";
   import ImportConfigDialog from "./dialogs/ImportConfigDialog.svelte";
   import ImportRulesDialog from "./dialogs/ImportRulesDialog.svelte";
+  import RulesDialog from "./dialogs/RulesDialog.svelte";
   import {
     GROUPS_STORE_CONTEXT,
     GroupsStore,
@@ -66,6 +67,12 @@
     open: false,
     mode: "create",
     groupIndex: null,
+  });
+
+  let rulesDialog = $state<{ open: boolean; groupId: string; ruleId: string | null }>({
+    open: false,
+    groupId: "",
+    ruleId: null,
   });
 
   let importConfigModal = $state<{ open: boolean; fileName: string }>({
@@ -578,6 +585,8 @@
             on:importRules={() => openImportRulesModal(group_index)}
             on:devices={() => openDevicesModal(group_index)}
             on:settings={() => openGroupSettings(group_index)}
+            on:selectRules={(event) =>
+              (rulesDialog = { open: true, groupId: group.id, ruleId: event.detail })}
           />
         </div>
       </div>
@@ -640,6 +649,8 @@
   on:close={closeImportRulesModal}
   on:import={handleImportRules}
 />
+
+<RulesDialog {...rulesDialog} onclose={() => (rulesDialog.open = false)} />
 
 <DevicesDialog
   open={devicesModal.open}

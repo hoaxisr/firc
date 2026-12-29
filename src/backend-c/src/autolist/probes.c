@@ -58,6 +58,10 @@ static al_q_t *al_q_find(firc_al_probes_t *p, const char *h) {
     return NULL;
 }
 
+bool firc_al_probes_queued(firc_al_probes_t *p, const char *host) {
+    return p != NULL && host != NULL && al_q_find(p, host) != NULL;
+}
+
 static const al_c_t *al_c_find(const firc_al_probes_t *p, const char *h) {
     for (size_t i = 0; i < FIRC_AUTOLIST_PROBE_CACHE; i++) {
         if (p->c[i].used && strcmp(p->c[i].host, h) == 0) { return &p->c[i]; }
@@ -95,11 +99,12 @@ static al_q_t *al_q_slot(firc_al_probes_t *p, uint8_t kind) {
     return kind == AL_USER ? recheck : NULL;
 }
 
-static firc_al_ask_t al_add(firc_al_probes_t *p, const char *h, uint8_t kind) {
+static firc_al_ask_t al_add(firc_al_probes_t *p, const char *h, uint8_t kind, char *pushed_out) {
     al_q_t *e = al_q_find(p, h);
     if (e == NULL) {
         e = al_q_slot(p, kind);
         if (e == NULL) { return FIRC_AL_ASK_FULL; }
+        if (e->used && pushed_out != NULL) { memcpy(pushed_out, e->host, sizeof(e->host)); }
         memset(e, 0, sizeof(*e));
         memcpy(e->host, h, strlen(h) + 1);
         e->used = true;
@@ -118,30 +123,36 @@ firc_al_probes_t *firc_al_probes_new(void) { return calloc(1, sizeof(firc_al_pro
 
 void firc_al_probes_free(firc_al_probes_t *p) { free(p); }
 
-firc_al_ask_t firc_al_probes_nominate(firc_al_probes_t *p, const char *host, bool by_domain, int64_t now) {
+firc_al_ask_t firc_al_probes_nominate(firc_al_probes_t *p, const char *host, bool by_domain, int64_t now,
+                                      char pushed_out[FIRC_AUTOLIST_NAME_MAX]) {
+    if (pushed_out != NULL) { pushed_out[0] = '\0'; }
     if (p == NULL || !al_ok(host)) { return FIRC_AL_ASK_BUSY; }
     const al_c_t *c = al_c_find(p, host);
     if (c != NULL && c->until > now) { return FIRC_AL_ASK_CACHED; }
     if (al_inflight(p, host, now)) { return FIRC_AL_ASK_QUEUED; }
-    firc_al_ask_t ask = al_add(p, host, AL_NOTE);
+    firc_al_ask_t ask = al_add(p, host, AL_NOTE, pushed_out);
     al_q_t *e = ask == FIRC_AL_ASK_QUEUED ? al_q_find(p, host) : NULL;
     if (e != NULL) { e->by_domain = by_domain; }
     return ask;
 }
 
-firc_al_ask_t firc_al_probes_request(firc_al_probes_t *p, const char *host, int64_t now) {
+firc_al_ask_t firc_al_probes_request(firc_al_probes_t *p, const char *host, int64_t now,
+                                     char pushed_out[FIRC_AUTOLIST_NAME_MAX]) {
+    if (pushed_out != NULL) { pushed_out[0] = '\0'; }
     if (p == NULL || !al_ok(host)) { return FIRC_AL_ASK_BUSY; }
     const al_c_t *c = al_c_find(p, host);
     if (al_inflight(p, host, now) || (c != NULL && c->at > now - FIRC_AUTOLIST_PROBE_HOST_SECS)) {
         return FIRC_AL_ASK_BUSY;
     }
     if (al_used(p, now) >= FIRC_AUTOLIST_PROBES_PER_HOUR) { return FIRC_AL_ASK_FULL; }
-    return al_add(p, host, AL_USER);
+    return al_add(p, host, AL_USER, pushed_out);
 }
 
-firc_al_ask_t firc_al_probes_recheck(firc_al_probes_t *p, const char *host, int64_t now) {
+firc_al_ask_t firc_al_probes_recheck(firc_al_probes_t *p, const char *host, int64_t now,
+                                     char pushed_out[FIRC_AUTOLIST_NAME_MAX]) {
+    if (pushed_out != NULL) { pushed_out[0] = '\0'; }
     if (p == NULL || !al_ok(host) || al_inflight(p, host, now)) { return FIRC_AL_ASK_BUSY; }
-    return al_add(p, host, AL_RECHECK);
+    return al_add(p, host, AL_RECHECK, pushed_out);
 }
 
 static bool al_before(const al_q_t *a, const al_q_t *b) {

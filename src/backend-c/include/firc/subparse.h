@@ -13,7 +13,6 @@ const char *firc_sub_detect_type(const char *pattern);
 /* Like firc_sub_detect_type, but *oom (set false first) distinguishes "nothing fits" from an allocation failure. */
 const char *firc_sub_detect_type_checked(const char *pattern, bool *oom);
 
-/* Parses a raw list; every rule gets a random unique id and enable=true. */
 firc_err_t firc_sub_parse_rules(const char *list, firc_sub_rules_t *out);
 
 /* Like firc_sub_parse_rules, plus how many lines made nothing (out_dropped may be NULL). */
@@ -41,17 +40,6 @@ firc_err_t firc_sub_parse_rules_stats(const char *list, size_t len, firc_sub_rul
 
 /* True when body is a compiled sing-box rule-set (.srs): binary, so a NUL in it is no reason to refuse it. */
 bool firc_sub_body_is_srs(const char *body, size_t len);
-
-/* Parses list, then carries id/enable/type from existing for rules with identical text. */
-firc_err_t firc_sub_refresh_rules(const char *list, size_t len, const firc_sub_rules_t *existing,
-                                  firc_sub_rules_t *out);
-
-/* Like firc_sub_refresh_rules split out for pre-parsed rs; rs is mutated even on error, caller still owns it. */
-firc_err_t firc_sub_rules_inherit(firc_sub_rules_t *rs, const firc_sub_rules_t *existing);
-
-/* Order-insensitive multiset compare incl. id/enable; FIRC_ERR_NOMEM means "could not tell", not "changed". */
-firc_err_t firc_sub_same_rules_checked(const firc_sub_rules_t *left, const firc_sub_rules_t *right,
-                                       bool *same);
 
 /* enable is the owner's; the rest is read from the list. */
 bool firc_sub_is_due(bool enable, const firc_group_list_t *l, int64_t now_unix);

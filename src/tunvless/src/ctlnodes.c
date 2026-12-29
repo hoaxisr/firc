@@ -26,6 +26,10 @@ static struct {
     int *idx;
     size_t n;
     int told_full;
+    int hand, head;
+    unsigned done;
+    int *last;
+    size_t last_n;
     char **xh;
     size_t xn;
 } g_cn = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
@@ -169,6 +173,24 @@ void ctln_pin_extra(char **hosts, size_t n) {
     free(mine);
 }
 
+static void finish(const struct ctln_job *j) {
+    int *ok = malloc((j->n ? j->n : 1) * sizeof(*ok));
+    size_t m = 0;
+    for (size_t k = 0; ok && j->ok && k < j->n; k++)
+        if (j->ok[k]) ok[m++] = j->idx[k];
+    pthread_mutex_lock(&g_cn.mu);
+    g_cn.done = j->seq;
+    free(g_cn.last);
+    g_cn.last = ok;
+    g_cn.last_n = m;
+    int c = g_cn.posted == j->seq ? g_cn.hand - 1 : -1, in = 0;
+    if (c >= 0) g_cn.hand = 0;
+    for (size_t k = 0; k < m; k++) in |= ok[k] == c;
+    pthread_mutex_unlock(&g_cn.mu);
+    if (c >= 0 && (in || !ok)) g_cn.h.first(c);
+    else if (c >= 0) g_cn.h.first_lost(c);
+}
+
 static void *resolver(void *arg) {
     (void)arg;
     for (;;) {
@@ -190,6 +212,7 @@ static void *resolver(void *arg) {
         pthread_mutex_unlock(&g_cn.mu);
         j.ok = calloc(j.n ? j.n : 1, 1);
         if (j.ok) apply(&j);
+        finish(&j);
         free(j.ok);
         free((void *)j.idx);
     }
@@ -289,6 +312,12 @@ static int command(FILE *in, char **line, size_t *cap) {
     }
     if (over)
         fprintf(stderr, LOG_W "nodes over %zu bytes — the lines after that are left out\n", VLESS_CTL_NODES_MAX);
+    pthread_mutex_lock(&g_cn.mu);
+    int moved = g_cn.head != (n ? idx[0] + 1 : 0);
+    g_cn.head = n ? idx[0] + 1 : 0;
+    if (g_cn.hand != g_cn.head) g_cn.hand = 0;
+    pthread_mutex_unlock(&g_cn.mu);
+    if (moved && g_cn.h.first) g_cn.h.first(-1);
     g_cn.h.ack(&(struct ctln_ack){ lineno, n, refused, nodes_count() });
     post(idx, n);
     return 0;
@@ -328,6 +357,30 @@ static int wake(FILE *in, char **line, size_t *cap) {
     }
     fprintf(stderr, LOG_W "stdin closed in the middle of a wake command — it is dropped\n");
     free(idx);
+    return -1;
+}
+
+static int first_cmd(FILE *in, char **line, size_t *cap) {
+    int i = -1;
+    size_t lines = 0;
+    ssize_t len;
+    while ((len = getline(line, cap, in)) > 0) {
+        while (len > 0 && ((*line)[len - 1] == '\n' || (*line)[len - 1] == '\r')) (*line)[--len] = 0;
+        if (len == 0) {
+            pthread_mutex_lock(&g_cn.mu);
+            const char *bad = lines != 1 ? "not one link" : i < 0 ? "no such node" : i + 1 != g_cn.head ? "not first in the list" : NULL;
+            int wait = !bad && g_cn.done != g_cn.posted, in = 0;
+            if (wait) g_cn.hand = i + 1;
+            for (size_t k = 0; !bad && !wait && k < g_cn.last_n; k++) in |= g_cn.last[k] == i;
+            pthread_mutex_unlock(&g_cn.mu);
+            if (bad) fprintf(stderr, LOG_W "first: %s — ignored\n", bad);
+            else if (!wait && in) g_cn.h.first(i);
+            else if (!wait) g_cn.h.first_lost(i);
+            return 0;
+        }
+        if (++lines == 1) i = nodes_find(*line);
+    }
+    fprintf(stderr, LOG_W "stdin closed in the middle of a first command — it is dropped\n");
     return -1;
 }
 
@@ -398,6 +451,14 @@ static int list_cmd(const char *line) {
     return 1;
 }
 
+static int flows_cmd(const char *line) {
+    uint32_t req;
+    const char *rest;
+    if (!g_cn.h.flows || strncmp(line, "flows ", 6) || !req_of(line + 6, &req, &rest) || *rest) return 0;
+    g_cn.h.flows(req);
+    return 1;
+}
+
 static int forget_cmd(const char *line) {
     uint32_t req;
     const char *rest;
@@ -435,6 +496,8 @@ void ctln_read(FILE *in) {
             r = ctlinb_read_cmd(in, &line, &cap);
         } else if (!strcmp(line, "wake")) {
             r = wake(in, &line, &cap);
+        } else if (g_cn.h.first && !strcmp(line, "first")) {
+            r = first_cmd(in, &line, &cap);
         } else if (g_cn.h.svc && (!strcmp(line, "svc") || !strncmp(line, "svc ", 4))) {
             char head[16];
             snprintf(head, sizeof head, "%s", line[3] ? line + 4 : "");
@@ -450,10 +513,13 @@ void ctln_read(FILE *in) {
         } else if (!strcmp(line, "net")) {
             if (g_cn.h.net) g_cn.h.net();
             continue;
+        } else if (!strcmp(line, "order")) {
+            if (g_cn.h.order) g_cn.h.order();
+            continue;
         } else if (!strcmp(line, "fallback up") || !strcmp(line, "fallback down")) {
             if (g_cn.h.fallback) g_cn.h.fallback(line[9] == 'u');
             continue;
-        } else if (list_cmd(line) || forget_cmd(line)) {
+        } else if (list_cmd(line) || forget_cmd(line) || flows_cmd(line)) {
             continue;
         } else {
             fprintf(stderr, LOG_W "stdin: unknown command — ignored\n");

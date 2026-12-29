@@ -92,6 +92,7 @@ const MIXED = [
     qtype: "A",
     rcode: "NOERROR",
     decision: "no-match",
+    fakes: [],
     reals: [],
   },
   {
@@ -210,7 +211,7 @@ test("a DNS event is shown, and clicking its client filters to that client", asy
       rcode: "NOERROR",
       decision: "issued",
       group: { id: "g1", name: "media" },
-      fake: "198.18.0.5",
+      fakes: ["198.18.0.5"],
       reals: ["142.250.1.1"],
     },
     {
@@ -222,6 +223,7 @@ test("a DNS event is shown, and clicking its client filters to that client", asy
       qtype: "A",
       rcode: "NOERROR",
       decision: "no-match",
+      fakes: [],
       reals: [],
     },
     {
@@ -237,7 +239,7 @@ test("a DNS event is shown, and clicking its client filters to that client", asy
   await page.getByRole("tab", { name: "Journal" }).click();
   const rows = page.locator(".pane .row");
   await expect(rows).toHaveCount(3);
-  await expect(rows.nth(0)).toContainText("issued 198.18.0.5 (142.250.1.1)");
+  await expect(rows.nth(0)).toContainText("issued 198.18.0.5 → 142.250.1.1");
   await rows.nth(0).getByRole("button", { name: "192.168.1.42" }).click();
   await expect(rows).toHaveCount(1);
   await expect(rows.nth(0)).toContainText("youtube.com");
@@ -257,6 +259,7 @@ test("a blocked row ends with a red 'blocked: 0.0.0.0'", async ({ page }) => {
       decision: "blocked",
       resolver: "local",
       group: { id: "a0a0a0a0", name: "Ads" },
+      fakes: [],
       reals: [],
     },
     {
@@ -270,6 +273,7 @@ test("a blocked row ends with a red 'blocked: 0.0.0.0'", async ({ page }) => {
       decision: "blocked",
       resolver: "local",
       group: { id: "a0a0a0a1", name: "blocked: REFUSED" },
+      fakes: [],
       reals: [],
     },
     {
@@ -283,6 +287,7 @@ test("a blocked row ends with a red 'blocked: 0.0.0.0'", async ({ page }) => {
       decision: "blocked",
       resolver: "local",
       group: { id: "a0a0a0a0", name: "Ads" },
+      fakes: [],
       reals: [],
     },
   ]);
@@ -330,7 +335,7 @@ test("a DNS row names the device that asked, beside its address", async ({ page 
       rcode: "NOERROR",
       decision: "issued",
       group: { id: "g1", name: "media" },
-      fake: "198.18.0.5",
+      fakes: ["198.18.0.5"],
       reals: ["142.250.1.1"],
     },
     {
@@ -342,6 +347,7 @@ test("a DNS row names the device that asked, beside its address", async ({ page 
       qtype: "A",
       rcode: "NOERROR",
       decision: "no-match",
+      fakes: [],
       reals: [],
     },
   ]);
@@ -386,7 +392,7 @@ test("typing in the search field filters by client, name or message", async ({ p
       rcode: "NOERROR",
       decision: "issued",
       group: { id: "g1", name: "media" },
-      fake: "198.18.0.5",
+      fakes: ["198.18.0.5"],
       reals: ["142.250.1.1"],
     },
     {
@@ -398,6 +404,7 @@ test("typing in the search field filters by client, name or message", async ({ p
       qtype: "A",
       rcode: "NOERROR",
       decision: "no-match",
+      fakes: [],
       reals: [],
     },
     {
@@ -441,7 +448,7 @@ test("clicking a row's name fills the search field", async ({ page }) => {
       rcode: "NOERROR",
       decision: "issued",
       group: { id: "g1", name: "media" },
-      fake: "198.18.0.5",
+      fakes: ["198.18.0.5"],
       reals: ["142.250.1.1"],
     },
     {
@@ -453,6 +460,7 @@ test("clicking a row's name fills the search field", async ({ page }) => {
       qtype: "A",
       rcode: "NOERROR",
       decision: "no-match",
+      fakes: [],
       reals: [],
     },
   ]);
@@ -829,7 +837,7 @@ test.describe("the journal's group filter", () => {
         rcode: "NOERROR",
         decision: "issued",
         group: { id: "c3c3c3c3", name: "gone" },
-        fake: "198.18.0.5",
+        fakes: ["198.18.0.5"],
         reals: ["142.250.1.1"],
       },
     ]);
@@ -1028,7 +1036,7 @@ test("the header has one toolbar row: search, Фильтр, pause, clear", async
   await page.goto("/journal");
   await expect(page.locator(".pane .row")).toHaveCount(4);
   const controls = [
-    page.getByPlaceholder("клиент, имя или туннель"),
+    page.getByPlaceholder("клиент, домен или туннель"),
     page.getByRole("button", { name: /^Фильтр/ }),
     page.getByRole("button", { name: "Пауза", exact: true }),
     page.getByRole("button", { name: "Очистить вид", exact: true }),
@@ -1115,8 +1123,9 @@ test("Events has no Утечки source", async ({ page }) => {
   await expect(panel.getByText("Утечки")).toHaveCount(0);
 });
 
-// Catches a sub-tab label that wraps or spills past a phone's width, the long Russian label kept there, or the English names wrong.
-test("at 360 px the four tabs fit and the second reads Статистика", async ({ page }) => {
+test("at 360 px all five tabs are on the screen and the second reads Статистика", async ({
+  page,
+}) => {
   await page.addInitScript(() => {
     if (!localStorage.getItem("locale")) {
       localStorage.setItem("locale", JSON.stringify({ value: "ru" }));
@@ -1126,10 +1135,11 @@ test("at 360 px the four tabs fit and the second reads Статистика", as
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto("/journal");
   const tabs = page.locator(".subtabs").getByRole("tab");
-  await expect(tabs).toHaveCount(4);
+  await expect(tabs).toHaveCount(5);
   await expect(tabs.nth(1)).toHaveText("Статистика запросов");
-  await expect(tabs.nth(2)).toHaveText("Не открываются");
-  await expect(tabs.nth(3)).toHaveText("Захват");
+  await expect(tabs.nth(2)).toHaveText("Соединения");
+  await expect(tabs.nth(3)).toHaveText("Не открываются");
+  await expect(tabs.nth(4)).toHaveText("Захват");
   await page.setViewportSize({ width: 360, height: 740 });
   await expect(tabs.nth(1)).toHaveText("Статистика");
   await expect(tabs.nth(0)).toHaveText("События");
@@ -1139,7 +1149,7 @@ test("at 360 px the four tabs fit and the second reads Статистика", as
   for (const b of boxes) {
     expect(b.fits).toBe(true);
     expect(b.r.right).toBeLessThanOrEqual(360);
-    expect(Math.abs(b.r.top - boxes[0].r.top)).toBeLessThan(1);
+    expect(b.r.left).toBeGreaterThanOrEqual(0);
   }
   const wide = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
@@ -1147,9 +1157,9 @@ test("at 360 px the four tabs fit and the second reads Статистика", as
   expect(wide).toBeLessThanOrEqual(0);
   await page.evaluate(() => localStorage.setItem("locale", JSON.stringify({ value: "en" })));
   await page.reload();
-  await expect(tabs).toHaveText(["Events", "Stats", "Not opening", "Capture"]);
+  await expect(tabs).toHaveText(["Events", "Stats", "Connections", "Not opening", "Capture"]);
   await page.setViewportSize({ width: 1280, height: 800 });
-  await expect(tabs).toHaveText(["Events4", "DNS stats", "Not opening", "Capture"]);
+  await expect(tabs).toHaveText(["Events4", "DNS stats", "Connections", "Not opening", "Capture"]);
 });
 
 // Catches Clear view leaving the rows it was asked to drop.
@@ -1214,7 +1224,7 @@ test("at 360 px the search placeholder ends in an ellipsis", async ({ page }) =>
   await shell(page, MIXED);
   await page.setViewportSize({ width: 360, height: 740 });
   await page.goto("/journal");
-  const input = page.getByRole("searchbox", { name: "клиент, имя или туннель" });
+  const input = page.getByRole("searchbox", { name: "клиент, домен или туннель" });
   const look = await input.evaluate((el: HTMLInputElement) => {
     const cs = getComputedStyle(el);
     const ctx = document.createElement("canvas").getContext("2d")!;

@@ -18,6 +18,7 @@ typedef struct {
     firc_capture_ctx_t capture;
     firc_update_api_ctx_t update;
     firc_auth_ctx_t auth;
+    firc_changes_ctx_t changes;
     firc_api_ctxs_t ctxs;
 } rx_t;
 
@@ -38,7 +39,8 @@ static bool rx_up(rx_t *r)
     firc_config_init_defaults(&r->cfg);
     firc_app_deps_t deps = {.cfg = &r->cfg, .loop = r->loop};
     r->groups.app = firc_app_create(&deps);
-    r->ctxs = (firc_api_ctxs_t){&r->system, &r->groups, &r->tunnels, &r->capture, &r->update, &r->auth};
+    r->ctxs = (firc_api_ctxs_t){&r->system, &r->groups, &r->tunnels, &r->capture, &r->update, &r->auth,
+                                 &r->changes};
     return r->groups.app != NULL;
 }
 

@@ -18,7 +18,7 @@
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
-static int g_release[8], g_holding[8];
+static int g_release[10], g_holding[10];
 
 static int g_six_resolves, g_dlpin_resolves;
 
@@ -134,6 +134,37 @@ static int on_wake(const int *idx, size_t n) {
     return 0;
 }
 
+static int g_first_calls, g_first_idx[64], g_lost_calls, g_lost_idx;
+static void on_first(int idx) {
+    pthread_mutex_lock(&g_mu);
+    if (g_first_calls < 64) g_first_idx[g_first_calls] = idx;
+    g_first_calls++;
+    pthread_mutex_unlock(&g_mu);
+}
+
+static void on_first_lost(int idx) {
+    pthread_mutex_lock(&g_mu);
+    g_lost_idx = idx;
+    g_lost_calls++;
+    pthread_mutex_unlock(&g_mu);
+}
+
+static int firsts_of(int mark, int v) {
+    int n = 0;
+    pthread_mutex_lock(&g_mu);
+    for (int k = mark; k < g_first_calls && k < 64; k++) n += g_first_idx[k] == v;
+    pthread_mutex_unlock(&g_mu);
+    return n;
+}
+
+static int idx_link(char *l) {
+    size_t n = strlen(l);
+    l[n - 1] = 0;
+    int i = nodes_find(l);
+    l[n - 1] = '\n';
+    return i;
+}
+
 static char g_epochs[8][32];
 static int g_epoch_n, g_clear_n;
 
@@ -149,7 +180,13 @@ static void on_clear(void) {
     pthread_mutex_unlock(&g_mu);
 }
 
-static int g_net_n;
+static int g_net_n, g_order_n;
+
+static void on_order(void) {
+    pthread_mutex_lock(&g_mu);
+    g_order_n++;
+    pthread_mutex_unlock(&g_mu);
+}
 
 static void on_net(void) {
     pthread_mutex_lock(&g_mu);
@@ -380,7 +417,7 @@ int main(void) {
     transport_pin_host("dlpin1");
     struct cm_addr pool = cm_v4(htonl(0xc6120000u)), fake1 = cm_v4(htonl(0xc6120001u)), fake3 = cm_v4(htonl(0xc6120003u));
     ctlmap_init(&pool, 15, &(struct cm_addr){ { 0 } }, 0);
-    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear, on_fallback, on_refused, on_svc, on_net, on_names_cmd, on_names_ack, on_list, on_forget };
+    static const struct ctln_hooks h = { on_select, on_ack, on_full, 2000, on_map_ack, on_wake, on_epoch, on_clear, on_fallback, on_refused, on_svc, on_net, on_names_cmd, on_names_ack, on_list, on_forget, on_order, on_first, on_first_lost, NULL };
     check("resolver thread started", 0, ctln_start(&h));
     int p[2];
     if (pipe(p) != 0) return 2;
@@ -402,13 +439,14 @@ int main(void) {
     check("close posted, not acked", 1,
           ctlmap_take_closes(cb, cl, 2, NULL) == 1 && !memcmp(&cb[0], &pool, sizeof pool) && cl[0] == 120);
     put("epoch eth3\nepoch a/b\nepoch \xc3\xa9th\nepoch e\x01h\nepoch abcdefghijklmno\n"
-        "epoch abcdefghijklmnop\nepoch\nepoch \nepoch a b\nclear\nclear x\nnet\nnetx\nmap\n198.18.0.4 1.2.3.4\n\n");
+        "epoch abcdefghijklmnop\nepoch\nepoch \nepoch a b\nclear\nclear x\nnet\nnetx\norder\norder x\norders\nmap\n198.18.0.4 1.2.3.4\n\n");
     check("verbs read in order before the next map", 3, wait_for(&g_map_ack_n, 3, 1000));
     pthread_mutex_lock(&g_mu);
     check("epoch verb: two tokens passed", 2, g_epoch_n);
     check_str("epoch verb: a plain token", "eth3", g_epochs[0]);
     check_str("epoch verb: 15 bytes accepted", "abcdefghijklmno", g_epochs[1]);
     check("clear verb: exactly one clear", 1, g_clear_n);
+    check("order verb: exactly one order", 1, g_order_n);
     check("the_net_line_calls_the_net_hook_once", 1, g_net_n);
     check("the_net_line_calls_no_wake_hook", 0, g_wake_calls);
     pthread_mutex_unlock(&g_mu);
@@ -664,6 +702,59 @@ int main(void) {
     check("t_wake_reads_links", 1,
           i1 >= 0 && g_ack_n == acks + 2 && g_acks[acks] == 2 && g_acks[acks + 1] == 1 && g_wake_calls == 1 &&
               g_wake_n == 1 && g_wake_idx[0] == i1);
+    settle();
+
+    acks = g_ack_n;
+    char f0[256], f1[256], fb[256], fh8[256], fh9[256], fbuf[4096];
+    link_of(f0, sizeof f0, "pinned1", "first0");
+    link_of(f1, sizeof f1, "pinned1", "first1");
+    link_of(fb, sizeof fb, "badf", "firstb");
+    link_of(fh8, sizeof fh8, "hold8", "firsth8");
+    link_of(fh9, sizeof fh9, "hold9", "firsth9");
+    int mark = g_first_calls;
+    snprintf(fbuf, sizeof fbuf, "nodes\n%s%s\n", f1, f0);
+    put(fbuf);
+    wait_for(&g_ack_n, acks + 1, 2000);
+    settle();
+    int i0 = idx_link(f0), j1 = idx_link(f1);
+    snprintf(fbuf, sizeof fbuf, "first\n%s\nfirst\n%s\nfirst\n%s%s\nfirst\n%s\n", f1, wx, f0, f1, f0);
+    put(fbuf);
+    settle();
+    check("t_first_reads_the_link_first_in_the_list", 1,
+          i0 >= 0 && j1 >= 0 && firsts_of(mark, j1) == 1 && firsts_of(mark, i0) == 0);
+
+    mark = g_first_calls;
+    snprintf(fbuf, sizeof fbuf, "nodes\n%s%s\nfirst\n%s\n", f0, fh8, f0);
+    put(fbuf);
+    settle();
+    int waited = firsts_of(mark, i0) == 0;
+    release(8);
+    settle();
+    check("t_first_waits_for_the_list_in_flight", 1, waited && firsts_of(mark, i0) == 1);
+
+    mark = g_first_calls;
+    int lost9 = g_lost_calls;
+    snprintf(fbuf, sizeof fbuf, "nodes\n%s%s\nfirst\n%s\nnodes\n%s%s\n", f0, fh9, f0, f1, fh9);
+    put(fbuf);
+    settle();
+    release(9);
+    settle();
+    check("t_first_cancelled_by_another_node_on_top", 1, firsts_of(mark, i0) == 0 && firsts_of(mark, -1) >= 1 && g_lost_calls == lost9);
+
+    mark = g_first_calls;
+    int lost = g_lost_calls;
+    snprintf(fbuf, sizeof fbuf, "nodes\n%s%s\nfirst\n%s\n", fb, f1, fb);
+    put(fbuf);
+    settle();
+    int ib = idx_link(fb);
+    pthread_mutex_lock(&g_mu);
+    int lost_once = ib >= 0 && g_lost_calls == lost + 1 && g_lost_idx == ib;
+    pthread_mutex_unlock(&g_mu);
+    snprintf(fbuf, sizeof fbuf, "nodes\n%s\nnodes\n%s%s\n", f1, fb, f1);
+    put(fbuf);
+    settle();
+    check("t_first_unresolved_is_lost_once_and_never_taken", 1,
+          lost_once && g_lost_calls == lost + 1 && firsts_of(mark, ib) == 0);
     settle();
 
     pubs = g_pub_n;

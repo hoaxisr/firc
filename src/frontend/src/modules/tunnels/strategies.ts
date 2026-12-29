@@ -3,6 +3,7 @@ import type {
   RuleStrategy,
   StrategyFound,
   StrategyNote,
+  StrategyOrder,
   StrategyPart,
   StrategyProto,
   StrategyRow,
@@ -33,6 +34,54 @@ function offered(row: StrategyRow, proto: StrategyProto): boolean {
 
 const byName = (a: string, b: string) =>
   a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+
+export const BUILT_IN = "*";
+
+export const slows = ({ parts }: { parts?: StrategyPart[] }) =>
+  (parts ?? []).some(({ kind }) => kind === "window");
+
+export function placed(names: readonly string[], order?: StrategyOrder): string[] {
+  if (!order) return [...[...names].sort(byName), BUILT_IN];
+  const here = new Set(names);
+  const told = new Set([...order.above, ...order.below]);
+  const kept = (list: string[]) => list.filter((name) => here.has(name));
+  return [
+    ...names.filter((name) => !told.has(name)).sort(),
+    ...kept(order.above),
+    BUILT_IN,
+    ...kept(order.below),
+  ];
+}
+
+export function orderOf(list: readonly string[]): StrategyOrder {
+  const at = list.indexOf(BUILT_IN);
+  return { above: list.slice(0, at), below: list.slice(at + 1) };
+}
+
+export function stepped(list: readonly string[], item: string, by: -1 | 1): string[] {
+  const from = list.indexOf(item);
+  const to = from + by;
+  if (from < 0 || to < 0 || to >= list.length) return [...list];
+  const next = [...list];
+  [next[from], next[to]] = [next[to], next[from]];
+  return next;
+}
+
+export function placeText(list: readonly string[], item: string, t: T): string {
+  const n = String(list.indexOf(item) + 1);
+  const m = String(list.length);
+  if (item === BUILT_IN) {
+    return t("Built-in strategies: place {n} of {m}").replace("{n}", n).replace("{m}", m);
+  }
+  const side =
+    list.indexOf(item) < list.indexOf(BUILT_IN)
+      ? t("{name}: place {n} of {m}, before the built-in ones")
+      : t("{name}: place {n} of {m}, after the built-in ones");
+  return side
+    .replace("{name}", () => item)
+    .replace("{n}", n)
+    .replace("{m}", m);
+}
 
 function byKindThenNumber(a: StrategyOption, b: StrategyOption): number {
   const ka = RANK[a.value.split(":")[0]] ?? 9;
@@ -127,7 +176,7 @@ export function withKeys<T>(items: readonly T[], keyOf: (item: T) => string) {
 function cutPlace(marker: string, t: T): string {
   if (/^\d+$/.test(marker)) {
     return Number(marker) <= 8
-      ? t("at the start")
+      ? t("at the beginning")
       : t("after byte {n}").replace("{n}", () => marker);
   }
   if (/^-\d+$/.test(marker)) return t("near the end");
@@ -506,9 +555,10 @@ function pinnedText(groups: readonly string[], t: T): string {
 export function statusOf(row: StrategyRow, running: boolean, t: T, locale: string): StrategyStatus {
   const { tried, won, names } = row.stats ?? { tried: 0, won: 0, names: [] };
   const pinned = row.groups?.length ? pinnedText(row.groups, t) : "";
+  const slow = slows(row) ? `. ${t("Slows down the connection")}` : "";
   const line = (tone: StrategyStatus["tone"], text: string): StrategyStatus => ({
     tone,
-    text: pinned ? `${text}. ${pinned}` : text,
+    text: (pinned ? `${text}. ${pinned}` : text) + slow,
   });
   if (isRefused(row)) return line("warn", rowReason(row, t));
   if (!running) return line("idle", t("Results show while the tunnel is on"));
@@ -521,7 +571,8 @@ export function statusOf(row: StrategyRow, running: boolean, t: T, locale: strin
   if (pinned) {
     return {
       tone: "idle",
-      text: t("{pinned}, results of pinned ones do not count").replace("{pinned}", () => pinned),
+      text:
+        t("{pinned}, results of pinned ones do not count").replace("{pinned}", () => pinned) + slow,
     };
   }
   return line("idle", t("Not tried in the last 24 hours"));
@@ -562,6 +613,16 @@ export function refusalReason(message: string, t: T, tunnel = ""): string {
   }
   if (code === "taken") return reasonText(code, arg || name, error, t);
   return name ? oneReason(code, arg, error, t) : reasonText(code, arg, error, t);
+}
+
+export function orderReason(message: string, t: T): string {
+  const { code, arg = "" } = refusalOf(message);
+  const named = (text: string) => text.replace("{arg}", () => arg);
+  if (code === "unknown") return named(t("The router has no strategy {arg}: it was deleted"));
+  if (code === "twice") return named(t("{arg} stands in the order twice"));
+  if (code === "name") return named(t("{arg} is not a strategy name"));
+  if (code === "io" || code === "other") return t("The router could not write the order");
+  return refusalReason(message, t);
 }
 
 export function fileReason(message: string, t: T): string {

@@ -203,23 +203,28 @@ export function blockedPart(e: DnsEvent, t: (s: string) => string): string | nul
   return t("blocked: {code}").replace("{code}", () => code);
 }
 
+const moreTail = (e: DnsEvent, t: (s: string) => string) =>
+  e.more ? ` ${t("and {n} more").replace("{n}", String(e.more))}` : "";
+
 function decisionTail(e: DnsEvent, t: (s: string) => string, names?: GroupNames): string {
   const head = `${e.qtype} →`;
   const group = groupLabel(e.group, names);
   switch (e.decision) {
     case "issued": {
-      if (e.fake === undefined) {
+      if (!e.fakes.length) {
         return `${head} ${group}${t("issued, but no address of this family in the answer")}`;
       }
-      const reals = e.reals.length ? ` (${e.reals.join(", ")})` : "";
-      return `${head} ${group}${t("issued")} ${e.fake}${reals}`;
+      const pairs = e.fakes.map((fake, i) =>
+        e.reals[i] ? `${fake}\u00a0→\u00a0${e.reals[i]}` : fake,
+      );
+      return `${head} ${group}${t("issued")} ${pairs.join(", ")}${moreTail(e, t)}`;
     }
     case "no-match":
       return `${head} ${t("no group, answered as is")}`;
     case "not-covered":
       return `${head} ${group}${t("this client is not in the group's devices")}`;
     case "pool-refused":
-      return `${head} ${group}${t("pool refused, answered")} ${e.fake ?? ""}`;
+      return `${head} ${group}${t("pool refused, answered")} ${e.fakes[0] ?? ""}`;
     case "passed":
       if (e.rcode !== "NOERROR") return `${head} ${group}${t("passed")}, ${e.rcode}`;
       if (e.group && (e.qtype === "HTTPS" || e.qtype === "SVCB"))
@@ -233,7 +238,7 @@ function decisionTail(e: DnsEvent, t: (s: string) => string, names?: GroupNames)
     case "hosts": {
       const reals = e.reals.length ? ` ${e.reals.join(", ")}` : "";
       const rcode = e.rcode !== "NOERROR" ? `, ${e.rcode}` : "";
-      return `${head} ${group}${t("own answer")}${reals}${rcode}`;
+      return `${head} ${group}${t("own answer")}${reals}${moreTail(e, t)}${rcode}`;
     }
     case "https-cut":
       return `${head} ${group}${t("HTTPS stripped")}`;

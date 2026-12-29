@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "firc/regdomain.h"
+#include "firc/stamp.h"
 
 typedef struct {
     bool used;
@@ -310,6 +311,7 @@ static const firc_autolist_params_t defaults = {
     FIRC_AUTOLIST_FAIL_THRESHOLD,
     FIRC_AUTOLIST_FAIL_SECS,
     FIRC_AUTOLIST_RETRANS_THRESHOLD,
+    false,
 };
 
 firc_autolist_t *firc_autolist_new(void) {
@@ -330,6 +332,7 @@ void firc_autolist_set_params(firc_autolist_t *a, const firc_autolist_params_t *
     a->p.fail_threshold = p->fail_threshold ? p->fail_threshold : defaults.fail_threshold;
     a->p.fail_secs = p->fail_secs ? p->fail_secs : defaults.fail_secs;
     a->p.retrans_threshold = p->retrans_threshold ? p->retrans_threshold : defaults.retrans_threshold;
+    a->p.keep_subdomains = p->keep_subdomains;
 }
 
 static bool tally_live(const firc_autolist_t *a, const tally_t *t, int64_t now) {
@@ -654,6 +657,7 @@ static domain_t *flow_named_domain(firc_autolist_t *a, const flow_t *f, bool tak
 }
 
 static domain_t *domain_credit(firc_autolist_t *a, const flow_t *f, const host_t *h, kind_t kind, int64_t now) {
+    if (a->p.keep_subdomains) { return NULL; }
     domain_t *d = h != NULL ? domain_find(a, h->name, true, now) : flow_named_domain(a, f, true, now);
     if (d == NULL) { return NULL; }
     d->seen = now;
@@ -1070,12 +1074,27 @@ static bool addr_hidden(const firc_autolist_t *a, const firc_autolist_addr_t *r,
     return false;
 }
 
+const firc_autolist_addr_t *firc_autolist_address_at(const firc_autolist_t *a, int64_t now, size_t i) {
+    return i < ROWS && addr_live(a, i, now) && !addr_hidden(a, &a->addr[i], now) ? &a->addr[i] : NULL;
+}
+
+uint64_t firc_autolist_addr_stamp(const firc_autolist_addr_t *a) {
+    bool bypass = a->outcome == FIRC_AL_OUTCOME_BYPASS;
+    uint64_t h = firc_stamp_bytes(FIRC_STAMP_START, a->server.b, a->server.len);
+    h = firc_stamp_num(h, a->port);
+    h = firc_stamp_num(h, a->proto);
+    h = firc_stamp_str(h, a->name);
+    h = firc_stamp_num(h, a->outcome);
+    h = firc_stamp_num(h, bypass ? a->how : a->why);
+    return firc_stamp_str(h, bypass ? a->group : "");
+}
+
 size_t firc_autolist_addresses(const firc_autolist_t *a, int64_t now, firc_autolist_addr_t *out, size_t cap) {
     if (a == NULL) { return 0; }
     size_t order[ROWS] = {0};
     size_t n = 0;
     for (size_t i = 0; i < ROWS; i++) {
-        if (!addr_live(a, i, now) || addr_hidden(a, &a->addr[i], now)) { continue; }
+        if (firc_autolist_address_at(a, now, i) == NULL) { continue; }
         size_t k = n++;
         while (k > 0 && a->addr[order[k - 1]].last_at < a->addr[i].last_at) {
             order[k] = order[k - 1];

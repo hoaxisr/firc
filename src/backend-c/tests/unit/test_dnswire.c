@@ -1020,6 +1020,23 @@ TEST a_message_with_no_question_has_no_queried_name(void)
     PASS();
 }
 
+TEST a_name_with_a_control_or_high_byte_is_not_a_routing_key(void)
+{
+    static const uint8_t odd[] = {0x01, 0x1f, 0x7f, 0x80, 0xff};
+    for (size_t i = 0; i < sizeof(odd); i++) {
+        uint8_t buf[32];
+        const char label[] = {'a', (char)odd[i], 'b', '\0'};
+        const char *q[] = {label};
+        size_t len = build_query(buf, 7, q, 1, FIRC_DNS_TYPE_A);
+        firc_dns_msg_t *msg = NULL;
+        ASSERT_EQ(FIRC_OK, firc_dns_msg_parse(buf, len, &msg));
+        char name[300];
+        ASSERT_FALSE(firc_dns_msg_queried_name(msg, name, sizeof(name)));
+        firc_dns_msg_free(msg);
+    }
+    PASS();
+}
+
 TEST the_root_is_not_a_routing_key(void)
 {
     uint8_t buf[32];
@@ -1209,6 +1226,7 @@ int main(int argc, char **argv)
     RUN_TEST(the_queried_name_is_taken_from_the_question);
     RUN_TEST(a_message_with_no_question_has_no_queried_name);
     RUN_TEST(the_root_is_not_a_routing_key);
+    RUN_TEST(a_name_with_a_control_or_high_byte_is_not_a_routing_key);
     RUN_TEST(an_answer_with_nothing_in_it_gets_an_soa);
     RUN_TEST(an_answer_that_says_something_is_not_filled);
     RUN_TEST(the_routing_key_is_case_folded);

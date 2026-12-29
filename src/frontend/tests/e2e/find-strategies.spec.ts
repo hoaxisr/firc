@@ -211,7 +211,7 @@ test.describe("The dialog that finds strategies", () => {
       "Быстро",
       "example.com открывается по HTTPS и без стратегии. Поищите по QUIC или выберите другой сайт, который у вас не открывается",
     ],
-    ["nowhere.example", "Быстро", "Адрес nowhere.example не найден. Проверьте имя сайта"],
+    ["nowhere.example", "Быстро", "Адрес nowhere.example не найден. Проверьте домен"],
     [
       "nodns.example",
       "Быстро",
@@ -933,7 +933,7 @@ test.describe("The dialog that finds strategies", () => {
     await ui.site.fill("not a site");
     await ui.main.click();
     await expect(ui.dialog.getByRole("alert")).toHaveText(
-      "Это не имя сайта. Введите, например, youtube.com",
+      "Это не домен. Введите, например, youtube.com",
     );
     await expect(ui.site).toBeFocused();
     expect(ui.asked("POST", "/strategy-check")).toEqual([]);

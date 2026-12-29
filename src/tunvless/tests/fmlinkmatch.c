@@ -13,7 +13,36 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include "unit.h"
+
+static int g_calls, g_iovs, g_refuse, g_nomem;
+
+static ssize_t t_send(int fd, const void *d, size_t n, int fl) {
+    if (fl & MSG_DONTWAIT) {
+        g_calls++;
+        if (g_refuse) { errno = EAGAIN; return -1; }
+    }
+    return send(fd, d, n, fl);
+}
+
+static ssize_t t_sendmsg(int fd, const struct msghdr *m, int fl) {
+    g_calls++;
+    if ((int)m->msg_iovlen > g_iovs) g_iovs = (int)m->msg_iovlen;
+    if (g_refuse) { errno = EAGAIN; return -1; }
+    return sendmsg(fd, m, fl);
+}
+
+static void *t_malloc(size_t n) {
+    if (g_nomem && !--g_nomem) return NULL;
+    return malloc(n);
+}
+
+#define send t_send
+#define sendmsg t_sendmsg
+#define malloc t_malloc
 #include "../src/proto/transport/fmlink.c"
+#undef send
+#undef sendmsg
+#undef malloc
 #include "sdpeer.h"
 #if defined(__SANITIZE_ADDRESS__)
 #include <sanitizer/lsan_interface.h>
@@ -606,6 +635,214 @@ static void t_loop_after_due(void) {
     fm_link_free(l);
     close(sv[0]);
     close(sv[1]);
+}
+
+static void tail_pair(int sv[2], int buf) {
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) { perror("socketpair"); exit(2); }
+    if (buf) setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf);
+    timeo(sv[1], 1000, 0);
+}
+
+static struct fm_link *tail_new(void) {
+    struct fm_link *l = fm_link_tail();
+    if (!l) { perror("fm_link_tail"); exit(2); }
+    fm_set_loop(l, 1);
+    return l;
+}
+
+static unsigned char *ramp(size_t n) {
+    unsigned char *d = malloc(n);
+    for (size_t i = 0; i < n; i++) d[i] = (unsigned char)(i * 7 + (i >> 8) * 13 + (i >> 16));
+    return d;
+}
+
+static size_t take(int fd, unsigned char *to, size_t cap) {
+    size_t got = 0;
+    ssize_t r;
+    while (got < cap && (r = recv(fd, to + got, cap - got, MSG_DONTWAIT)) > 0) got += (size_t)r;
+    return got;
+}
+
+static void t_tail_full_socket(void) {
+    int sv[2], nx;
+    tail_pair(sv, 4608);
+    timeo(sv[0], 0, 2000);
+    struct fm_link *l = tail_new();
+    size_t n = 200000, cut = 90000, got = 0;
+    unsigned char *d = ramp(n), *b = malloc(n);
+    uint64_t t0 = mono_ms();
+    check("tail: a write to a full socket takes all of it", (long)cut, (long)fm_send(l, sv[0], d, cut, 0));
+    check("tail: and does not wait for the peer", 1, mono_ms() - t0 < 1000);
+    check("tail: the rest is held", 1, fm_waits(l));
+    got = take(sv[1], b, n);
+    check("tail: a write behind a tail is taken", (long)(n - cut), (long)fm_send(l, sv[0], d + cut, n - cut, 0));
+    check("tail: and does not pass it", 0, (long)take(sv[1], b + got, n - got));
+    check("tail: held bytes", (long)(n - got), (long)fm_queued(l));
+    int rc = 0;
+    for (int i = 0; i < 10000 && !rc && fm_waits(l); i++) {
+        rc = fm_kick(l, sv[0], 0, &nx);
+        got += take(sv[1], b + got, n - got);
+    }
+    check("tail: flushed without an error", 0, rc);
+    check("tail: nothing waits any more", -1, nx);
+    check("tail: every byte arrived", (long)n, (long)got);
+    check("tail: in order", 0, memcmp(b, d, n));
+    check("tail: nothing held on the thread", 0, (long)g_held);
+    fm_link_free(l);
+    free(d); free(b);
+    close(sv[0]); close(sv[1]);
+}
+
+static void t_tail_iov(void) {
+    int sv[2], nx;
+    tail_pair(sv, 1 << 20);
+    struct fm_link *l = tail_new();
+    size_t n = 17 * 16384 + 1000;
+    unsigned char *d = ramp(n), *b = malloc(n);
+    g_refuse = 1;
+    fm_send(l, sv[0], d, n, 0);
+    check("tail iov: the first kick after a refusal waits for the socket", 0, fm_kick(l, sv[0], 0, &nx));
+    check("tail iov: and says so", 0, nx);
+    g_refuse = 0;
+    g_calls = g_iovs = 0;
+    size_t got = 0;
+    fm_kick(l, sv[0], 0, &nx);
+    got += take(sv[1], b + got, n - got);
+    check("tail iov: 16 pieces at most", 16, g_iovs);
+    check("tail iov: one kick, two calls", 2, g_calls);
+    check("tail iov: every byte arrived", (long)n, (long)got);
+    check("tail iov: in order", 0, memcmp(b, d, n));
+    fm_link_free(l);
+    free(d); free(b);
+    close(sv[0]); close(sv[1]);
+}
+
+static void t_tail_calls(void) {
+    int sv[2], nx;
+    tail_pair(sv, 1 << 20);
+    struct fm_link *l = tail_new();
+    unsigned char d[100], b[400];
+    memset(d, 'a', sizeof d);
+    g_refuse = 1;
+    g_calls = 0;
+    fm_send(l, sv[0], d, sizeof d, 0);
+    check("tail calls: the refused write", 1, g_calls);
+    fm_kick(l, sv[0], 5, &nx);
+    check("tail calls: a refusal just seen is not asked for again", 1, g_calls);
+    check("tail calls: wait for the socket", 0, nx);
+    fm_kick(l, sv[0], 5, &nx);
+    check("tail calls: the next kick asks", 2, g_calls);
+    check("tail calls: refused again, wait again", 0, nx);
+    g_refuse = 0;
+    fm_kick(l, sv[0], 5, &nx);
+    check("tail calls: flushed", 0, fm_waits(l));
+    check("tail calls: the held bytes", 100, (long)take(sv[1], b, sizeof b));
+    fm_send(l, sv[0], d, sizeof d, 0);
+    check("tail calls: after the flush a write goes straight out", 0, fm_waits(l));
+    check("tail calls: and arrives", 100, (long)take(sv[1], b, sizeof b));
+    fm_link_free(l);
+    close(sv[0]); close(sv[1]);
+}
+
+static struct fm_link *tail_with(int fd, const unsigned char *d, size_t n) {
+    struct fm_link *l = tail_new();
+    g_refuse = 1;
+    while (n) {
+        size_t k = n < 65536 ? n : 65536;
+        fm_send(l, fd, d, k, 0);
+        n -= k;
+    }
+    g_refuse = 0;
+    return l;
+}
+
+static void t_tail_room(void) {
+    int sv[2];
+    tail_pair(sv, 0);
+    unsigned char *d = ramp(65536);
+    struct fm_link *l = tail_new();
+    check("tail room: a megabyte at first", 1048576, (long)fm_room(l));
+    check("tail room: no link holds nothing", 0, fm_full(NULL, 1));
+    fm_link_free(l);
+    l = tail_with(sv[0], d, 1000);
+    check("tail room: what is held comes off", 1048576 - 1000 - 8, (long)fm_room(l));
+    check("tail full: udp below 64 KiB", 0, fm_full(l, 1));
+    fm_link_free(l);
+    l = tail_with(sv[0], d, 65536 - 9);
+    check("tail full: udp one byte short", 0, fm_full(l, 1));
+    fm_link_free(l);
+    l = tail_with(sv[0], d, 65536 - 8);
+    check("tail full: udp at 64 KiB", 1, fm_full(l, 1));
+    check("tail full: tcp goes on", 0, fm_full(l, 0));
+
+    struct fm_link *o[8];
+    for (int i = 0; i < 4; i++) o[i] = tail_with(sv[0], d, 1048576 - (i ? 0 : 65529));
+    check("tail room: one byte short of the cap", 4194303, (long)g_held);
+    check("tail room: still the large window", 1048576 - 65536, (long)fm_room(l));
+    fm_send(o[0], sv[0], d, 1, 0);
+    check("tail room: past the cap a link of 64 KiB gets nothing", 0, (long)fm_room(l));
+    struct fm_link *e = tail_new();
+    check("tail room: and an empty one 64 KiB", 65536, (long)fm_room(e));
+    for (int i = 4; i < 8; i++) o[i] = tail_with(sv[0], d, 1048576 - (i == 4));
+    check("tail full: one byte short of twice the cap", 8388607, (long)g_held);
+    check("tail full: tcp still goes on", 0, fm_full(l, 0));
+    fm_send(o[4], sv[0], d, 1, 0);
+    check("tail full: tcp stops at twice the cap", 1, fm_full(l, 0));
+    check("tail full: but not an empty link", 0, fm_full(e, 0));
+    for (int i = 0; i < 8; i++) fm_link_free(o[i]);
+    check("tail room: closed links give it back", 65536 - 8, (long)g_held);
+    fm_link_free(l);
+    fm_link_free(e);
+    check("tail room: all of it", 0, (long)g_held);
+
+    l = tail_with(sv[0], d, 2097152 - 8);
+    check("tail stop: two megabytes end the link", TR_EIO_WANT, (long)fm_send(l, sv[0], d, 1, 0));
+    check_str("tail stop: why", "the send queue is full", fm_why(l));
+    fm_link_free(l);
+    l = tail_with(sv[0], d, 2097152 - 9);
+    check("tail stop: a byte less does not", 1, (long)fm_send(l, sv[0], d, 1, 0));
+    fm_link_free(l);
+    check("tail stop: nothing held", 0, (long)g_held);
+    free(d);
+    close(sv[0]); close(sv[1]);
+}
+
+static void t_tail_errors(void) {
+    int sv[2], nx;
+    tail_pair(sv, 0);
+    unsigned char *d = ramp(65536);
+    struct fm_link *l = tail_with(sv[0], d, 40000);
+    fm_kick(l, sv[0], 0, &nx);
+    close(sv[1]);
+    check("tail error: a closed peer", TR_EIO_WANT, fm_kick(l, sv[0], 0, &nx));
+    check("tail error: stays", TR_EIO_WANT, (long)fm_send(l, sv[0], d, 1, 0));
+    fm_link_free(l);
+    check("tail error: nothing held", 0, (long)g_held);
+    close(sv[0]);
+
+    tail_pair(sv, 0);
+    l = tail_new();
+    g_refuse = 1;
+    g_nomem = 2;
+    check("tail memory: the second chunk fails", TR_EIO_WANT, (long)fm_send(l, sv[0], d, 40000, 0));
+    g_refuse = g_nomem = 0;
+    check_str("tail memory: why", "out of memory for the send queue", fm_why(l));
+    fm_link_free(l);
+    check("tail memory: nothing held", 0, (long)g_held);
+    free(d);
+    close(sv[0]); close(sv[1]);
+}
+
+static void t_masked(void) {
+    struct fm_mask m = mk(1, 1);
+    const struct fm_mask *ms[] = { &m };
+    const struct fm_ops *o[] = { &op_rec };
+    struct fm_link *l = fm_link_new_ops(o, ms, 1), *t = tail_new();
+    check("masked: a mask", 1, fm_masked(l));
+    check("masked: a tail is not one", 0, fm_masked(t));
+    check("masked: nor is no link", 0, fm_masked(NULL));
+    fm_link_free(l);
+    fm_link_free(t);
 }
 
 static void t_errors(void) {
@@ -2491,6 +2728,12 @@ int main(void) {
     t_shape();
     t_loop_after_due();
     t_errors();
+    t_tail_full_socket();
+    t_tail_iov();
+    t_tail_calls();
+    t_tail_room();
+    t_tail_errors();
+    t_masked();
     t_blocking_short_write();
     t_gap_through_lower();
     t_queue_cap();

@@ -17,15 +17,15 @@ static const uint8_t k_tun6[16] = {0xfd, 0x98, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 
 static const uint8_t k_covered6[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
 
 static const firc_ifaddr_t k_addrs[] = {
-    {"br0", AF_INET, 24, false, {192, 168, 1, 1}},
-    {"br1", AF_INET, 24, false, {192, 168, 2, 1}},
-    {"ppp0", AF_INET, 32, false, {203, 0, 113, 7}},
-    {"nwg8", AF_INET, 32, false, {10, 98, 0, 2}},
-    {"br0", AF_INET6, 64, false, {0xfd, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}},
-    {"br0", AF_INET6, 64, false, {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}},
-    {"br1", AF_INET6, 64, false, {0xfd, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}},
-    {"ppp0", AF_INET6, 64, false, {0x20, 0x01, 0x0d, 0xb8, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7}},
-    {"nwg8", AF_INET6, 128, false, {0xfd, 0x98, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}},
+    {"br0", AF_INET, 24, false, {192, 168, 1, 1}, false},
+    {"br1", AF_INET, 24, false, {192, 168, 2, 1}, false},
+    {"ppp0", AF_INET, 32, false, {203, 0, 113, 7}, false},
+    {"nwg8", AF_INET, 32, false, {10, 98, 0, 2}, false},
+    {"br0", AF_INET6, 64, false, {0xfd, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, false},
+    {"br0", AF_INET6, 64, false, {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, false},
+    {"br1", AF_INET6, 64, false, {0xfd, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, false},
+    {"ppp0", AF_INET6, 64, false, {0x20, 0x01, 0x0d, 0xb8, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7}, false},
+    {"nwg8", AF_INET6, 128, false, {0xfd, 0x98, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}, false},
 };
 enum { N_ADDRS = sizeof(k_addrs) / sizeof(k_addrs[0]) };
 static const firc_nf_wans_t k_wans = {.name = {"ppp0"}, .n = 1};
@@ -39,16 +39,28 @@ typedef struct {
     firc_ct_t *ct;
     firc_misrouted_group_t group[2];
     firc_misrouted_t m;
+    firc_nf_nets_t nets;
     size_t unsure;
 } fx_t;
+
+static bool not_a_wan(void *ud, const char *iface, bool peer) {
+    (void)ud;
+    (void)peer;
+    return strcmp(iface, "ppp0") != 0;
+}
+
+static bool nets_of(fx_t *f, const firc_ifaddr_t *addrs, size_t n) {
+    bool fit = false;
+    return firc_nf_nets_from(addrs, n, not_a_wan, NULL, NULL, &f->nets, &fit) == FIRC_OK && fit;
+}
 
 static bool up(fx_t *f) {
     memset(f, 0, sizeof(*f));
     f->group[0] = (firc_misrouted_group_t){.iface = "nwg8", .v4 = k_sub4, .n4 = 2, .v6 = k_sub6, .n6 = 1};
     f->m = (firc_misrouted_t){.groups = f->group, .n_groups = 1, .addrs = k_addrs,
-                              .n_addrs = sizeof(k_addrs) / sizeof(k_addrs[0]), .wans = &k_wans};
+                              .n_addrs = sizeof(k_addrs) / sizeof(k_addrs[0]), .wans = &k_wans, .nets = &f->nets};
     f->kernel = fake_ct_start(&f->ct);
-    return f->kernel != NULL;
+    return nets_of(f, k_addrs, N_ADDRS) && f->nets.n == 4 && f->kernel != NULL;
 }
 
 static void down(fx_t *f) {
@@ -183,6 +195,95 @@ TEST traffic_a_rule_of_everything_does_not_steer_is_left_alone(void) {
     flow4(&f, k_pc, k_covered, k_wan, 0xffffaaa);
     flow6(&f, k_pc6, k_covered6, k_pc6, 0);
     ASSERT_EQ_FMTm("a device of a firmware policy is steered like any other", (size_t)2, swept(&f), "%zu");
+    down(&f);
+    PASS();
+}
+
+TEST a_flow_to_the_lan_that_a_rule_names_goes(void) {
+    static const firc_ipv4_subnet_t lan2[] = {{{192, 168, 2, 0}, 24, 0, ""}};
+    static const firc_ipv6_subnet_t all_and_lan2[] = {{{0}, 0, 0, ""}, {{0xfd, 0, 0, 2}, 64, 0, ""}};
+    static const uint8_t b[4] = {192, 168, 2, 20}, home[4] = {192, 168, 1, 20};
+    static const uint8_t b6[16] = {0xfd, 0, 0, 2, [15] = 9}, home6[16] = {0xfd, 0, 0, 1, [15] = 9};
+    fx_t f;
+    ASSERT(up(&f));
+    group_of_everything(&f);
+    f.group[0].v6 = all_and_lan2;
+    f.group[0].n6 = 2;
+    f.group[1] = (firc_misrouted_group_t){.iface = "nwg9", .v4 = lan2, .n4 = 1};
+    f.m.n_groups = 2;
+    flow4(&f, k_pc, b, k_pc, 0);
+    flow4(&f, k_pc, home, k_pc, 0);
+    flow6(&f, k_pc6, b6, k_pc6, 0);
+    flow6(&f, k_pc6, home6, k_pc6, 0);
+    ASSERT_EQ_FMT((size_t)2, swept(&f), "%zu");
+    ASSERTm("the next group's rule for the network owns it", fake_ct_deleted(f.kernel, b, 4));
+    ASSERTm("the group's own rule for the network beats its ::/0", fake_ct_deleted(f.kernel, b6, 16));
+    down(&f);
+    PASS();
+}
+
+TEST a_flow_the_group_took_before_its_network_came_back_goes(void) {
+    static const uint8_t b[4] = {192, 168, 2, 20}, b6[16] = {0xfd, 0, 0, 2, [15] = 9};
+    fx_t f;
+    ASSERT(up(&f));
+    group_of_everything(&f);
+    f.group[0].mark = 0x00010000;
+    flow4(&f, k_pc, b, k_tun, 0x40010000);
+    flow6(&f, k_pc6, b6, k_tun6, 0x40010000);
+    ASSERT_EQ_FMT((size_t)2, swept(&f), "%zu");
+    ASSERT(fake_ct_deleted(f.kernel, b, 4));
+    ASSERT(fake_ct_deleted(f.kernel, b6, 16));
+    down(&f);
+    PASS();
+}
+
+TEST the_routers_own_marked_flow_to_a_network_stays(void) {
+    static const uint8_t b[4] = {192, 168, 2, 20};
+    fx_t f;
+    ASSERT(up(&f));
+    group_of_everything(&f);
+    f.group[0].mark = 0x00010000;
+    flow4(&f, k_tun, b, k_tun, 0x40010000);
+    ASSERT_EQ_FMT((size_t)0, swept(&f), "%zu");
+    down(&f);
+    PASS();
+}
+
+TEST a_marked_flow_that_still_belongs_to_its_rule_stays(void) {
+    static const firc_ipv4_subnet_t lans_and_lan2[] = {{{192, 168, 0, 0}, 16, 0, ""},
+                                                       {{192, 168, 2, 0}, 24, IPPROTO_UDP, ""},
+                                                       {{198, 0, 0, 0}, 8, 0, ""}};
+    static const firc_ipv4_subnet_t narrow[] = {{{10, 1, 0, 0}, 16, 0, ""}};
+    static const uint8_t b[4] = {192, 168, 2, 20}, elsewhere[4] = {172, 20, 0, 5}, fake[4] = {198, 19, 0, 5};
+    fx_t f;
+    ASSERT(up(&f));
+    group_of_everything(&f);
+    f.group[0].v4 = lans_and_lan2;
+    f.group[0].n4 = 3;
+    f.nets.v[f.nets.n++] = (firc_nf_prefix_t){.family = 4, .cidr = 12, .addr = {198, 16, 0, 0}};
+    f.group[0].mark = 0x00010000;
+    f.group[1] = (firc_misrouted_group_t){.iface = "nwg9", .v4 = narrow, .n4 = 1, .mark = 0x00020000};
+    f.m.n_groups = 2;
+    firc_fakeip_cfg_t c = {.v4 = {.base = {{198, 18}, 4}, .pool_cidr = 15, .chunk_cidr = 24},
+                           .v6 = {.base = {{0xfd, 0x37}, 16}, .pool_cidr = 48, .chunk_cidr = 64},
+                           .max_names = 64, .idle_secs = 86400, .clamp_secs = 300};
+    firc_fakeip_t *pool = NULL;
+    ASSERT_EQ(FIRC_OK, firc_fakeip_new(&c, &pool));
+    f.m.pool = pool;
+    flow4(&f, k_pc, b, k_tun, 0x40010000);
+    fake_ct_last_goes_to(f.kernel, IPPROTO_UDP, 53);
+    flow4(&f, k_pc, fake, k_tun, 0x40010000);
+    flow4(&f, k_pc, elsewhere, k_tun, 0x40010000);
+    flow4(&f, k_pc, b, k_tun, 0x40020000);
+    flow4(&f, k_pc, b, k_tun, 0x40030000);
+    flow4(&f, k_pc, b, k_tun, 0x00010000);
+    ASSERT_EQ_FMT((size_t)0, swept(&f), "%zu");
+    f.group[1] = (firc_misrouted_group_t){.iface = "nwg9", .v4 = k_all4, .n4 = 1, .mark = 0x00ff0000};
+    flow4(&f, k_pc, b, k_tun, 0x4ffffa05);
+    ASSERT_EQ_FMTm("a firmware policy's mark is no group's", (size_t)0, swept(&f), "%zu");
+    f.group[0].n4 = 1;
+    ASSERT_EQ_FMTm("without its exact rule the first goes", (size_t)1, swept(&f), "%zu");
+    firc_fakeip_free(pool);
     down(&f);
     PASS();
 }
@@ -356,7 +457,7 @@ TEST a_device_the_first_group_does_not_take_belongs_to_the_next(void) {
 TEST an_address_the_wan_and_the_group_share_says_nothing(void) {
     firc_ifaddr_t addrs[N_ADDRS + 1];
     memcpy(addrs, k_addrs, sizeof(k_addrs));
-    addrs[N_ADDRS] = (firc_ifaddr_t){"nwg8", AF_INET, 32, false, {203, 0, 113, 7}};
+    addrs[N_ADDRS] = (firc_ifaddr_t){"nwg8", AF_INET, 32, false, {203, 0, 113, 7}, false};
     fx_t f;
     ASSERT(up(&f));
     flow4(&f, k_pc, k_covered, k_wan, 0x40010000);
@@ -373,9 +474,9 @@ TEST a_client_at_the_far_end_of_a_link_is_a_lan_client(void) {
     static const uint8_t vpn[4] = {172, 16, 3, 33}, gate[4] = {203, 0, 113, 1}, site[4] = {93, 184, 216, 40};
     firc_ifaddr_t addrs[N_ADDRS + 3];
     memcpy(addrs, k_addrs, sizeof(k_addrs));
-    addrs[N_ADDRS] = (firc_ifaddr_t){"sstp0", AF_INET, 32, false, {172, 16, 3, 1}};
-    addrs[N_ADDRS + 1] = (firc_ifaddr_t){"sstp0", AF_INET, 32, true, {172, 16, 3, 33}};
-    addrs[N_ADDRS + 2] = (firc_ifaddr_t){"ppp0", AF_INET, 32, true, {203, 0, 113, 1}};
+    addrs[N_ADDRS] = (firc_ifaddr_t){"sstp0", AF_INET, 32, false, {172, 16, 3, 1}, false};
+    addrs[N_ADDRS + 1] = (firc_ifaddr_t){"sstp0", AF_INET, 32, true, {172, 16, 3, 33}, false};
+    addrs[N_ADDRS + 2] = (firc_ifaddr_t){"ppp0", AF_INET, 32, true, {203, 0, 113, 1}, false};
     fx_t f;
     ASSERT(up(&f));
     group_of_everything(&f);
@@ -384,6 +485,7 @@ TEST a_client_at_the_far_end_of_a_link_is_a_lan_client(void) {
     flow4(&f, k_pc, site, gate, 0);
     f.m.addrs = addrs;
     f.m.n_addrs = N_ADDRS + 3;
+    ASSERT(nets_of(&f, addrs, N_ADDRS + 3));
     ASSERT_EQ_FMT((size_t)1, swept(&f), "%zu");
     ASSERT(fake_ct_deleted(f.kernel, k_covered, 4));
     down(&f);
@@ -428,6 +530,10 @@ int main(int argc, char **argv) {
     RUN_TEST(a_protocol_rule_without_ports_takes_every_port_of_it);
     RUN_TEST(an_ipv6_flow_never_rewritten_did_not_go_by_the_group);
     RUN_TEST(traffic_a_rule_of_everything_does_not_steer_is_left_alone);
+    RUN_TEST(a_flow_to_the_lan_that_a_rule_names_goes);
+    RUN_TEST(a_flow_the_group_took_before_its_network_came_back_goes);
+    RUN_TEST(the_routers_own_marked_flow_to_a_network_stays);
+    RUN_TEST(a_marked_flow_that_still_belongs_to_its_rule_stays);
     RUN_TEST(a_fake_address_is_not_a_subnet_rules_business);
     RUN_TEST(a_device_the_selector_leaves_out_keeps_its_flows);
     RUN_TEST(a_group_that_goes_by_the_wan_itself_owns_its_flows);

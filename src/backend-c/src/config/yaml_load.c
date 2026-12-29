@@ -1,9 +1,11 @@
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <yaml.h>
 
+#include "firc/hash.h"
 #include "firc/log.h"
 #include "firc/match.h"
 #include <stddef.h>
@@ -502,6 +504,7 @@ static firc_err_t load_app(yaml_document_t *doc, node_t *app,
         GET_OR_FAIL(get_bool(map_get(doc, al, "enabled"), &c->autolist.enabled, &err));
         GET_OR_FAIL(get_string(map_get(doc, al, "group"), &c->autolist.group, &err));
         GET_OR_FAIL(get_string(map_get(doc, al, "mode"), &c->autolist.mode, &err));
+        GET_OR_FAIL(get_bool(map_get(doc, al, "keepSubdomains"), &c->autolist.keep_subdomains, &err));
         uint64_t v;
         getter_res_t r = get_uint64(map_get(doc, al, "failThreshold"), UINT32_MAX, &v, &err);
         if (r == GET_ERR) {
@@ -557,7 +560,11 @@ static firc_err_t load_rule(yaml_document_t *doc, node_t *n, firc_rule_t *r)
         return FIRC_ERR_INVAL;
     }
     GET_OR_FAIL(get_id(map_get(doc, n, "id"), &r->id, &err));
-    GET_OR_FAIL(get_string(map_get(doc, n, "type"), &r->type, &err));
+    char *type = NULL;
+    GET_OR_FAIL(get_string(map_get(doc, n, "type"), &type, &err));
+    err = firc_rule_set_type(r, type != NULL ? type : "");
+    free(type);
+    if (err != FIRC_OK) { return err; }
     GET_OR_FAIL(get_string(map_get(doc, n, "rule"), &r->rule, &err));
     GET_OR_FAIL(get_bool(map_get(doc, n, "enable"), &r->enable, &err));
     GET_OR_FAIL(get_string(map_get(doc, n, "proto"), &r->proto, &err));
@@ -574,13 +581,172 @@ static firc_err_t load_rule(yaml_document_t *doc, node_t *n, firc_rule_t *r)
     if (r->autolist == NULL) {
         r->autolist_by_domain = false;
     }
-    if (r->type == NULL && (err = firc_strset(&r->type, "")) != FIRC_OK) {
-        return err;
-    }
     if (r->rule == NULL && (err = firc_strset(&r->rule, "")) != FIRC_OK) {
         return err;
     }
     return FIRC_OK;
+}
+
+typedef struct rule_run {
+    struct rule_run *next;
+    int node;
+    firc_rule_t **v;
+    size_t n, cap, taken;
+    firc_err_t err;
+} rule_run_t;
+
+typedef struct loader {
+    yaml_parser_t parser;
+    rule_run_t *runs;
+    bool whole;
+} loader_t;
+
+typedef enum place { IN_ROOT, IN_GROUPS, IN_GROUP, IN_RULES, ELSEWHERE } place_t;
+
+enum { COMPOSE_DEPTH = 64 };
+
+static int compose(loader_t *l, yaml_document_t *doc, const yaml_event_t *ev, place_t at, int depth);
+
+static int compose_next(loader_t *l, yaml_document_t *doc, place_t at, int depth, bool *end)
+{
+    yaml_event_t ev;
+    if (!yaml_parser_parse(&l->parser, &ev)) { return 0; }
+    *end = ev.type == YAML_SEQUENCE_END_EVENT || ev.type == YAML_MAPPING_END_EVENT;
+    int node = *end ? 0 : compose(l, doc, &ev, at, depth);
+    yaml_event_delete(&ev);
+    return node;
+}
+
+static void run_add(rule_run_t *run, yaml_document_t *doc)
+{
+    if (run->err != FIRC_OK) { return; }
+    if (run->n == run->cap) {
+        size_t cap = run->cap == 0 ? 16 : run->cap * 2;
+        firc_rule_t **grown = realloc(run->v, cap * sizeof(firc_rule_t *));
+        if (grown == NULL) {
+            run->err = FIRC_ERR_NOMEM;
+            return;
+        }
+        run->v = grown;
+        run->cap = cap;
+    }
+    firc_rule_t *rule = firc_rule_new();
+    run->err = rule != NULL ? load_rule(doc, doc_root(doc), rule) : FIRC_ERR_NOMEM;
+    if (run->err != FIRC_OK) {
+        firc_rule_free(rule);
+        return;
+    }
+    run->v[run->n++] = rule;
+}
+
+static bool compose_rules(loader_t *l, int node)
+{
+    rule_run_t *run = calloc(1, sizeof(*run));
+    if (run == NULL) { return false; }
+    run->node = node;
+    run->next = l->runs;
+    l->runs = run;
+    for (bool end = false;;) {
+        yaml_document_t one;
+        if (!yaml_document_initialize(&one, NULL, NULL, NULL, 1, 1)) { return false; }
+        int root = compose_next(l, &one, ELSEWHERE, 0, &end);
+        if (root != 0) { run_add(run, &one); }
+        yaml_document_delete(&one);
+        if (root == 0) { return end; }
+    }
+}
+
+static place_t place_of_value(const yaml_document_t *doc, place_t at, int key)
+{
+    const node_t *k = &doc->nodes.start[key - 1];
+    if (k->type != YAML_SCALAR_NODE) { return ELSEWHERE; }
+    if (at == IN_ROOT && strcmp(scalar_text(k), "groups") == 0) { return IN_GROUPS; }
+    if (at == IN_GROUP && strcmp(scalar_text(k), "rules") == 0) { return IN_RULES; }
+    return ELSEWHERE;
+}
+
+static int compose(loader_t *l, yaml_document_t *doc, const yaml_event_t *ev, place_t at, int depth)
+{
+    const bool seq = ev->type == YAML_SEQUENCE_START_EVENT, map = ev->type == YAML_MAPPING_START_EVENT;
+    const bool scalar = ev->type == YAML_SCALAR_EVENT;
+    if ((!seq && !map && !scalar) || depth > COMPOSE_DEPTH || (seq && ev->data.sequence_start.anchor != NULL) ||
+        (map && ev->data.mapping_start.anchor != NULL) || (scalar && ev->data.scalar.anchor != NULL)) {
+        l->whole = true;
+        return 0;
+    }
+    if (scalar) {
+        if (ev->data.scalar.length > INT_MAX) { return 0; }
+        return yaml_document_add_scalar(doc, NULL, ev->data.scalar.value, (int)ev->data.scalar.length,
+                                        ev->data.scalar.style);
+    }
+    int node = seq ? yaml_document_add_sequence(doc, NULL, ev->data.sequence_start.style)
+                   : yaml_document_add_mapping(doc, NULL, ev->data.mapping_start.style);
+    if (node == 0) { return 0; }
+    if (seq && at == IN_RULES) { return compose_rules(l, node) ? node : 0; }
+    for (bool end = false;;) {
+        int first = compose_next(l, doc, seq && at == IN_GROUPS ? IN_GROUP : ELSEWHERE, depth + 1, &end);
+        if (first == 0) { return end ? node : 0; }
+        if (seq) {
+            if (!yaml_document_append_sequence_item(doc, node, first)) { return 0; }
+            continue;
+        }
+        int value = compose_next(l, doc, place_of_value(doc, at, first), depth + 1, &end);
+        if (value == 0 || !yaml_document_append_mapping_pair(doc, node, first, value)) { return 0; }
+    }
+}
+
+static bool compose_document(loader_t *l, yaml_document_t *doc)
+{
+    if (!yaml_document_initialize(doc, NULL, NULL, NULL, 1, 1)) { return false; }
+    for (bool done = false, ok = false;; done = ok) {
+        yaml_event_t ev;
+        if (!yaml_parser_parse(&l->parser, &ev)) { return false; }
+        yaml_event_type_t type = ev.type;
+        bool node = type != YAML_STREAM_START_EVENT && type != YAML_DOCUMENT_START_EVENT &&
+                    type != YAML_DOCUMENT_END_EVENT && type != YAML_STREAM_END_EVENT;
+        if (node) { ok = compose(l, doc, &ev, IN_ROOT, 0) != 0; }
+        yaml_event_delete(&ev);
+        if (node && !ok) { return false; }
+        if (done || type == YAML_STREAM_END_EVENT) { return true; }
+    }
+}
+
+static void runs_free(rule_run_t *run)
+{
+    while (run != NULL) {
+        rule_run_t *next = run->next;
+        for (size_t i = run->taken; i < run->n; i++) { firc_rule_free(run->v[i]); }
+        free(run->v);
+        free(run);
+        run = next;
+    }
+}
+
+static rule_run_t *run_of(rule_run_t *run, const yaml_document_t *doc, const node_t *n)
+{
+    while (run != NULL && &doc->nodes.start[run->node - 1] != n) { run = run->next; }
+    return run;
+}
+
+static firc_err_t keep_rule(firc_group_t *g, firc_rule_t *rule)
+{
+    const char *why = NULL;
+    if (!firc_rule_spec_is_usable(rule->type, rule->rule, rule->proto, rule->ports, &why)) {
+        FIRC_WARN("config: group \"%s\" has a rule the daemon cannot use and that routes "
+                  "nothing -- %s (type \"%s\", rule \"%s\")",
+                  g->name ? g->name : "", why ? why : "unusable",
+                  rule->type ? rule->type : "", rule->rule ? rule->rule : "");
+    }
+    char *raw = rule->comment;
+    rule->comment = NULL;
+    firc_err_t err = firc_rule_set_comment(rule, raw, &why);
+    free(raw);
+    if (err == FIRC_ERR_INVAL) {
+        FIRC_WARN("config: group \"%s\", rule \"%s\" (type \"%s\"): %s; the comment is dropped",
+                  g->name ? g->name : "", rule->rule, rule->type, why);
+        err = FIRC_OK;
+    }
+    return err == FIRC_OK ? firc_group_add_rule(g, rule) : err;
 }
 
 /* absent/null devices is the empty selector; a bad entry is refused here, naming the group/key/entry */
@@ -846,6 +1012,20 @@ static firc_err_t load_ifaces(yaml_document_t *doc, node_t *n, firc_group_t *g)
     return firc_group_set_ifaces(g, names, count);
 }
 
+static firc_id_t list_id_from_url(firc_id_t group, const char *url)
+{
+    uint8_t sum[FIRC_SHA256_DIGEST_LEN];
+    firc_sha256_ctx_t ctx;
+    firc_sha256_init(&ctx);
+    firc_sha256_update(&ctx, group.b, sizeof(group.b));
+    firc_sha256_update(&ctx, (const uint8_t *)url, strlen(url));
+    firc_sha256_final(&ctx, sum);
+    firc_id_t id;
+    memcpy(id.b, sum, sizeof(id.b));
+    if (firc_id_is_zero(id)) { id.b[0] = 1; }
+    return id;
+}
+
 static firc_err_t load_group_lists(yaml_document_t *doc, node_t *seq, firc_group_t *g)
 {
     if (seq == NULL || node_is_null(seq)) { return FIRC_OK; }
@@ -857,7 +1037,7 @@ static firc_err_t load_group_lists(yaml_document_t *doc, node_t *seq, firc_group
         if (l == NULL) { return FIRC_ERR_NOMEM; }
         firc_err_t err = load_group_list(doc, item, l, g->name);
         if (err == FIRC_OK && get_id(map_get(doc, item, "id"), &l->id, &err) == GET_ERR) {}
-        if (err == FIRC_OK && firc_id_is_zero(l->id)) { err = firc_id_random(&l->id); }
+        if (err == FIRC_OK && firc_id_is_zero(l->id)) { l->id = list_id_from_url(g->id, l->url); }
         if (err == FIRC_OK) {
             err = firc_group_add_list(g, l);
             if (err == FIRC_ERR_LIMIT) {
@@ -886,7 +1066,7 @@ static firc_err_t load_group_lists(yaml_document_t *doc, node_t *seq, firc_group
     return FIRC_OK;
 }
 
-static firc_err_t load_group(yaml_document_t *doc, node_t *n, firc_group_t *g)
+static firc_err_t load_group(yaml_document_t *doc, node_t *n, firc_group_t *g, rule_run_t *runs)
 {
     firc_err_t err = FIRC_OK;
     if (n->type != YAML_MAPPING_NODE) {
@@ -952,39 +1132,20 @@ static firc_err_t load_group(yaml_document_t *doc, node_t *n, firc_group_t *g)
         if (rules->type != YAML_SEQUENCE_NODE) {
             return FIRC_ERR_INVAL;
         }
+        rule_run_t *run = run_of(runs, doc, rules);
+        for (; run != NULL && run->taken < run->n; run->taken++) {
+            err = keep_rule(g, run->v[run->taken]);
+            if (err != FIRC_OK) { return err; }
+        }
+        if (run != NULL && run->err != FIRC_OK) { return run->err; }
         for (yaml_node_item_t *it = rules->data.sequence.items.start;
              it < rules->data.sequence.items.top; it++) {
-            node_t *item = node_of(doc, *it);
-            if (item == NULL) {
-                return FIRC_ERR_INVAL;
-            }
             firc_rule_t *rule = firc_rule_new();
             if (rule == NULL) {
                 return FIRC_ERR_NOMEM;
             }
-            err = load_rule(doc, item, rule);
-            if (err == FIRC_OK) {
-                /* WARNed, not refused: a config the daemon won't start for is worse than a dead rule */
-                const char *why = NULL;
-                if (!firc_rule_spec_is_usable(rule->type, rule->rule, rule->proto, rule->ports, &why)) {
-                    FIRC_WARN("config: group \"%s\" has a rule the daemon cannot use and that routes "
-                              "nothing -- %s (type \"%s\", rule \"%s\")",
-                              g->name ? g->name : "", why ? why : "unusable",
-                              rule->type ? rule->type : "", rule->rule ? rule->rule : "");
-                }
-                char *raw = rule->comment;
-                rule->comment = NULL;
-                err = firc_rule_set_comment(rule, raw, &why);
-                free(raw);
-                if (err == FIRC_ERR_INVAL) {
-                    FIRC_WARN("config: group \"%s\", rule \"%s\" (type \"%s\"): %s; the comment is dropped",
-                              g->name ? g->name : "", rule->rule, rule->type, why);
-                    err = FIRC_OK;
-                }
-            }
-            if (err == FIRC_OK) {
-                err = firc_group_add_rule(g, rule);
-            }
+            err = load_rule(doc, node_of(doc, *it), rule);
+            if (err == FIRC_OK) { err = keep_rule(g, rule); }
             if (err != FIRC_OK) {
                 firc_rule_free(rule);
                 return err;
@@ -1011,19 +1172,54 @@ static bool group_id_taken(firc_config_t *cfg, firc_group_t *g)
     return false;
 }
 
-firc_err_t firc_config_load_buffer(firc_config_t *cfg, const char *buf, size_t len)
+typedef struct source {
+    const char *buf;
+    size_t len;
+    FILE *file;
+} source_t;
+
+static bool loader_open(loader_t *l, const source_t *src)
 {
-    yaml_parser_t parser;
+    memset(l, 0, sizeof(*l));
+    if (!yaml_parser_initialize(&l->parser)) { return false; }
+    if (src->file != NULL) {
+        yaml_parser_set_input_file(&l->parser, src->file);
+    } else {
+        yaml_parser_set_input_string(&l->parser, (const unsigned char *)src->buf, src->len);
+    }
+    return true;
+}
+
+static firc_err_t read_document(loader_t *l, const source_t *src, yaml_document_t *doc)
+{
+    memset(doc, 0, sizeof(*doc));
+    if (!loader_open(l, src)) { return FIRC_ERR_NOMEM; }
+    bool ok = compose_document(l, doc);
+    if (!ok) { yaml_document_delete(doc); }
+    bool nomem = l->parser.error == YAML_MEMORY_ERROR || l->parser.error == YAML_NO_ERROR;
+    yaml_parser_delete(&l->parser);
+    if (ok) { return FIRC_OK; }
+    runs_free(l->runs);
+    if (!l->whole) {
+        l->runs = NULL;
+        return nomem ? FIRC_ERR_NOMEM : FIRC_ERR_PROTO;
+    }
+    if (src->file != NULL && fseek(src->file, 0, SEEK_SET) != 0) {
+        l->runs = NULL;
+        return FIRC_ERR_IO;
+    }
+    if (!loader_open(l, src)) { return FIRC_ERR_NOMEM; }
+    ok = yaml_parser_load(&l->parser, doc) != 0;
+    yaml_parser_delete(&l->parser);
+    return ok ? FIRC_OK : FIRC_ERR_PROTO;
+}
+
+static firc_err_t load_source(firc_config_t *cfg, const source_t *src)
+{
+    loader_t l;
     yaml_document_t doc;
-    if (!yaml_parser_initialize(&parser)) {
-        return FIRC_ERR_NOMEM;
-    }
-    yaml_parser_set_input_string(&parser, (const unsigned char *)buf, len);
-    if (!yaml_parser_load(&parser, &doc)) {
-        yaml_parser_delete(&parser);
-        return FIRC_ERR_PROTO; /* malformed YAML */
-    }
-    yaml_parser_delete(&parser);
+    firc_err_t read = read_document(&l, src, &doc);
+    if (read != FIRC_OK) { return read; }
 
     firc_err_t err = FIRC_OK;
     node_t *root = doc_root(&doc);
@@ -1069,7 +1265,7 @@ firc_err_t firc_config_load_buffer(firc_config_t *cfg, const char *buf, size_t l
                 err = FIRC_ERR_NOMEM;
                 goto out;
             }
-            err = load_group(&doc, item, g);
+            err = load_group(&doc, item, g, l.runs);
             if (err == FIRC_OK && group_id_taken(cfg, g)) {
                 err = FIRC_ERR_EXIST;
             }
@@ -1096,42 +1292,21 @@ firc_err_t firc_config_load_buffer(firc_config_t *cfg, const char *buf, size_t l
 
 out:
     yaml_document_delete(&doc);
+    runs_free(l.runs);
     return err;
+}
+
+firc_err_t firc_config_load_buffer(firc_config_t *cfg, const char *buf, size_t len)
+{
+    return load_source(cfg, &(source_t){.buf = buf, .len = len});
 }
 
 firc_err_t firc_config_load_file(firc_config_t *cfg, const char *path)
 {
     FILE *f = fopen(path, "rbe");
-    if (f == NULL) {
-        /* NOENT only for a literal missing file; every other errno is a file that exists but couldn't be read */
-        return errno == ENOENT ? FIRC_ERR_NOENT : firc_err_from_errno(errno);
-    }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return FIRC_ERR_IO;
-    }
-    long size = ftell(f);
-    if (size < 0) {
-        fclose(f);
-        return FIRC_ERR_IO;
-    }
-    if (fseek(f, 0, SEEK_SET) != 0) {
-        fclose(f);
-        return FIRC_ERR_IO;
-    }
-    char *buf = malloc((size_t)size + 1);
-    if (buf == NULL) {
-        fclose(f);
-        return FIRC_ERR_NOMEM;
-    }
-    size_t got = fread(buf, 1, (size_t)size, f);
+    if (f == NULL) { return errno == ENOENT ? FIRC_ERR_NOENT : firc_err_from_errno(errno); }
+    firc_err_t err = load_source(cfg, &(source_t){.file = f});
+    if (err == FIRC_ERR_PROTO && ferror(f)) { err = FIRC_ERR_IO; }
     fclose(f);
-    if (got != (size_t)size) {
-        free(buf);
-        return FIRC_ERR_IO;
-    }
-    buf[size] = '\0';
-    firc_err_t err = firc_config_load_buffer(cfg, buf, (size_t)size);
-    free(buf);
     return err;
 }

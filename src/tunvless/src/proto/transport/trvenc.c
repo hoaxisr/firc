@@ -27,10 +27,9 @@
  *
  * 0-RTT. The server issues a ticket (16 bytes, the first two its lifetime in seconds); a client
  * that declared 0rtt resumes with it on the next connection without ML-KEM, sending iv ‖ relay ‖
- * AEAD(ticket) together with the first record. Tickets live in a process-wide table (key: hash of
- * the encryption string). An expired ticket, or one the server forgot, gets noise back: the
- * ticket is dropped and the connection fails with TR_EVENC0RTT (the next one does a full
- * handshake), as in Xray ("new handshake needed").
+ * AEAD(ticket) together with the first record. An expired ticket, or one the server forgot, gets
+ * noise back: the ticket is dropped and the connection fails with TR_EVENC0RTT (the next one does
+ * a full handshake), as in Xray ("new handshake needed").
  *
  * DOES NOT BLOCK THE LOOP. The handshake runs in a connector thread and waits with poll; records
  * are read in the tunnel loop without waiting: no whole record yet means "0 bytes" (a valid
@@ -129,12 +128,7 @@ static int ctr_new(struct sc_aesctr *c, const void *key, size_t key_n, const uns
     return rc;
 }
 
-/* ---- 0-RTT tickets ------------------------------------------------------------------------- */
-
-/* A process-wide table: connections to one node share one ticket. Key: blake3 of the encryption
- * string (the string itself, which holds keys, is not stored). Few entries: few nodes in a
- * subscription use 0-RTT. */
-#define TICKETS 16
+#define TICKETS 256
 static struct ticket {
     int used;
     unsigned char id[32];
@@ -143,7 +137,18 @@ static struct ticket {
     unsigned char ticket[16];
 } g_tk[TICKETS];
 static pthread_mutex_t g_tk_mu = PTHREAD_MUTEX_INITIALIZER;
-static unsigned g_tk_next;
+
+static void tk_id_of(const struct tr_node *n, unsigned char id[32]) {
+    const char *at[] = { n->host, n->sni, n->http_host, n->path, n->service };
+    unsigned char next[32];
+    sc_blake3_hash(id, n->encryption, strlen(n->encryption));
+    for (size_t i = 0; i < sizeof at / sizeof *at; i++) {
+        sc_blake3_derive_key(next, 32, at[i], at[i] ? strlen(at[i]) : 0, id, 32);
+        memcpy(id, next, 32);
+    }
+    sc_blake3_derive_key(next, 32, &n->port, sizeof n->port, id, 32);
+    memcpy(id, next, 32);
+}
 
 static int tk_get(const unsigned char id[32], unsigned char pfs[64], unsigned char tk[16]) {
     int ok = 0;
@@ -164,12 +169,13 @@ static int tk_get(const unsigned char id[32], unsigned char pfs[64], unsigned ch
 static void tk_put(const unsigned char id[32], const unsigned char pfs[64], const unsigned char tk[16],
                    unsigned seconds) {
     pthread_mutex_lock(&g_tk_mu);
-    int slot = -1;
-    for (int i = 0; i < TICKETS; i++)
-        if (g_tk[i].used && !memcmp(g_tk[i].id, id, 32)) { slot = i; break; }
-    if (slot < 0) {
-        for (int i = 0; i < TICKETS; i++) if (!g_tk[i].used) { slot = i; break; }
-        if (slot < 0) slot = (int)(g_tk_next++ % TICKETS);
+    int slot = 0;
+    for (int i = 0; i < TICKETS; i++) {
+        if (g_tk[i].used && !memcmp(g_tk[i].id, id, 32)) {
+            slot = i;
+            break;
+        }
+        if (g_tk[i].expire < g_tk[slot].expire) slot = i;
     }
     g_tk[slot].used = 1;
     memcpy(g_tk[slot].id, id, 32);
@@ -197,7 +203,7 @@ struct venc {
     int use_aes, xor2, zero_rtt_try;
     unsigned char united[96];
     struct v_aead wr, rd;
-    unsigned char tk_id[32];               /* ticket table key: blake3 of the encryption string */
+    unsigned char tk_id[32];
     unsigned char tk_pfs[64];              /* pfsKey of the ticket in use (for tk_expire) */
     /* Receive. */
     int rs;                                /* RS_PAD, RS_RAND, RS_REC */
@@ -376,8 +382,7 @@ int tr_venc_open(struct transport *t, const struct tr_node *node, int timeout_s)
     relays_len -= 32;
     const size_t head_n = 16 + relays_len;
 
-    /* Ticket id: the hash of the whole string. */
-    sc_blake3_hash(e->tk_id, node->encryption, strlen(node->encryption));
+    tk_id_of(node, e->tk_id);
     unsigned char t_pfs[64], t_tk[16] = {0};
     const int zrtt = c.zero_rtt && tk_get(e->tk_id, t_pfs, t_tk);
     if (getenv("STEER_VENC_TRACE"))

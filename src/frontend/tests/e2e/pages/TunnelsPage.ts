@@ -79,6 +79,8 @@ export type Daemon = {
   putAnswer: ((body: Json, route: Route) => Promise<void> | void) | null;
   probeAnswer: ((body: Json, route: Route) => Promise<void> | void) | null;
   previewAnswer: ((body: Json, route: Route) => Promise<void> | void) | null;
+  switches: { id: string; body: Json }[];
+  switchAnswer: ((id: string, body: Json, route: Route) => Promise<void> | void) | null;
   nodes: Json[];
   headers: Json[];
   speed: Json;
@@ -116,6 +118,8 @@ export async function stubDaemon(page: Page, init: Partial<Daemon> = {}): Promis
     putAnswer: null,
     probeAnswer: null,
     previewAnswer: null,
+    switches: [],
+    switchAnswer: null,
     nodes: NODES,
     headers: HEADERS,
     speed: SPEED_IDLE,
@@ -203,12 +207,23 @@ export async function stubDaemon(page: Page, init: Partial<Daemon> = {}): Promis
         excluded: (body.tunnel.exclude ?? []).includes(n.key),
         isNew: false,
         overCap: false,
-        skipReason: "",
+        skipReason: n.skipReason ?? "",
         ...(n.speed ? { speed: n.speed } : {}),
+        ...(n.info ? { info: n.info } : {}),
       }));
     return route.fulfill({
       json: { matched: known.length, total: daemon.nodes.length, nodes: rows, subscriptions: [] },
     });
+  });
+  await page.route("**/tunnels/*/nodes/first", async (route) => {
+    const id = decodeURIComponent(new URL(route.request().url()).pathname.split("/").at(-3) ?? "");
+    const body = route.request().postDataJSON();
+    daemon.switches.push({ id, body });
+    if (daemon.switchAnswer) return daemon.switchAnswer(id, body, route);
+    const tn = daemon.tunnels.find((x) => x.id === id);
+    const order = [body.key, ...(tn?.order ?? []).filter((k: string) => k !== body.key)];
+    if (tn) tn.order = order;
+    return route.fulfill({ json: { order, active: false } });
   });
   await page.route("**/tunnels/probe", async (route) => {
     if (route.request().method() === "GET") return route.fulfill({ json: daemon.probeProgress });

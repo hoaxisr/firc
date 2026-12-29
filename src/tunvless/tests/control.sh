@@ -95,6 +95,7 @@ check "a device that is not a tun: exits 1" 1 "$?"
 check "a device that is not a tun: an error line" 1 \
     "$(grep -c '^tunvless\[error\] tunnel: device lo was not created' "$W/lo.err")"
 
+VER=$("$BIN" -V | sed 's/^tunvless //')
 HX() { ip netns exec $H "$@"; }
 ip netns del $H 2>/dev/null; ip netns del $N 2>/dev/null
 ip netns add $H; ip netns add $N
@@ -181,7 +182,7 @@ tv_pid() {
 }
 HX "$BIN" --control -d tvc0 -A 1 --interval 5 < "$W/nodes" > "$W/ev" 2> "$W/tun.log" 9< "$W/nodes" & TP=$!
 sleep 4
-check "ready line" '{"type":"ready","dev":"tvc0","tcpPort":0,"tcpPort6":0}' "$(grep '"ready"' "$W/ev" | head -1)"
+check "ready line" '{"type":"ready","proto":1,"version":"'"$VER"'","dev":"tvc0","tcpPort":0,"tcpPort6":0}' "$(grep '"ready"' "$W/ev" | head -1)"
 check "first active" '{"type":"active","nodes":["A"],"index":[0],"v6":[false]}' "$(grep '"active"' "$W/ev" | head -1)"
 check "start pass: the first check is A passing with its timings" 1 \
     "$(grep '"type":"check"' "$W/ev" | head -1 | grep -cE '^\{"type":"check","node":"A","index":0,"ok":true,"handshake_ms":[0-9]+,"first_byte_ms":[0-9]+\}$')"
@@ -208,6 +209,10 @@ kill "$SRV_B"; sleep 12
 check "A answers again: reported up" 1 "$(grep -c '"type":"node_up","node":"A"' "$W/ev")"
 check "A takes over again" '{"type":"active","nodes":["A"],"index":[0],"v6":[true]}' "$(grep '"active"' "$W/ev" | tail -1)"
 node_up B; sleep 1
+printf 'vless://%s@%s:%s?security=none&type=tcp#A\nvless://%s@%s:%s?security=none&type=tcp#B\n\n' "$UUID" "$A" "$PORT" "$UUID" "$B" "$PORT" \
+  | HX timeout 9 "$BIN" --control -d tvc8 --interval 5 -t 3 --check-url http://192.0.2.7/a --check-url http://192.0.2.8/b > "$W/evs" 2> /dev/null
+check "two check URLs: more than one passing check of A" 1 "$([ "$(grep -c '"type":"check","node":"A","index":0,"ok":true' "$W/evs")" -ge 2 ] && echo 1 || echo 0)"
+check "two check URLs: a passing check carries no why" 0 "$(grep '"ok":true' "$W/evs" | grep -c '"why"')"
 printf 'garbage-%s@host:1\nvless://%s@h:443?security=none&type=kcp#K\n\n' "$UUID" "$UUID" | HX "$BIN" --control -d tvc1 > "$W/bad.ev" 2> "$W/bad.log"
 check "an all-garbage first list: exits 2" 2 "$?"
 check "malformed line: no uuid in stderr" 0 "$(grep -c "$UUID" "$W/bad.log")"
@@ -241,7 +246,7 @@ ip netns exec $H sh -c 'ulimit -Sn 512; exec "$@"' sh "$BIN" --control -d tvk0 -
 exec 7> "$W/ink"
 cat "$W/nodes" >&7
 wait_in "$W/evk" '"ready"'
-check "--tcp-port and both pools: ready" '{"type":"ready","dev":"tvk0","tcpPort":3600,"tcpPort6":3600}' "$(grep '"ready"' "$W/evk" | head -1)"
+check "--tcp-port and both pools: ready" '{"type":"ready","proto":1,"version":"'"$VER"'","dev":"tvk0","tcpPort":3600,"tcpPort6":3600}' "$(grep '"ready"' "$W/evk" | head -1)"
 check "the open file limit is raised to the hard limit" raised \
     "$(awk '/^Max open files/ { print ($4 == $5) ? "raised" : $4 " of " $5 }' "/proc/$TK/limits" 2>/dev/null)"
 direct() {
@@ -284,12 +289,12 @@ time.sleep(30)
 sleep 0.5
 ip netns exec $H "$BIN" --control -d tvk2 -A 1 -t 3 --tcp-port 3601 < "$W/nodes" > "$W/evb" 2> "$W/tunb.log" & TB=$!
 wait_in "$W/evb" '"ready"'
-check "a taken port: ready with tcpPort 0" '{"type":"ready","dev":"tvk2","tcpPort":0,"tcpPort6":0}' "$(grep '"ready"' "$W/evb" | head -1)"
+check "a taken port: ready with tcpPort 0" '{"type":"ready","proto":1,"version":"'"$VER"'","dev":"tvk2","tcpPort":0,"tcpPort6":0}' "$(grep '"ready"' "$W/evb" | head -1)"
 check "a taken port: one warn line" 1 "$(grep -c 'tunvless\[warn\] tunnel: cannot listen on port 3601: .*, TCP stays on the TUN' "$W/tunb.log")"
 kill "$TB" "$HOLD" 2>/dev/null; wait "$TB" "$HOLD" 2>/dev/null; TB="" HOLD=""
 ip netns exec $H "$BIN" --control -d tvk3 -A 1 -t 3 --tcp-port 65535 < "$W/nodes" > "$W/evm" 2> /dev/null & TB=$!
 wait_in "$W/evm" '"ready"'
-check "--tcp-port 65535 is taken" '{"type":"ready","dev":"tvk3","tcpPort":65535,"tcpPort6":0}' "$(grep '"ready"' "$W/evm" | head -1)"
+check "--tcp-port 65535 is taken" '{"type":"ready","proto":1,"version":"'"$VER"'","dev":"tvk3","tcpPort":65535,"tcpPort6":0}' "$(grep '"ready"' "$W/evm" | head -1)"
 kill "$TB" 2>/dev/null; wait "$TB" 2>/dev/null; TB=""
 ip netns exec $H "$BIN" --control -d tvk4 -A 1 -t 1 --interval 5 --tcp-port 3604 --tcp-pool6 fd12:3456:789a::/48 \
     < "$W/nodes" > "$W/ev6" 2> "$W/tun6.log" & TB=$!

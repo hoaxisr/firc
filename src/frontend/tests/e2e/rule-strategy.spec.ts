@@ -305,7 +305,7 @@ test.describe("A rule's desync strategy", () => {
       await row.locator("[data-strategy-quic] [data-select-trigger]").click();
       const item = page.locator('[data-select-item][data-value="quic:1"]');
       await expect(item).toHaveText(
-        /QUIC №1\s*поддельное приветствие www\.google\.com, 2 раза, разрез после первой буквы имени сайта и перед последней/,
+        /QUIC №1\s*поддельное приветствие www\.google\.com, 2 раза, разрез после первой буквы домена и перед последней/,
       );
       const spill = await page.locator("[data-select-content]").evaluate((el) => {
         const box = el.getBoundingClientRect();

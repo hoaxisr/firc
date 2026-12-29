@@ -228,7 +228,6 @@ TEST a_dispatched_post_is_not_dropped(void)
     PASS();
 }
 
-/* epoll does not order timers with one deadline: a round records which ran first, never asserts it. */
 typedef struct {
     int second_id;
     int first_ran;
@@ -460,6 +459,207 @@ TEST a_periodic_timer_survives_its_first_firing(void) {
     PASS();
 }
 
+static void busy_ms(long ms) {
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
+}
+
+static void read_and_count_cb(firc_loop_t *loop, int fd, uint32_t events, void *ud)
+{
+    (void)events;
+    int *calls = ud;
+    char c;
+    if (read(fd, &c, 1) == 1) { (*calls)++; }
+    firc_loop_stop(loop);
+}
+
+TEST a_switched_fd_calls_the_new_callback_only(void)
+{
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    int p[2];
+    ASSERT_EQ(0, pipe(p));
+    int before = 0, after = 0;
+    ASSERT_EQ(FIRC_ERR_NOENT, firc_loop_switch_fd(loop, p[0], EPOLLIN, read_and_count_cb, &after));
+    ASSERT_EQ(FIRC_OK, firc_loop_add_fd(loop, p[0], EPOLLIN, read_and_count_cb, &before));
+    ASSERT_EQ(FIRC_OK, firc_loop_switch_fd(loop, p[0], EPOLLIN, read_and_count_cb, &after));
+    ASSERT_EQ(2, write(p[1], "ab", 2));
+    ASSERT_EQ(FIRC_OK, firc_loop_run(loop));
+    ASSERT_EQ(0, before);
+    ASSERT_EQ(1, after);
+    ASSERT_EQ(FIRC_OK, firc_loop_switch_fd(loop, p[0], 0, read_and_count_cb, &after));
+    int fired = 0;
+    ASSERT_EQ(FIRC_OK, firc_loop_add_timer(loop, 20, 0, stop_timer_cb, &fired, NULL));
+    ASSERT_EQ(FIRC_OK, firc_loop_run(loop));
+    ASSERT_EQ(1, fired);
+    ASSERT_EQ(1, after);
+    ASSERT_EQ(FIRC_OK, firc_loop_mod_fd(loop, p[0], EPOLLIN));
+    ASSERT_EQ(FIRC_OK, firc_loop_switch_fd(loop, p[0], EPOLLIN, read_and_count_cb, &before));
+    ASSERT_EQ(FIRC_OK, firc_loop_run(loop));
+    ASSERT_EQ(1, before);
+    firc_loop_destroy(loop);
+    close(p[0]);
+    close(p[1]);
+    PASS();
+}
+
+TEST a_waiting_timer_holds_no_descriptor(void) {
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    size_t before = open_fds();
+    int fired = 0;
+    for (int i = 0; i < 50; i++) {
+        ASSERT_EQ(FIRC_OK, firc_loop_add_timer(loop, 60000, 0, count_timer_cb, &fired, NULL));
+    }
+    ASSERT_EQ_FMTm("fifty timers wait", before, open_fds(), "%zu");
+    firc_loop_destroy(loop);
+    PASS();
+}
+
+typedef struct {
+    int order[3];
+    int n;
+} order_t;
+
+typedef struct {
+    order_t *o;
+    int tag;
+} tagged_t;
+
+static void note_order(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    tagged_t *t = ud;
+    t->o->order[t->o->n++] = t->tag;
+}
+
+static void hold_loop(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    (void)ud;
+    busy_ms(40);
+}
+
+TEST overdue_timers_run_in_the_order_of_their_deadlines(void) {
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    order_t o = {{0}, 0};
+    tagged_t second = {&o, 2}, first = {&o, 1}, third = {&o, 3};
+    int fired = 0;
+    ASSERT_EQ(FIRC_OK, firc_loop_add_timer(loop, 20, 0, note_order, &second, NULL));
+    ASSERT_EQ(FIRC_OK, firc_loop_add_timer(loop, 10, 0, note_order, &first, NULL));
+    ASSERT_EQ(FIRC_OK, firc_loop_add_timer(loop, 30, 0, note_order, &third, NULL));
+    ASSERT_EQ(FIRC_OK, firc_loop_add_timer(loop, 60, 0, stop_timer_cb, &fired, NULL));
+    ASSERT_EQ(FIRC_OK, firc_loop_post(loop, hold_loop, NULL));
+    ASSERT_EQ(FIRC_OK, firc_loop_run(loop));
+    ASSERT_EQ_FMT(3, o.n, "%d");
+    ASSERT_EQ_FMT(1, o.order[0], "%d");
+    ASSERT_EQ_FMT(2, o.order[1], "%d");
+    ASSERT_EQ_FMT(3, o.order[2], "%d");
+    firc_loop_destroy(loop);
+    PASS();
+}
+
+static void slow_first_cb(firc_loop_t *loop, void *ud) {
+    (void)loop;
+    int *fired = ud;
+    if ((*fired)++ == 0) { busy_ms(100); }
+}
+
+TEST a_periodic_timer_skips_the_periods_it_missed(void) {
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    int fired = 0, stopped = 0;
+    ASSERT_EQ(FIRC_OK, firc_loop_add_timer(loop, 10, 10, slow_first_cb, &fired, NULL));
+    ASSERT_EQ(FIRC_OK, firc_loop_add_timer(loop, 115, 0, stop_timer_cb, &stopped, NULL));
+    ASSERT_EQ(FIRC_OK, firc_loop_run(loop));
+    ASSERTm("the nine missed periods ran one after another", fired <= 3);
+    firc_loop_destroy(loop);
+    PASS();
+}
+
+TEST the_next_timer_fires_after_the_nearest_is_deleted(void) {
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    int deleted = 0, fired = 0, id = 0;
+    ASSERT_EQ(FIRC_OK, firc_loop_add_timer(loop, 30, 0, stop_timer_cb, &fired, NULL));
+    ASSERT_EQ(FIRC_OK, firc_loop_add_timer(loop, 5, 0, count_timer_cb, &deleted, &id));
+    ASSERT_EQ(FIRC_OK, firc_loop_del_timer(loop, id));
+    ASSERT_EQ(FIRC_OK, firc_loop_run(loop));
+    ASSERT_EQ_FMT(0, deleted, "%d");
+    ASSERT_EQ_FMT(1, fired, "%d");
+    firc_loop_destroy(loop);
+    PASS();
+}
+
+static long cpu_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+typedef struct {
+    int rounds;
+    int reads;
+    int wr;
+} rearm_t;
+
+static void rearm_now(firc_loop_t *loop, void *ud) {
+    rearm_t *r = ud;
+    if (++r->rounds >= 1000) {
+        firc_loop_stop(loop);
+        return;
+    }
+    if (r->rounds == 1 && write(r->wr, "x", 1) != 1) { return; }
+    (void)firc_loop_add_timer(loop, 0, 0, rearm_now, ud, NULL);
+}
+
+static void read_and_stop(firc_loop_t *loop, int fd, uint32_t events, void *ud) {
+    (void)fd;
+    (void)events;
+    ((rearm_t *)ud)->reads++;
+    firc_loop_stop(loop);
+}
+
+TEST a_timer_armed_again_at_once_lets_descriptors_run(void) {
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    int fds[2];
+    ASSERT_EQ(0, pipe(fds));
+    rearm_t r = {.wr = fds[1]};
+    ASSERT_EQ(FIRC_OK, firc_loop_add_timer(loop, 0, 0, rearm_now, &r, NULL));
+    ASSERT_EQ(FIRC_OK, firc_loop_add_fd(loop, fds[0], EPOLLIN, read_and_stop, &r));
+    ASSERT_EQ(FIRC_OK, firc_loop_run(loop));
+    ASSERT_EQ_FMT(1, r.reads, "%d");
+    firc_loop_destroy(loop);
+    close(fds[0]);
+    close(fds[1]);
+    PASS();
+}
+
+TEST a_five_second_timer_waits_past_the_32_bits_of_nanoseconds(void) {
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    int early = 0, stopped = 0;
+    ASSERT_EQ(FIRC_OK, firc_loop_add_timer(loop, 4300, 0, count_timer_cb, &early, NULL));
+    ASSERT_EQ(FIRC_OK, firc_loop_add_timer(loop, 100, 0, stop_timer_cb, &stopped, NULL));
+    ASSERT_EQ(FIRC_OK, firc_loop_run(loop));
+    ASSERT_EQ_FMT(0, early, "%d");
+    firc_loop_destroy(loop);
+    PASS();
+}
+
+TEST a_wait_for_a_timer_does_not_spin(void) {
+    firc_loop_t *loop = NULL;
+    ASSERT_EQ(FIRC_OK, firc_loop_create(&loop));
+    int fired = 0, stopped = 0;
+    ASSERT_EQ(FIRC_OK, firc_loop_add_timer(loop, 2, 2, count_timer_cb, &fired, NULL));
+    ASSERT_EQ(FIRC_OK, firc_loop_add_timer(loop, 200, 0, stop_timer_cb, &stopped, NULL));
+    long t0 = cpu_ms();
+    ASSERT_EQ(FIRC_OK, firc_loop_run(loop));
+    ASSERT_LT(cpu_ms() - t0, 40);
+    firc_loop_destroy(loop);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -478,5 +678,13 @@ int main(int argc, char **argv)
     RUN_TEST(a_one_shot_timer_that_has_fired_is_retired);
     RUN_TEST(a_periodic_timer_survives_its_first_firing);
     RUN_TEST(a_signal_blocked_before_a_thread_starts_reaches_the_loop);
+    RUN_TEST(a_switched_fd_calls_the_new_callback_only);
+    RUN_TEST(a_waiting_timer_holds_no_descriptor);
+    RUN_TEST(overdue_timers_run_in_the_order_of_their_deadlines);
+    RUN_TEST(a_periodic_timer_skips_the_periods_it_missed);
+    RUN_TEST(the_next_timer_fires_after_the_nearest_is_deleted);
+    RUN_TEST(a_timer_armed_again_at_once_lets_descriptors_run);
+    RUN_TEST(a_five_second_timer_waits_past_the_32_bits_of_nanoseconds);
+    RUN_TEST(a_wait_for_a_timer_does_not_spin);
     GREATEST_MAIN_END();
 }

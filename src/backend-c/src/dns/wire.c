@@ -180,7 +180,7 @@ static bool canonicalize_rdata(reader_t *r, size_t rd_end, uint16_t rtype,
 
 static bool parse_rr(reader_t *r, firc_dns_rr_t *rr)
 {
-    memset(rr, 0, sizeof(*rr));
+    rr->rdata = NULL;
     if (!rd_name(r, rr->name, &rr->name_len)) {
         return false;
     }
@@ -217,7 +217,7 @@ static bool parse_rr_section(reader_t *r, size_t count, firc_dns_rr_t **out)
         *out = NULL;
         return true;
     }
-    firc_dns_rr_t *rrs = calloc(count, sizeof(firc_dns_rr_t));
+    firc_dns_rr_t *rrs = malloc(count * sizeof(firc_dns_rr_t));
     if (rrs == NULL) {
         return false;
     }
@@ -241,10 +241,11 @@ firc_err_t firc_dns_msg_parse(const uint8_t *buf, size_t len, firc_dns_msg_t **o
     }
     reader_t r = {buf, len, 0};
 
-    firc_dns_msg_t *msg = calloc(1, sizeof(*msg));
+    firc_dns_msg_t *msg = malloc(sizeof(*msg));
     if (msg == NULL) {
         return FIRC_ERR_NOMEM;
     }
+    memset(msg, 0, sizeof(*msg));
 
     uint16_t qd, an, ns, ar;
     if (!rd_u16(&r, &msg->id) || !rd_u16(&r, &msg->flags) ||
@@ -262,7 +263,7 @@ firc_err_t firc_dns_msg_parse(const uint8_t *buf, size_t len, firc_dns_msg_t **o
 
     firc_err_t err = FIRC_ERR_PROTO;
     if (qd > 0) {
-        msg->questions = calloc(qd, sizeof(firc_dns_question_t));
+        msg->questions = malloc(qd * sizeof(firc_dns_question_t));
         if (msg->questions == NULL) {
             err = FIRC_ERR_NOMEM;
             goto fail;
@@ -429,7 +430,8 @@ firc_err_t firc_dns_msg_pack(const firc_dns_msg_t *msg, uint8_t **out,
                          size_t *out_len)
 {
     writer_t w = {NULL, 0, 0};
-    name_table_t names = {{0}, {0}, {0}, 0};
+    name_table_t names;
+    names.n = 0;
     bool ok = wr_u16(&w, msg->id) && wr_u16(&w, msg->flags) &&
               wr_u16(&w, (uint16_t)msg->n_questions) &&
               wr_u16(&w, (uint16_t)msg->n_answers) &&
@@ -458,29 +460,30 @@ firc_err_t firc_dns_msg_pack(const firc_dns_msg_t *msg, uint8_t **out,
     return FIRC_OK;
 }
 
+static bool escaped(uint8_t b)
+{
+    return b == '.' || b == '(' || b == ')' || b == ';' || b == ' ' || b == '@' || b == '"' || b == '\\';
+}
+
 bool firc_dns_msg_queried_name(const firc_dns_msg_t *msg, char *out, size_t out_len) {
     if (msg == NULL || out == NULL || out_len == 0 || msg->n_questions == 0) { return false; }
 
-    char buf[FIRC_DNS_MAX_NAME * 4 + 2];
-    size_t n = 0;
-    if (firc_dns_name_to_string(msg->questions[0].name, msg->questions[0].name_len, buf,
-                                sizeof(buf), &n) != FIRC_OK) {
-        return false;
+    const uint8_t *name = msg->questions[0].name;
+    size_t len = msg->questions[0].name_len, pos = 0, n = 0;
+    char buf[FIRC_DNS_MAX_NAME + 1];
+    while (pos < len && name[pos] != 0) {
+        size_t end = pos + 1u + name[pos];
+        if (end > len || end > FIRC_DNS_MAX_NAME) { return false; }
+        if (n > 0) { buf[n++] = '.'; }
+        for (pos++; pos < end; pos++) {
+            uint8_t b = name[pos];
+            if (escaped(b) || b < 32 || b >= 127) { return false; }
+            buf[n++] = (char)(b >= 'A' && b <= 'Z' ? b - 'A' + 'a' : b);
+        }
     }
-
-    if (n > 0 && buf[n - 1] == '.') { buf[--n] = '\0'; }
-    if (n == 0) { return false; }
-
-    for (size_t i = 0; i < n; i++) {
-        /* An escaped dot is still a dot to the namespace matcher: refuse the name. */
-        if (buf[i] == '\\') { return false; }
-        /* Fold ASCII only: the matchers and the operator's rules compare bytes. */
-        if (buf[i] >= 'A' && buf[i] <= 'Z') { buf[i] = (char)(buf[i] - 'A' + 'a'); }
-    }
-
-    /* Refuse rather than truncate: a prefix of a name is another domain. */
-    if (n + 1 > out_len) { return false; }
-    memcpy(out, buf, n + 1);
+    if (n == 0 || n + 1 > out_len) { return false; }
+    memcpy(out, buf, n);
+    out[n] = '\0';
     return true;
 }
 
@@ -807,8 +810,7 @@ firc_err_t firc_dns_name_to_string(const uint8_t *name, size_t name_len,
         any_label = true;
         for (size_t i = 0; i < len8; i++) {
             uint8_t b = name[pos + i];
-            if (b == '.' || b == '(' || b == ')' || b == ';' || b == ' ' ||
-                b == '@' || b == '"' || b == '\\') {
+            if (escaped(b)) {
                 PUTC('\\');
                 PUTC((char)b);
             } else if (b < 32 || b >= 127) {

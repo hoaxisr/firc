@@ -23,6 +23,10 @@ struct ctln_hooks {
     void (*names_ack)(int count);
     void (*list)(uint32_t req);
     void (*forget)(uint32_t req, int quic, const char *name);
+    void (*order)(void);
+    void (*first)(int idx);
+    void (*first_lost)(int idx);
+    void (*flows)(uint32_t req);
 };
 
 #define CTLN_REFUSED_MAX 4096

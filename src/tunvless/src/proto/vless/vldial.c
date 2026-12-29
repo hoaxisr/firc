@@ -25,6 +25,8 @@
 #include "ratelog.h"
 #include "sublink.h"
 #include "trxmux.h"
+#include "fmlink.h"
+#include "oooq.h"
 
 #define LOG_W  "tunvless[warn] tunnel: "
 #define VL_UP_WRITE 8192
@@ -34,6 +36,7 @@
  * Vision padding. TUNNEL_BUF (dialer.h) is a plain number; it is checked here. */
 _Static_assert(TUNNEL_BUF >= VLESS_MIN_RECV_CAP + 2048,
                "TUNNEL_BUF is smaller than a transport record plus room for VLESS and Vision");
+_Static_assert(FM_TAIL_MAX == OOO_CONN, "a full window differs from what the stack may hold for it");
 _Static_assert(READ_CLOSED == TR_ECLOSED, "READ_CLOSED differs from TR_ECLOSED");
 
 static int g_trace;
@@ -129,7 +132,7 @@ static int vl_pair_ready(const void *ctx, const void *sess, const unsigned char 
     const struct tls13 *tls = &t->link.tls;
     if (!s->established || !s->header_sent || !node->flow[0] || !s->vis.recv_done ||
         s->vis.recv_direct || vision_filtering(&s->vis) || t->fr != &tr_tcp || t->enc ||
-        t->link.rx_direct || t->link.plain || !tls->ready || tls->fm || tls->io ||
+        t->link.rx_direct || t->link.plain || !tls->ready || fm_masked(tls->fm) || tls->io ||
         strcmp(node->security, "reality")) return 0;
     uintptr_t off = (uintptr_t)data - (uintptr_t)tls->rbuf;
     return off < tls->rbuf_off && n <= tls->rbuf_off - off && transport_has_data(t);
@@ -140,9 +143,9 @@ static unsigned vl_raw_ready(const void *ctx, const void *sess) {
     const struct vl_sess *s = sess;
     const struct transport *t = &s->t;
     if (!node->flow[0] || strcmp(node->security, "reality") || !s->header_sent ||
-        t->fr != &tr_tcp || t->enc || t->link.fd < 0 || !t->link.tls.ready || t->link.tls.fm)
+        t->fr != &tr_tcp || t->enc || t->link.fd < 0 || !t->link.tls.ready || fm_masked(t->link.tls.fm))
         return 0;
-    unsigned ready = t->link.tx_direct ? DIAL_RAW_TX : 0;
+    unsigned ready = t->link.tx_direct && !fm_waits(t->link.tls.fm) ? DIAL_RAW_TX : 0;
     if (s->established && s->vis.recv_direct && t->link.rx_direct && !transport_has_data(t))
         ready |= DIAL_RAW_RX;
     return ready;
@@ -303,6 +306,10 @@ static void xudp_sender_read(struct vl_sess *s) {
     s->snd.has = 1;
 }
 
+static int vl_fd_up(const void *sess) {
+    const struct vl_sess *s = sess;
+    return transport_up_fd(&s->t);
+}
 static int vl_sender(const void *sess, union fk_addr *a, uint8_t *v6, uint16_t *port) {
     return udp_snd_get(&((const struct vl_sess *)sess)->snd, a, v6, port);
 }
@@ -384,6 +391,7 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
                    const unsigned char *data, size_t n) {
     const struct vless_node *node = ctx;
     struct vl_sess *s = sess;
+    if (transport_full(&s->t, udp)) return SEND_AGAIN;
     /* out is needed only to join the header or the Vision frames and the data into one buffer.
      * Usually there is nothing to join (the header goes once per connection, and Vision pads
      * only the first few writes), and the data goes straight from the packet, uncopied. */
@@ -734,10 +742,6 @@ static long vl_room(const void *ctx, void *sess) {
 
 static int vl_due(void *sess, uint64_t now_ms, int *next_ms) {
     struct vl_sess *s = sess;
-    if (transport_idle(&s->t)) {
-        *next_ms = -2;
-        return SEND_OK;
-    }
     return transport_due(&s->t, now_ms, next_ms) ? SEND_FATAL : SEND_OK;
 }
 
@@ -795,6 +799,7 @@ const struct dialer_ops vless_dialer = {
     .close = vl_close,
     .clear = vl_clear,
     .fd = vl_fd,
+    .fd_up = vl_fd_up,
     .has_data = vl_has_data,
     .pair_ready = vl_pair_ready,
     .raw_ready = vl_raw_ready,

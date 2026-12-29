@@ -637,20 +637,76 @@ describe("the mock's strategy routes", () => {
         "поддельное приветствие www.google.com, 4 раза",
         "пакет длиннее на 64 байта",
         "пакет длиннее на 256 байт",
-        "разрез после первой буквы имени сайта",
-        "разрез в имени сайта",
-        "разрез после первой буквы имени сайта и перед последней",
+        "разрез после первой буквы домена",
+        "разрез в домене сайта",
+        "разрез после первой буквы домена и перед последней",
         "куски в обратном порядке",
-        "кусок с именем сайта последним",
-        "разрез после первой буквы имени сайта, куски в обратном порядке",
-        "разрез в имени сайта, кусок с именем сайта последним",
-        "по 2 мусорных пакета перед каждым из первых 2, разрез после первой буквы имени сайта",
+        "кусок с доменом сайта последним",
+        "разрез после первой буквы домена, куски в обратном порядке",
+        "разрез в домене сайта, кусок с доменом сайта последним",
+        "по 2 мусорных пакета перед каждым из первых 2, разрез после первой буквы домена",
         "по 2 мусорных пакета перед каждым из первых 2, пакет длиннее на 256 байт",
-        "по 4 мусорных пакета перед каждым из первых 4, разрез в имени сайта",
-        "поддельное приветствие www.google.com, 2 раза, разрез после первой буквы имени сайта",
+        "по 4 мусорных пакета перед каждым из первых 4, разрез в домене сайта",
+        "поддельное приветствие www.google.com, 2 раза, разрез после первой буквы домена",
         "поддельное приветствие www.google.com, 2 раза, куски в обратном порядке",
         "поддельное приветствие, 6 раз",
       ],
     );
+  });
+});
+
+describe("the mock's order of own strategies", () => {
+  const TEXT = "--lua-desync=multisplit:pos=1,midsld";
+  const ordered = () =>
+    new MockStrategies({
+      own: ["a", "b", "c"].map((name) => ({ name, text: TEXT })),
+      files: [],
+      now: () => 1790000000,
+    });
+
+  it("answers no order until one is saved, then the saved one complete", () => {
+    const s = ordered();
+    assert.strictEqual("order" in s.rows([], true), false);
+    assert.strictEqual(s.putOrder({ above: ["b"], below: ["a"] }).status, 204);
+    assert.deepStrictEqual(s.rows([], true).order, { above: ["c", "b"], below: ["a"] });
+  });
+
+  it("refuses a bad, a repeated and an unknown name and keeps the order it had", () => {
+    const s = ordered();
+    s.putOrder({ above: ["a"], below: ["b"] });
+    const refused = [
+      s.putOrder({ above: ["Bad Name"], below: [] }),
+      s.putOrder({ above: ["a"], below: ["a"] }),
+      s.putOrder({ above: ["nobody"], below: [] }),
+      s.putOrder({ above: "a", below: [] }),
+    ];
+    assert.deepStrictEqual(
+      refused.map(({ status, body }: any) => [status, body.code, body.arg]),
+      [
+        [400, "name", "Bad Name"],
+        [400, "twice", "a"],
+        [400, "unknown", "nobody"],
+        [400, "value", "order"],
+      ],
+    );
+    assert.deepStrictEqual(s.rows([], true).order, { above: ["c", "a"], below: ["b"] });
+  });
+
+  it("puts a new strategy first above, drops a deleted one, and both lists empty mean automatic", () => {
+    const s = ordered();
+    s.putOrder({ above: ["c", "a"], below: ["b"] });
+    s.add([{ name: "d", text: "--lua-desync=multidisorder:pos=2" }]);
+    assert.deepStrictEqual(s.rows([], true).order, { above: ["d", "c", "a"], below: ["b"] });
+    s.remove("b", []);
+    assert.deepStrictEqual(s.rows([], true).order, { above: ["d", "c", "a"], below: [] });
+    s.putOrder({ above: [], below: [] });
+    assert.strictEqual("order" in s.rows([], true), false);
+  });
+
+  it("deleting the last named strategy leaves no order", () => {
+    const s = ordered();
+    s.putOrder({ above: [], below: ["b"] });
+    s.remove("b", []);
+    assert.strictEqual("order" in s.rows([], true), false);
   });
 });

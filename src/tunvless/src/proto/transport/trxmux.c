@@ -17,6 +17,7 @@
 #define XL_RES_KEEP   16384
 #define XL_RES_IDLE_MS 1000
 #define XL_TICK_MS   1000
+#define XL_SPENT_MS  30000
 
 struct xmm {
     struct xm_mgr m;
@@ -24,6 +25,7 @@ struct xmm {
     struct tr_node n;
     struct xmm *dl;
     struct xc_ref ref;
+    uint64_t spent_ok;
     uint8_t discard, has_ref;
 };
 
@@ -239,11 +241,21 @@ static void wait_del(struct transport *t) {
     f->get_wait = 0;
 }
 
-static struct xl *choose(struct xm_client *cl, struct xm_ctx *cx, unsigned k) {
-    for (uint8_t i = 0; i < cl->conn_n; i++) {
-        struct xl *l = cl->conn[i];
-        if (usable(l) && room(l, k)) return l;
-    }
+static int live(const struct xm_client *cl) {
+    for (uint8_t i = 0; i < cl->conn_n; i++)
+        if (usable(cl->conn[i])) return 1;
+    return 0;
+}
+
+static void wait_from_now(struct xh_flow *f) { f->wait_until = g_h.wait_ms ? g_now + g_h.wait_ms : 0; }
+
+static struct xl *choose(struct xm_client *cl, struct xm_ctx *cx, unsigned k, int spent) {
+    if (g_now < cx->mm->spent_ok) spent = 1;
+    for (int any = 0; any <= spent; any++)
+        for (uint8_t i = 0; i < cl->conn_n; i++) {
+            struct xl *l = cl->conn[i];
+            if (usable(l) && room(l, k) && (any || xc_lets_in(l->x))) return l;
+        }
     for (uint8_t i = 0; i < cl->conn_n; i++) {
         struct xl *l = cl->conn[i];
         if (l->dialing && !l->gone && l->wn + l->hn < XL_DIAL_SLOTS) return l;
@@ -353,7 +365,7 @@ static int go(struct transport *t, const struct xc_ref *ref) {
             struct xmm *m = (struct xmm *)f->mgr_dl;
             struct xm_ctx cx = { &m->n, &r, m };
             g_pin = f->cl;
-            d = choose(f->cl_dl, &cx, k);
+            d = choose(f->cl_dl, &cx, k, f->wait_n);
             g_pin = NULL;
             if (!d) {
                 release(t);
@@ -372,7 +384,7 @@ static int go(struct transport *t, const struct xc_ref *ref) {
         unpin(t, 0);
         struct xmm *m = (struct xmm *)f->mgr;
         struct xm_ctx cx = { &m->n, &r, m };
-        if (!(l = choose(f->cl, &cx, k))) {
+        if (!(l = choose(f->cl, &cx, k, f->wait_n))) {
             release(t);
             return H2_EFULL;
         }
@@ -396,7 +408,7 @@ static int place(struct transport *t, const struct xc_ref *ref) {
     if (!cl) return H2_EFULL;
     xm_add_running(cl);
     f->cl = cl;
-    f->wait_until = g_h.wait_ms ? g_now + g_h.wait_ms : 0;
+    wait_from_now(f);
     if (t->xh.mode == XH_STREAM_UP) xm_request(cl);
     if (t->xh.mode == XH_PACKET_UP) {
         f->cl_post = cl;
@@ -421,10 +433,15 @@ static int place(struct transport *t, const struct xc_ref *ref) {
 
 static void retry(struct transport *t, const struct xc_ref *ref, int rc) {
     struct xh_flow *f = &t->xh.f;
-    release(t);
-    int r = rc;
-    if (!f->wait_n++) {
-        r = place(t, ref);
+    int r = rc, again = !f->wait_n++;
+    if (again && live(f->cl) && (!f->cl_dl || live(f->cl_dl))) {
+        wait_from_now(f);
+        r = go(t, ref);
+    } else {
+        release(t);
+        if (again) r = place(t, ref);
+    }
+    if (again) {
         if (r == XA_WAIT) return;
         if (r == XA_READY) r = 0;
     }
@@ -452,10 +469,9 @@ static void requeue(struct transport *w, const struct xc_ref *ref, int rc) {
 static void link_dead(struct xl *l, int rc) {
     struct xconn *x = l->x;
     unwatch(l);
-    if (l->cl) {
-        if (x->cut_n || l->wn || l->hn) xm_failed(l->cl);
-        drop_from_client(l);
-    }
+    struct xm_client *cl = l->cl;
+    drop_from_client(l);
+    if (cl && (x->cut_n || l->wn || l->hn) && !live(cl)) xm_failed(cl);
     struct transport *w = l->wait;
     l->wait = NULL;
     l->wn = 0;
@@ -506,8 +522,9 @@ static void after(struct xl *l) {
     }
     if (x->state != XC_LIVE) return;
     if ((x->retired || x->h2.goaway) && l->cl) {
-        if (x->refused) xm_failed(l->cl);
+        struct xm_client *cl = l->cl;
         drop_from_client(l);
+        if (x->refused && !live(cl)) xm_failed(cl);
         l->gone = 1;
     }
     if (l->wait && (x->retired || x->h2.goaway)) {
@@ -544,6 +561,7 @@ static void adopt(struct xl *l, uint64_t now) {
     }
     struct xconn *x = l->x;
     if (xconn_adopt(x, now)) {
+        l->mm->spent_ok = now + XL_SPENT_MS;
         link_dead(l, x->rc ? x->rc : TR_EIO);
         return;
     }
@@ -692,14 +710,14 @@ static int post_link(struct transport *t) {
     struct xmm *mm = (struct xmm *)f->mgr;
     struct xc_ref ref = g->ref;
     struct xm_ctx cx = { &mm->n, &ref, mm };
-    l = choose(f->cl_post, &cx, 1);
+    l = choose(f->cl_post, &cx, 1, 1);
     if (!l) return H2_EFULL;
     if (usable(l) && room(l, 1)) {
         post_use(l, t);
         return 0;
     }
     f->post_wait = 1;
-    f->wait_until = g_h.wait_ms ? g_now + g_h.wait_ms : 0;
+    wait_from_now(f);
     wait_add(l, t);
     return H2_EWINDOW;
 }
@@ -959,6 +977,7 @@ static void deadlines(uint64_t now) {
             tail = &f->wnext;
         }
         if (!due) continue;
+        l->mm->spent_ok = now + XL_SPENT_MS;
         struct xc_ref ref = l->x->ref;
         requeue(due, &ref, TR_ECONNTIMEOUT);
     }
@@ -1069,7 +1088,7 @@ int tr_xmux_reget(struct transport *t) {
     struct xmm *m = md ? md : mm;
     struct xm_client *cl = md ? f->cl_dl : f->cl;
     struct xm_ctx cx = { &m->n, &ref, m };
-    struct xl *l = cl ? choose(cl, &cx, 1) : NULL;
+    struct xl *l = cl ? choose(cl, &cx, 1, 1) : NULL;
     if (!l) return XC_EREFUSED;
     if (fresh(l, 1)) {
         l->used_ms = g_now;
@@ -1077,7 +1096,7 @@ int tr_xmux_reget(struct transport *t) {
     }
     f->again = 1;
     f->get_wait = 1;
-    f->wait_until = g_h.wait_ms ? g_now + g_h.wait_ms : 0;
+    wait_from_now(f);
     wait_add(l, t);
     return 0;
 }

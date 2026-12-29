@@ -298,9 +298,149 @@ TEST a_large_set_asks_for_room(void) {
     ASSERT_EQ(FIRC_OK, firc_setnl_replace(f.s, "fAS4", "fAT4", 4, v, 100000));
     fake_setnl_meta_t m;
     ASSERT(fake_setnl_meta(f.kernel, "fAS4", &m));
-    ASSERT_EQ_FMT(100000u, m.maxelem, "%u");
+    ASSERT_EQ_FMT(125000u, m.maxelem, "%u");
     ASSERT_EQ_FMT(65536u, m.hashsize, "%u");
     ASSERT_EQ_FMT((size_t)100000, fake_setnl_count(f.kernel, "fAS4"), "%zu");
+    free(v);
+    down(&f);
+    PASS();
+}
+
+static firc_nf_prefixes_t of(firc_nf_prefix_t *v, size_t n) { return (firc_nf_prefixes_t){.v = v, .n = n}; }
+
+TEST del_is_these_bytes(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    firc_nf_prefix_t v[5];
+    for (uint8_t i = 0; i < 5; i++) { v[i] = v4(10, i, 0, 0, 16); }
+    ASSERT_EQ(FIRC_OK, firc_setnl_replace(f.s, "fAS4", "fAT4", 4, v, 5));
+    firc_nf_prefixes_t was = of(v, 5), now = of(v, 4);
+    ASSERT_EQ(FIRC_OK, firc_setnl_update(f.s, "fAS4", 4, &was, &now));
+    uint8_t want[] = {NLHDR(64, 0x060a, 0x0205),
+                      NFGEN,
+                      PROTO6,
+                      NAME(2, 'f', 'A', 'S', '4'),
+                      ATTR(24, 0x8007),
+                      ATTR(12, 0x8001),
+                      ATTR(8, 0x4001), 10, 4, 0, 0,
+                      ATTR(5, 3), 16, 0, 0, 0};
+    ASSERT_EQ(0, same_bytes(f.kernel, 10, want, sizeof(want)));
+    uint8_t asked[] = {NLHDR(64, 0x060b, 0x0005),
+                       NFGEN,
+                       PROTO6,
+                       NAME(2, 'f', 'A', 'S', '4'),
+                       ATTR(24, 0x8007),
+                       ATTR(12, 0x8001),
+                       ATTR(8, 0x4001), 10, 0, 0, 0,
+                       ATTR(5, 3), 16, 0, 0, 0};
+    ASSERT_EQ(0, same_bytes(f.kernel, 11, asked, sizeof(asked)));
+    down(&f);
+    PASS();
+}
+
+TEST an_update_adds_what_came_and_then_deletes_what_went(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    firc_nf_prefix_t *v = many(16);
+    firc_nf_prefix_t next[16];
+    memcpy(next, v, sizeof(next));
+    next[0] = v4(9, 0, 0, 0, 24);
+    next[15] = v4(11, 0, 0, 0, 24);
+    ASSERT_EQ(FIRC_OK, firc_setnl_replace(f.s, "fAS4", "fAT4", 4, v, 16));
+    steps_t s = {""};
+    fake_setnl_on_step(f.kernel, on_step, &s);
+    firc_nf_prefixes_t was = of(v, 16), now = of(next, 16);
+    ASSERT_EQ(FIRC_OK, firc_setnl_update(f.s, "fAS4", 4, &was, &now));
+    ASSERT_STR_EQ("test fAS4;add fAS4;add fAS4;del fAS4;del fAS4;", s.log);
+    ASSERT_EQ_FMT((size_t)16, fake_setnl_count(f.kernel, "fAS4"), "%zu");
+    for (size_t i = 0; i < 16; i++) { ASSERT(fake_setnl_contains(f.kernel, "fAS4", &next[i])); }
+    free(v);
+    down(&f);
+    PASS();
+}
+
+TEST a_difference_over_a_quarter_of_the_set_is_refused_before_a_send(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    firc_nf_prefix_t *v = many(12);
+    ASSERT_EQ(FIRC_OK, firc_setnl_replace(f.s, "fAS4", "fAT4", 4, v, 8));
+    size_t before = fake_setnl_messages(f.kernel);
+    firc_nf_prefixes_t was = of(v, 8), more = of(v, 11), less = of(v, 6), none = {0};
+    ASSERT_EQ(FIRC_ERR_LIMIT, firc_setnl_update(f.s, "fAS4", 4, &was, &more));
+    ASSERT_EQ(FIRC_ERR_LIMIT, firc_setnl_update(f.s, "fAS4", 4, &was, &less));
+    ASSERT_EQ(FIRC_ERR_LIMIT, firc_setnl_update(f.s, "fAS4", 4, &was, &none));
+    ASSERT_EQ_FMT(before, fake_setnl_messages(f.kernel), "%zu");
+    firc_nf_prefixes_t quarter = of(v + 1, 8);
+    ASSERT_EQ(FIRC_OK, firc_setnl_update(f.s, "fAS4", 4, &was, &quarter));
+    ASSERT_FALSE(fake_setnl_contains(f.kernel, "fAS4", &v[0]));
+    ASSERT(fake_setnl_contains(f.kernel, "fAS4", &v[8]));
+    free(v);
+    down(&f);
+    PASS();
+}
+
+TEST an_update_of_a_set_emptied_from_outside_fails_before_an_add(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    firc_nf_prefix_t *v = many(9);
+    ASSERT_EQ(FIRC_OK, firc_setnl_replace(f.s, "fAS4", "fAT4", 4, v, 8));
+    fake_setnl_flush(f.kernel, "fAS4");
+    firc_nf_prefixes_t was = of(v, 8), now = of(v, 9);
+    ASSERT(firc_setnl_update(f.s, "fAS4", 4, &was, &now) != FIRC_OK);
+    ASSERT_EQ_FMT((size_t)0, fake_setnl_count(f.kernel, "fAS4"), "%zu");
+    free(v);
+    down(&f);
+    PASS();
+}
+
+TEST replies_left_from_a_failed_request_do_not_push_out_the_next_ones(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    firc_nf_prefix_t *v = many(8);
+    fake_setnl_fill_replies(f.kernel);
+    ASSERT_EQ(FIRC_OK, firc_setnl_replace(f.s, "fAS4", "fAT4", 4, v, 8));
+    ASSERT_EQ_FMT((size_t)8, fake_setnl_count(f.kernel, "fAS4"), "%zu");
+    free(v);
+    down(&f);
+    PASS();
+}
+
+TEST an_update_that_deletes_a_missing_prefix_fails(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    firc_nf_prefix_t *v = many(9);
+    ASSERT_EQ(FIRC_OK, firc_setnl_replace(f.s, "fAS4", "fAT4", 4, v, 8));
+    firc_nf_prefixes_t was = of(v, 9), now = of(v, 8);
+    ASSERT(firc_setnl_update(f.s, "fAS4", 4, &was, &now) != FIRC_OK);
+    free(v);
+    down(&f);
+    PASS();
+}
+
+TEST an_update_deletes_nothing_when_an_add_fails(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    firc_nf_prefix_t *v = many(9);
+    firc_nf_prefixes_t was = of(v, 8), now = of(v + 1, 8);
+    ASSERT_EQ(FIRC_OK, firc_setnl_replace(f.s, "fAS4", "fAT4", 4, v, 8));
+    fake_setnl_fail_add_at(f.kernel, 1, ENOMEM);
+    ASSERT_EQ(FIRC_ERR_NOMEM, firc_setnl_update(f.s, "fAS4", 4, &was, &now));
+    ASSERT_EQ_FMT((size_t)8, fake_setnl_count(f.kernel, "fAS4"), "%zu");
+    ASSERT(fake_setnl_contains(f.kernel, "fAS4", &v[0]));
+    ASSERT_EQ(FIRC_ERR_NOENT, firc_setnl_update(f.s, "gone", 4, &was, &now));
+    free(v);
+    down(&f);
+    PASS();
+}
+
+TEST a_set_written_whole_has_room_for_a_quarter_more(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    firc_nf_prefix_t *v = many(5000);
+    ASSERT_EQ(FIRC_OK, firc_setnl_replace(f.s, "fAS4", "fAT4", 4, v, 4000));
+    firc_nf_prefixes_t was = of(v, 4000), now = of(v, 5000);
+    ASSERT_EQ(FIRC_OK, firc_setnl_update(f.s, "fAS4", 4, &was, &now));
+    ASSERT_EQ_FMT((size_t)5000, fake_setnl_count(f.kernel, "fAS4"), "%zu");
     free(v);
     down(&f);
     PASS();
@@ -592,6 +732,14 @@ SUITE(setnl) {
     RUN_TEST(a_replace_writes_the_probed_revision_and_family);
     RUN_TEST(a_replace_of_many_prefixes_batches_its_adds);
     RUN_TEST(a_large_set_asks_for_room);
+    RUN_TEST(del_is_these_bytes);
+    RUN_TEST(an_update_adds_what_came_and_then_deletes_what_went);
+    RUN_TEST(a_difference_over_a_quarter_of_the_set_is_refused_before_a_send);
+    RUN_TEST(an_update_of_a_set_emptied_from_outside_fails_before_an_add);
+    RUN_TEST(an_update_that_deletes_a_missing_prefix_fails);
+    RUN_TEST(replies_left_from_a_failed_request_do_not_push_out_the_next_ones);
+    RUN_TEST(an_update_deletes_nothing_when_an_add_fails);
+    RUN_TEST(a_set_written_whole_has_room_for_a_quarter_more);
     RUN_TEST(a_failed_add_leaves_the_live_set_and_the_handle_usable);
     RUN_TEST(the_first_failed_add_of_a_datagram_is_the_error);
     RUN_TEST(a_leftover_scratch_is_replaced_not_reused);

@@ -425,6 +425,7 @@ static bool parse_check(const cJSON *root, firc_tev_t *out)
         !opt_ms(root, "handshake_ms", &out->hs_ms) || !opt_ms(root, "first_byte_ms", &out->ttfb_ms))
         return false;
     out->check_ok = cJSON_IsTrue(ok);
+    out->check_hand = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "hand"));
     return parse_reason(root, out);
 }
 
@@ -594,6 +595,10 @@ static bool parse_fields(const cJSON *root, const char *type, firc_tev_t *out)
         out->kind = FIRC_TEV_DSYEND;
         return parse_req(root, out) && whole_of(cJSON_GetObjectItemCaseSensitive(root, "count"), &out->count);
     }
+    if (strcmp(type, "flowend") == 0) {
+        out->kind = FIRC_TEV_FLOWEND;
+        return parse_req(root, out) && whole_of(cJSON_GetObjectItemCaseSensitive(root, "count"), &out->count);
+    }
     if (strcmp(type, "dsyown") == 0) {
         out->kind = FIRC_TEV_DSYOWN;
         return parse_dsyown(root, out);
@@ -669,4 +674,60 @@ void firc_tun_event_parse(const char *line, size_t len, firc_tev_t *out)
         unset_indexes(out);
         out->kind = FIRC_TEV_BAD;
     }
+}
+
+static bool flow_num(const char *s, unsigned long max, unsigned long *out)
+{
+    unsigned long v = 0;
+    if (*s == '\0' || strlen(s) > 10)
+        return false;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9')
+            return false;
+        v = v * 10 + (unsigned long)(*s - '0');
+    }
+    *out = v;
+    return v <= max;
+}
+
+static bool flow_addr(const char *s, firc_ip_t *out)
+{
+    out->len = strchr(s, ':') != NULL ? 16 : 4;
+    return inet_pton(out->len == 16 ? AF_INET6 : AF_INET, s, out->b) == 1;
+}
+
+bool firc_tun_flow_parse(const char *line, size_t len, uint32_t *req, firc_tun_flow_t *out)
+{
+    char buf[256], *tok[10] = {NULL}, *save = NULL;
+    size_t n = 0;
+    if (len >= sizeof buf)
+        return false;
+    memcpy(buf, line, len);
+    buf[len] = '\0';
+    for (char *t = strtok_r(buf, " ", &save); t != NULL && n < 10; t = strtok_r(NULL, " ", &save))
+        tok[n++] = t;
+    unsigned long r = 0, sp = 0, dp = 0, ix = 0;
+    if (tok[7] == NULL || tok[9] != NULL || strcmp(tok[0], "flow") != 0 ||
+        !flow_num(tok[1], UINT32_MAX, &r) || r == 0 || !flow_num(tok[4], 65535, &sp) || sp == 0 || !flow_num(tok[6], 65535, &dp))
+        return false;
+    memset(out, 0, sizeof *out);
+    out->index = -1;
+    out->pos = -1;
+    out->udp = strcmp(tok[2], "udp") == 0;
+    if ((!out->udp && strcmp(tok[2], "tcp") != 0) || !flow_addr(tok[3], &out->src) || !flow_addr(tok[5], &out->dst) ||
+        out->src.len != out->dst.len)
+        return false;
+    out->sport = (uint16_t)sp;
+    out->dport = (uint16_t)dp;
+    *req = (uint32_t)r;
+    if (tok[8] == NULL)
+        return (out->fallback = strcmp(tok[7], "fallback") == 0);
+    if (strcmp(tok[7], "node") == 0 && flow_num(tok[8], 1000000, &ix)) {
+        out->index = (int)ix;
+        return true;
+    }
+    if (strcmp(tok[7], "strategy") != 0 || !firc_dsy_strategy_ok(tok[8], out->udp))
+        return false;
+    snprintf(out->strategy, sizeof out->strategy, "%s", tok[8]);
+    return true;
 }

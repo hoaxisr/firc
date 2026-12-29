@@ -6,6 +6,7 @@
 #define FIRC_CT_DRAIN_BUDGET_MS 500
 
 #include <errno.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1295,8 +1296,156 @@ TEST a_selector_group_s_v6_chunk_keeps_only_a_field_whose_holder_routes_v6(void)
 
 GREATEST_MAIN_DEFS();
 
+TEST the_open_list_keeps_established_tcp_and_answered_udp_of_both_families(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    const uint8_t cl[4] = {192, 168, 1, 10}, fake[4] = {198, 18, 0, 5}, real[4] = {93, 184, 216, 34};
+    const uint8_t cl6[16] = {0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2};
+    const uint8_t real6[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7};
+    fake_ct_add(f.kernel, AF_INET, cl, fake, real, FIRC_MARK_HANDLED | firc_mark_group_value(2));
+    fake_ct_last_ports(f.kernel, 50001, 443, 50001);
+    fake_ct_last_state(f.kernel, 0x0e, 3);
+    fake_ct_last_bytes(f.kernel, 1500, 64000);
+    fake_ct_add(f.kernel, AF_INET, cl, real, real, 0);
+    fake_ct_last_state(f.kernel, 0x08, 1);
+    fake_ct_add(f.kernel, AF_INET, cl, real, real, 7);
+    fake_ct_last_goes_to(f.kernel, IPPROTO_UDP, 3478);
+    fake_ct_last_ports(f.kernel, 40000, 3478, 40000);
+    fake_ct_last_state(f.kernel, 0x0a, 0);
+    fake_ct_add(f.kernel, AF_INET, cl, real, real, 0);
+    fake_ct_last_goes_to(f.kernel, IPPROTO_UDP, 53);
+    fake_ct_last_state(f.kernel, 0x08, 0);
+    fake_ct_add(f.kernel, AF_INET, cl, real, real, 0);
+    fake_ct_last_is_icmp(f.kernel);
+    fake_ct_last_state(f.kernel, 0x0a, 0);
+    fake_ct_add(f.kernel, AF_INET6, cl6, real6, real6, 0);
+    fake_ct_last_ports(f.kernel, 50100, 443, 50100);
+    fake_ct_last_state(f.kernel, 0x0e, 3);
+
+    firc_ct_conn_t *v = NULL;
+    size_t n = 0;
+    int code = -1;
+    bool partial = true;
+    ASSERT_EQ(FIRC_OK, firc_ct_list_open(f.ct, &v, &n, &code, &partial));
+    ASSERT_EQ(0, code);
+    ASSERT_FALSE(partial);
+    ASSERT_EQ_FMT((size_t)3, n, "%zu");
+    ASSERT_EQ(AF_INET, v[0].family);
+    ASSERT_EQ(IPPROTO_TCP, v[0].proto);
+    ASSERT_EQ_FMT(1u, v[0].id, "%u");
+    ASSERT_EQ_FMT(FIRC_MARK_HANDLED | firc_mark_group_value(2), v[0].mark, "%u");
+    ASSERT_EQ(0, memcmp(v[0].src, cl, 4));
+    ASSERT_EQ(0, memcmp(v[0].dst, fake, 4));
+    ASSERT_EQ(0, memcmp(v[0].reply_src, real, 4));
+    ASSERT_EQ(0, memcmp(v[0].reply_dst, cl, 4));
+    ASSERT_EQ(50001, v[0].sport);
+    ASSERT_EQ(443, v[0].dport);
+    ASSERT_EQ(443, v[0].reply_sport);
+    ASSERT_EQ(50001, v[0].reply_dport);
+    ASSERT(v[0].counted);
+    ASSERT(v[0].up == 1500);
+    ASSERT(v[0].down == 64000);
+    ASSERT_EQ(IPPROTO_UDP, v[1].proto);
+    ASSERT_EQ_FMT(3u, v[1].id, "%u");
+    ASSERT_EQ(3478, v[1].dport);
+    ASSERT_EQ(40000, v[1].sport);
+    ASSERT(!v[1].counted);
+    ASSERT_EQ(AF_INET6, v[2].family);
+    ASSERT_EQ(0, memcmp(v[2].src, cl6, 16));
+    ASSERT_EQ(0, memcmp(v[2].reply_src, real6, 16));
+    ASSERT_EQ(50100, v[2].sport);
+    free(v);
+    down(&f);
+    PASS();
+}
+
+TEST an_entry_a_dump_lists_twice_is_listed_once(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    const uint8_t cl[4] = {192, 168, 1, 10}, real[4] = {93, 184, 216, 34}, other[4] = {93, 184, 216, 35};
+    fake_ct_add(f.kernel, AF_INET, cl, real, real, 0);
+    fake_ct_last_state(f.kernel, 0x0e, 3);
+    fake_ct_add(f.kernel, AF_INET, cl, other, other, 0);
+    fake_ct_last_state(f.kernel, 0x0e, 3);
+    fake_ct_last_again(f.kernel);
+    firc_ct_conn_t *v = NULL;
+    size_t n = 0;
+    int code = 0;
+    bool partial = true;
+    ASSERT_EQ(FIRC_OK, firc_ct_list_open(f.ct, &v, &n, &code, &partial));
+    ASSERT_EQ_FMT((size_t)2, n, "%zu");
+    ASSERT_EQ_FMT(1u, v[0].id, "%u");
+    ASSERT_EQ_FMT(2u, v[1].id, "%u");
+    ASSERT_EQ(0, memcmp(v[1].dst, other, 4));
+    free(v);
+    down(&f);
+    PASS();
+}
+
+TEST a_family_the_kernel_refuses_leaves_the_other_as_a_partial_list(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    const uint8_t cl[4] = {192, 168, 1, 10}, real[4] = {93, 184, 216, 34};
+    fake_ct_add(f.kernel, AF_INET, cl, real, real, 0);
+    fake_ct_last_state(f.kernel, 0x0e, 3);
+    fake_ct_fail_dump_of(f.kernel, AF_INET6, EPERM);
+    firc_ct_conn_t *v = NULL;
+    size_t n = 9;
+    int code = 0;
+    bool partial = false;
+    ASSERT_EQ(FIRC_OK, firc_ct_list_open(f.ct, &v, &n, &code, &partial));
+    ASSERT(partial);
+    ASSERT_EQ(EPERM, code);
+    ASSERT_EQ_FMT((size_t)1, n, "%zu");
+    ASSERT_EQ(AF_INET, v[0].family);
+    free(v);
+    down(&f);
+    PASS();
+}
+
+TEST an_open_list_both_families_refuse_is_an_error_with_the_first_code(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    const uint8_t cl[4] = {192, 168, 1, 10}, real[4] = {93, 184, 216, 34};
+    fake_ct_add(f.kernel, AF_INET, cl, real, real, 0);
+    fake_ct_last_state(f.kernel, 0x0e, 3);
+    fake_ct_fail_next_dump(f.kernel, EPERM);
+    fake_ct_fail_dump_of(f.kernel, AF_INET6, EACCES);
+    firc_ct_conn_t *v = (firc_ct_conn_t *)&f;
+    size_t n = 9;
+    int code = 0;
+    bool partial = true;
+    ASSERT_EQ(firc_err_from_errno(EPERM), firc_ct_list_open(f.ct, &v, &n, &code, &partial));
+    ASSERT_EQ(EPERM, code);
+    ASSERT_FALSE(partial);
+    ASSERT_EQ(NULL, v);
+    ASSERT_EQ_FMT((size_t)0, n, "%zu");
+    down(&f);
+    PASS();
+}
+
+TEST an_open_list_that_times_out_is_an_error(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    fake_ct_never_answer_dumps(f.kernel);
+    firc_ct_conn_t *v = NULL;
+    size_t n = 9;
+    int code = 0;
+    bool partial = true;
+    ASSERT_EQ(FIRC_ERR_AGAIN, firc_ct_list_open(f.ct, &v, &n, &code, &partial));
+    ASSERT_EQ(NULL, v);
+    ASSERT_EQ_FMT((size_t)0, n, "%zu");
+    down(&f);
+    PASS();
+}
+
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    RUN_TEST(the_open_list_keeps_established_tcp_and_answered_udp_of_both_families);
+    RUN_TEST(an_entry_a_dump_lists_twice_is_listed_once);
+    RUN_TEST(a_family_the_kernel_refuses_leaves_the_other_as_a_partial_list);
+    RUN_TEST(an_open_list_both_families_refuse_is_an_error_with_the_first_code);
+    RUN_TEST(an_open_list_that_times_out_is_an_error);
     RUN_TEST(a_groups_flows_go_when_its_mark_is_flushed);
     RUN_TEST(the_mark_is_matched_on_the_group_field_alone);
     RUN_TEST(flows_answered_with_a_fake_address_and_no_binding_go);

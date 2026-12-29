@@ -516,7 +516,7 @@ static struct xconn *x_rdconn(const struct transport *t) {
 }
 
 static int out_wait(struct transport *t, struct xconn *x) {
-    if (x->shared) return x->state == XC_DEAD ? x->rc : 0;
+    if (x->shared || t->xh.loop) return x->state == XC_DEAD ? x->rc : 0;
     while (xconn_wants_out(x)) {
         int wait_ms = t->xh.wait_ms;
         if (t->xh.until_ms) {
@@ -876,7 +876,6 @@ int xh_post_feed(struct transport *t) {
         f->feed = 0;
         return 1;
     }
-    if (xc_queued() >= XC_OUT_HIGH) return 0;
     long r = xs_room(&p->s);
     size_t k = r > 0 ? ((size_t)r < f->feed ? (size_t)r : f->feed) : 0;
     if (!k) return 0;
@@ -891,6 +890,7 @@ static int xhttp_write_mode(struct transport *t, const unsigned char *d, size_t 
 static int xhttp_write(struct transport *t, const unsigned char *d, size_t n) {
     struct xh_flow *f = &t->xh.f;
     if (f->shared && f->again && f->wait) return H2_EWINDOW;
+    if (t->xh.loop) xconn_count(t->xh.priv[0]);
     int rc = xhttp_write_mode(t, d, n);
     if (!rc && n && f->shared) f->wrote = 1;
     return rc;
@@ -984,15 +984,13 @@ static int xhttp_due(struct transport *t, uint64_t now_ms, int *next_ms) {
     for (int i = 0; i < 2; i++) {
         struct xconn *x = t->xh.priv[i];
         if (!x) continue;
-        int d = xconn_due(x, now_ms);
-        if (!d) {
+        if (xconn_wants_out(x)) {
             int rc = xconn_flush(x);
-            if (!rc) rc = out_wait(t, x);
             if (rc) return rc;
-            d = xconn_due(x, mono_ms());
-            if (!d) d = 1;
         }
-        if (d > 0 && (*next_ms < 0 || d < *next_ms)) *next_ms = d;
+        int d = xconn_due(x, now_ms);
+        if (d <= 0 && xconn_wants_out(x)) d = x == x_rdconn(t) ? 0 : 5;
+        if (d >= 0 && (*next_ms <= 0 || (d && d < *next_ms))) *next_ms = d;
     }
     return 0;
 }
@@ -1024,12 +1022,8 @@ static void xhttp_close(struct transport *t) {
     memset(&t->xh.f, 0, sizeof t->xh.f);
 }
 
-/* What xhttp_write takes now, mode by mode: the same windows it checks. The connection of the
- * POSTs is read when the room runs low: the tunnel waits only on the download's descriptor, and
- * once the client's window was sized by the room (dialer_ops.room), a closed room meant no writes,
- * so no reads, so the room stayed closed: stream-up uploads fell from 3 GB to 14 MB in 20 s. */
 #define UP_ROOM_LOW 65536
-static long xhttp_room(struct transport *t) {
+static long mode_room(struct transport *t) {
     struct xh_state *x = &t->xh;
     switch (x->mode) {
         case XH_STREAM_ONE: return xs_room(&x->f.one);
@@ -1068,6 +1062,14 @@ static long xhttp_room(struct transport *t) {
         }
     }
     return 0;
+}
+
+static long xhttp_room(struct transport *t) {
+    const struct xconn *x = t->xh.loop ? t->xh.priv[0] : NULL;
+    int cap = x && xc_queued() >= XC_LOOP_CAP;
+    if (x && x->q_pay && (cap || x->q_pay >= XC_OUT_HIGH)) return 0;
+    long r = mode_room(t);
+    return cap && r > XC_CHUNK ? XC_CHUNK : r;
 }
 
 const struct transport_ops tr_xhttp = {

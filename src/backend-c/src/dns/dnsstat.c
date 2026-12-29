@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "firc/pages.h"
+
 #define NIL UINT32_MAX
 #define NAME_CAP 256
 #define HOURS FIRC_DNSSTAT_HOURS
@@ -38,11 +40,11 @@ typedef struct hour_count {
 struct firc_dnsstat {
     uint32_t max;
     stat_key_t *keys;
-    uint32_t *key_free, key_free_n;
+    uint32_t *key_free, key_free_n, key_used;
     uint32_t *heap, count;
     slot_index_t key_ix;
     name_t *names;
-    uint32_t *name_free, name_free_n, name_count;
+    uint32_t *name_free, name_free_n, name_used, name_count;
     slot_index_t name_ix;
     hour_count_t tot[HOURS], arpa[HOURS];
     int64_t hour;
@@ -94,7 +96,7 @@ static bool index_init(slot_index_t *ix, uint32_t max)
 {
     size_t cap = 1;
     while (cap < 2 * (size_t)max) { cap <<= 1; }
-    ix->v = calloc(cap, sizeof(uint32_t));
+    ix->v = firc_pages_new(cap, sizeof(uint32_t));
     ix->mask = (uint32_t)(cap - 1);
     return ix->v != NULL;
 }
@@ -169,11 +171,11 @@ static uint32_t key_find(const firc_dnsstat_t *s, uint32_t h, const firc_ip_t *c
 
 static uint32_t name_add(firc_dnsstat_t *s, uint32_t h, const char *name, size_t len, bool arpa)
 {
-    if (s->name_free_n == 0) { return NIL; }
+    if (s->name_free_n == 0 && s->name_used == s->max) { return NIL; }
     char *copy = malloc(len + 1);
     if (copy == NULL) { return NIL; }
     memcpy(copy, name, len + 1);
-    uint32_t slot = s->name_free[--s->name_free_n];
+    uint32_t slot = s->name_free_n > 0 ? s->name_free[--s->name_free_n] : s->name_used++;
     name_t *n = &s->names[slot];
     n->s = copy;
     n->hash = h;
@@ -294,11 +296,11 @@ firc_dnsstat_t *firc_dnsstat_new(size_t max_keys)
     if (s == NULL) { return NULL; }
     uint32_t max = (uint32_t)max_keys;
     s->max = max;
-    s->keys = calloc(max, sizeof(stat_key_t));
-    s->key_free = calloc(max, sizeof(uint32_t));
-    s->heap = calloc(max, sizeof(uint32_t));
-    s->names = calloc(max, sizeof(name_t));
-    s->name_free = calloc(max, sizeof(uint32_t));
+    s->keys = firc_pages_new(max, sizeof(stat_key_t));
+    s->key_free = firc_pages_new(max, sizeof(uint32_t));
+    s->heap = firc_pages_new(max, sizeof(uint32_t));
+    s->names = firc_pages_new(max, sizeof(name_t));
+    s->name_free = firc_pages_new(max, sizeof(uint32_t));
     bool ok = index_init(&s->key_ix, max);
     ok = index_init(&s->name_ix, max) && ok;
     if (!ok || s->keys == NULL || s->key_free == NULL || s->heap == NULL || s->names == NULL ||
@@ -306,11 +308,6 @@ firc_dnsstat_t *firc_dnsstat_new(size_t max_keys)
         firc_dnsstat_free(s);
         return NULL;
     }
-    for (uint32_t i = 0; i < max; i++) {
-        s->key_free[i] = max - 1 - i;
-        s->name_free[i] = max - 1 - i;
-    }
-    s->key_free_n = s->name_free_n = max;
     for (size_t i = 0; i < HOURS; i++) { s->tot[i].hour = s->arpa[i].hour = INT64_MIN; }
     return s;
 }
@@ -321,13 +318,13 @@ void firc_dnsstat_free(firc_dnsstat_t *s)
     if (s->names != NULL) {
         for (uint32_t i = 0; i < s->max; i++) { free(s->names[i].s); }
     }
-    free(s->keys);
-    free(s->key_free);
-    free(s->heap);
-    free(s->names);
-    free(s->name_free);
-    free(s->key_ix.v);
-    free(s->name_ix.v);
+    firc_pages_free(s->keys);
+    firc_pages_free(s->key_free);
+    firc_pages_free(s->heap);
+    firc_pages_free(s->names);
+    firc_pages_free(s->name_free);
+    firc_pages_free(s->key_ix.v);
+    firc_pages_free(s->name_ix.v);
     free(s);
 }
 
@@ -371,7 +368,7 @@ void firc_dnsstat_note(firc_dnsstat_t *s, const char *name, const firc_ip_t *cli
             ns = name_add(s, nh, name, len, arpa);
             if (ns == NIL) { return; }
         }
-        k = s->key_free[--s->key_free_n];
+        k = s->key_free_n > 0 ? s->key_free[--s->key_free_n] : s->key_used++;
         stat_key_t *nk = &s->keys[k];
         memset(nk, 0, sizeof(*nk));
         nk->client = *client;

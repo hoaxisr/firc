@@ -1,4 +1,5 @@
 #include "firc/tunnodes.h"
+#include "firc/utf8.h"
 
 #include <arpa/inet.h>
 #include <regex.h>
@@ -7,6 +8,7 @@
 #include <string.h>
 #include <sys/socket.h>
 
+#include "../transport/fmask.h"
 #include "vless.h"
 #include "vlink.h"
 
@@ -39,6 +41,7 @@ typedef struct {
     size_t seen, sinks;
     char sink_name[FIRC_TUN_SAID_MAX + 1];
     bool *known;
+    bool want_info;
     bool refused;
     firc_err_t err;
 } build_t;
@@ -107,11 +110,109 @@ static bool filtered_out(const build_t *b, const firc_tun_src_t *src, const char
            (b->have_re_not && regexec(&b->re_not, name, 0, NULL, 0) == 0);
 }
 
-static cand_t *add_cand(build_t *b, const firc_tun_src_t *src, const char *name, size_t seq)
+static void fm_types(const char *fm, char *out, size_t cap)
+{
+    static const char *const names[] = {"", "filter", "fragment", "header-custom", "sudoku"};
+    struct fm_cfg cfg = {0};
+    char why[8];
+    if (fm == NULL || fm_parse(fm, strlen(fm), &cfg, why, sizeof why) != 0) {
+        return;
+    }
+    for (size_t i = 0; i < cfg.n; i++) {
+        unsigned k = (unsigned)cfg.m[i].kind;
+        const char *nm = k < sizeof names / sizeof *names ? names[k] : "";
+        if (nm[0] == 0 || strstr(out, nm) != NULL) {
+            continue;
+        }
+        size_t o = strlen(out);
+        snprintf(out + o, cap - o, "%s%s", o > 0 ? ", " : "", nm);
+    }
+    fm_cfg_free(&cfg);
+}
+
+static const char *alpn_of(const struct vless_node *n)
+{
+    if (n->proto == VLESS_PROTO_HY2) {
+        return "h3";
+    }
+    if (n->proto == VLESS_PROTO_TT) {
+        return "h2";
+    }
+    if (strcmp(n->security, "tls") != 0 && strcmp(n->security, "reality") != 0) {
+        return "";
+    }
+    if (strcmp(n->type, "grpc") == 0 || strcmp(n->type, "xhttp") == 0) {
+        return "h2";
+    }
+    return strcmp(n->type, "ws") == 0 || strcmp(n->type, "httpupgrade") == 0 ? "http/1.1" : "";
+}
+
+static void shown(char *out, size_t cap, const char *v, char stop, const struct vless_node *n)
+{
+    const char *sec[3] = {n->uuid, n->auth != NULL ? n->auth : "", ""};
+    if (n->proto == VLESS_PROTO_TT && n->auth != NULL && n->auth[n->tt_ulen] == ':') {
+        sec[2] = n->auth + n->tt_ulen + 1;
+    }
+    size_t o = 0;
+    while (*v != 0 && *v != stop && o + 1 < cap) {
+        size_t hit = 0;
+        for (size_t k = 0; k < 3; k++) {
+            size_t l = strlen(sec[k]);
+            if (l > hit && strncmp(v, sec[k], l) == 0) {
+                hit = l;
+            }
+        }
+        if (hit == 0) {
+            out[o++] = *v++;
+            continue;
+        }
+        if (o + sizeof "•••" > cap) {
+            break;
+        }
+        memcpy(out + o, "•••", sizeof "•••" - 1);
+        o += sizeof "•••" - 1;
+        v += hit;
+    }
+    out[o] = 0;
+    out[firc_utf8_clamp(out, (int)o)] = 0;
+}
+
+static firc_tun_info_t *info_of(const struct vless_node *n, bool insecure)
+{
+    firc_tun_info_t *f = calloc(1, sizeof *f);
+    if (f == NULL) {
+        return NULL;
+    }
+    shown(f->host, sizeof f->host, n->host, 0, n);
+    f->port = n->port;
+    f->proto = n->proto;
+    f->insecure = strcmp(n->security, "tls") == 0 && (n->allow_insecure != 0 || insecure);
+    shown(f->transport, sizeof f->transport, n->proto == VLESS_PROTO_TT ? "h2" : n->type, 0, n);
+    shown(f->mode, sizeof f->mode, n->mode, 0, n);
+    shown(f->path, sizeof f->path, n->path, '?', n);
+    shown(f->host_header, sizeof f->host_header, n->http_host, 0, n);
+    shown(f->service, sizeof f->service, n->service, 0, n);
+    shown(f->security, sizeof f->security, n->security, 0, n);
+    shown(f->sni, sizeof f->sni, n->sni, 0, n);
+    snprintf(f->alpn, sizeof f->alpn, "%s", alpn_of(n));
+    shown(f->fp, sizeof f->fp, n->fp, 0, n);
+    shown(f->flow, sizeof f->flow, n->flow, 0, n);
+    shown(f->obfs, sizeof f->obfs, n->obfs, 0, n);
+    fm_types(n->fm, f->obfs, sizeof f->obfs);
+    shown(f->ports, sizeof f->ports, n->ports, 0, n);
+    return f;
+}
+
+static cand_t *add_cand(build_t *b, const firc_tun_src_t *src, const char *name, size_t seq,
+                        const struct vless_node *n)
 {
     cand_t *c = push(b);
     if (c == NULL) {
         return NULL;
+    }
+    if (b->want_info && n != NULL && strchr(n->host, '@') == NULL &&
+        (c->row.info = info_of(n, b->t->insecure)) == NULL) {
+        b->err = FIRC_ERR_NOMEM;
     }
     char cut[128];
     snprintf(cut, sizeof cut, "%s", name);
@@ -126,9 +227,10 @@ static cand_t *add_cand(build_t *b, const firc_tun_src_t *src, const char *name,
     return c;
 }
 
-static void add_skipped(build_t *b, const firc_tun_src_t *src, const char *name, const char *reason, size_t seq)
+static void add_skipped(build_t *b, const firc_tun_src_t *src, const char *name, const char *reason, size_t seq,
+                        const struct vless_node *n)
 {
-    cand_t *c = add_cand(b, src, name, seq);
+    cand_t *c = add_cand(b, src, name, seq, n);
     if (c != NULL) {
         snprintf(c->row.skip_reason, sizeof c->row.skip_reason, "%s", reason);
     }
@@ -191,16 +293,16 @@ static void add_node(build_t *b, const firc_tun_src_t *src, struct vless_node *n
     note_node(b, n);
     size_t len = vless_node_link(n, b->buf, LINK_BUF);
     if (len == 0) {
-        add_skipped(b, src, n->name, "cannot be written as a link", seq);
+        add_skipped(b, src, n->name, "cannot be written as a link", seq, n);
         return;
     }
     b->total++;
     if (filtered_out(b, src, n->name)) {
-        (void)add_cand(b, src, n->name, seq);
+        (void)add_cand(b, src, n->name, seq, NULL);
         return;
     }
     b->matched++;
-    cand_t *c = add_cand(b, src, n->name, seq);
+    cand_t *c = add_cand(b, src, n->name, seq, n);
     if (c == NULL) {
         return;
     }
@@ -219,7 +321,7 @@ static void on_node(void *ud, const struct vless_node *n, const char *reason)
     size_t seq = s->seq++;
     if (reason != NULL) {
         note_node(s->b, n);
-        add_skipped(s->b, s->src, n->name, reason, seq);
+        add_skipped(s->b, s->src, n->name, reason, seq, n);
     } else if (s->n_useq < s->cap_useq) {
         s->useq[s->n_useq++] = seq;
     }
@@ -233,7 +335,7 @@ static void parse_link(build_t *b, const firc_tun_src_t *src)
     if (r == 0) {
         add_node(b, src, &n, 0);
     } else {
-        add_skipped(b, src, r > 0 ? n.name : "", r > 0 ? n.skip_reason : "cannot parse the link", 0);
+        add_skipped(b, src, r > 0 ? n.name : "", r > 0 ? n.skip_reason : "cannot parse the link", 0, r > 0 ? &n : NULL);
     }
 }
 
@@ -448,6 +550,7 @@ static void emit(emit_t *e, firc_tun_node_t *row, bool is_new)
     e->out->v[e->out->n++] = *row;
     row->link = NULL;
     row->link_len = 0;
+    row->info = NULL;
 }
 
 static bool order_seen(const firc_tunnel_t *t, size_t i)
@@ -504,6 +607,7 @@ static void build_free(build_t *b)
 {
     for (size_t i = 0; i < b->n; i++) {
         free(b->v[i].row.link);
+        free(b->v[i].row.info);
     }
     free(b->v);
     free(b->buf);
@@ -515,11 +619,11 @@ static void build_free(build_t *b)
     }
 }
 
-firc_err_t firc_tun_nodes_build(const firc_tunnel_t *t, uint32_t mark, const firc_tun_body_t *bodies,
-                                size_t n_bodies, firc_tun_nodes_t *out)
+static firc_err_t build(const firc_tunnel_t *t, uint32_t mark, const firc_tun_body_t *bodies, size_t n_bodies,
+                        bool info, firc_tun_nodes_t *out)
 {
     memset(out, 0, sizeof *out);
-    build_t b = {.t = t, .err = FIRC_OK};
+    build_t b = {.t = t, .want_info = info, .err = FIRC_OK};
     if (t->filter != NULL && t->filter[0] != 0) {
         if (regcomp(&b.re, t->filter, REG_EXTENDED | REG_ICASE | REG_NOSUB) != 0) {
             return FIRC_ERR_INVAL;
@@ -560,6 +664,18 @@ firc_err_t firc_tun_nodes_build(const firc_tunnel_t *t, uint32_t mark, const fir
         firc_tun_nodes_free(out);
     }
     return err;
+}
+
+firc_err_t firc_tun_nodes_build(const firc_tunnel_t *t, uint32_t mark, const firc_tun_body_t *bodies,
+                                size_t n_bodies, firc_tun_nodes_t *out)
+{
+    return build(t, mark, bodies, n_bodies, false, out);
+}
+
+firc_err_t firc_tun_nodes_build_info(const firc_tunnel_t *t, uint32_t mark, const firc_tun_body_t *bodies,
+                                     size_t n_bodies, firc_tun_nodes_t *out)
+{
+    return build(t, mark, bodies, n_bodies, true, out);
 }
 
 firc_err_t firc_tun_nodes_links_of(const firc_tunnel_t *t, uint32_t mark, const firc_tun_body_t *bodies,
@@ -679,6 +795,7 @@ void firc_tun_nodes_free(firc_tun_nodes_t *n)
     }
     for (size_t i = 0; i < n->n; i++) {
         free(n->v[i].link);
+        free(n->v[i].info);
     }
     free(n->v);
     memset(n, 0, sizeof *n);

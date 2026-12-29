@@ -17,6 +17,8 @@
 #include "firc/logrep.h"
 #include "firc/mark.h"
 #include "firc/settings.h"
+#include "firc/stamp.h"
+#include "firc/tunstamp.h"
 #include "firc/tunnet.h"
 #include "firc/tunnodes.h"
 #include "firc/tunvless_name.h"
@@ -156,6 +158,10 @@ typedef struct {
     keys_t acts;
     keys_t v6s;
     checks_t checks;
+    char hand_key[FIRC_TUN_KEY_MAX + 1];
+    bool hand_wait;
+    bool hand_done;
+    firc_tun_check_t hand_c;
     firc_tun_bw_state_t bw;
     firc_tunwatch_t watch;
     firc_logrep_t no_node;
@@ -428,6 +434,8 @@ static void copy_why(char *out, size_t cap, const char *why)
     out[n] = 0;
 }
 
+static firc_err_t hand_send(firc_tunrun_t *t, size_t i);
+
 static void check_put(chk_t *e, const firc_tev_t *ev, int64_t at)
 {
     e->checked = true;
@@ -557,6 +565,10 @@ static void track_nodes(firc_tunrun_t *t, const firc_tun_state_t *st, const firc
         chk_t *e = key != NULL ? check_add(&x->checks, key) : NULL;
         if (e != NULL && ev->kind == FIRC_TEV_CHECK) {
             check_put(e, ev, mono_ms());
+            if (ev->check_hand && strcmp(x->hand_key, key) == 0) {
+                x->hand_done = true;
+                x->hand_c = e->c;
+            }
         } else if (e != NULL) {
             e->measured = true;
             e->s.mbps = ev->bw_mbps;
@@ -1400,6 +1412,7 @@ static void on_event(const firc_tun_state_t *st, const firc_tev_t *ev, void *ud)
         free(t->ext[at].sent_in);
         t->ext[at].sent_in = NULL;
         refresh_inbounds(t, (size_t)at);
+        (void)hand_send(t, (size_t)at);
     }
 }
 
@@ -3264,6 +3277,13 @@ size_t firc_tunrun_restart_desync(firc_tunrun_t *t)
     return n;
 }
 
+void firc_tunrun_desync_order(firc_tunrun_t *t)
+{
+    for (size_t i = 0; i < t->cur.n; i++) {
+        (void)firc_tunsup_command(t->sup, t->cur.t[i].id, FIRC_TUN_CMD_ORDER, NULL, 0, NULL, 0);
+    }
+}
+
 size_t firc_tunrun_desync_own(const firc_tunrun_t *t, firc_tunrun_own_t out[FIRC_TUN_MAX])
 {
     size_t n = 0;
@@ -3314,6 +3334,23 @@ firc_err_t firc_tunrun_desync_ask(firc_tunrun_t *t, const char *id, const char *
         return FIRC_ERR_NOENT;
     }
     return firc_tunsup_desync_ask(t->sup, id, forget, quic, fn, ud);
+}
+
+firc_err_t firc_tunrun_flows_ask(firc_tunrun_t *t, const char *id, int wait_ms, firc_tun_flows_fn fn, void *ud)
+{
+    if (t->stopped || find(&t->cur, id) < 0 || !firc_tunsup_has_child(t->sup, id)) {
+        return FIRC_ERR_NOENT;
+    }
+    return firc_tunsup_flows_ask(t->sup, id, wait_ms, fn, ud);
+}
+
+const firc_tun_node_t *firc_tunrun_node_at(const firc_tunrun_t *t, const char *id, int pos)
+{
+    ssize_t i = find(&t->cur, id);
+    if (i < 0 || pos < 0 || (size_t)pos >= t->sent[i].n || t->sent[i].row_of == NULL) {
+        return NULL;
+    }
+    return &t->sent[i].rows.v[t->sent[i].row_of[pos]];
 }
 
 uint64_t firc_tunrun_start_seq(const firc_tunrun_t *t)
@@ -3387,6 +3424,51 @@ void firc_tunrun_wake(firc_tunrun_t *t, const char *id, const char *const *links
     }
 }
 
+static firc_err_t hand_send(firc_tunrun_t *t, size_t i)
+{
+    ext_t *x = &t->ext[i];
+    const sent_t *v = &t->sent[i];
+    const char *link = sent_link(v, x->hand_key);
+    if (!x->hand_wait || link == NULL || !firc_tunsup_ready(t->sup, t->cur.t[i].id)) {
+        return FIRC_OK;
+    }
+    x->hand_wait = false;
+    if (link != v->src[0].link) {
+        return FIRC_OK;
+    }
+    size_t len = strlen(link);
+    char *text = malloc(len + 1);
+    if (text == NULL) {
+        return FIRC_ERR_NOMEM;
+    }
+    memcpy(text, link, len);
+    text[len] = '\n';
+    firc_err_t err = firc_tunsup_command(t->sup, t->cur.t[i].id, FIRC_TUN_CMD_FIRST, text, len + 1, NULL, 0);
+    free(text);
+    if (err != FIRC_OK) {
+        FIRC_WARN("tunnels: first node of %s not sent: %s", t->cur.t[i].id, firc_err_str(err));
+    }
+    return err;
+}
+
+bool firc_tunrun_has_child(const firc_tunrun_t *t, const char *id)
+{
+    return !t->stopped && find(&t->cur, id) >= 0 && firc_tunsup_has_child(t->sup, id);
+}
+
+firc_err_t firc_tunrun_first(firc_tunrun_t *t, const char *id, const char *key)
+{
+    ssize_t i = find(&t->cur, id);
+    if (i < 0 || t->ext == NULL) {
+        return FIRC_ERR_STATE;
+    }
+    ext_t *x = &t->ext[i];
+    snprintf(x->hand_key, sizeof x->hand_key, "%s", key);
+    x->hand_done = false;
+    x->hand_wait = true;
+    return hand_send(t, (size_t)i);
+}
+
 bool firc_tunrun_node_active(const firc_tunrun_t *t, const char *id, const char *key)
 {
     ssize_t i = find(&t->cur, id);
@@ -3401,6 +3483,16 @@ bool firc_tunrun_node_check(const firc_tunrun_t *t, const char *id, const char *
         return false;
     }
     *out = e->c;
+    return true;
+}
+
+bool firc_tunrun_node_hand(const firc_tunrun_t *t, const char *id, const char *key, firc_tun_check_t *out)
+{
+    ssize_t i = find(&t->cur, id);
+    if (i < 0 || t->ext == NULL || !t->ext[i].hand_done || strcmp(t->ext[i].hand_key, key) != 0) {
+        return false;
+    }
+    *out = t->ext[i].hand_c;
     return true;
 }
 
@@ -3451,6 +3543,69 @@ bool firc_tunrun_fallback_up(const firc_tunrun_t *t, const char *id)
 {
     ssize_t i = find(&t->cur, id);
     return i >= 0 && t->dfb[i].mark != 0 && t->ext[i].dfb_up;
+}
+
+static uint64_t stamp_keys(uint64_t h, const keys_t *k)
+{
+    h = firc_stamp_num(h, k->n);
+    for (size_t i = 0; i < k->n; i++) {
+        h = firc_stamp_str(h, k->v[i].key);
+    }
+    return h;
+}
+
+static uint64_t stamp_ext(uint64_t h, const ext_t *x)
+{
+    h = stamp_keys(stamp_keys(stamp_keys(h, &x->downs), &x->acts), &x->v6s);
+    for (size_t i = 0; i < x->checks.n; i++) {
+        const chk_t *e = &x->checks.v[i];
+        h = firc_stamp_str(h, e->key);
+        h = e->checked ? firc_tunstamp_check(h, &e->c) : firc_stamp_num(h, 0);
+        h = e->measured ? firc_tunstamp_speed(h, &e->s) : firc_stamp_num(h, 0);
+    }
+    if (x->hand_done) {
+        h = firc_stamp_num(firc_stamp_str(h, x->hand_key), (uint64_t)x->hand_c.at_ms);
+    }
+    return firc_tunstamp_bw(h, &x->bw);
+}
+
+static uint64_t stamp_subs(uint64_t h, const firc_tunrun_t *t, size_t i)
+{
+    const firc_tunnel_t *tun = &t->cur.t[i];
+    for (size_t k = 0; t->subs != NULL && k < tun->n_src; k++) {
+        const firc_tun_sub_t *sub = &tun->src[k].sub;
+        firc_tun_sub_state_t ss;
+        if (tun->src[k].kind != FIRC_TUN_SRC_SUB ||
+            firc_tunsubs_state(t->subs, sub->url, t->up[i].mark, firc_tun_sub_sig(sub), &ss) == 0) {
+            h = firc_stamp_num(h, 0);
+            continue;
+        }
+        h = firc_tunstamp_sub(h, &ss);
+    }
+    return h;
+}
+
+uint64_t firc_tunrun_stamp(const firc_tunrun_t *t)
+{
+    firc_tun_state_t st[FIRC_TUN_MAX];
+    size_t n = firc_tunrun_states(t, st, FIRC_TUN_MAX);
+    uint64_t h = firc_stamp_bytes(FIRC_STAMP_START, t->cur.file_sha, sizeof t->cur.file_sha);
+    for (size_t i = 0; i < n && i < FIRC_TUN_MAX; i++) {
+        const char *id = t->cur.t[i].id;
+        firc_opkgtun_seen_t r;
+        h = firc_tunstamp_state(h, &st[i]);
+        if (firc_tunrun_router_of(t, id, &r)) {
+            h = firc_tunstamp_router(h, &r);
+        }
+        h = firc_stamp_num(h, firc_tunrun_fallback_up(t, id));
+        const firc_tun_nodes_t *rows = firc_tunrun_nodes(t, id);
+        for (size_t k = 0; rows != NULL && k < rows->n; k++) {
+            h = firc_tunstamp_node(h, &rows->v[k]);
+        }
+        h = stamp_ext(h, &t->ext[i]);
+        h = stamp_subs(h, t, i);
+    }
+    return h;
 }
 
 void firc_tunrun_refresh_uplinks(firc_tunrun_t *t, const char *ifname)

@@ -238,6 +238,20 @@ async function open(page: Page) {
   );
 }
 
+test("a candidate that is its own host shows the name once", async ({ page }) => {
+  const fake = a1();
+  fake.candidates = [
+    candidate("cdn.big.example", "cdn.big.example", "reset"),
+    candidate("some-vps.de", "cdn.some-vps.de", "reset"),
+  ];
+  await shell(page, fake);
+  await open(page);
+  const own = page.locator("[data-domain='cdn.big.example'] .dom");
+  await expect(own).toHaveText("cdn.big.example");
+  const other = page.locator("[data-domain='some-vps.de'] .dom");
+  await expect(other.locator(".host")).toHaveText("cdn.some-vps.de");
+});
+
 test("the tab lists each candidate with its reason, failures and device name", async ({ page }) => {
   await shell(page, a1());
   await open(page);

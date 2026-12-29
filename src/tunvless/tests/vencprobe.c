@@ -106,15 +106,20 @@ static void sync_point(int i) {
     for (int k = 0; k < 600 && access(f, F_OK) != 0; k++) usleep(50000);
 }
 
-/* reps connections in a row in one process: from the second on, VLESS encryption 0rtt uses a
- * ticket. With VENC_SYNC a failed connection does not stop the run (that is how a rejected ticket
- * is tested): the exit code is the last one's. */
-static int cmd_bulk(const char *url, int port, int mb, int reps) {
-    struct vless_node n;
-    if (vless_parse_url(url, &n)) { printf("node unusable: %s\n", n.skip_reason); return 2; }
+static int cmd_bulk(const char *urls, int port, int mb, int reps) {
+    static struct vless_node n[4];
+    char one[8192];
+    size_t cnt = 0;
+    for (const char *p = urls; *p && cnt < 4; cnt++) {
+        size_t len = strcspn(p, " ");
+        snprintf(one, sizeof one, "%.*s", (int)len, p);
+        if (vless_parse_url(one, &n[cnt])) { printf("node unusable: %s\n", n[cnt].skip_reason); return 2; }
+        p += len + (p[len] == ' ');
+    }
+    if (!cnt) return 2;
     int rc = 0;
     for (int i = 0; i < reps; i++) {
-        rc = bulk_once(&n, port, mb);
+        rc = bulk_once(&n[(size_t)i % cnt], port, mb);
         if (rc && !getenv("VENC_SYNC")) return rc;
         if (i + 1 < reps) sync_point(i + 1);
     }
@@ -124,6 +129,6 @@ static int cmd_bulk(const char *url, int port, int mb, int reps) {
 int main(int argc, char **argv) {
     if (argc >= 4 && !strcmp(argv[1], "probe")) return cmd_probe(argv[2], atoi(argv[3]));
     if (argc >= 5 && !strcmp(argv[1], "bulk")) return cmd_bulk(argv[2], atoi(argv[3]), atoi(argv[4]), argc > 5 ? atoi(argv[5]) : 1);
-    fprintf(stderr, "vencprobe probe URL N | vencprobe bulk URL PORT MB [REPS]\n");
+    fprintf(stderr, "vencprobe probe URL N | vencprobe bulk \"URL [URL...]\" PORT MB [REPS]\n");
     return 2;
 }

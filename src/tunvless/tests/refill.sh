@@ -335,6 +335,40 @@ check "$FB: the slot stays on q" "$MB2" "$(fetch n2)"
 down
 srv_stop Q
 
+FB="hand"
+fb_start 4 150
+HX wget -q --tries=1 -O "$W/dl" -T 10 http://203.0.113.9/big & DL=$!
+sleep 2
+srv G $PG $U 1
+listening $PG
+TW=$(now)
+printf 'nodes\n%s\n%s\n\nfirst\n%s\n\n' "$LG" "$LQ" "$LG" >&8
+tg=$(ev_after '"type":"active","nodes":["g"]' "$TW" 15)
+echo "     g active $(sub "$tg" "$TW") s after the choice"
+check "$FB: the slot is on g within 2 s, without failback" yes "$(le "$(sub "$tg" "$TW")" 2)"
+wait_log "node g chosen by hand — new connections go through it instead of q" 5
+check "$FB: the move is logged" 0 "$?"
+check "$FB: the download on q is still running at the move" yes "$(kill -0 $DL 2>/dev/null && echo yes || echo no)"
+check "$FB: a new connection goes through g" "$MB1" "$(fetch n3)"
+i=0
+while kill -0 $DL 2>/dev/null && [ $i -lt 400 ]; do sleep 0.2; i=$((i + 1)); done
+kill $DL 2>/dev/null; wait $DL 2>/dev/null
+check "$FB: the download started on q finishes whole" "$MB4" "$(wc -c < "$W/dl")"
+srv_stop Q
+TW=$(now)
+printf 'nodes\n%s\n%s\n\nfirst\n%s\n\n' "$LQ" "$LG" "$LQ" >&8
+i=0 tc=""
+while [ $i -lt 75 ] && [ -z "$tc" ]; do
+    tc=$(awk -v t="$TW" '$1 >= t && index($0, "\"type\":\"check\"") && index($0, "\"node\":\"q\"") && index($0, "\"ok\":false") { print $1; exit }' "$W/ev")
+    [ -z "$tc" ] && sleep 0.2; i=$((i + 1))
+done
+check "$FB: a dead choice sends a failed check" yes "$([ -n "$tc" ] && echo yes || echo no)"
+wait_log "node q chosen by hand does not answer" 5
+check "$FB: the dead choice is logged" 0 "$?"
+check "$FB: the dead choice moves nothing" 1 "$(grep -c 'chosen by hand — new connections' "$W/tun.log")"
+check "$FB: the slot stays on g" "$MB1" "$(fetch n4)"
+down
+
 { rs 1 20; echo "$LG"; } > "$W/start.txt"
 b=$(conns)
 ip netns exec $H "$BIN" "$W/start.txt" -d tvr1 -A 1 > /dev/null 2> "$W/tun.log" & TP=$!

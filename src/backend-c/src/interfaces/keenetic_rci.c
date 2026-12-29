@@ -114,6 +114,11 @@ firc_err_t firc_kn_parse_interface_list(const char *json, firc_kn_iface_meta_t *
         copy_trimmed_member(arr[n].interface_name, sizeof(arr[n].interface_name), entry,
                             "interface-name");
         arr[n].inet = role_has_inet(entry) || global_ethernet(entry);
+        const cJSON *level = cJSON_GetObjectItemCaseSensitive(entry, "security-level");
+        const char *lv = cJSON_IsString(level) ? level->valuestring : "";
+        arr[n].level = strcmp(lv, "public") == 0                                     ? FIRC_KN_LEVEL_PUBLIC
+                       : strcmp(lv, "private") == 0 || strcmp(lv, "protected") == 0 ? FIRC_KN_LEVEL_OWN
+                                                                                     : FIRC_KN_LEVEL_NONE;
         n++;
     }
 
@@ -213,6 +218,7 @@ firc_err_t firc_kn_build_aliases(const firc_kn_iface_meta_t *metas, size_t n, fi
         snprintf(arr[count].description, sizeof(arr[count].description), "%.63s", description);
         snprintf(arr[count].ndms_name, sizeof(arr[count].ndms_name), "%.63s", ndms_name);
         arr[count].inet = metas[i].inet;
+        arr[count].level = metas[i].level;
         count++;
     }
 
@@ -263,6 +269,21 @@ bool firc_kn_aliases_inet(const firc_kn_aliases_t *aliases, const char *system_n
         }
     }
     return false;
+}
+
+static bool has_level(const firc_kn_aliases_t *aliases, const char *system_name, uint8_t level) {
+    for (size_t i = 0; aliases != NULL && i < aliases->n; i++) {
+        if (aliases->items[i].level == level && strcmp(aliases->items[i].system_name, system_name) == 0) { return true; }
+    }
+    return false;
+}
+
+bool firc_kn_aliases_public(const firc_kn_aliases_t *aliases, const char *system_name) {
+    return has_level(aliases, system_name, FIRC_KN_LEVEL_PUBLIC);
+}
+
+bool firc_kn_aliases_own(const firc_kn_aliases_t *aliases, const char *system_name) {
+    return has_level(aliases, system_name, FIRC_KN_LEVEL_OWN) && !firc_kn_aliases_public(aliases, system_name);
 }
 
 void firc_kn_aliases_free(firc_kn_aliases_t *aliases) {
@@ -501,11 +522,12 @@ firc_err_t firc_kn_rci_post_cut(const char *base_url, const char *path, const ch
 }
 
 /* n == 0 leaves *metas NULL and makes no batch call. */
-static firc_err_t fetch_metas(const char *base_url, firc_kn_iface_meta_t **metas_out, size_t *n_out) {
+static firc_err_t fetch_metas(const char *base_url, const atomic_bool *stop, firc_kn_iface_meta_t **metas_out,
+                              size_t *n_out) {
     *metas_out = NULL;
     *n_out = 0;
     char *list_body = NULL;
-    firc_err_t err = firc_kn_rci_get(base_url, "/rci/show/interface", &list_body);
+    firc_err_t err = firc_kn_rci_get_timeout(base_url, "/rci/show/interface", FIRC_KN_RCI_TIMEOUT_SECONDS, stop, &list_body);
     if (err != FIRC_OK) { return err; }
 
     firc_kn_iface_meta_t *metas = NULL;
@@ -526,7 +548,7 @@ static firc_err_t fetch_metas(const char *base_url, firc_kn_iface_meta_t **metas
     }
 
     char *batch_body = NULL;
-    err = firc_kn_rci_post(base_url, "/rci/", req_body, &batch_body);
+    err = firc_kn_rci_post_timeout(base_url, "/rci/", req_body, FIRC_KN_RCI_TIMEOUT_SECONDS, stop, &batch_body);
     free(req_body);
     if (err != FIRC_OK) {
         free(metas);
@@ -546,11 +568,15 @@ static firc_err_t fetch_metas(const char *base_url, firc_kn_iface_meta_t **metas
 }
 
 firc_err_t firc_kn_get_iface_aliases_from(const char *base_url, firc_kn_aliases_t *out) {
+    return firc_kn_get_iface_aliases_until(base_url, NULL, out);
+}
+
+firc_err_t firc_kn_get_iface_aliases_until(const char *base_url, const atomic_bool *stop, firc_kn_aliases_t *out) {
     out->items = NULL;
     out->n = 0;
     firc_kn_iface_meta_t *metas = NULL;
     size_t n = 0;
-    firc_err_t err = fetch_metas(base_url, &metas, &n);
+    firc_err_t err = fetch_metas(base_url, stop, &metas, &n);
     if (err != FIRC_OK || n == 0) { return err; }
     err = firc_kn_build_aliases(metas, n, out);
     free(metas);
@@ -584,7 +610,7 @@ firc_err_t firc_kn_get_id_map_from(const char *base_url, firc_kn_id_map_t *out) 
     out->n = 0;
     firc_kn_iface_meta_t *metas = NULL;
     size_t n = 0;
-    firc_err_t err = fetch_metas(base_url, &metas, &n);
+    firc_err_t err = fetch_metas(base_url, NULL, &metas, &n);
     if (err != FIRC_OK || n == 0) { return err; }
     err = firc_kn_build_id_map(metas, n, out);
     free(metas);

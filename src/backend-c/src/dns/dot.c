@@ -25,6 +25,7 @@
 
 #include "firc/dnswire.h"
 #include "firc/log.h"
+#include "firc/pages.h"
 
 #define FIRC_DOT_SLOTS 64u
 #define FIRC_DOT_SLOT_MASK 0x3fu
@@ -1716,11 +1717,11 @@ static bool dot_ensure_started(firc_dot_t *d)
 
 firc_dot_t *firc_dot_new(firc_loop_t *loop)
 {
-    firc_dot_t *d = calloc(1, sizeof(*d));
+    firc_dot_t *d = firc_pages_new(1, sizeof(*d));
     if (d == NULL) { return NULL; }
     dot_token_t *tok = calloc(1, sizeof(*tok));
     if (tok == NULL) {
-        free(d);
+        firc_pages_free(d);
         return NULL;
     }
     atomic_init(&tok->d, d);
@@ -1774,7 +1775,7 @@ void firc_dot_free(firc_dot_t *d)
     free(d->tickets);
     free(d->ca_file);
     pthread_mutex_destroy(&d->mu);
-    free(d);
+    firc_pages_free(d);
 }
 
 firc_err_t firc_dot_set_ca_file(firc_dot_t *d, const char *path)

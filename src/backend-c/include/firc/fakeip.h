@@ -85,6 +85,7 @@ firc_err_t firc_fakeip_set_real(firc_fakeip_t *f, const char *qname, const char 
 typedef struct {
     firc_ip_t fake[2]; /* the entry's v4 and v6 fakes */
     unsigned family;   /* family of the real that selected the entry */
+    firc_ip_t real;
 } firc_fakeip_hit_t;
 
 typedef struct {

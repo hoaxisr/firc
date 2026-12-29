@@ -4,6 +4,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "firc/err.h"
 
@@ -20,6 +21,7 @@ typedef struct firc_kn_alias {
     char description[64];
     char ndms_name[64];
     bool inet;
+    uint8_t level;
 } firc_kn_alias_t;
 
 typedef struct firc_kn_aliases {
@@ -32,6 +34,8 @@ firc_err_t firc_kn_get_iface_aliases(firc_kn_aliases_t *out);
 
 /* Same against base_url (no trailing slash needed); does RCI calls in every build, for stub servers in tests. */
 firc_err_t firc_kn_get_iface_aliases_from(const char *base_url, firc_kn_aliases_t *out);
+
+firc_err_t firc_kn_get_iface_aliases_until(const char *base_url, const atomic_bool *stop, firc_kn_aliases_t *out);
 
 /* One RCI GET of path under base_url; *out_body is NUL-terminated, caller frees. */
 firc_err_t firc_kn_rci_get(const char *base_url, const char *path, char **out_body);
@@ -63,7 +67,12 @@ const char *firc_kn_aliases_ndms_name(const firc_kn_aliases_t *aliases, const ch
 /* True when an entry for system_name carries the router's inet role. */
 bool firc_kn_aliases_inet(const firc_kn_aliases_t *aliases, const char *system_name);
 
-/* Frees *aliases and zeroes it; safe on a zeroed struct. */
+enum { FIRC_KN_LEVEL_NONE, FIRC_KN_LEVEL_OWN, FIRC_KN_LEVEL_PUBLIC };
+
+bool firc_kn_aliases_own(const firc_kn_aliases_t *aliases, const char *system_name);
+
+bool firc_kn_aliases_public(const firc_kn_aliases_t *aliases, const char *system_name);
+
 void firc_kn_aliases_free(firc_kn_aliases_t *aliases);
 
 typedef struct firc_kn_iface_meta {
@@ -72,6 +81,7 @@ typedef struct firc_kn_iface_meta {
     char interface_name[64];
     char system_name[16];
     bool inet;
+    uint8_t level;
 } firc_kn_iface_meta_t;
 
 /* Parses GET /rci/show/interface, skipping non-object members; inet from its own role or a "for" role. Caller frees *out. */

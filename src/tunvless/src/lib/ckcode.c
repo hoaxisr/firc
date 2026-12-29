@@ -47,6 +47,7 @@ static const char *const NAMES[CK_N] = {
     [CK_BW_INCOMPLETE] = "bw_incomplete",
     [CK_BW_FAILED] = "bw_failed",
     [CK_BW_TLS] = "bw_tls",
+    [CK_SERVICE] = "service",
 };
 
 static __thread struct ck g_slot;

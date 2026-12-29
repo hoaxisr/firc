@@ -50,6 +50,7 @@ app:
     enabled: false
     group: ""
     mode: candidates
+    keepSubdomains: false
     failThreshold: 3
     failTime: 1m0s
     retransThreshold: 3

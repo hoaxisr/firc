@@ -72,6 +72,7 @@ struct firc_speedtest {
     uint8_t dns_buf[DNS_BUF];
     firc_st_result_t *res;
     size_t n_res;
+    unsigned ended;
 };
 
 static void put_why(char *dst, size_t cap, const char *prefix, const char *text, size_t n)
@@ -381,6 +382,11 @@ const firc_st_result_t *firc_speedtest_result(const firc_speedtest_t *s, const c
     return NULL;
 }
 
+uint64_t firc_speedtest_stamp(const firc_speedtest_t *s)
+{
+    return s != NULL ? (uint64_t)s->ended << 8 | (uint64_t)s->phase : FIRC_ST_IDLE;
+}
+
 static void begin_dir(firc_speedtest_t *s, bool reverse);
 static void conclude(firc_speedtest_t *s);
 static void deadline_cb(firc_loop_t *loop, void *ud);
@@ -391,6 +397,7 @@ static void to_idle(firc_speedtest_t *s)
     del_timer(s, &s->tv_poll);
     del_timer(s, &s->ip_poll);
     s->phase = FIRC_ST_IDLE;
+    s->ended++;
     free(s->iperf3);
     s->iperf3 = NULL;
 }

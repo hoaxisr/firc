@@ -1814,3 +1814,69 @@ size_t dsy_user_scan_files(const char *dir, char names[][33], struct dsy_user *u
 size_t dsy_user_scan(const char *dir, char names[][33], struct dsy_user *users, size_t cap) {
     return dsy_user_scan_files(dir, names, users, cap, NULL);
 }
+
+static int order_line(const char *s, size_t n, struct dsy_order *o, int *star) {
+    char name[33];
+    if (n == 1 && *s == '*') {
+        if ((*star)++) return -1;
+        o->above = o->n;
+        return 0;
+    }
+    if (!n) return 0;
+    if (n > 32 || o->n == DSY_ORDER_NAMES_MAX) return -1;
+    memcpy(name, s, n);
+    name[n] = 0;
+    if (strlen(name) != n || !dsy_user_name_ok(name)) return -1;
+    for (size_t i = 0; i < o->n; i++)
+        if (!strcmp(o->names[i], name)) return -1;
+    memcpy(o->names[o->n++], name, n + 1);
+    return 0;
+}
+
+int dsy_order_parse(const char *text, size_t len, struct dsy_order *o) {
+    int star = 0, rc = len > DSY_ORDER_TEXT_MAX ? -1 : 0;
+    o->n = o->above = 0;
+    for (size_t at = 0; !rc && at < len;) {
+        const char *nl = memchr(text + at, '\n', len - at);
+        size_t end = nl ? (size_t)(nl - text) : len, n = end - at;
+        if (n && text[end - 1] == '\r') n--;
+        rc = order_line(text + at, n, o, &star);
+        at = end + 1;
+    }
+    if (rc) o->n = 0;
+    if (rc || !star) o->above = o->n;
+    return rc;
+}
+
+int dsy_order_read(const char *dir, struct dsy_order *o) {
+    char path[4096];
+    struct stat st;
+    char *buf = NULL;
+    size_t have = 0;
+    int err = 0, rc = -1;
+    o->n = o->above = 0;
+    if (!dir) return 0;
+    if (snprintf(path, sizeof path, "%s/" DSY_ORDER_FILE, dir) >= (int)sizeof path) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    if (fstat(fd, &st)) err = errno;
+    else if (!S_ISREG(st.st_mode)) err = EINVAL;
+    else if (!(buf = malloc(DSY_ORDER_TEXT_MAX + 1))) err = ENOMEM;
+    while (!err) {
+        ssize_t got = read(fd, buf + have, DSY_ORDER_TEXT_MAX + 1 - have);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) err = errno;
+        if (got <= 0) break;
+        have += (size_t)got;
+        if (have > DSY_ORDER_TEXT_MAX) err = EFBIG;
+    }
+    if (!err && dsy_order_parse(buf, have, o)) err = EINVAL;
+    free(buf);
+    close(fd);
+    if (err) errno = err;
+    else rc = o->n > 0;
+    return rc;
+}

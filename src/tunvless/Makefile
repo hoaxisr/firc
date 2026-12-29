@@ -6,6 +6,7 @@
 #   make interop            against real Xray-core / sing-box (XRAY=, SINGBOX=; skipped without)
 #   make speed              Hysteria2 speed against Xray's own client on a netem line (XRAY=; about 95 min)
 #   make install            DESTDIR, PREFIX (default /usr/local)
+#   make licenses           LICENSES=DIR: the licence texts of everything linked into out/tunvless
 #
 # Cross builds take the toolchain from the environment, e.g.
 #   make CC=mipsel-openwrt-linux-gnu-gcc AR=mipsel-openwrt-linux-gnu-ar
@@ -60,7 +61,7 @@ CERTZIP_LIBS  := $(ZLIB_LIB) $(BROTLI_LIB) $(ZSTD_LIB)
 NGTCP2_LIB    := $(O)/ngtcp2/libngtcp2.a
 CERTZIP_FLAGS  = $(foreach l,$(CERTZIP_LIBS),$(shell cat $(l).cflags 2>/dev/null))
 
-.PHONY: all fetch test unit-test crypto-test e2e interop speed install clean distclean
+.PHONY: all fetch licenses test unit-test crypto-test e2e interop speed install clean distclean
 
 all: $(O)/tunvless
 
@@ -162,6 +163,20 @@ $(O)/tunvless: $(SRC) $(HDR) $(HY2_OBJS) $(O)/scrypto.o $(O)/certzip.o $(NGTCP2_
 install: $(O)/tunvless
 	install -d $(DESTDIR)$(or $(PREFIX),/usr/local)/bin
 	install -m 0755 $(O)/tunvless $(DESTDIR)$(or $(PREFIX),/usr/local)/bin/tunvless
+
+licenses: fetch
+	@test -n "$(LICENSES)" || { echo "LICENSES=DIR is required" >&2; exit 1; }
+	install -d $(LICENSES)
+	install -m 0644 ../../LICENSE $(LICENSES)/LICENSE
+	install -m 0644 src/desync/NOTICE $(LICENSES)/desync.NOTICE
+	sed -n '1,/\*\//p' src/lib/gorand.c > $(LICENSES)/go.LICENSE
+	chmod 0644 $(LICENSES)/go.LICENSE
+	install -m 0644 $(WOLFSSL_SRC)/COPYING $(LICENSES)/wolfssl.COPYING
+	install -m 0644 $(WOLFSSL_SRC)/LICENSING $(LICENSES)/wolfssl.LICENSING
+	install -m 0644 $(NGTCP2_SRC)/COPYING $(LICENSES)/ngtcp2.COPYING
+	install -m 0644 $(BROTLI_SRC)/LICENSE $(LICENSES)/brotli.LICENSE
+	install -m 0644 $(ZLIB_SRC)/LICENSE $(LICENSES)/zlib.LICENSE
+	install -m 0644 $(ZSTD_SRC)/LICENSE $(LICENSES)/zstd.LICENSE
 
 # ---- tests ------------------------------------------------------------------------------
 #
@@ -600,7 +615,7 @@ $(T)/echmatch: tests/echmatch.c src/proto/tls/ech.c src/proto/tls/reality.c $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/echmatch.c src/proto/tls/ech.c src/proto/tls/reality.c $(T_CRYPTO)
 
 # vlessmatch includes trdial.c, roots.c and trsec.c (it reaches their static seams).
-VLM_SRC := $(filter-out src/proto/transport/trsec.c src/proto/tls/certverify.c,$(CLIENT_SRC)) src/proto/transport/sockmark.c
+VLM_SRC := $(filter-out src/proto/transport/trsec.c src/proto/transport/trvenc.c src/proto/tls/certverify.c,$(CLIENT_SRC)) src/proto/transport/sockmark.c
 $(T)/vlessmatch: tests/vlessmatch.c tests/fmrelay.h tests/sdpeer.h $(CLIENT_SRC) src/proto/transport/trdial.c src/proto/transport/sockmark.c src/proto/tls/roots.c \
                  $(T)/certgen.o $(T)/scrypto.o $(T)/certzip.o $(HDR)
 	$(CC) $(T_CFLAGS) -DSTEER_HAVE_X509WRITE -Wl,--wrap=sc_wipe -Wl,--wrap=time -Wl,--wrap=__time64 -o $@ tests/vlessmatch.c $(VLM_SRC) $(T)/certgen.o $(T_CERTZIP) $(T_CRYPTO)

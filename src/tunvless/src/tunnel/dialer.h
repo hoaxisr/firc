@@ -110,6 +110,8 @@ enum { MUXP_EARLY = 0, MUXP_LATE = 1, MUXP_EXIT = 2 };
 
 struct xc_ref { const void *node; int slot; unsigned gen; };
 
+struct dial_play { int index; uint8_t fallback; char id[48]; };
+
 struct mux_host {
     int (*submit)(void *link, int *done);
     int (*watch)(unsigned idx, int fd, unsigned ev);
@@ -168,6 +170,7 @@ struct dialer_ops {
      * session, not all of it (why: see conn_drop in stack.c). */
     void (*clear)(void *sess);
     int  (*fd)(const void *sess);
+    int  (*fd_up)(const void *sess);
     /* Whether the session holds data already read, which epoll will not report. */
     int  (*has_data)(const void *sess);
     int (*pair_ready)(const void *ctx, const void *sess, const unsigned char *data, size_t n);
@@ -195,12 +198,6 @@ struct dialer_ops {
      * (WINDOW_UPDATE, read by drain_conn) the stack sends the client a window update. */
     long (*room)(const void *ctx, void *sess);
     int  (*finish)(const void *ctx, void *sess);
-    /* Send what the link holds back for a delay (a finalmask piece queued behind its gap) once it
-     * is due, at now_ms (CLOCK_MONOTONIC). *next_ms: in how many ms to ask again, 0 when the
-     * socket must become writable first, -1 when nothing waits. Returns SEND_OK or SEND_FATAL.
-     * The stack asks after every send and read and, while something waits, from its wait.
-     * *next_ms == -2: nothing will ever be held back on this session; the stack stops asking.
-     * OPTIONAL: NULL means nothing is ever held back. */
     int  (*due)(void *sess, uint64_t now_ms, int *next_ms);
     void (*tick)(uint64_t now_ms);
     size_t (*up_write)(const void *ctx, void *sess);
@@ -245,6 +242,7 @@ struct dialer_ops {
     int (*set_host)(void *sess, const char *host);
     int (*flow_open_on)(void *sess, int node, const struct flow_key *k, int udp, int quic, const char *host);
     int (*sender)(const void *sess, union fk_addr *a, uint8_t *v6, uint16_t *port);
+    void (*plays)(const void *ctx, const void *sess, struct dial_play *out);
     const struct dialer_mux *mux;
 };
 

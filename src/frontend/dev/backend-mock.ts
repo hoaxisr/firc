@@ -10,6 +10,15 @@ import { isSinkAnswer } from "../src/utils/device-validators.ts";
 import { desyncView, manyRows, pinnedBy } from "./desync-view.ts";
 import { fallbackRefusal, groupHasResolver, keptFallback } from "./group-resolve.ts";
 import { activeOf, listOf, moveUp, type MockIfaceState } from "./move-up.ts";
+import {
+  activeNode,
+  NODE_INFO,
+  nodeFirst,
+  SKIP_REASON,
+  SKIPPED_NODE,
+  switchCheck,
+  type MockSwitch,
+} from "./node-first.ts";
 import { MockStrategies } from "./strategies.ts";
 
 const API_BASE = "/api/v1";
@@ -741,8 +750,9 @@ type Event =
       decision: DnsDecision;
       resolver?: string;
       group?: { id: string; name: string };
-      fake?: string;
+      fakes: string[];
       reals: string[];
+      more?: number;
     }
   | {
       seq: number;
@@ -824,6 +834,7 @@ function pushBlockedEvent(client: string) {
     decision: "blocked",
     resolver: "local",
     group: { id: ads.id, name: ads.name },
+    fakes: [],
     reals: [],
   });
   return true;
@@ -841,6 +852,7 @@ function pushHostsEvent(client: string) {
       rcode: "NOERROR",
       decision: "https-cut",
       resolver: "local",
+      fakes: [],
       reals: [],
     });
     return true;
@@ -857,6 +869,7 @@ function pushHostsEvent(client: string) {
     decision: "hosts",
     resolver: alias ? "upstream" : "local",
     group: { id: home.id, name: home.name },
+    fakes: [],
     reals: [],
   });
   return true;
@@ -868,6 +881,7 @@ function pushDnsEvent() {
   const name = DNS_NAMES[Math.floor(Math.random() * DNS_NAMES.length)];
   if (ROUTED_NAMES.has(name)) {
     dnsN += 1;
+    const pairs = dnsN % 5 === 0 ? 8 : 1 + (dnsN % 2);
     pushEvent({
       kind: "dns",
       client,
@@ -879,8 +893,9 @@ function pushDnsEvent() {
         dnsN % 4 === 0
           ? { id: "deadbeef", name: "Old Group" }
           : { id: "g1g1g1g1", name: "Example Group" },
-      fake: `198.18.0.${dnsN}`,
-      reals: [`142.250.1.${dnsN}`],
+      fakes: Array.from({ length: pairs }, (_, i) => `198.18.${i}.${dnsN}`),
+      reals: Array.from({ length: pairs }, (_, i) => `142.250.${i}.${dnsN}`),
+      ...(pairs === 8 ? { more: 4 } : {}),
     });
     return;
   }
@@ -891,6 +906,7 @@ function pushDnsEvent() {
     qtype: "A",
     rcode: "NOERROR",
     decision: "no-match",
+    fakes: [],
     reals: [],
   });
 }
@@ -2003,24 +2019,38 @@ const routeDown = (src: any) => {
   return target && target.enable === false ? `tunnel ${via} is not up` : "";
 };
 
+const SWITCHES: Record<string, MockSwitch> = {};
+
+const nodeStateOf = (tn: any, row: any, k: number, status: string, active: string) => {
+  if (tn.exclude.includes(row.key)) return "excluded";
+  if (row.name === SKIPPED_NODE) return "skipped";
+  const sw = SWITCHES[tn.id];
+  if (sw?.silent && sw.key === row.key && Date.now() >= sw.at) return "down";
+  if (row.key === active && status === "up") return "active";
+  return k % 6 === 4 && row.key !== active ? "down" : "reserve";
+};
+
 const tunnelState = (tn: any) => {
   const router = tunnelRouter(tn);
   const status = router?.state === "pending" && tn.enable ? "router" : tunnelStatus(tn);
-  const nodes: any[] = tunnelNodes(tn).map((row: any, k: number) => ({
-    key: row.key,
-    name: row.name,
-    source: row.src.kind === "link" ? "link" : row.src.name,
-    state: tn.exclude.includes(row.key)
-      ? "excluded"
-      : k === 0 && status === "up"
-        ? "active"
-        : k % 6 === 4
-          ? "down"
-          : "reserve",
-    since: 0,
-    check: mockCheck(tn, k, status),
-    ...mockSpeed(tn, k, status),
-  }));
+  const rows = tunnelNodes(tn);
+  const sw = SWITCHES[tn.id];
+  const active = activeNode(sw, rows[0]?.key ?? "", Date.now());
+  const nodes: any[] = rows.map((row: any, k: number) => {
+    const forced = switchCheck(sw, row.key, Date.now());
+    const state = nodeStateOf(tn, row, k, status, active);
+    return {
+      key: row.key,
+      name: row.name,
+      source: row.src.kind === "link" ? "link" : row.src.name,
+      state,
+      since: state === "down" && sw?.key === row.key ? Math.floor(sw.at / 1000) : 0,
+      ...(state === "skipped" ? { skipReason: SKIP_REASON } : {}),
+      check: forced === undefined ? mockCheck(tn, k, status) : forced,
+      ...(forced ? { hand: forced } : {}),
+      ...mockSpeed(tn, k, status),
+    };
+  });
   const first = nodes[0];
   if (TUNNELS[0]?.id === tn.id && first?.state === "active") first.v6 = true;
   return {
@@ -2097,6 +2127,10 @@ app.get(`${API_BASE}/strategies`, (c) => c.json(strategyRes()));
 
 app.post(`${API_BASE}/strategies`, async (c) =>
   answer(c, STRATEGIES.add((await jsonBody(c))?.strategies)),
+);
+
+app.put(`${API_BASE}/strategies/order`, async (c) =>
+  answer(c, STRATEGIES.putOrder(await jsonBody(c))),
 );
 
 app.post(`${API_BASE}/strategies/parse`, async (c) =>
@@ -2218,7 +2252,8 @@ app.post(`${API_BASE}/tunnels/preview`, async (c) => {
     isNew: !(draft.order ?? []).includes(row.key),
     excluded: (draft.exclude ?? []).includes(row.key),
     overCap: false,
-    skipReason: "",
+    skipReason: row.name === SKIPPED_NODE ? SKIP_REASON : "",
+    ...(NODE_INFO[row.name] ? { info: NODE_INFO[row.name] } : {}),
     ...(SPEEDS.has(`${draft.id}|${row.key}`)
       ? { speed: SPEEDS.get(`${draft.id}|${row.key}`) }
       : {}),
@@ -2309,6 +2344,17 @@ app.post(`${API_BASE}/tunnels/speedtest`, async (c) => {
 app.delete(`${API_BASE}/tunnels/speedtest`, (c) => {
   speedRun = null;
   return c.json(speedState());
+});
+
+app.post(`${API_BASE}/tunnels/:id/nodes/first`, async (c) => {
+  const tn = TUNNELS.find((x: any) => x.id === c.req.param("id"));
+  const key = String((await jsonBody(c))?.key ?? "");
+  const keys = tn ? tunnelNodes(tn).map((row: any) => row.key) : [];
+  const now = Date.now();
+  const answer = nodeFirst(tn, key, keys, activeNode(SWITCHES[tn?.id], keys[0] ?? "", now), now);
+  if (answer.status === 200) tn.order = answer.body.order;
+  if (answer.started) SWITCHES[tn.id] = answer.started;
+  return c.json(answer.body, answer.status as 200);
 });
 
 app.post(`${API_BASE}/tunnels/:id/refresh`, (c) => {
@@ -2544,6 +2590,7 @@ const SETTINGS_DEFAULTS: Record<string, unknown> = {
   "app.check.serviceInterval": 300,
   "app.autolist.enabled": false,
   "app.autolist.mode": "candidates",
+  "app.autolist.keepSubdomains": false,
   "app.autolist.group": "",
   "app.autolist.failThreshold": 3,
   "app.autolist.failTime": 60,
@@ -2571,6 +2618,7 @@ const SETTINGS_LIVE = new Set([
   "app.check.serviceInterval",
   "app.autolist.enabled",
   "app.autolist.mode",
+  "app.autolist.keepSubdomains",
   "app.autolist.group",
   "app.autolist.failThreshold",
   "app.autolist.failTime",
@@ -3300,7 +3348,7 @@ app.post(`${API_BASE}/system/autolist/probe`, async (c) => {
     if (c2 && c2.state === "checking") c2.state = "candidate";
     if (verdict === "blocked" && !c2) {
       AUTOLIST_CANDS.push({
-        domain: host.split(".").slice(-2).join("."),
+        domain: SAVED["app.autolist.keepSubdomains"] ? host : host.split(".").slice(-2).join("."),
         host,
         why,
         fails: 0,
@@ -3339,6 +3387,373 @@ app.put("/dev/dnsproxy", async (c) => {
   if (body?.busy === false) DNS_HOLDER = undefined;
   else if (body?.busy === true) DNS_HOLDER = body.holder ?? null;
   return c.json(dnsProxyState());
+});
+
+const CONN_START = Date.now();
+let CONN_MODE = "ok";
+const YT = { id: "d5d5d5d5", name: "YouTube" };
+const DISCORD = { id: "c0c0c0c0", name: "Discord" };
+const GITHUB = { id: "9b9b9b9b", name: "GitHub" };
+const MEDIA = { id: "e7e7e7e7", name: "Media" };
+const SOCIAL = { id: "5c5c5c5c", name: "Social" };
+const node = (key: string, name: string) => ({ id: "t1", node: { key, name } });
+const CONNS: [Record<string, unknown>, number, number][] = [
+  [
+    {
+      id: 101,
+      proto: "udp",
+      family: 4,
+      client: "192.168.1.5",
+      mac: "aa:00:00:00:00:01",
+      port: 51820,
+      dstPort: 443,
+      real: "173.194.57.10",
+      fake: "198.18.0.21",
+      name: "rr3---sn-4g5e6nz7.googlevideo.com",
+      group: YT,
+      interface: "tunvless2",
+      tunnel: { id: "t3", strategy: "quic:12" },
+    },
+    2_300_000,
+    38_000,
+  ],
+  [
+    {
+      id: 102,
+      proto: "tcp",
+      family: 6,
+      client: "fd00::5",
+      mac: "aa:00:00:00:00:01",
+      port: 50412,
+      dstPort: 443,
+      real: "2a00:1450:4010:c05::5d",
+      fake: "fd18:ab::15",
+      name: "rr5---sn-4g5e6nz7.googlevideo.com",
+      group: YT,
+      interface: "tunvless2",
+      tunnel: { id: "t3", strategy: "silver:18" },
+    },
+    640_000,
+    9_000,
+  ],
+  [
+    {
+      id: 103,
+      proto: "tcp",
+      family: 4,
+      client: "192.168.1.42",
+      mac: "aa:00:00:00:00:06",
+      port: 53110,
+      dstPort: 443,
+      real: "162.159.130.233",
+      fake: "198.18.1.12",
+      name: "media.discordapp.net",
+      group: DISCORD,
+      interface: "tunvless0",
+      tunnel: node("sub1:DE-2", "Germany 2"),
+    },
+    720_000,
+    12_000,
+  ],
+  [
+    {
+      id: 104,
+      proto: "tcp",
+      family: 4,
+      client: "192.168.1.42",
+      mac: "aa:00:00:00:00:06",
+      port: 53111,
+      dstPort: 443,
+      real: "162.159.135.232",
+      fake: "198.18.1.13",
+      name: "gateway.discord.gg",
+      group: DISCORD,
+      interface: "tunvless0",
+      tunnel: node("sub1:NL-1", "Netherlands 1"),
+    },
+    4_000,
+    1_500,
+  ],
+  [
+    {
+      id: 105,
+      proto: "udp",
+      family: 4,
+      client: "192.168.1.42",
+      mac: "aa:00:00:00:00:06",
+      port: 50004,
+      dstPort: 50007,
+      real: "66.22.196.10",
+      fake: "198.18.1.20",
+      name: "frankfurt1234.discord.media",
+      group: DISCORD,
+      interface: "tunvless0",
+      tunnel: node("sub1:DE-2", "Germany 2"),
+    },
+    26_000,
+    24_000,
+  ],
+  [
+    {
+      id: 106,
+      proto: "tcp",
+      family: 4,
+      client: "192.168.1.42",
+      mac: "aa:00:00:00:00:06",
+      port: 53200,
+      dstPort: 443,
+      real: "140.82.121.6",
+      fake: "198.18.2.4",
+      name: "api.github.com",
+      group: GITHUB,
+      interface: "nwg1",
+    },
+    25_000,
+    3_000,
+  ],
+  [
+    {
+      id: 107,
+      proto: "tcp",
+      family: 4,
+      client: "192.168.1.7",
+      mac: "aa:00:00:00:00:03",
+      port: 41022,
+      dstPort: 443,
+      real: "151.101.1.140",
+      fake: "198.18.3.9",
+      name: "very-long-subdomain-name-for-testing.cdn.static.some-really-long-provider-name.example.com",
+      group: MEDIA,
+      interface: "tunvless2",
+      tunnel: { id: "t3", fallback: true },
+    },
+    180_000,
+    6_000,
+  ],
+  [
+    {
+      id: 108,
+      proto: "tcp",
+      family: 4,
+      client: "192.168.1.8",
+      mac: "aa:00:00:00:00:04",
+      port: 39001,
+      dstPort: 443,
+      real: "157.240.205.174",
+      fake: "198.18.4.2",
+      name: "scontent.cdninstagram.com",
+      group: SOCIAL,
+      interface: "tunvless0",
+      tunnel: node("sub1:FI-1", "Finland 1"),
+    },
+    310_000,
+    7_000,
+  ],
+  [
+    {
+      id: 109,
+      proto: "tcp",
+      family: 4,
+      client: "192.168.1.8",
+      mac: "aa:00:00:00:00:04",
+      port: 39002,
+      dstPort: 443,
+      fake: "198.18.4.3",
+      name: "i.instagram.com",
+      group: SOCIAL,
+      interface: "tunvless0",
+      tunnel: { id: "t1" },
+    },
+    0,
+    0,
+  ],
+  [
+    {
+      id: 110,
+      proto: "tcp",
+      family: 6,
+      client: "2001:db8::7",
+      mac: "aa:00:00:00:00:03",
+      port: 44100,
+      dstPort: 443,
+      real: "2a02:6b8::2:242",
+      name: "ya.ru",
+    },
+    90_000,
+    4_000,
+  ],
+  [
+    {
+      id: 111,
+      proto: "tcp",
+      family: 4,
+      client: "192.168.1.51",
+      mac: "aa:00:00:00:00:05",
+      port: 60011,
+      dstPort: 8443,
+      real: "203.0.113.77",
+    },
+    12_000,
+    2_000,
+  ],
+  [
+    {
+      id: 112,
+      proto: "udp",
+      family: 4,
+      client: "192.168.1.6",
+      mac: "aa:00:00:00:00:02",
+      port: 123,
+      dstPort: 123,
+      real: "162.159.200.1",
+      name: "time.cloudflare.com",
+    },
+    0,
+    0,
+  ],
+  [
+    {
+      id: 113,
+      proto: "tcp",
+      family: 4,
+      client: "192.168.1.99",
+      port: 51515,
+      dstPort: 443,
+      real: "104.16.132.229",
+      fake: "198.18.5.1",
+      name: "cdn.jsdelivr.net",
+      group: GITHUB,
+      interface: "nwg1",
+    },
+    48_000,
+    2_000,
+  ],
+  [
+    {
+      id: 114,
+      proto: "tcp",
+      family: 4,
+      client: "10.9.0.2",
+      port: 40100,
+      dstPort: 443,
+      real: "142.250.74.14",
+      fake: "198.18.0.30",
+      name: "www.youtube.com",
+      group: YT,
+      interface: "tunvless2",
+      tunnel: { id: "t3", strategy: "golden:7" },
+    },
+    60_000,
+    5_000,
+  ],
+];
+
+function connectionsAnswer(scope: string) {
+  const e = (Date.now() - CONN_START) / 1000;
+  const grow = (rate: number, i: number) =>
+    Math.round(rate * (e + Math.sin(e / 4 + i)) + rate * 30);
+  const rows = CONNS.map(([c, down, up], i) => {
+    const row: Record<string, unknown> = { ...c };
+    if (c.id !== 112) {
+      row.down = 2_000 + grow(down, i);
+      row.up = 800 + grow(up, i + 1);
+    }
+    return row;
+  });
+  const flap = Math.floor(e / 12);
+  if (flap % 2 === 0) {
+    rows.push({
+      id: 900 + flap,
+      proto: "tcp",
+      family: 4,
+      client: "192.168.1.7",
+      mac: "aa:00:00:00:00:03",
+      port: 42000 + flap,
+      dstPort: 443,
+      real: "93.184.216.34",
+      fake: "198.18.6.1",
+      name: "short.example.com",
+      group: MEDIA,
+      interface: "tunvless2",
+      tunnel: { id: "t3", strategy: "golden:7" },
+      down: 5_000 + Math.round(40_000 * (e % 12)),
+      up: 900,
+    });
+  }
+  if (CONN_MODE === "many") {
+    for (let i = 0; i < 640; i++) {
+      rows.push({
+        id: 2000 + i,
+        proto: i % 3 ? "tcp" : "udp",
+        family: 4,
+        client: "192.168.1.42",
+        mac: "aa:00:00:00:00:06",
+        port: 20000 + i,
+        dstPort: 443,
+        real: `151.101.${i % 250}.${i % 7}`,
+        name: `s${i}.static.example.net`,
+        group: MEDIA,
+        interface: "tunvless0",
+        tunnel: node("sub1:FI-1", "Finland 1"),
+        down: 100 + i,
+        up: 50,
+      });
+    }
+  }
+  const firc = rows.filter((r) => r.group).length;
+  const past = rows.length - firc;
+  const wanted = (scope === "all" ? rows : rows.filter((r) => r.group))
+    .sort(
+      (a, b) => Number(b.down ?? 0) + Number(b.up ?? 0) - Number(a.down ?? 0) - Number(a.up ?? 0),
+    )
+    .slice(0, 500);
+  return {
+    ...(CONN_MODE === "partial" ? { partial: true } : {}),
+    firc,
+    past,
+    shown: wanted.length,
+    tookMs: 4 + Math.round(Math.random() * 30),
+    at: Date.now() - CONN_START,
+    connections: wanted,
+  };
+}
+
+app.get(`${API_BASE}/system/connections`, (c) => {
+  const scope = c.req.query("scope") ?? "firc";
+  if (scope !== "firc" && scope !== "all")
+    return c.json({ error: "scope is neither firc nor all" }, 400);
+  if (CONN_MODE.startsWith("conntrack-")) {
+    return c.json({ error: "Operation not permitted", code: CONN_MODE }, 503);
+  }
+  if (CONN_MODE === "empty")
+    return c.json({
+      firc: 0,
+      past: 0,
+      shown: 0,
+      tookMs: 3,
+      at: Date.now() - CONN_START,
+      connections: [],
+    });
+  return c.json(connectionsAnswer(scope));
+});
+
+app.get(`${API_BASE}/system/connections/rule`, (c) => {
+  const group = c.req.query("group") ?? "";
+  const name = c.req.query("name") ?? "";
+  if (!group || !name) return c.json({ error: "group and name are required" }, 400);
+  if (name === "gateway.discord.gg") return c.json({ error: "no rule matches" }, 404);
+  if (name.endsWith("googlevideo.com"))
+    return c.json({ rule: "googlevideo.com", type: "namespace", list: "b1b1b1b1" });
+  if (name.includes("discord")) return c.json({ rule: "*discord*", type: "wildcard" });
+  if (name === "api.github.com" || name === "cdn.jsdelivr.net")
+    return c.json({ rule: name, type: "domain" });
+  return c.json({ rule: name.split(".").slice(-2).join("."), type: "namespace" });
+});
+
+app.put("/dev/connections", async (c) => {
+  const body = await c.req.json();
+  if (typeof body?.mode === "string") CONN_MODE = body.mode;
+  return c.json({ mode: CONN_MODE });
 });
 
 app.put("/dev/autolist", async (c) => {

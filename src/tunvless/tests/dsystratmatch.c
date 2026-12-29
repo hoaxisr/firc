@@ -379,6 +379,28 @@ static void no_socket_without_autottl(void) {
     check("no_socket_without_autottl: a reload forgets it", 0, dsystrat_reads_ttl());
 }
 
+static void an_order_names_slots_by_their_files(void) {
+    char dir[] = "/tmp/dsystratXXXXXX";
+    uint8_t key[DSY_USER_MAX];
+    if (two_users(dir)) {
+        check("mkdtemp", 0, -1);
+        return;
+    }
+    check("order: no file", 0, dsystrat_order(dir, key));
+    put(dir, ".order", "broken\nbeta-2\n*\ngone\nalpha\n");
+    check("order: the file is no strategy", 2, dsystrat_load_dir(dir));
+    memset(key, 0x77, sizeof key);
+    check("order: read", 1, dsystrat_order(dir, key));
+    check("order: alpha below", DSY_ORDER_BELOW, key[0]);
+    check("order: beta-2 the first above", 1, key[1]);
+    check("order: no slot past the files", 0, key[2]);
+    put(dir, ".order", "alpha\n*\n*\n");
+    check("order: refused", -1, dsystrat_order(dir, key));
+    check("order: refused says why", EINVAL, errno);
+    check("order: no directory", 0, dsystrat_order(NULL, key));
+    drop(dir);
+}
+
 int main(void) {
     no_socket_without_autottl();
     ids_of_every_kind();
@@ -392,5 +414,6 @@ int main(void) {
     strategy_with_a_file_loads_when_the_file_is_there();
     unreadable_files_directory_is_an_error_not_no_files();
     strategy_that_cannot_be_read_is_an_error();
+    an_order_names_slots_by_their_files();
     return unit_done("dsystratmatch");
 }

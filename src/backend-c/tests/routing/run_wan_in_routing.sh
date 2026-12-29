@@ -118,7 +118,8 @@ count() {
 }
 
 "$HELPER" wanin 5 || fail "firc-routecheck wanin 5"
-ask "no WAN named: the tunnel answers the stranger's request to the port forward" "$STRANGER" 10.98.0.1 8080 tunnel
+ask "no WAN named: the device answers the stranger's request to the port forward" "$STRANGER" 10.98.0.1 8080 device
+ask "no WAN named: the tunnel answers the stranger's request to the device" "$STRANGER" 10.10.1.2 53 tunnel
 count "no WAN named: that request arrived behind tun0" "$(arrived "$IPT")" 1
 ask "no WAN named: the tunnel answers the stranger's IPv6 request to the device" "$STRANGER" fd10:1::2 53 tunnel
 count "no WAN named: that IPv6 request arrived behind tun0" "$(arrived "$IPT6")" 1
@@ -126,6 +127,7 @@ count "no WAN named: the IPv6 firewall refused nothing" "$(refused)" 0
 
 "$HELPER" wanin 5 wan0 || fail "firc-routecheck wanin 5 wan0"
 ask "wan0 named: the device answers the stranger's request to the port forward" "$STRANGER" 10.98.0.1 8080 device
+ask "wan0 named: nobody answers the stranger's request to the device" "$STRANGER" 10.10.1.2 53 none
 count "wan0 named: no other request arrived behind tun0" "$(arrived "$IPT")" 1
 ask "wan0 named: nobody answers the stranger's IPv6 request to the device" "$STRANGER" fd10:1::2 53 none
 count "wan0 named: no other IPv6 request arrived behind tun0" "$(arrived "$IPT6")" 1

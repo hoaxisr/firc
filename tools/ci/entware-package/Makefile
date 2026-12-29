@@ -483,6 +483,8 @@ define Package/firc/install
 		$(PKG_BUILD_DIR)/src/backend-c/build/entware-$(FIRC_TARGET)/fircd \
 		$(1)/opt/bin/fircd
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/src/tunvless/out/tunvless $(1)/opt/bin/tunvless
+	$(MAKE) -C $(PKG_BUILD_DIR)/src/tunvless licenses LICENSES=$(1)/opt/share/licenses/firc
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/files/common/share/licenses/firc/libatomic.NOTICE $(1)/opt/share/licenses/firc/
 
 	$(INSTALL_DIR) $(1)/opt/usr/share/firc/skins/default
 	$(CP) $(PKG_BUILD_DIR)/src/frontend/dist/. \

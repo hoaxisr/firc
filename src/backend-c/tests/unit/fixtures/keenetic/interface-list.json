@@ -1,0 +1,272 @@
+{
+ "GigabitEthernet0": {
+  "id": "GigabitEthernet0",
+  "type": "GigabitEthernet",
+  "interface-name": "GigabitEthernet0",
+  "state": "up",
+  "link": "up"
+ },
+ "1": {
+  "id": "GigabitEthernet0/0",
+  "type": "Port",
+  "interface-name": "1",
+  "link": "down"
+ },
+ "2": {
+  "id": "GigabitEthernet0/1",
+  "type": "Port",
+  "interface-name": "2",
+  "link": "up"
+ },
+ "3": {
+  "id": "GigabitEthernet0/2",
+  "type": "Port",
+  "interface-name": "3",
+  "link": "down"
+ },
+ "4": {
+  "id": "GigabitEthernet0/3",
+  "type": "Port",
+  "interface-name": "4",
+  "link": "down"
+ },
+ "GigabitEthernet0/Vlan1": {
+  "id": "GigabitEthernet0/Vlan1",
+  "type": "Vlan",
+  "interface-name": "GigabitEthernet0/Vlan1",
+  "state": "up",
+  "link": "up"
+ },
+ "GigabitEthernet1": {
+  "id": "GigabitEthernet1",
+  "type": "GigabitEthernet",
+  "interface-name": "ISP",
+  "security-level": "public",
+  "global": false,
+  "state": "up",
+  "link": "up"
+ },
+ "0": {
+  "id": "GigabitEthernet1/0",
+  "type": "Port",
+  "interface-name": "0",
+  "role": [
+   {
+    "for": "GigabitEthernet1",
+    "role": "inet"
+   }
+  ],
+  "link": "up"
+ },
+ "WifiMaster0": {
+  "id": "WifiMaster0",
+  "type": "WifiMaster",
+  "interface-name": "WifiMaster0",
+  "state": "up",
+  "link": "up"
+ },
+ "WifiMaster0/AccessPoint0": {
+  "id": "WifiMaster0/AccessPoint0",
+  "type": "AccessPoint",
+  "interface-name": "AccessPoint",
+  "security-level": "public",
+  "global": false,
+  "state": "down",
+  "link": "down"
+ },
+ "WifiMaster0/AccessPoint1": {
+  "id": "WifiMaster0/AccessPoint1",
+  "type": "AccessPoint",
+  "interface-name": "WifiMaster0/AccessPoint1",
+  "state": "up",
+  "link": "up"
+ },
+ "WifiMaster0/AccessPoint2": {
+  "id": "WifiMaster0/AccessPoint2",
+  "type": "AccessPoint",
+  "interface-name": "WifiMaster0/AccessPoint2",
+  "security-level": "private",
+  "global": false,
+  "state": "down",
+  "link": "down"
+ },
+ "WifiMaster0/AccessPoint3": {
+  "id": "WifiMaster0/AccessPoint3",
+  "type": "AccessPoint",
+  "interface-name": "WifiMaster0/AccessPoint3",
+  "security-level": "private",
+  "global": false,
+  "state": "down",
+  "link": "down"
+ },
+ "WifiMaster0/AccessPoint4": {
+  "id": "WifiMaster0/AccessPoint4",
+  "type": "AccessPoint",
+  "interface-name": "WifiMaster0/AccessPoint4",
+  "security-level": "private",
+  "global": false,
+  "state": "down",
+  "link": "down"
+ },
+ "WifiMaster0/AccessPoint5": {
+  "id": "WifiMaster0/AccessPoint5",
+  "type": "AccessPoint",
+  "interface-name": "WifiMaster0/AccessPoint5",
+  "security-level": "private",
+  "global": false,
+  "state": "down",
+  "link": "down"
+ },
+ "WifiMaster0/AccessPoint6": {
+  "id": "WifiMaster0/AccessPoint6",
+  "type": "AccessPoint",
+  "interface-name": "WifiMaster0/AccessPoint6",
+  "security-level": "private",
+  "global": false,
+  "state": "down",
+  "link": "down"
+ },
+ "WifiMaster0/WifiStation0": {
+  "id": "WifiMaster0/WifiStation0",
+  "type": "WifiStation",
+  "interface-name": "WifiMaster0/WifiStation0",
+  "security-level": "public",
+  "global": false,
+  "state": "down",
+  "link": "down"
+ },
+ "WifiMaster1": {
+  "id": "WifiMaster1",
+  "type": "WifiMaster",
+  "interface-name": "WifiMaster1",
+  "state": "up",
+  "link": "up"
+ },
+ "WifiMaster1/AccessPoint0": {
+  "id": "WifiMaster1/AccessPoint0",
+  "type": "AccessPoint",
+  "interface-name": "AccessPoint_5G",
+  "security-level": "public",
+  "global": false,
+  "state": "down",
+  "link": "down"
+ },
+ "WifiMaster1/AccessPoint1": {
+  "id": "WifiMaster1/AccessPoint1",
+  "type": "AccessPoint",
+  "interface-name": "WifiMaster1/AccessPoint1",
+  "state": "up",
+  "link": "up"
+ },
+ "WifiMaster1/AccessPoint2": {
+  "id": "WifiMaster1/AccessPoint2",
+  "type": "AccessPoint",
+  "interface-name": "WifiMaster1/AccessPoint2",
+  "security-level": "private",
+  "global": false,
+  "state": "down",
+  "link": "down"
+ },
+ "WifiMaster1/AccessPoint3": {
+  "id": "WifiMaster1/AccessPoint3",
+  "type": "AccessPoint",
+  "interface-name": "WifiMaster1/AccessPoint3",
+  "security-level": "private",
+  "global": false,
+  "state": "down",
+  "link": "down"
+ },
+ "WifiMaster1/AccessPoint4": {
+  "id": "WifiMaster1/AccessPoint4",
+  "type": "AccessPoint",
+  "interface-name": "WifiMaster1/AccessPoint4",
+  "security-level": "private",
+  "global": false,
+  "state": "down",
+  "link": "down"
+ },
+ "WifiMaster1/AccessPoint5": {
+  "id": "WifiMaster1/AccessPoint5",
+  "type": "AccessPoint",
+  "interface-name": "WifiMaster1/AccessPoint5",
+  "security-level": "private",
+  "global": false,
+  "state": "down",
+  "link": "down"
+ },
+ "WifiMaster1/AccessPoint6": {
+  "id": "WifiMaster1/AccessPoint6",
+  "type": "AccessPoint",
+  "interface-name": "WifiMaster1/AccessPoint6",
+  "security-level": "private",
+  "global": false,
+  "state": "down",
+  "link": "down"
+ },
+ "WifiMaster1/WifiStation0": {
+  "id": "WifiMaster1/WifiStation0",
+  "type": "WifiStation",
+  "interface-name": "WifiMaster1/WifiStation0",
+  "security-level": "public",
+  "global": false,
+  "state": "down",
+  "link": "down"
+ },
+ "Bridge0": {
+  "id": "Bridge0",
+  "type": "Bridge",
+  "interface-name": "Home",
+  "security-level": "private",
+  "global": false,
+  "state": "up",
+  "link": "up"
+ },
+ "PPPoE0": {
+  "id": "PPPoE0",
+  "type": "PPPoE",
+  "interface-name": "PPPoE0",
+  "security-level": "public",
+  "global": true,
+  "role": [
+   "inet"
+  ],
+  "state": "up",
+  "link": "up"
+ },
+ "OpkgTun0": {
+  "id": "OpkgTun0",
+  "type": "OpkgTun",
+  "interface-name": "OpkgTun0",
+  "security-level": "public",
+  "global": false,
+  "state": "up",
+  "link": "up"
+ },
+ "Wireguard0": {
+  "id": "Wireguard0",
+  "type": "Wireguard",
+  "interface-name": "Wireguard0",
+  "security-level": "private",
+  "global": false,
+  "state": "down",
+  "link": "down"
+ },
+ "Wireguard1": {
+  "id": "Wireguard1",
+  "type": "Wireguard",
+  "interface-name": "Wireguard1",
+  "security-level": "public",
+  "global": true,
+  "state": "up",
+  "link": "up"
+ },
+ "Wireguard2": {
+  "id": "Wireguard2",
+  "type": "Wireguard",
+  "interface-name": "Wireguard2",
+  "security-level": "public",
+  "global": true,
+  "state": "up",
+  "link": "up"
+ }
+}

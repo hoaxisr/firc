@@ -484,6 +484,8 @@ static void emit_app(emitter_ctx_t *ctx, const firc_app_config_t *a)
     emit_string(ctx, a->autolist.group != NULL ? a->autolist.group : "");
     emit_plain(ctx, "mode");
     emit_string(ctx, a->autolist.mode != NULL ? a->autolist.mode : "candidates");
+    emit_plain(ctx, "keepSubdomains");
+    emit_bool(ctx, a->autolist.keep_subdomains);
     emit_plain(ctx, "failThreshold");
     emit_u64(ctx, a->autolist.fail_threshold);
     emit_plain(ctx, "failTime");

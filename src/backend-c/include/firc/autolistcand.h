@@ -48,6 +48,7 @@ void firc_al_cands_free(firc_al_cands_t *c);
 /* Add or refresh a candidate; NULL when dismissed within a day or a name does not fit. */
 firc_al_cand_t *firc_al_cands_note(firc_al_cands_t *c, const char *domain, const char *host, firc_al_why_t why,
                                    uint32_t fails, const firc_ip_t *client, int64_t now);
+uint64_t firc_al_cand_stamp(const firc_al_cand_t *c);
 firc_al_cand_t *firc_al_cands_find(firc_al_cands_t *c, const char *domain);
 
 /* Drop a candidate and keep it out for a day; false when it was not listed. */

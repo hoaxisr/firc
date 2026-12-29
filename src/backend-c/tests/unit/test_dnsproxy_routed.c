@@ -741,7 +741,7 @@ static bool ra_dns_event_servfail(const char *name) {
     size_t n = firc_event_read(0, ev, 256, &next, &dropped);
     for (size_t i = 0; i < n; i++) {
         if (ev[i].kind == FIRC_EVENT_DNS && strcmp(ev[i].u.dns.name, name) == 0) {
-            return ev[i].u.dns.rcode == 2 && ev[i].u.dns.decision == (uint8_t)FIRC_DNS_PASSED && ev[i].u.dns.n_reals == 0;
+            return ev[i].u.dns.rcode == 2 && ev[i].u.dns.decision == (uint8_t)FIRC_DNS_PASSED && ev[i].u.dns.n_addrs == 0;
         }
     }
     return false;

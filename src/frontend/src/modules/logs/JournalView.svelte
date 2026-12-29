@@ -22,6 +22,7 @@
   import { ensureKnownGroups, knownGroups } from "../../data/known-groups.svelte";
   import { locale, t } from "../../data/locale.svelte";
   import CaptureTab from "./CaptureTab.svelte";
+  import ConnectionsTab from "./ConnectionsTab.svelte";
   import StatsTab from "./StatsTab.svelte";
   import UnopenedTab from "./UnopenedTab.svelte";
 
@@ -55,7 +56,7 @@
   }: { onRenderComplete?: () => void; active?: boolean; view?: JournalView } = $props();
 
   const POLL_MS = 2000;
-  const VIEWS: JournalView[] = ["events", "stats", "unopened", "capture"];
+  const VIEWS: JournalView[] = ["events", "stats", "connections", "unopened", "capture"];
   const SOURCE_COLOR: Record<Source, string> = {
     fircd: "var(--src-fircd)",
     tunnels: "var(--src-tun)",
@@ -119,6 +120,7 @@
     if (v === "events") return t("Events");
     if (v === "capture") return t("Capture");
     if (v === "unopened") return t("Not opening");
+    if (v === "connections") return t("Connections");
     return narrow ? t("Stats") : t("DNS stats");
   }
 
@@ -514,6 +516,8 @@
       onStart={() => void onCaptureStart()}
       onStop={() => void onCaptureStop()}
     />
+  {:else if view === "connections"}
+    <ConnectionsTab active={active && view === "connections"} {narrow} />
   {:else if view === "unopened"}
     <UnopenedTab active={active && view === "unopened"} />
   {:else}
@@ -829,9 +833,8 @@
       gap: 0.3rem;
     }
     .subtabs {
-      gap: 0.6rem;
-      overflow-x: auto;
-      scrollbar-width: none;
+      flex-wrap: wrap;
+      gap: 0 0.6rem;
     }
     .subtabs button[role="tab"] {
       flex: 0 0 auto;

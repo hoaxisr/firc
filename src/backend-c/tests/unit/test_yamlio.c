@@ -18,6 +18,105 @@ static firc_err_t load_str(firc_config_t *cfg, const char *doc)
     return firc_config_load_buffer(cfg, doc, strlen(doc));
 }
 
+static bool rule_is(const firc_config_t *c, size_t g, size_t i, const char *text)
+{
+    return c->n_groups > g && c->groups[g]->n_rules > i && strcmp(c->groups[g]->rules[i]->rule, text) == 0;
+}
+
+TEST anchored_rules_reach_every_group_that_names_them(void)
+{
+    firc_config_t c;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&c));
+    ASSERT_EQ(FIRC_OK, load_str(&c, "groups:\n"
+                                    "  - {id: aa000001, name: a, interface: x0, rules: &r [{id: 00000001, type: domain, "
+                                    "rule: one.example, enable: true}, {id: 00000002, type: domain, rule: two.example, "
+                                    "enable: true}]}\n"
+                                    "  - {id: aa000002, name: b, interface: x0, rules: *r}\n"));
+    ASSERT_EQ_FMT((size_t)2, c.n_groups, "%zu");
+    for (size_t g = 0; g < 2; g++) {
+        ASSERT_EQ_FMT((size_t)2, c.groups[g]->n_rules, "%zu");
+        ASSERT(rule_is(&c, g, 0, "one.example"));
+        ASSERT(rule_is(&c, g, 1, "two.example"));
+    }
+    firc_config_clear(&c);
+    PASS();
+}
+
+TEST a_file_with_anchors_is_read_from_its_start_again(void)
+{
+    char dir[] = "/tmp/firc_yaml_XXXXXX", path[64];
+    ASSERT(tmpdirs_make(dir) != NULL);
+    snprintf(path, sizeof(path), "%s/groups.yaml", dir);
+    FILE *f = fopen(path, "wb");
+    ASSERT(f != NULL);
+    fputs("groups:\n  - {id: aa000001, name: a, interface: x0, rules: [&r {id: 00000001, type: domain, "
+          "rule: one.example}]}\n  - {id: aa000002, name: b, interface: x0, rules: [*r]}\n", f);
+    ASSERT_EQ(0, fclose(f));
+    firc_config_t c;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&c));
+    ASSERT_EQ(FIRC_OK, firc_config_load_file(&c, path));
+    ASSERT(rule_is(&c, 0, 0, "one.example"));
+    ASSERT(rule_is(&c, 1, 0, "one.example"));
+    firc_config_clear(&c);
+    PASS();
+}
+
+TEST rules_of_each_group_stay_in_their_group_and_order(void)
+{
+    firc_config_t c;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&c));
+    ASSERT_EQ(FIRC_OK, load_str(&c, "groups:\n"
+                                    "  - rules:\n"
+                                    "      - {id: 00000001, type: domain, rule: a1.example, strategy: {tcp: none}}\n"
+                                    "      - {id: 00000002, type: domain, rule: a2.example, rules: [x], groups: [y]}\n"
+                                    "    id: aa000001\n    name: a\n    interface: x0\n"
+                                    "  - {id: aa000002, name: b, interface: x0}\n"
+                                    "  - {id: aa000003, name: c, interface: x0, rules: []}\n"
+                                    "  - {id: aa000004, name: d, interface: x0, rules: [{id: 00000003, type: domain, "
+                                    "rule: d1.example}]}\n"));
+    ASSERT_EQ_FMT((size_t)4, c.n_groups, "%zu");
+    ASSERT_EQ_FMT((size_t)2, c.groups[0]->n_rules, "%zu");
+    ASSERT(rule_is(&c, 0, 0, "a1.example"));
+    ASSERT_STR_EQ("none", c.groups[0]->rules[0]->strategy_tcp);
+    ASSERT(rule_is(&c, 0, 1, "a2.example"));
+    ASSERT_EQ_FMT((size_t)0, c.groups[1]->n_rules, "%zu");
+    ASSERT_EQ_FMT((size_t)0, c.groups[2]->n_rules, "%zu");
+    ASSERT_EQ_FMT((size_t)1, c.groups[3]->n_rules, "%zu");
+    ASSERT(rule_is(&c, 3, 0, "d1.example"));
+    firc_config_clear(&c);
+    PASS();
+}
+
+TEST a_file_broken_after_its_rules_is_refused_whole(void)
+{
+    firc_config_t c;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&c));
+    ASSERT_EQ(FIRC_ERR_PROTO, load_str(&c, "groups:\n  - id: aa000001\n    rules:\n"
+                                           "      - {id: 00000001, type: domain, rule: a.example}\n    name: \"b\n"));
+    ASSERT_EQ_FMT((size_t)0, c.n_groups, "%zu");
+    ASSERT_EQ(FIRC_ERR_INVAL, load_str(&c, "groups:\n  - id: aa000001\n    interface: x0\n    rules:\n"
+                                           "      - {id: 00000001, type: domain, rule: a.example}\n      - word\n"));
+    ASSERT_EQ_FMT((size_t)0, c.n_groups, "%zu");
+    firc_config_clear(&c);
+    PASS();
+}
+
+TEST a_value_nested_deeper_than_the_loader_follows_still_loads(void)
+{
+    char doc[1024];
+    size_t n = (size_t)snprintf(doc, sizeof(doc), "x: ");
+    memset(doc + n, '[', 200);
+    memset(doc + n + 200, ']', 200);
+    snprintf(doc + n + 400, sizeof(doc) - n - 400,
+             "\ngroups: [{id: aa000001, name: a, interface: x0, rules: [{id: 00000001, type: domain, rule: a.example}]}]\n");
+    firc_config_t c;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&c));
+    ASSERT_EQ(FIRC_OK, load_str(&c, doc));
+    ASSERT(rule_is(&c, 0, 0, "a.example"));
+    firc_config_clear(&c);
+    PASS();
+}
+
 TEST any_config_version_loads(void)
 {
     static const char *const docs[] = {
@@ -333,7 +432,7 @@ TEST a_subnet_rule_keeps_its_proto_and_ports(void)
 TEST check_interface_round_trips(void) {
     firc_config_t cfg, back;
     firc_config_init_defaults(&cfg);
-    ASSERT_EQ(FIRC_OK, load_str(&cfg, "configVersion: 0.99.0\napp:\n  autolist: {checkInterface: ppp0, mode: add}\n"));
+    ASSERT_EQ(FIRC_OK, load_str(&cfg, "configVersion: 0.99.0\napp:\n  autolist: {checkInterface: ppp0, mode: add, keepSubdomains: true}\n"));
     ASSERT_STR_EQ("ppp0", cfg.app.autolist.check_iface);
     ASSERT_STR_EQ("add", cfg.app.autolist.mode);
     char *out = NULL;
@@ -344,6 +443,7 @@ TEST check_interface_round_trips(void) {
     ASSERT_EQ(FIRC_OK, load_str(&back, out));
     ASSERT_STR_EQ("ppp0", back.app.autolist.check_iface);
     ASSERT_STR_EQ("add", back.app.autolist.mode);
+    ASSERT(back.app.autolist.keep_subdomains);
     free(out);
     firc_config_clear(&back);
     firc_config_clear(&cfg);
@@ -604,6 +704,7 @@ TEST save_shape_matches_committed_fixture(void)
         "    enabled: false\n"
         "    group: \"\"\n"
         "    mode: candidates\n"
+        "    keepSubdomains: false\n"
         "    failThreshold: 3\n"
         "    failTime: 1m0s\n"
         "    retransThreshold: 3\n"
@@ -2503,6 +2604,24 @@ TEST a_list_without_an_id_gets_one(void)
     PASS();
 }
 
+TEST a_list_without_an_id_gets_the_same_one_on_every_load(void)
+{
+    for (int i = 0; i < 2; i++) {
+        firc_config_t cfg;
+        ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+        ASSERT_EQ(FIRC_OK, load_str(&cfg, "groups:\n"
+                                          "  - {id: aa000001, name: a, interface: x0, lists: [{url: 'https://a.example/a.txt'}]}\n"
+                                          "  - {id: aa000002, name: b, interface: x0, lists: [{url: 'https://a.example/a.txt'}]}\n"));
+        char got[16];
+        id_text(cfg.groups[0]->lists[0]->id, got);
+        ASSERT_STR_EQ("33dd7daa", got);
+        id_text(cfg.groups[1]->lists[0]->id, got);
+        ASSERT_STR_EQ("59f2fded", got);
+        firc_config_clear(&cfg);
+    }
+    PASS();
+}
+
 /* Catches: a seventeenth list accepted, or the refusal not naming the group. */
 TEST seventeen_lists_refuse_the_file(void)
 {
@@ -3110,10 +3229,10 @@ TEST a_hosts_rule_without_answer_is_refused(void)
     firc_rule_t *a = firc_rule_new();
     firc_rule_t *b = firc_rule_new();
     ASSERT(a != NULL && b != NULL);
-    ASSERT_EQ(FIRC_OK, firc_strset(&a->type, "domain"));
+    ASSERT_EQ(FIRC_OK, firc_rule_set_type(a, "domain"));
     ASSERT_EQ(FIRC_OK, firc_strset(&a->rule, "nas.lan"));
     ASSERT_EQ(FIRC_OK, firc_strset(&a->answer, "192.168.1.10"));
-    ASSERT_EQ(FIRC_OK, firc_strset(&b->type, "domain"));
+    ASSERT_EQ(FIRC_OK, firc_rule_set_type(b, "domain"));
     ASSERT_EQ(FIRC_OK, firc_strset(&b->rule, "tv.lan"));
     ASSERT_EQ(FIRC_OK, firc_group_add_rule(g, a));
     ASSERT_EQ(FIRC_OK, firc_group_add_rule(g, b));
@@ -3201,7 +3320,7 @@ TEST a_subnet_rule_in_a_hosts_group_is_refused(void)
     ASSERT_EQ(FIRC_OK, firc_group_set_ifaces(g, names, 1));
     firc_rule_t *a = firc_rule_new();
     ASSERT(a != NULL);
-    ASSERT_EQ(FIRC_OK, firc_strset(&a->type, "subnet6"));
+    ASSERT_EQ(FIRC_OK, firc_rule_set_type(a, "subnet6"));
     ASSERT_EQ(FIRC_OK, firc_strset(&a->rule, "2001:db8::/32"));
     ASSERT_EQ(FIRC_OK, firc_strset(&a->answer, "2001:db8::1"));
     ASSERT_EQ(FIRC_OK, firc_group_add_rule(g, a));
@@ -3398,9 +3517,9 @@ TEST the_strategy_check_names_the_rule_and_field(void)
     firc_rule_t *a = firc_rule_new();
     firc_rule_t *b = firc_rule_new();
     ASSERT(a != NULL && b != NULL);
-    ASSERT_EQ(FIRC_OK, firc_strset(&a->type, "domain"));
+    ASSERT_EQ(FIRC_OK, firc_rule_set_type(a, "domain"));
     ASSERT_EQ(FIRC_OK, firc_strset(&a->rule, "a.com"));
-    ASSERT_EQ(FIRC_OK, firc_strset(&b->type, "wildcard"));
+    ASSERT_EQ(FIRC_OK, firc_rule_set_type(b, "wildcard"));
     ASSERT_EQ(FIRC_OK, firc_strset(&b->rule, "*.b.com"));
     ASSERT_EQ(FIRC_OK, firc_strset(&b->strategy_quic, "quic:2"));
     ASSERT_EQ(FIRC_OK, firc_group_add_rule(g, a));
@@ -3418,10 +3537,10 @@ TEST the_strategy_check_names_the_rule_and_field(void)
     ASSERT_EQ(FIRC_OK, firc_strset(&b->strategy_quic, "quic:0"));
     ASSERT_STR_EQ("not a quic strategy id", firc_group_strategy_check(g, &field, &idx));
     ASSERT_STR_EQ("strategy.quic", field);
-    ASSERT_EQ(FIRC_OK, firc_strset(&b->type, "subnet"));
+    ASSERT_EQ(FIRC_OK, firc_rule_set_type(b, "subnet"));
     ASSERT_STR_EQ("a subnet rule has no strategy", firc_group_strategy_check(g, &field, &idx));
     ASSERT_STR_EQ("type", field);
-    ASSERT_EQ(FIRC_OK, firc_strset(&b->type, "regex"));
+    ASSERT_EQ(FIRC_OK, firc_rule_set_type(b, "regex"));
     ASSERT_EQ(FIRC_OK, firc_strset(&b->strategy_quic, "quic:1"));
     const char *const dns[] = {"dns"};
     ASSERT_EQ(FIRC_OK, firc_group_set_ifaces(g, dns, 1));
@@ -3678,6 +3797,7 @@ int main(int argc, char **argv)
     RUN_TEST(a_list_naming_an_unknown_tunnel_loads);
     RUN_TEST(a_new_list_is_wan);
     RUN_TEST(a_list_without_an_id_gets_one);
+    RUN_TEST(a_list_without_an_id_gets_the_same_one_on_every_load);
     RUN_TEST(seventeen_lists_refuse_the_file);
     RUN_TEST(a_duplicate_list_url_refuses_the_file);
     RUN_TEST(a_duplicate_list_id_refuses_the_file);
@@ -3685,6 +3805,11 @@ int main(int argc, char **argv)
     RUN_TEST(a_group_with_both_keys_reads_lists_and_counts_the_old_url);
     RUN_TEST(a_group_with_no_lists_writes_no_list_key);
     RUN_TEST(a_group_without_a_list_writes_no_list_key);
+    RUN_TEST(anchored_rules_reach_every_group_that_names_them);
+    RUN_TEST(a_file_with_anchors_is_read_from_its_start_again);
+    RUN_TEST(rules_of_each_group_stay_in_their_group_and_order);
+    RUN_TEST(a_file_broken_after_its_rules_is_refused_whole);
+    RUN_TEST(a_value_nested_deeper_than_the_loader_follows_still_loads);
     RUN_TEST(any_config_version_loads);
     RUN_TEST(an_empty_document_is_refused);
     RUN_TEST(a_saved_non_zero_version_loads_back);

@@ -495,6 +495,77 @@ describe("GroupsStore mutations and validation", () => {
     assert.strictEqual(store.dataRevision, 2);
   });
 
+  it("the duplicate menu counts only the copies that are on", () => {
+    const off = (id: string) => ({ ...makeRule(id, "twin.example"), enable: false });
+    const devices = { allow: [], deny: [] };
+    const store = createStore([
+      { ...makeGroup("g1", [makeRule("a", "twin.example"), off("b")]), devices },
+      { ...makeGroup("g2", [makeRule("c", "twin.example")]), devices },
+      { ...makeGroup("g3", [makeRule("d", "twin.example")]), devices, enable: false },
+    ]);
+    store.refreshDuplicateRuleIds();
+    const menu = (id: string) =>
+      store.getDuplicateConflictsForGroup(id).map((c: any) => [c.ruleId, c.totalRulesWithSameKey]);
+    assert.deepStrictEqual(menu("g1"), []);
+    assert.deepStrictEqual(menu("g2"), [
+      ["a", 2],
+      ["c", 2],
+    ]);
+    assert.deepStrictEqual(menu("g3"), []);
+  });
+
+  it("moveRules puts the chosen rules last in the target, in their order and unchanged", () => {
+    const marked = { ...makeRule("d"), autolist: "x.d.example.com", answer: "10.0.0.1" };
+    const store = createStore([
+      makeGroup("g1", [makeRule("a"), makeRule("b"), makeRule("c"), marked]),
+      makeGroup("g2", [makeRule("e")]),
+    ]);
+
+    assert.strictEqual(store.moveRules("g1", new Set(["d", "b", "gone"]), "g2"), 2);
+    assert.deepStrictEqual(ruleIds(store, 0), ["a", "c"]);
+    assert.deepStrictEqual(ruleIds(store, 1), ["e", "b", "d"]);
+    assert.deepStrictEqual(structuredClone({ ...store.data[1].rules[2] }), marked);
+
+    assert.strictEqual(store.moveRules("g1", new Set(["a"]), "nope"), 0);
+    assert.strictEqual(store.moveRules("g1", new Set(["c"]), "g1"), 0);
+    assert.strictEqual(store.moveRules("g1", new Set(["gone"]), "g2"), 0);
+    assert.deepStrictEqual(ruleIds(store, 0), ["a", "c"]);
+  });
+
+  it("a rule kept in sight under a search stays in sight after moveRules", () => {
+    const store = createStore([
+      makeGroup("g1", [makeRule("a"), makeRule("b")]),
+      makeGroup("g2", [makeRule("c")]),
+    ]);
+    Object.defineProperty(store, "normalizedSearch", { value: "nothing-matches" });
+    store.forceVisibleRule("g1", "a");
+    store.moveRules("g1", new Set(["a", "b"]), "g2");
+    store.searchIndex = store.data.map((g: any) => ({
+      id: g.id,
+      nameLower: g.name,
+      rules: g.rules.map((r: any) => ({ id: r.id, patternLower: r.rule, commentLower: "" })),
+    }));
+    store.searchIndexRevision = store.dataRevision;
+    store.performSearch();
+    assert.deepStrictEqual(structuredClone(store.visibleGroups), [
+      { group_index: 1, ruleIndices: [1] },
+    ]);
+  });
+
+  it("setRulesComment writes one cleaned comment to the chosen rules and an empty one clears", () => {
+    const store = createStore([
+      makeGroup("g1", [makeRule("a"), { ...makeRule("b"), comment: "old" } as Rule, makeRule("c")]),
+    ]);
+    const comments = () => store.data[0].rules.map((r: any) => r.comment);
+
+    store.setRulesComment("g1", new Set(["a", "b"]), "  Meta\nCDN ");
+    assert.deepStrictEqual(comments(), ["Meta CDN", "Meta CDN", undefined]);
+    assert.strictEqual(store.dataRevision, 1);
+
+    store.setRulesComment("g1", new Set(["b"]), "   ");
+    assert.deepStrictEqual(comments(), ["Meta CDN", undefined, undefined]);
+  });
+
   it("sortGroupRules and restoreGroupRulesOrder update order with return flags", () => {
     const store = createStore([
       makeGroup("g1", [makeRule("r1", "beta.example.com"), makeRule("r2", "alpha.example.com")]),

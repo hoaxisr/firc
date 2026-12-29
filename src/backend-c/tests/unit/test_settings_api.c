@@ -247,7 +247,6 @@ TEST get_carries_the_boot_of_this_run(void) {
     PASS();
 }
 
-/* Catches: a setting answered in the wrong unit, as decimal instead of hex, or a number as a string. */
 TEST get_answers_every_setting_typed(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
@@ -255,7 +254,7 @@ TEST get_answers_every_setting_typed(void) {
     ASSERT_EQ(200, do_request("GET", "/api/v1/system/settings", NULL, &out));
     ASSERT(out != NULL);
     const cJSON *s = item(out, "settings"), *c = item(out, "classes");
-    ASSERT_EQ(44, cJSON_GetArraySize(s));
+    ASSERT_EQ(45, cJSON_GetArraySize(s));
     ASSERT_EQ(NULL, item(s, "app.logLevel"));
     ASSERT_EQ(NULL, item(s, "app.showAllInterfaces"));
     ASSERT(cJSON_IsFalse(item(s, "app.update.check")));
@@ -277,6 +276,8 @@ TEST get_answers_every_setting_typed(void) {
     ASSERT_STR_EQ("live", item(c, "app.dnsProxy.unmatchedTtl")->valuestring);
     ASSERT(cJSON_IsFalse(item(s, "app.dnsProxy.disableStats")));
     ASSERT_STR_EQ("live", item(c, "app.dnsProxy.disableStats")->valuestring);
+    ASSERT(cJSON_IsFalse(item(s, "app.autolist.keepSubdomains")));
+    ASSERT_STR_EQ("live", item(c, "app.autolist.keepSubdomains")->valuestring);
     ASSERT_STR_EQ("restart", item(c, "app.link")->valuestring);
     ASSERT_STR_EQ("restart", item(c, "app.dnsProxy.timeout")->valuestring);
     ASSERT_EQ(1000, (int)item(s, "app.dnsProxy.groupTimeout")->valuedouble);
@@ -284,7 +285,7 @@ TEST get_answers_every_setting_typed(void) {
     int live = 0;
     const cJSON *e;
     cJSON_ArrayForEach(e, c) { live += strcmp(e->valuestring, "live") == 0; }
-    ASSERT_EQ(25, live);
+    ASSERT_EQ(26, live);
     ASSERT(strings_are(item(out, "pendingRestart"), NONE, 0));
     cJSON_Delete(out);
     harness_stop(h);

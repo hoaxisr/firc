@@ -29,6 +29,11 @@ typedef struct {
     bool no_mark;
     bool gone;
     uint32_t id;
+    uint16_t sport, reply_sport, reply_dport;
+    bool has_state, has_bytes;
+    uint32_t status;
+    uint8_t tcp_state;
+    uint64_t up, down;
 } fake_entry_t;
 
 struct fake_ct {
@@ -60,6 +65,12 @@ struct fake_ct {
     void *on_dump_ud;
 };
 
+static void put_be64(struct nlmsghdr *nlh, uint16_t type, uint64_t v) {
+    uint8_t b[8];
+    for (int i = 7; i >= 0; i--, v >>= 8) { b[i] = (uint8_t)v; }
+    mnl_attr_put(nlh, type, sizeof b, b);
+}
+
 static size_t addr_len(int family) { return family == AF_INET ? 4u : 16u; }
 
 /* One entry as ctnetlink reports it: the two tuples nested, the mark beside them. */
@@ -85,7 +96,7 @@ static void put_entry(struct nlmsghdr *nlh, const fake_entry_t *e) {
         mnl_attr_put_u8(nlh, CTA_PROTO_ICMP_CODE, 0);
     } else {
         mnl_attr_put_u8(nlh, CTA_PROTO_NUM, e->proto);
-        mnl_attr_put_u16(nlh, CTA_PROTO_SRC_PORT, htons((uint16_t)12345));
+        mnl_attr_put_u16(nlh, CTA_PROTO_SRC_PORT, htons(e->sport));
         mnl_attr_put_u16(nlh, CTA_PROTO_DST_PORT, htons(e->dport));
     }
     mnl_attr_nest_end(nlh, op);
@@ -97,11 +108,32 @@ static void put_entry(struct nlmsghdr *nlh, const fake_entry_t *e) {
     mnl_attr_put(nlh, ipb, (uint16_t)alen, e->reply_dst);
     mnl_attr_nest_end(nlh, rip);
     struct nlattr *rp = mnl_attr_nest_start(nlh, CTA_TUPLE_PROTO);
-    mnl_attr_put_u8(nlh, CTA_PROTO_NUM, IPPROTO_TCP);
-    mnl_attr_put_u16(nlh, CTA_PROTO_SRC_PORT, htons((uint16_t)443));
-    mnl_attr_put_u16(nlh, CTA_PROTO_DST_PORT, htons((uint16_t)12345));
+    mnl_attr_put_u8(nlh, CTA_PROTO_NUM, e->icmp ? IPPROTO_TCP : e->proto);
+    mnl_attr_put_u16(nlh, CTA_PROTO_SRC_PORT, htons(e->reply_sport));
+    mnl_attr_put_u16(nlh, CTA_PROTO_DST_PORT, htons(e->reply_dport));
     mnl_attr_nest_end(nlh, rp);
     mnl_attr_nest_end(nlh, rep);
+
+    if (e->has_state) {
+        mnl_attr_put_u32(nlh, CTA_STATUS, htonl(e->status));
+        if (e->proto == IPPROTO_TCP) {
+            struct nlattr *pi = mnl_attr_nest_start(nlh, CTA_PROTOINFO);
+            struct nlattr *tcp = mnl_attr_nest_start(nlh, CTA_PROTOINFO_TCP);
+            mnl_attr_put_u8(nlh, CTA_PROTOINFO_TCP_STATE, e->tcp_state);
+            mnl_attr_nest_end(nlh, tcp);
+            mnl_attr_nest_end(nlh, pi);
+        }
+    }
+    if (e->has_bytes) {
+        struct nlattr *o = mnl_attr_nest_start(nlh, CTA_COUNTERS_ORIG);
+        put_be64(nlh, CTA_COUNTERS_PACKETS, 1);
+        put_be64(nlh, CTA_COUNTERS_BYTES, e->up);
+        mnl_attr_nest_end(nlh, o);
+        struct nlattr *r = mnl_attr_nest_start(nlh, CTA_COUNTERS_REPLY);
+        put_be64(nlh, CTA_COUNTERS_PACKETS, 1);
+        put_be64(nlh, CTA_COUNTERS_BYTES, e->down);
+        mnl_attr_nest_end(nlh, r);
+    }
 
     if (!e->no_mark) { mnl_attr_put_u32(nlh, CTA_MARK, htonl(e->mark)); }
     mnl_attr_put_u32(nlh, CTA_ID, htonl(e->id));
@@ -395,6 +427,9 @@ void fake_ct_add(fake_ct_t *f, int family, const uint8_t *orig_src, const uint8_
     memcpy(e->reply_dst, orig_src, alen);
     e->proto = IPPROTO_TCP;
     e->dport = 443;
+    e->sport = 12345;
+    e->reply_sport = 443;
+    e->reply_dport = 12345;
     e->mark = mark;
     e->id = ++f->next_id;
     pthread_mutex_unlock(&f->mu);
@@ -411,6 +446,42 @@ void fake_ct_last_goes_to(fake_ct_t *f, uint8_t proto, uint16_t dport) {
     pthread_mutex_lock(&f->mu);
     f->v[f->n - 1].proto = proto;
     f->v[f->n - 1].dport = dport;
+    pthread_mutex_unlock(&f->mu);
+}
+
+void fake_ct_last_ports(fake_ct_t *f, uint16_t sport, uint16_t reply_sport, uint16_t reply_dport) {
+    pthread_mutex_lock(&f->mu);
+    fake_entry_t *e = &f->v[f->n - 1];
+    e->sport = sport;
+    e->reply_sport = reply_sport;
+    e->reply_dport = reply_dport;
+    pthread_mutex_unlock(&f->mu);
+}
+
+void fake_ct_last_state(fake_ct_t *f, uint32_t status, uint8_t tcp_state) {
+    pthread_mutex_lock(&f->mu);
+    fake_entry_t *e = &f->v[f->n - 1];
+    e->has_state = true;
+    e->status = status;
+    e->tcp_state = tcp_state;
+    pthread_mutex_unlock(&f->mu);
+}
+
+void fake_ct_last_bytes(fake_ct_t *f, uint64_t up, uint64_t down) {
+    pthread_mutex_lock(&f->mu);
+    fake_entry_t *e = &f->v[f->n - 1];
+    e->has_bytes = true;
+    e->up = up;
+    e->down = down;
+    pthread_mutex_unlock(&f->mu);
+}
+
+void fake_ct_last_again(fake_ct_t *f) {
+    pthread_mutex_lock(&f->mu);
+    if (f->n < FAKE_CT_MAX) {
+        f->v[f->n] = f->v[f->n - 1];
+        f->n++;
+    }
     pthread_mutex_unlock(&f->mu);
 }
 

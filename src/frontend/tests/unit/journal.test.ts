@@ -51,7 +51,7 @@ const dns = (o: Partial<DnsEvent>): DnsEvent => ({
   rcode: "NOERROR",
   decision: "issued",
   group: { id: "g1", name: "media" },
-  fake: "198.18.0.5",
+  fakes: ["198.18.0.5"],
   reals: ["142.250.1.1"],
   ...o,
 });
@@ -289,31 +289,48 @@ describe("describeDns", () => {
   it("says what was issued, and for what", () => {
     assert.strictEqual(
       describeDns(dns({}), id),
-      "youtube.com A → media · issued 198.18.0.5 (142.250.1.1)",
+      "youtube.com A → media · issued 198.18.0.5\u00a0→\u00a0142.250.1.1",
+    );
+  });
+  it("shows every fake with the address behind it, and how many are left out", () => {
+    const two = { fakes: ["198.18.0.5", "198.18.0.6"], reals: ["1.1.1.1", "1.0.0.1"] };
+    assert.strictEqual(
+      describeDns(dns(two), id),
+      "youtube.com A → media · issued 198.18.0.5\u00a0→\u00a01.1.1.1, 198.18.0.6\u00a0→\u00a01.0.0.1",
+    );
+    assert.strictEqual(
+      describeDns(dns({ ...two, more: 4 }), id),
+      "youtube.com A → media · issued 198.18.0.5\u00a0→\u00a01.1.1.1, 198.18.0.6\u00a0→\u00a01.0.0.1 and 4 more",
+    );
+  });
+  it("shows a fake alone when no address of the answer is behind it", () => {
+    assert.strictEqual(
+      describeDns(dns({ reals: [], more: 1 }), id),
+      "youtube.com A → media · issued 198.18.0.5 and 1 more",
     );
   });
   it("says an issued name got no address of the queried family", () => {
     assert.strictEqual(
-      describeDns(dns({ fake: undefined, reals: ["2001:db8::1"] }), id),
+      describeDns(dns({ fakes: [], reals: ["2001:db8::1"] }), id),
       "youtube.com A → media · issued, but no address of this family in the answer",
     );
   });
   it("says a name matched no group", () => {
     assert.strictEqual(
-      describeDns(dns({ decision: "no-match", group: undefined, fake: undefined, reals: [] }), id),
+      describeDns(dns({ decision: "no-match", group: undefined, fakes: [], reals: [] }), id),
       "youtube.com A → no group, answered as is",
     );
   });
   it("says the client is outside the group's devices", () => {
     assert.strictEqual(
-      describeDns(dns({ decision: "not-covered", fake: undefined }), id),
+      describeDns(dns({ decision: "not-covered", fakes: [] }), id),
       "youtube.com A → media · this client is not in the group's devices",
     );
   });
   // pool-refused covers both exhaustion and failed allocation; the wording must be true of both.
   it("says the pool refused", () => {
     assert.strictEqual(
-      describeDns(dns({ decision: "pool-refused", fake: "198.18.255.255" }), id),
+      describeDns(dns({ decision: "pool-refused", fakes: ["198.18.255.255"] }), id),
       "youtube.com A → media · pool refused, answered 198.18.255.255",
     );
   });
@@ -324,7 +341,7 @@ describe("describeDns", () => {
           decision: "passed",
           rcode: "NXDOMAIN",
           group: undefined,
-          fake: undefined,
+          fakes: [],
           reals: [],
         }),
         id,
@@ -332,11 +349,11 @@ describe("describeDns", () => {
       "youtube.com A → passed, NXDOMAIN",
     );
     assert.strictEqual(
-      describeDns(dns({ decision: "passed", qtype: "HTTPS", fake: undefined, reals: [] }), id),
+      describeDns(dns({ decision: "passed", qtype: "HTTPS", fakes: [], reals: [] }), id),
       "youtube.com HTTPS → media · address hints removed",
     );
     assert.strictEqual(
-      describeDns(dns({ decision: "passed", qtype: "MX", fake: undefined, reals: [] }), id),
+      describeDns(dns({ decision: "passed", qtype: "MX", fakes: [], reals: [] }), id),
       "youtube.com MX → media · passed, no address in the answer",
     );
   });
@@ -345,7 +362,10 @@ describe("describeDns", () => {
 describe("describeDnsTail", () => {
   it("is everything after the name", () => {
     const e = dns({ name: "a.very.long.name.example" });
-    assert.strictEqual(describeDnsTail(e, id), "A → media · issued 198.18.0.5 (142.250.1.1)");
+    assert.strictEqual(
+      describeDnsTail(e, id),
+      "A → media · issued 198.18.0.5\u00a0→\u00a0142.250.1.1",
+    );
     assert.strictEqual(describeDns(e, id), `a.very.long.name.example ${describeDnsTail(e, id)}`);
   });
 });
@@ -355,19 +375,19 @@ describe("describeDns, where the answer came from", () => {
   it("says nothing for the common upstream and names the rest", () => {
     assert.strictEqual(
       describeDns(dns({}), id),
-      "youtube.com A → media · issued 198.18.0.5 (142.250.1.1)",
+      "youtube.com A → media · issued 198.18.0.5\u00a0→\u00a0142.250.1.1",
     );
     assert.strictEqual(
       describeDns(dns({ resolver: "upstream" }), id),
-      "youtube.com A → media · issued 198.18.0.5 (142.250.1.1)",
+      "youtube.com A → media · issued 198.18.0.5\u00a0→\u00a0142.250.1.1",
     );
     assert.strictEqual(
       describeDns(dns({ resolver: "group" }), id),
-      "youtube.com A → media · issued 198.18.0.5 (142.250.1.1) · via the group's DNS",
+      "youtube.com A → media · issued 198.18.0.5\u00a0→\u00a0142.250.1.1 · via the group's DNS",
     );
     assert.strictEqual(
       describeDns(dns({ resolver: "fallback_timeout" }), id),
-      "youtube.com A → media · issued 198.18.0.5 (142.250.1.1) · the group's DNS did not answer in time; the common upstream answered",
+      "youtube.com A → media · issued 198.18.0.5\u00a0→\u00a0142.250.1.1 · the group's DNS did not answer in time; the common upstream answered",
     );
     for (const r of [
       "fallback_unreachable",
@@ -383,7 +403,7 @@ describe("describeDns, where the answer came from", () => {
   it("names an answer from the group's DNS cache", () => {
     assert.strictEqual(
       describeDns(dns({ resolver: "cache" }), id),
-      "youtube.com A → media · issued 198.18.0.5 (142.250.1.1) · from the group's DNS cache",
+      "youtube.com A → media · issued 198.18.0.5\u00a0→\u00a0142.250.1.1 · from the group's DNS cache",
     );
   });
 });
@@ -400,7 +420,7 @@ describe("a blocked name", () => {
       decision: "blocked",
       resolver: "local",
       group: { id: "g9", name: "Ads" },
-      fake: undefined,
+      fakes: [],
       reals: [],
       ...o,
     });
@@ -424,7 +444,7 @@ describe("a blocked name", () => {
     );
     assert.strictEqual(
       describeDnsTail(dns({ resolver: "local" }), ruT),
-      "A → media · issued 198.18.0.5 (142.250.1.1) · ответил firc",
+      "A → media · issued 198.18.0.5\u00a0→\u00a0142.250.1.1 · ответил firc",
     );
   });
 });
@@ -505,14 +525,20 @@ describe("the group's current name", () => {
     const e = dns({ group: { id: "g1", name: "Instagram & FB [Сейчас рабо\ufffd" } });
     assert.strictEqual(
       describeDnsTail(e, id, names),
-      "A → Instagram & FB [Сейчас работает] · issued 198.18.0.5 (142.250.1.1)",
+      "A → Instagram & FB [Сейчас работает] · issued 198.18.0.5\u00a0→\u00a0142.250.1.1",
     );
   });
   it("keeps the stored name of a DNS event whose group is deleted", () => {
     // catches: a deleted group's events losing their name, or showing another group's
     const e = dns({ group: { id: "gone", name: "old" } });
-    assert.strictEqual(describeDnsTail(e, id, names), "A → old · issued 198.18.0.5 (142.250.1.1)");
-    assert.strictEqual(describeDnsTail(e, id), "A → old · issued 198.18.0.5 (142.250.1.1)");
+    assert.strictEqual(
+      describeDnsTail(e, id, names),
+      "A → old · issued 198.18.0.5\u00a0→\u00a0142.250.1.1",
+    );
+    assert.strictEqual(
+      describeDnsTail(e, id),
+      "A → old · issued 198.18.0.5\u00a0→\u00a0142.250.1.1",
+    );
   });
   it("replaces the stored name in a bypass tail when the id is known", () => {
     // catches: the bypass row still showing the stored name
@@ -558,7 +584,7 @@ describe("the group resolver's lines", () => {
     );
     assert.strictEqual(
       describeLog(opened, tr, names),
-      "Instagram & FB [Сейчас работает] · DNS группы снова отвечает, имена группы снова идут через него",
+      "Instagram & FB [Сейчас работает] · DNS группы снова отвечает, домены группы снова идут через него",
     );
   });
   it("names the group by its current name in English too", () => {
@@ -607,7 +633,7 @@ describe("a dns only group's journal", () => {
       decision: "dns-only",
       resolver: "group",
       group: { id: "g9", name: "Comss" },
-      fake: undefined,
+      fakes: [],
       reals: [],
       ...o,
     });
@@ -630,7 +656,7 @@ describe("a dns only group's journal", () => {
     });
     assert.strictEqual(
       describeLog(opened, tr, names),
-      "Comss · DNS группы снова отвечает, имена группы снова идут через него",
+      "Comss · DNS группы снова отвечает, домены группы снова идут через него",
     );
   });
 });
@@ -692,7 +718,7 @@ describe("the interface check's lines", () => {
     // catches: the line left in English, a placeholder left unfilled, or the reason not translated
     assert.strictEqual(
       describeLog(unresolved, tr),
-      "проверка интерфейсов не может выполниться: имя api.browser.yandex.ru из адреса проверки не резолвится через 127.0.0.1: таймаут",
+      "проверка интерфейсов не может выполниться: домен api.browser.yandex.ru из адреса проверки не резолвится через 127.0.0.1: таймаут",
     );
   });
   it("keeps the daemon's English as it is", () => {
@@ -703,7 +729,7 @@ describe("the interface check's lines", () => {
     // catches: a repeat suffix that hides the line from its pattern, or a duration unit left in English
     assert.strictEqual(
       describeLog(line(`${unresolved.message} (still failing, 4 times for 2 min)`), tr),
-      "проверка интерфейсов не может выполниться: имя api.browser.yandex.ru из адреса проверки не резолвится через 127.0.0.1: таймаут (всё ещё сбой: 4 раз за 2 мин)",
+      "проверка интерфейсов не может выполниться: домен api.browser.yandex.ru из адреса проверки не резолвится через 127.0.0.1: таймаут (всё ещё сбой: 4 раз за 2 мин)",
     );
   });
   it("translates the interface and group lines", () => {

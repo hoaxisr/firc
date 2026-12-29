@@ -711,6 +711,72 @@ TEST a_list_end_reads_the_request_and_the_count(void)
     PASS();
 }
 
+static bool flow(const char *line, uint32_t *req, firc_tun_flow_t *f)
+{
+    return firc_tun_flow_parse(line, strlen(line), req, f);
+}
+
+TEST a_flow_line_names_the_client_the_destination_and_what_it_plays(void)
+{
+    uint32_t req = 0;
+    firc_tun_flow_t f;
+    ASSERT(flow("flow 7 tcp 192.168.1.10 50001 198.18.0.5 443 node 3", &req, &f));
+    ASSERT_EQ(7u, req);
+    ASSERT(!f.udp);
+    const uint8_t src[4] = {192, 168, 1, 10}, dst[4] = {198, 18, 0, 5};
+    ASSERT_EQ(4, f.src.len);
+    ASSERT_MEM_EQ(src, f.src.b, 4);
+    ASSERT_EQ(4, f.dst.len);
+    ASSERT_MEM_EQ(dst, f.dst.b, 4);
+    ASSERT_EQ(50001, f.sport);
+    ASSERT_EQ(443, f.dport);
+    ASSERT_EQ(3, f.index);
+    ASSERT(!f.fallback);
+    ASSERT_STR_EQ("", f.strategy);
+    ASSERT(flow("flow 8 udp fd00::2 4433 2001:db8::7 443 strategy quic:3", &req, &f));
+    ASSERT_EQ(8u, req);
+    ASSERT(f.udp);
+    ASSERT_EQ(16, f.src.len);
+    ASSERT_EQ(0xfd, f.src.b[0]);
+    ASSERT_EQ(2, f.src.b[15]);
+    ASSERT_EQ(7, f.dst.b[15]);
+    ASSERT_EQ(-1, f.index);
+    ASSERT_STR_EQ("quic:3", f.strategy);
+    ASSERT(flow("flow 9 tcp 10.0.0.1 1 10.0.0.2 0 fallback", &req, &f));
+    ASSERT(f.fallback);
+    ASSERT_EQ(-1, f.index);
+    PASS();
+}
+
+TEST a_flow_line_that_plays_nothing_known_is_bad(void)
+{
+    uint32_t req = 0;
+    firc_tun_flow_t f;
+    ASSERT(!flow("flow 7 tcp 10.0.0.1 1 10.0.0.2 443", &req, &f));
+    ASSERT(!flow("flow 7 tcp 10.0.0.1 1 10.0.0.2 443 strategy golden:46", &req, &f));
+    ASSERT(!flow("flow 7 udp 10.0.0.1 1 10.0.0.2 443 strategy golden:3", &req, &f));
+    ASSERT(!flow("flow 7 tcp 10.0.0.1 1 10.0.0.2 443 direct", &req, &f));
+    ASSERT(!flow("flow 7 icmp 10.0.0.1 1 10.0.0.2 443 node 0", &req, &f));
+    ASSERT(!flow("flow 7 tcp host 1 10.0.0.2 443 node 0", &req, &f));
+    ASSERT(!flow("flow 7 tcp 10.0.0.1 1 fd00::1 443 node 0", &req, &f));
+    ASSERT(!flow("flow 7 tcp 10.0.0.1 0 10.0.0.2 443 node 0", &req, &f));
+    ASSERT(!flow("flow 7 tcp 10.0.0.1 1 10.0.0.2 65536 node 0", &req, &f));
+    ASSERT(!flow("flow 0 tcp 10.0.0.1 1 10.0.0.2 443 node 0", &req, &f));
+    ASSERT(!flow("flow 7 tcp 10.0.0.1 1 10.0.0.2 443 node 0 extra", &req, &f));
+    ASSERT(!flow("flow 7 tcp 10.0.0.1 -1 10.0.0.2 443 node 0", &req, &f));
+    PASS();
+}
+
+TEST a_flow_list_end_reads_the_request_and_the_count(void)
+{
+    firc_tev_t e = parse("{\"type\":\"flowend\",\"req\":9,\"count\":4096}");
+    ASSERT_EQ(FIRC_TEV_FLOWEND, e.kind);
+    ASSERT_EQ(9u, e.req);
+    ASSERT_EQ(4096, e.count);
+    ASSERT_EQ(FIRC_TEV_BAD, parse("{\"type\":\"flowend\",\"req\":9}").kind);
+    PASS();
+}
+
 TEST a_gone_row_names_the_host_the_protocol_and_the_total(void)
 {
     firc_tev_t e = parse("{\"type\":\"dsy\",\"gone\":true,\"key\":\"a.example\",\"proto\":\"quic\",\"keys\":811}");
@@ -1363,6 +1429,9 @@ int main(int argc, char **argv)
     RUN_TEST(parse_dsy_reads_proto_and_closed);
     RUN_TEST(a_list_row_reads_as_an_event_row_with_a_request);
     RUN_TEST(a_list_end_reads_the_request_and_the_count);
+    RUN_TEST(a_flow_line_names_the_client_the_destination_and_what_it_plays);
+    RUN_TEST(a_flow_line_that_plays_nothing_known_is_bad);
+    RUN_TEST(a_flow_list_end_reads_the_request_and_the_count);
     RUN_TEST(a_gone_row_names_the_host_the_protocol_and_the_total);
     RUN_TEST(parse_dsy_defaults_tcp_open);
     RUN_TEST(parse_dsy_reads_seen);

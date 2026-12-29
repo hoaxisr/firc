@@ -91,6 +91,7 @@
 #define PL_NEXT_LAT_DONE (-5)
 #define PL_NEXT_LMV      (-6)
 #define PL_NEXT_ESC      (-7)
+#define PL_NEXT_HAND     (-8)
 #define PL_CUT_NONE      0u
 #define PL_CUT_TCP_QUIC  1u
 #define PL_CUT_ALL       2u
@@ -104,6 +105,7 @@ struct pl_sess {
     const void *node;           /* the connection's node; NULL — a spare not yet anybody's */
     unsigned gen;               /* the slot's generation when the node was chosen */
     int slot;                   /* -1 — none */
+    int index;
     uint8_t udp, opened;        /* flow_open was called with k */
     uint8_t pinned;
     uint8_t kind;
@@ -204,6 +206,7 @@ static struct {
     uint64_t fb_at;
     int fb_stage, fb_v6;
     uint16_t fb_ask, fb_left;
+    int hand;
     int svc_n;
     int svc_s;
     uint16_t svc_seen, svc_said, svc_ok, svc_wait;
@@ -459,6 +462,7 @@ static int pl_pick(const struct flow_key *k) { return pl_pick_for(k, k && k->v6 
 
 static void pl_bind(struct pl_sess *s, int slot) {
     s->slot = slot;
+    s->index = slot >= 0 ? g_pl.slot[slot].node : -1;
     s->node = slot >= 0 ? pl_node(g_pl.slot[slot].node) : NULL;
     s->gen = slot >= 0 ? g_pl.slot[slot].gen : 0;
 }
@@ -546,15 +550,18 @@ static void pl_publish(void) {
 
 /* ---- health: checks --------------------------------------------------------------------- */
 
-static void pl_checked(int node, int ok, int hs, int ttfb, const char *why, const struct ck *ck) {
-    ctl_emit_check(g_pl.cf.proto->name(pl_node(node)), node, ok, hs, ttfb, why, ck);
+static __thread struct ck g_pl_fail;
+
+static void pl_checked(int node, int ok, int hs, int ttfb, const char *why, const struct ck *ck, int hand) {
+    if (!ok) g_pl_fail = ck ? *ck : (struct ck){ 0 };
+    ctl_emit_check_as(g_pl.cf.proto->name(pl_node(node)), node, ok, hs, ttfb, why, ck, hand);
 }
 
 static void pl_unreached(int node, int err) {
     struct ck k;
     tr_dial_ck(err, &k);
     const char *t = tr_dial_strerror(err);
-    pl_checked(node, 0, -1, -1, t ? t : "no TCP answer", &k);
+    pl_checked(node, 0, -1, -1, t ? t : "no TCP answer", &k, 0);
 }
 
 static int pl_probe_timed(int node, char *why, size_t n, int *ttfb_out) {
@@ -563,7 +570,7 @@ static int pl_probe_timed(int node, char *why, size_t n, int *ttfb_out) {
     struct ck k;
     int rc = ck_probe(g_pl.cf.proto->probe, pl_node(node), pl_probe_timeout_s(), why, n, &hs, &ttfb, &k);
     if (ttfb_out) *ttfb_out = ttfb;
-    pl_checked(node, rc == 0, rc == 0 ? hs : -1, rc == 0 ? ttfb : -1, why, &k);
+    pl_checked(node, rc == 0, rc == 0 ? hs : -1, rc == 0 ? ttfb : -1, why, &k, 0);
     return rc;
 }
 
@@ -1495,6 +1502,8 @@ static int pl_esc_step(void) {
     return 0;
 }
 
+static int pl_hand_due_locked(void);
+
 static int pl_refill(int i, int own, int had_live) {
     if (g_pl.cf.select == POOL_SELECT_LATENCY && g_pl.cf.selected_check_interval_s > 0)
         return pl_refill_split(i, own, had_live);
@@ -1568,7 +1577,7 @@ static int pl_refill(int i, int own, int had_live) {
     for (size_t k = 0; k < m; k++) {
         int c = out[k];
         pthread_mutex_lock(&g_pl.mu);
-        int moved = g_pl.slot[i].gen != gen || (lat_mode && g_pl.sel != sel);
+        int moved = g_pl.slot[i].gen != gen || (lat_mode && g_pl.sel != sel) || pl_hand_due_locked() >= 0;
         int busy = c == prev || pl_taken(c, i);
         unsigned probe_gen = g_pl.net_gen;
         pthread_mutex_unlock(&g_pl.mu);
@@ -1769,12 +1778,12 @@ static void pl_check(int i) {
     if (unproven) {
         struct ck uk;
         ck_fill_int(&uk, CK_UNPROVEN, streak);
-        pl_checked(node, 0, -1, -1, why, &uk);
+        pl_checked(node, 0, -1, -1, why, &uk, 0);
     }
     snprintf(g_pl.why, sizeof g_pl.why, "%s", why);
     fprintf(stderr, PL_LOG_D "node %s does not answer: %s — looking for a replacement\n",
             g_pl.cf.proto->name(pl_node(node)), why);
-    ctl_emit_node_down(g_pl.cf.proto->name(pl_node(node)), node, why);
+    ctl_emit_node_down(g_pl.cf.proto->name(pl_node(node)), node, why, &g_pl_fail);
     stack_nodes_changed();
     pl_refill(i, 0, had_live);
 }
@@ -2116,6 +2125,121 @@ static void pl_fb_probe(int c) {
     pl_svc_report();
 }
 
+static int pl_hand_due_locked(void) {
+    int c = g_pl.hand - 1;
+    return c >= 0 && g_pl.sel && g_pl.sel->n && g_pl.sel->c[0] == c ? c : -1;
+}
+
+static int pl_hand_slot_locked(int c) {
+    for (int i = 0; i < g_pl.n; i++)
+        if (g_pl.slot[i].node == c) return i;
+    for (int i = 0; i < g_pl.n; i++)
+        if (g_pl.slot[i].node < 0 || !g_pl.slot[i].up) return i;
+    return pl_fb_worst();
+}
+
+static int pl_hand_live_locked(int c) {
+    for (int i = 0; i < g_pl.n; i++)
+        if (g_pl.slot[i].node == c && g_pl.slot[i].up) return 1;
+    return 0;
+}
+
+static int pl_hand_svc(int c, uint16_t bad, char *why, size_t n) {
+    for (int k = 0; k < 16; k++) {
+        if (!(bad & (1u << k))) continue;
+        struct svc_url u;
+        char got[256] = "";
+        int status = 0;
+        pthread_mutex_lock(&g_pl.mu);
+        int have = k < g_pl.svc_n;
+        if (have) pl_svc_copy(k, &u);
+        pthread_mutex_unlock(&g_pl.mu);
+        if (!have) continue;
+        int rc = g_pl.cf.proto->svc(pl_node(c), &u, PL_TIMEOUT_S, &status, got, sizeof got);
+        pthread_mutex_lock(&g_pl.mu);
+        if (rc >= 0 && pl_svc_same(k, &u)) pl_svc_note(c, k, rc > 0);
+        pthread_mutex_unlock(&g_pl.mu);
+        if (rc <= 0) {
+            snprintf(why, n, "%.120s fails: %.120s", u.url, got[0] ? got : "no answer");
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void pl_hand_take(int c) {
+    char why[256] = "";
+    pthread_mutex_lock(&g_pl.mu);
+    if (g_pl.hand != c + 1 || pl_hand_live_locked(c)) {
+        if (g_pl.hand == c + 1) g_pl.hand = 0;
+        pthread_mutex_unlock(&g_pl.mu);
+        return;
+    }
+    unsigned net_gen = g_pl.net_gen;
+    uint16_t bad = g_pl.cf.proto->svc ? pl_svc_failed(c) : 0;
+    pthread_mutex_unlock(&g_pl.mu);
+    int hs = -1, ttfb = -1, v6 = 0;
+    struct ck k;
+    int rc = ck_probe(g_pl.cf.proto->probe, pl_node(c), pl_probe_timeout_s(), why, sizeof why, &hs, &ttfb, &k);
+    int svc = rc == 0 && bad && pl_hand_svc(c, bad, why, sizeof why);
+    if (svc) ck_fill(&k, CK_SERVICE, NULL);
+    int ok = rc == 0 && !svc;
+    if (ok && g_pl.cf.proto->probe6) {
+        char why6[256];
+        v6 = g_pl.cf.proto->probe6(pl_node(c), PL_TIMEOUT6_S, why6, sizeof why6) == 0;
+    }
+    pl_checked(c, ok, ok ? hs : -1, ok ? ttfb : -1, why, &k, 1);
+    uint64_t now = pl_now_ms();
+    pthread_mutex_lock(&g_pl.mu);
+    pl_note_net(c, rc == 0, now, net_gen);
+    int mine = g_pl.hand == c + 1, i = -1, old = -1;
+    if (mine) g_pl.hand = 0;
+    if (mine && ok && pl_in(g_pl.sel, c) && !pl_hand_live_locked(c)) i = pl_hand_slot_locked(c);
+    if (i >= 0) {
+        struct pl_slot *sl = &g_pl.slot[i];
+        old = sl->node >= 0 && sl->up ? sl->node : -1;
+        struct pl_move mv;
+        pl_rebal_swap_locked(i, c, v6, pl_cut_for(PL_MOVE_DRAIN), &mv);
+        sl->by_move = 1;
+    }
+    int n = g_pl.n;
+    pthread_mutex_unlock(&g_pl.mu);
+    if (rc == 0) pl_node_back(c);
+    if (!ok) {
+        if (mine)
+            fprintf(stderr, PL_LOG_I "node %s chosen by hand %s: %s — nothing moves\n", g_pl.cf.proto->name(pl_node(c)),
+                    svc ? "fails a service URL" : "does not answer", why);
+        return;
+    }
+    if (i < 0) return;
+    if (old >= 0)
+        fprintf(stderr, PL_LOG_I "node %s chosen by hand — new connections go through it instead of %s\n",
+                g_pl.cf.proto->name(pl_node(c)), g_pl.cf.proto->name(pl_node(old)));
+    else
+        fprintf(stderr, PL_LOG_I "node %s chosen by hand — active node %d of %d\n", g_pl.cf.proto->name(pl_node(c)),
+                i + 1, n);
+    stack_nodes_changed();
+    pl_publish();
+}
+
+void pool_first_lost(int c) {
+    pthread_mutex_lock(&g_pl.mu);
+    if (g_pl.hand == c + 1) g_pl.hand = 0;
+    pthread_mutex_unlock(&g_pl.mu);
+    struct ck k;
+    ck_fill(&k, CK_DNS, NULL);
+    pl_checked(c, 0, -1, -1, "the node's name does not resolve", &k, 1);
+    fprintf(stderr, PL_LOG_I "node %s chosen by hand: its name does not resolve — nothing moves\n",
+            g_pl.cf.proto->name(pl_node(c)));
+}
+
+void pool_first(int c) {
+    pthread_mutex_lock(&g_pl.mu);
+    g_pl.hand = c >= 0 && g_pl.cf.select != POOL_SELECT_LATENCY ? c + 1 : 0;
+    pthread_cond_signal(&g_pl.cv);
+    pthread_mutex_unlock(&g_pl.mu);
+}
+
 static void pl_svc_check(int i) {
     struct svc_url u;
     char why[256] = "";
@@ -2448,6 +2572,11 @@ static int pl_next(int *cand) {
             g_pl.pub = 0;
             return -1;
         }
+        int hc = pl_hand_due_locked();
+        if (hc >= 0) {
+            *cand = hc;
+            return PL_NEXT_HAND;
+        }
         int idle_conf = 0, best = -1;
         for (int i = 0; i < g_pl.n; i++) {
             const struct pl_slot *sl = &g_pl.slot[i];
@@ -2553,6 +2682,7 @@ static void *pl_thread(void *arg) {
         else if (i == PL_NEXT_LAT_DONE) pl_lat_round_done();
         else if (i == PL_NEXT_LMV) pl_lat_move();
         else if (i == PL_NEXT_ESC) pl_esc_step();
+        else if (i == PL_NEXT_HAND) pl_hand_take(c);
         else pl_check(i);
     }
     return NULL;
@@ -2583,6 +2713,12 @@ static const char *pl_peer(const void *ctx) {
 static const char *pl_peer_of(const void *ctx, const void *sess) {
     const struct pl_sess *s = sess;
     return s->node ? g_pl.in[PL_K(s)]->peer(s->node) : pl_peer(ctx);
+}
+
+static void pl_plays(const void *ctx, const void *sess, struct dial_play *out) {
+    (void)ctx;
+    const struct pl_sess *s = sess;
+    if (s->node) out->index = s->index;
 }
 
 static void pl_describe(const void *ctx, char *out, size_t n) {
@@ -2681,6 +2817,7 @@ static void pl_take(void *dst, void *src) {
     if (d->node != s->node) {
         if (PL_K(d) != PL_K(s)) g_pl.in[PL_K(d)]->close(INNER(d));
         d->node = s->node;
+        d->index = s->index;
         d->slot = s->slot;
         d->gen = s->gen;
         pl_enter(d);
@@ -2714,6 +2851,11 @@ static int pl_fd(const void *sess) {
     const struct pl_sess *s = sess;
     return g_pl.in[PL_K(s)]->fd(CINNER(s));
 }
+static int pl_fd_up(const void *sess) {
+    const struct pl_sess *s = sess;
+    const struct dialer_ops *o = g_pl.in[PL_K(s)];
+    return o->fd_up ? o->fd_up(CINNER(s)) : -1;
+}
 static int pl_has_data(const void *sess) {
     const struct pl_sess *s = sess;
     return g_pl.in[PL_K(s)]->has_data(CINNER(s));
@@ -2736,7 +2878,7 @@ static int pl_due(void *sess, uint64_t now_ms, int *next_ms) {
     struct pl_sess *s = sess;
     const struct dialer_ops *o = g_pl.in[PL_K(s)];
     if (!o->due) {
-        *next_ms = -2;
+        *next_ms = -1;
         return SEND_OK;
     }
     return o->due(INNER(s), now_ms, next_ms);
@@ -2775,6 +2917,7 @@ int pool_flow_open_on(void *sess, int node, const struct flow_key *k, int udp, i
         s->pinned = 0;
     } else {
         s->node = pl_node(node);
+        s->index = node;
         s->slot = -1;
         s->gen = 0;
         s->pinned = 1;
@@ -3167,6 +3310,7 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     pthread_cond_init(&g_pl.bw_cv, &ca);
     pthread_condattr_destroy(&ca);
     g_pl.cf = *pc;
+    g_pl.hand = 0;
     if (g_pl.cf.interrupt < POOL_INT_DEAD || g_pl.cf.interrupt > POOL_INT_ALL)
         g_pl.cf.interrupt = POOL_INT_DEAD;
     struct pool_bw_host bh = {
@@ -3293,6 +3437,7 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     g_pl_ops.close = pl_close;
     g_pl_ops.clear = pl_clear;
     g_pl_ops.fd = pl_fd;
+    g_pl_ops.fd_up = pl_fd_up;
     g_pl_ops.has_data = pl_has_data;
     g_pl_ops.pair_ready = pl_pair_ready;
     g_pl_ops.raw_ready = pl_raw_ready;
@@ -3313,6 +3458,7 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     g_pl_ops.set_host = any_host ? pl_set_host : NULL;
     g_pl_ops.sender = any_sender ? pl_sender : NULL;
     g_pl_ops.flow_open_on = pool_flow_open_on;
+    g_pl_ops.plays = pl_plays;
     if (alt_mux) {
         g_pl_mux = (struct dialer_mux){
             .host = pl_mux_host, .attach = pl_mux_attach, .event = pl_mux_event, .pass = pl_mux_pass,

@@ -16,6 +16,7 @@ void desync_tunnel_clear(void);
 void desync_tunnel_list(uint32_t req);
 void desync_tunnel_forget(uint32_t req, int quic, const char *name);
 void desync_tunnel_fallback(int up);
+void desync_tunnel_order(void);
 void desync_tunnel_pins_changed(void);
 void desync_tunnel_stop(void);
 

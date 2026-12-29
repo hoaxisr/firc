@@ -298,6 +298,10 @@ void firc_autolist_svc_counts(const firc_autolist_svc_t *s, uint64_t *failures, 
     if (listed != NULL) { *listed = s != NULL ? s->listed : 0; }
 }
 
+const firc_autolist_addr_t *firc_autolist_svc_address_at(const firc_autolist_svc_t *s, size_t i) {
+    return s != NULL ? firc_autolist_address_at(s->judge, svc_now(s), i) : NULL;
+}
+
 size_t firc_autolist_svc_addresses(const firc_autolist_svc_t *s, firc_autolist_addr_t *out, size_t cap) {
     return s != NULL ? firc_autolist_addresses(s->judge, svc_now(s), out, cap) : 0;
 }

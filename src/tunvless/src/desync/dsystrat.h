@@ -15,5 +15,6 @@ const struct dsy_profile *dsystrat_quic(int slot);
 int dsystrat_id(enum dsy_proto p, int slot, char *out, size_t cap);
 int dsystrat_find(enum dsy_proto p, const char *id);
 uint64_t dsystrat_ident(int slot);
+int dsystrat_order(const char *dir, uint8_t key[DSY_USER_MAX]);
 
 #endif

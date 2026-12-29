@@ -5,9 +5,10 @@
   import { t } from "../../../data/locale.svelte";
   import { busyText } from "../speedtest.svelte";
 
-  import { Activity, Gauge, Grip, LoaderCircle, X } from "../../../components/ui/icons";
+  import { Activity, Gauge, Grip, Info, LoaderCircle, X } from "../../../components/ui/icons";
   import { draggable, droppable } from "../../../lib/dnd";
   import type { TunnelNodeState, TunnelPreviewRow, TunnelSpeedState } from "../../../types";
+  import { nodeLook } from "../node-card";
   import {
     agoText,
     checkView,
@@ -41,6 +42,7 @@
     onMeasure: () => void;
     onCancelMeasure: () => void;
     onToggle: () => void;
+    onOpen: () => void;
     onDrop: (source: NodeDnD, target: NodeDnD) => void;
   };
 
@@ -65,6 +67,7 @@
     onMeasure,
     onCancelMeasure,
     onToggle,
+    onOpen,
     onDrop,
   }: Props = $props();
 
@@ -107,27 +110,7 @@
     measuring?.phase === "upload" ? "↑…" : measuring?.phase === "download" ? "↓…" : "…",
   );
 
-  const look = $derived.by(() => {
-    if (excluded) return { dot: "", text: t("excluded by hand") };
-    if (row.skipReason) return { dot: "red", text: row.skipReason };
-    if (row.overCap) return { dot: "", text: t("past the 256-node cap") };
-    switch (live?.state) {
-      case "active":
-        return { dot: "green", text: t("active") };
-      case "down":
-        return {
-          dot: "red",
-          text:
-            live.since > 0
-              ? t("not answering · {ago}").replace("{ago}", () => agoText(now, live.since, t))
-              : t("not answering"),
-        };
-      case "reserve":
-        return { dot: "grey", text: t("in reserve") };
-      default:
-        return { dot: "", text: "" };
-    }
-  });
+  const look = $derived(nodeLook(row, excluded, live, now, t));
 </script>
 
 <div
@@ -152,7 +135,26 @@
 >
   <div class="grip" title={t("Drag node")}><Grip size={16} /></div>
   <div class="nm">
-    <span class="name" title={row.name}>{row.name}</span>
+    <span class="name" title={row.name}
+      ><span
+        class="name-btn"
+        role="button"
+        tabindex="0"
+        onclick={onOpen}
+        onkeydown={(e) => {
+          if (e.key !== "Enter" && e.key !== " ") return;
+          e.preventDefault();
+          onOpen();
+        }}>{row.name}</span
+      ><button
+        type="button"
+        class="info"
+        tabindex="-1"
+        title={t("Node details")}
+        aria-label={t("Details of {name}").replace("{name}", () => row.name)}
+        onclick={onOpen}><Info size={14} /></button
+      ></span
+    >
     {#if row.isNew}<span class="badge blue">{t("new")}</span>{/if}
     {#if live?.state === "active" && live.v6}<span class="badge v6">IPv6</span>{/if}
     {#each ports as port (port)}<span class="badge port">:{port}</span>{/each}
@@ -280,7 +282,7 @@
 <style>
   .node {
     display: grid;
-    grid-template-columns: 1.5rem minmax(0, 3fr) minmax(0, 1.1fr) minmax(0, 1.3fr) 18rem 7rem 4rem;
+    grid-template-columns: 1.5rem minmax(0, 3.6fr) minmax(0, 1.1fr) minmax(0, 1.3fr) 18rem 7rem 4rem;
     align-items: center;
     gap: 0.5rem;
     padding: 0.35rem 0.6rem;
@@ -315,6 +317,38 @@
     flex-wrap: wrap;
     gap: 4px 6px;
     min-width: 0;
+  }
+  .name-btn {
+    cursor: pointer;
+  }
+  .name-btn:hover {
+    text-decoration: underline dotted;
+    text-underline-offset: 3px;
+  }
+  .info {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    vertical-align: -0.3em;
+    margin-left: 2px;
+    width: 20px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: none;
+    color: var(--text-2);
+    cursor: pointer;
+  }
+  .info:hover {
+    color: var(--text);
+    background: var(--bg-light-extra);
+  }
+  .name-btn:focus-visible,
+  .info:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+    border-radius: 4px;
   }
   .name {
     display: -webkit-box;

@@ -333,6 +333,84 @@ TEST a_global_ethernet_interface_is_external(void)
     PASS();
 }
 
+TEST a_network_is_own_only_under_a_level_that_is_not_public(void)
+{
+    static const char json[] = "{\"PPPoE0\":{\"id\":\"PPPoE0\",\"security-level\":\"public\"},"
+                               "\"Bridge0\":{\"id\":\"Bridge0\",\"security-level\":\"private\"},"
+                               "\"Bridge1\":{\"id\":\"Bridge1\",\"security-level\":\"protected\"},"
+                               "\"Wireguard3\":{\"id\":\"Wireguard3\",\"security-level\":{\"public\":true}},"
+                               "\"Wireguard4\":{\"id\":\"Wireguard4\"},"
+                               "\"Wireguard5\":{\"id\":\"Wireguard5\",\"security-level\":\"guest\"},"
+                               "\"Bridge2\":{\"id\":\"Bridge2\",\"security-level\":\"private\"},"
+                               "\"Wireguard6\":{\"id\":\"Wireguard6\",\"security-level\":\"public\"}}";
+    firc_kn_iface_meta_t *metas = NULL;
+    size_t n = 0;
+    ASSERT_EQ(FIRC_OK, firc_kn_parse_interface_list(json, &metas, &n));
+    ASSERT_EQ(8, n);
+    static const char *const kernel[] = {"ppp0", "br0", "br1", "nwg3", "nwg4", "nwg5", "br2", "br2"};
+    for (size_t i = 0; i < n; i++) { snprintf(metas[i].system_name, sizeof(metas[i].system_name), "%s", kernel[i]); }
+    firc_kn_aliases_t aliases = {0};
+    ASSERT_EQ(FIRC_OK, firc_kn_build_aliases(metas, n, &aliases));
+    free(metas);
+    ASSERT_FALSE(firc_kn_aliases_own(&aliases, "ppp0"));
+    ASSERT(firc_kn_aliases_own(&aliases, "br0"));
+    ASSERT(firc_kn_aliases_own(&aliases, "br1"));
+    ASSERT_FALSE(firc_kn_aliases_own(&aliases, "nwg3"));
+    ASSERT_FALSE(firc_kn_aliases_own(&aliases, "nwg4"));
+    ASSERT_FALSE(firc_kn_aliases_own(&aliases, "nwg5"));
+    ASSERT_FALSE(firc_kn_aliases_own(&aliases, "br2"));
+    ASSERT(firc_kn_aliases_public(&aliases, "ppp0"));
+    ASSERT(firc_kn_aliases_public(&aliases, "br2"));
+    ASSERT_FALSE(firc_kn_aliases_public(&aliases, "br0"));
+    ASSERT_FALSE(firc_kn_aliases_public(&aliases, "nwg4"));
+    ASSERT_FALSE(firc_kn_aliases_public(&aliases, "ppp1"));
+    ASSERT_FALSE(firc_kn_aliases_public(NULL, "ppp0"));
+    ASSERT_FALSE(firc_kn_aliases_own(&aliases, "ppp1"));
+    ASSERT_FALSE(firc_kn_aliases_own(NULL, "br0"));
+    firc_kn_aliases_free(&aliases);
+    PASS();
+}
+
+static char *slurp(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) { return NULL; }
+    char *buf = calloc(1, 1 << 16);
+    size_t got = buf != NULL ? fread(buf, 1, (1 << 16) - 1, f) : 0;
+    fclose(f);
+    if (got == 0) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
+TEST the_levels_of_a_real_router_combine_by_kernel_name(void)
+{
+    char *list = slurp("tests/unit/fixtures/keenetic/interface-list.json");
+    char *names = slurp("tests/unit/fixtures/keenetic/system-names.json");
+    ASSERT(list != NULL && names != NULL);
+    firc_kn_iface_meta_t *metas = NULL;
+    size_t n = 0;
+    ASSERT_EQ(FIRC_OK, firc_kn_parse_interface_list(list, &metas, &n));
+    ASSERT_EQ(32, n);
+    ASSERT_EQ(FIRC_OK, firc_kn_parse_system_names(names, metas, n));
+    free(list);
+    free(names);
+    firc_kn_aliases_t aliases = {0};
+    ASSERT_EQ(FIRC_OK, firc_kn_build_aliases(metas, n, &aliases));
+    free(metas);
+    ASSERT(firc_kn_aliases_own(&aliases, "br0"));
+    ASSERT(firc_kn_aliases_own(&aliases, "nwg0"));
+    static const char *const outside[] = {"eth3", "ppp0", "ra0", "rai0", "nwg1", "nwg2", "opkgtun0", "eth2", "eth2.1",
+                                          "ra1", "apcli0", "ppp1"};
+    for (size_t i = 0; i < sizeof(outside) / sizeof(outside[0]); i++) {
+        ASSERT_FALSEm(outside[i], firc_kn_aliases_own(&aliases, outside[i]));
+    }
+    firc_kn_aliases_free(&aliases);
+    PASS();
+}
+
 /* Catches: a role of the wrong shape, case or kind taken as inet. */
 TEST malformed_roles_make_nothing_external(void)
 {
@@ -615,6 +693,33 @@ TEST an_abort_flag_ends_a_transfer(void)
     PASS();
 }
 
+TEST a_stop_ends_the_read_of_the_levels_at_once(void)
+{
+    slow_rci_server_t l = {0};
+    ASSERT(slow_rci_listen(&l));
+    mute_server_t s = {.fd = l.fd};
+    pthread_t th, rt;
+    ASSERT_EQ(0, pthread_create(&th, NULL, mute_serve, &s));
+    atomic_bool stop = false;
+    ASSERT_EQ(0, pthread_create(&rt, NULL, raise_later, &stop));
+    char base[64];
+    snprintf(base, sizeof base, "http://127.0.0.1:%d", l.port);
+    firc_kn_aliases_t aliases = {0};
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    firc_err_t err = firc_kn_get_iface_aliases_until(base, &stop, &aliases);
+    long took = ms_since(&t0);
+    atomic_store(&s.quit, true);
+    pthread_join(th, NULL);
+    pthread_join(rt, NULL);
+    close(l.fd);
+    ASSERT_EQ(FIRC_ERR_CANCELED, err);
+    ASSERT_EQ(0, aliases.n);
+    ASSERT(took >= 150);
+    ASSERT(took < 1500);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -636,6 +741,8 @@ int main(int argc, char **argv)
     RUN_TEST(platform_default_is_empty_and_safe);
     RUN_TEST(inet_role_comes_from_the_entry_or_from_a_port);
     RUN_TEST(a_global_ethernet_interface_is_external);
+    RUN_TEST(a_network_is_own_only_under_a_level_that_is_not_public);
+    RUN_TEST(the_levels_of_a_real_router_combine_by_kernel_name);
     RUN_TEST(a_port_role_reaches_an_interface_listed_after_it);
     RUN_TEST(malformed_roles_make_nothing_external);
     RUN_TEST(aliases_keep_external_interfaces_without_a_label);
@@ -645,5 +752,6 @@ int main(int argc, char **argv)
     RUN_TEST(a_proxy_in_the_environment_is_never_used);
     RUN_TEST(a_post_with_its_own_timeout_outlasts_a_slow_answer);
     RUN_TEST(an_abort_flag_ends_a_transfer);
+    RUN_TEST(a_stop_ends_the_read_of_the_levels_at_once);
     GREATEST_MAIN_END();
 }

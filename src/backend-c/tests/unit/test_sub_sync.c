@@ -17,6 +17,7 @@
 
 #include "firc/app.h"
 #include "firc/dnspipeline.h"
+#include "firc/listindex.h"
 #include "firc/httpd.h"
 #include "firc/events.h"
 #include "firc/hash.h"
@@ -1384,6 +1385,20 @@ TEST a_sync_applies_the_overrides_to_what_it_fetched(void) {
     PASS();
 }
 
+TEST an_override_that_makes_a_line_unusable_is_warned_about(void) {
+    harness_t *h = harness_start_ex(NULL, false);
+    ASSERT(h != NULL);
+    firc_group_t *sub = make_list_group("/a");
+    ASSERT_EQ(FIRC_OK, firc_group_list_set_override(sub->lists[0], &(firc_sub_rule_key_t){.text = "bad-as-subnet.example"},
+                                                    "subnet", NULL));
+    ASSERT_EQ(FIRC_OK, add_list_group(h->app, sub));
+    feed_call_t f = {parsed_event(sub->id, list0(h->app, sub->id), 0, "bad-as-subnet.example"), 1000};
+    feed_event_fn(h, &f);
+    ASSERT(ring_says("(type \"subnet\", rule \"bad-as-subnet.example\")"));
+    harness_stop(h);
+    PASS();
+}
+
 /* Catches: a list not due at start because of last_update, though nothing is stored. */
 TEST a_daemon_that_has_not_checked_is_due(void) {
     firc_group_list_t *l = firc_group_list_new();
@@ -1600,6 +1615,71 @@ TEST a_replace_with_the_same_id_and_url_keeps_the_list(void) {
     ASSERT_EQ_FMTm("last_check moved with it", (uint32_t)1000, v.last_check, "%u");
     ASSERT_EQm("nothing is mid-fetch: idle, not left queued or fetching", FIRC_SUB_SYNC_IDLE,
                v.state);
+
+    harness_stop(h);
+    PASS();
+}
+
+TEST the_index_a_result_brings_is_kept_through_a_group_save(void) {
+    harness_t *h = harness_start_ex(NULL, false);
+    ASSERT(h != NULL);
+    firc_group_t *sub = make_list_group("/a");
+    ASSERT_EQ(FIRC_OK, add_list_group(h->app, sub));
+    firc_id_t id = sub->id;
+    feed_call_t f = {parsed_event(id, list0(h->app, id), 0, "one.example"), 1000};
+    const firc_list_index_t *was = firc_list_index(&f.ev->rules);
+    ASSERT(was != NULL);
+    feed_event_fn(h, &f);
+    ASSERT_EQ(was, find_group(h->app, id)->lists[0]->rules.index);
+
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(h->app, id, make_replacement(h->app, id, "/a")));
+    ASSERT_EQ(was, find_group(h->app, id)->lists[0]->rules.index);
+    const firc_ruleset_snapshot_t *snap = firc_app_dns_snapshot(h->app);
+    ASSERT(snap != NULL && snap->n_groups == 1);
+    ASSERT(firc_matcher_match(snap->groups[0]->matcher, "one.example"));
+
+    harness_stop(h);
+    PASS();
+}
+
+TEST an_override_set_while_a_job_ran_reaches_the_names(void) {
+    harness_t *h = harness_start_ex(NULL, false);
+    ASSERT(h != NULL);
+    firc_group_t *sub = make_list_group("/a");
+    ASSERT_EQ(FIRC_OK, add_list_group(h->app, sub));
+    firc_id_t id = sub->id;
+    feed_call_t f = {parsed_event(id, list0(h->app, id), 0, "one.example"), 1000};
+    firc_sub_rules_push(&f.ev->rules, "two.example", "namespace", true, test_random_id());
+    ASSERT(firc_list_index(&f.ev->rules) != NULL);
+    bool off = false;
+    ASSERT_EQ(FIRC_OK, firc_group_list_set_override(find_group(h->app, id)->lists[0],
+                                                    &(firc_sub_rule_key_t){.text = "one.example"}, NULL, &off));
+    feed_event_fn(h, &f);
+    const firc_ruleset_snapshot_t *snap = firc_app_dns_snapshot(h->app);
+    ASSERT(snap != NULL && snap->n_groups == 1);
+    ASSERT_FALSE(firc_matcher_match(snap->groups[0]->matcher, "one.example"));
+    ASSERT(firc_matcher_match(snap->groups[0]->matcher, "two.example"));
+
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_reload_without_a_patched_override_takes_the_patch_back(void) {
+    harness_t *h = harness_start_ex(NULL, false);
+    ASSERT(h != NULL);
+    firc_group_t *sub = make_list_group("/a");
+    ASSERT_EQ(FIRC_OK, add_list_group(h->app, sub));
+    firc_id_t id = sub->id;
+    feed_call_t f = {parsed_event(id, list0(h->app, id), 0, "one.example"), 1000};
+    feed_event_fn(h, &f);
+    const firc_group_list_t *l = find_group(h->app, id)->lists[0];
+    firc_list_rule_edit_t edit = {.rule = firc_sub_rules_id(&l->rules, 0), .has_enable = true, .enable = false};
+    char msg[256] = "";
+    ASSERT_EQ(FIRC_OK, firc_app_patch_list_rules(h->app, id, l->id, &edit, 1, msg, sizeof msg));
+    ASSERT_FALSE(firc_matcher_match(firc_app_dns_snapshot(h->app)->groups[0]->matcher, "one.example"));
+
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(h->app, id, make_replacement(h->app, id, "/a")));
+    ASSERT(firc_matcher_match(firc_app_dns_snapshot(h->app)->groups[0]->matcher, "one.example"));
 
     harness_stop(h);
     PASS();
@@ -3849,6 +3929,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_group_list_of_a_group_not_routed_fails_without_a_fetch);
     RUN_TEST(flipping_fetch_via_to_group_on_an_idle_list_fetches_it_again);
     RUN_TEST(a_sync_applies_the_overrides_to_what_it_fetched);
+    RUN_TEST(an_override_that_makes_a_line_unusable_is_warned_about);
     RUN_TEST(the_scheduled_sync_applies_the_overrides_too);
     RUN_TEST(a_daemon_that_has_not_checked_is_due);
     RUN_TEST(a_fetch_that_yielded_nothing_still_counts_as_a_check);
@@ -3881,6 +3962,9 @@ int main(int argc, char **argv) {
     RUN_TEST(no_due_lists_queues_nothing);
     RUN_TEST(a_replace_with_the_same_id_and_url_keeps_the_list);
     RUN_TEST(a_replace_with_a_changed_url_starts_empty);
+    RUN_TEST(the_index_a_result_brings_is_kept_through_a_group_save);
+    RUN_TEST(an_override_set_while_a_job_ran_reaches_the_names);
+    RUN_TEST(a_reload_without_a_patched_override_takes_the_patch_back);
     RUN_TEST(overrides_from_the_new_file_apply_to_the_carried_list);
     RUN_TEST(an_equal_first_list_clears_provisional);
     RUN_TEST(a_metadata_put_mid_sync_keeps_the_running_job);

@@ -50,6 +50,7 @@ typedef struct {
 
 static sx_t *g_sx;
 static int g_restarts;
+static int g_orders;
 static char g_run;
 static int g_fail_object;
 static char g_raw[131072];
@@ -227,7 +228,7 @@ static void pin_group(sx_t *s, const char *name, const char *const *tcp, size_t 
         firc_rule_t *r = firc_rule_new();
         r->id = test_random_id();
         r->enable = true;
-        (void)firc_strset(&r->type, "domain");
+        (void)firc_rule_set_type(r, "domain");
         (void)firc_strset(&r->rule, "x.test");
         (void)firc_strset(&r->strategy_tcp, tcp[i]);
         (void)firc_group_add_rule(g, r);
@@ -325,6 +326,7 @@ static void teardown(void *ud)
     unsetenv("FIRC_STRATEGIES_DIR");
     unsetenv("FIRC_STRATEGY_FILES_DIR");
     g_n_own = 0;
+    __atomic_store_n(&g_orders, 0, __ATOMIC_SEQ_CST);
     memset(&g_tunnels, 0, sizeof g_tunnels);
     g_held = false;
     g_unmarked = false;
@@ -532,6 +534,159 @@ TEST an_add_and_a_delete_each_restart_the_desync_tunnels(void)
     ASSERT_STR_EQ("no strategy named mine", str_at(ans, "error"));
     cJSON_Delete(ans);
     ASSERT_EQ(2, restarts());
+    PASS();
+}
+
+void __wrap_firc_tunrun_desync_order(firc_tunrun_t *t);
+
+void __wrap_firc_tunrun_desync_order(firc_tunrun_t *t)
+{
+    if (t == (firc_tunrun_t *)&g_run) {
+        __atomic_add_fetch(&g_orders, 1, __ATOMIC_SEQ_CST);
+    }
+}
+
+static int orders(void)
+{
+    return __atomic_load_n(&g_orders, __ATOMIC_SEQ_CST);
+}
+
+static void five_files(sx_t *s)
+{
+    strat_file(s, "a", OK_A);
+    strat_file(s, "b", "--lua-desync=multisplit:pos=1,98");
+    strat_file(s, "c", "--lua-desync=multisplit:pos=1,97");
+    strat_file(s, "Bad", OK_A);
+    strat_file(s, "broken", BAD_ARG);
+}
+
+static char *order_of(void)
+{
+    cJSON *ans = NULL;
+    if (call("GET", "/api/v1/strategies", NULL, &ans) != 200) {
+        cJSON_Delete(ans);
+        return NULL;
+    }
+    const cJSON *o = cJSON_GetObjectItemCaseSensitive(ans, "order");
+    char *text = o != NULL ? cJSON_PrintUnformatted(o) : strdup("absent");
+    cJSON_Delete(ans);
+    return text;
+}
+
+static bool order_is(const char *want)
+{
+    char *got = order_of();
+    bool same = got != NULL && strcmp(got, want) == 0;
+    if (!same) {
+        fprintf(stderr, "got  %s\nwant %s\n", got != NULL ? got : "-", want);
+    }
+    free(got);
+    return same;
+}
+
+static const char *order_text(sx_t *s)
+{
+    static char text[512];
+    char p[160];
+    snprintf(p, sizeof p, "%s/.order", s->strat);
+    FILE *f = fopen(p, "r");
+    if (f == NULL) {
+        return "<none>";
+    }
+    size_t n = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    text[n] = 0;
+    return text;
+}
+
+TEST without_an_order_the_list_has_none(void)
+{
+    ASSERT(sx_start(five_files) != NULL);
+    ASSERT(order_is("absent"));
+    strat_file(g_sx, ".order", "a\na\n");
+    ASSERT(order_is("absent"));
+    PASS();
+}
+
+TEST a_saved_order_lists_every_own_file_and_new_ones_first(void)
+{
+    ASSERT(sx_start(five_files) != NULL);
+    strat_file(g_sx, ".order", "b\r\n*\r\na\r\nzz\r\n");
+    ASSERT(order_is("{\"above\":[\"broken\",\"c\",\"b\"],\"below\":[\"a\"]}"));
+    strat_file(g_sx, ".order", "*\n");
+    ASSERT(order_is("absent"));
+    strat_file(g_sx, ".order", "");
+    ASSERT(order_is("absent"));
+    PASS();
+}
+
+TEST an_order_put_is_saved_and_told_to_the_tunnels(void)
+{
+    ASSERT(sx_start(five_files) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(204, call("PUT", "/api/v1/strategies/order", "{\"above\":[\"c\",\"broken\"],\"below\":[\"a\"]}", &ans));
+    cJSON_Delete(ans);
+    ASSERT_STR_EQ("c\nbroken\n*\na\n", order_text(g_sx));
+    ASSERT_EQ(1, orders());
+    ASSERT_EQ(0, restarts());
+    ASSERT(order_is("{\"above\":[\"b\",\"c\",\"broken\"],\"below\":[\"a\"]}"));
+    ASSERT_EQ(204, call("DELETE", "/api/v1/strategies/a", NULL, NULL));
+    ASSERT_STR_EQ("c\nbroken\n*\n", order_text(g_sx));
+    ASSERT_EQ(204, call("PUT", "/api/v1/strategies/order", "{\"above\":[],\"below\":[]}", NULL));
+    ASSERT_STR_EQ("<none>", order_text(g_sx));
+    ASSERT_EQ(2, orders());
+    ASSERT(order_is("absent"));
+    PASS();
+}
+
+TEST an_order_put_takes_only_the_names_the_list_gives(void)
+{
+    static const struct {
+        const char *body;
+        const char *answer;
+    } bad[] = {
+        {"{\"above\":[\"Bad\"],\"below\":[]}",
+         "{\"error\":\"name must match ^[a-z0-9][a-z0-9_-]{0,31}$\",\"code\":\"name\",\"arg\":\"Bad\"}"},
+        {"{\"above\":[\"a\"],\"below\":[\"a\"]}", "{\"error\":\"a is given twice\",\"code\":\"twice\",\"arg\":\"a\"}"},
+        {"{\"above\":[\"zz\"],\"below\":[]}", "{\"error\":\"no strategy named zz\",\"code\":\"unknown\",\"arg\":\"zz\"}"},
+        {"{\"above\":[\"a\"]}", "{\"error\":\"order is above and below, lists of names\",\"code\":\"value\",\"arg\":\"order\"}"},
+        {"{\"above\":[7],\"below\":[]}", "{\"error\":\"order is above and below, lists of names\",\"code\":\"value\",\"arg\":\"order\"}"},
+        {"{\"above\":\"a\",\"below\":[]}", "{\"error\":\"order is above and below, lists of names\",\"code\":\"value\",\"arg\":\"order\"}"},
+        {"[]", "{\"error\":\"order is above and below, lists of names\",\"code\":\"value\",\"arg\":\"order\"}"},
+        {"not json", "{\"error\":\"not a JSON body\",\"code\":\"value\",\"arg\":\"order\"}"},
+        {"{\"above\":[\"a\\u0000\"],\"below\":[]}", "{\"error\":\"a zero byte in the text\",\"code\":\"value\",\"arg\":\"order\"}"},
+    };
+    ASSERT(sx_start(five_files) != NULL);
+    ASSERT_EQ(204, call("PUT", "/api/v1/strategies/order", "{\"above\":[\"b\"],\"below\":[]}", NULL));
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        cJSON *ans = NULL;
+        ASSERT_EQ(400, call("PUT", "/api/v1/strategies/order", bad[i].body, &ans));
+        ASSERT(answer_is(ans, bad[i].answer));
+    }
+    ASSERT_STR_EQ("b\n*\n", order_text(g_sx));
+    ASSERT_EQ(1, orders());
+    PASS();
+}
+
+static int order_of_n(size_t n, cJSON **ans)
+{
+    static char body[8192];
+    size_t len = (size_t)snprintf(body, sizeof body, "{\"above\":[");
+    for (size_t i = 0; i < n; i++)
+        len += (size_t)snprintf(body + len, sizeof body - len, "%s\"n%zu\"", i ? "," : "", i);
+    snprintf(body + len, sizeof body - len, "],\"below\":[]}");
+    return call("PUT", "/api/v1/strategies/order", body, ans);
+}
+
+TEST an_order_names_at_most_256(void)
+{
+    cJSON *ans = NULL;
+    ASSERT(sx_start(five_files) != NULL);
+    ASSERT_EQ(400, order_of_n(256, &ans));
+    ASSERT(answer_is(ans, "{\"error\":\"no strategy named n0\",\"code\":\"unknown\",\"arg\":\"n0\"}"));
+    ASSERT_EQ(400, order_of_n(257, &ans));
+    ASSERT(answer_is(ans, "{\"error\":\"at most 256 names\",\"code\":\"value\",\"arg\":\"order\"}"));
+    ASSERT_EQ(0, orders());
     PASS();
 }
 
@@ -1852,6 +2007,11 @@ SUITE(strategies_api)
     RUN_TEST(a_user_file_follows_the_built_ins_with_its_pasted_text);
     RUN_TEST(a_strategy_the_engine_cannot_run_is_refused_by_name);
     RUN_TEST(an_add_and_a_delete_each_restart_the_desync_tunnels);
+    RUN_TEST(without_an_order_the_list_has_none);
+    RUN_TEST(a_saved_order_lists_every_own_file_and_new_ones_first);
+    RUN_TEST(an_order_put_is_saved_and_told_to_the_tunnels);
+    RUN_TEST(an_order_put_takes_only_the_names_the_list_gives);
+    RUN_TEST(an_order_names_at_most_256);
     RUN_TEST(deleting_a_strategy_pinned_for_quic_is_refused);
     RUN_TEST(deleting_a_pinned_strategy_names_its_groups_and_keeps_it);
     RUN_TEST(a_directory_that_is_a_file_lists_nothing_and_says_why);

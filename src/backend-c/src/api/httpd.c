@@ -472,7 +472,6 @@ static void conn_reset_for_next_request(firc_http_conn_t *c) {
 static void on_conn_writable(firc_loop_t *loop, int fd, uint32_t events, void *ud);
 static void on_conn_readable(firc_loop_t *loop, int fd, uint32_t events, void *ud);
 
-/* switching callbacks needs del_fd+add_fd, not firc_loop_mod_fd (mask only); false if it closed c on its way out */
 static bool start_write(firc_http_conn_t *c) {
     while (c->wbuf_sent < c->wbuf_len) {
         ssize_t n = send(c->fd, c->wbuf + c->wbuf_sent, c->wbuf_len - c->wbuf_sent, MSG_NOSIGNAL);
@@ -653,6 +652,8 @@ firc_http_stream_t *firc_http_res_hold(firc_http_res_t *res, void (*on_close)(vo
     c->streaming = true;
     c->on_close = on_close;
     c->on_close_ud = ud;
+    unsigned unacked_ms = FIRC_HTTPD_IDLE_TIMEOUT_MS;
+    (void)setsockopt(c->fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &unacked_ms, sizeof(unacked_ms));
     if (c->idle_timer_id) {
         firc_loop_del_timer(c->server->loop, c->idle_timer_id);
         c->idle_timer_id = 0;
@@ -693,6 +694,14 @@ firc_err_t firc_http_stream_write(firc_http_stream_t *s, const void *buf, size_t
     /* while EPOLLOUT is pending the writable callback sends what's queued; sending here too would fight it for errno */
     if (!c->waiting_writable && !start_write(c)) { return FIRC_ERR_NOENT; }
     return FIRC_OK;
+}
+
+firc_err_t firc_http_stream_write_prompt(firc_http_stream_t *s, const void *buf, size_t len) {
+    if (s != NULL && s->streaming && !s->app_closing && s->waiting_writable) {
+        conn_close(s);
+        return FIRC_ERR_LIMIT;
+    }
+    return firc_http_stream_write(s, buf, len);
 }
 
 void firc_http_stream_close(firc_http_stream_t *s) {

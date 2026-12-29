@@ -33,15 +33,14 @@ typedef enum {
 firc_al_probes_t *firc_al_probes_new(void);
 void firc_al_probes_free(firc_al_probes_t *p);
 
-/* Adds a note for host, by_domain as the latest nomination says; CACHED when a verdict is cached; FULL when the queue
- * holds only requests. */
-firc_al_ask_t firc_al_probes_nominate(firc_al_probes_t *p, const char *host, bool by_domain, int64_t now);
+firc_al_ask_t firc_al_probes_nominate(firc_al_probes_t *p, const char *host, bool by_domain, int64_t now,
+                                      char pushed_out[FIRC_AUTOLIST_NAME_MAX]);
 
-/* A user request goes first and may push out a queued recheck; BUSY within the host window, FULL when the hour is spent or the queue holds only requests. */
-firc_al_ask_t firc_al_probes_request(firc_al_probes_t *p, const char *host, int64_t now);
+firc_al_ask_t firc_al_probes_request(firc_al_probes_t *p, const char *host, int64_t now,
+                                     char pushed_out[FIRC_AUTOLIST_NAME_MAX]);
 
-/* Bypasses the cache and queues after user requests, before nominations. */
-firc_al_ask_t firc_al_probes_recheck(firc_al_probes_t *p, const char *host, int64_t now);
+firc_al_ask_t firc_al_probes_recheck(firc_al_probes_t *p, const char *host, int64_t now,
+                                     char pushed_out[FIRC_AUTOLIST_NAME_MAX]);
 
 /* Takes the next host when the budget allows and counts it; nominations only with allow_notes; false when nothing is due.
  * *by_domain is what its last nomination said, false for a host never nominated. */
@@ -60,6 +59,8 @@ size_t firc_al_probes_results(const firc_al_probes_t *p, int64_t now, firc_al_pr
 
 /* True while a recheck waits in the queue; the running probe is the caller's to know. */
 bool firc_al_probes_rechecking(const firc_al_probes_t *p);
+
+bool firc_al_probes_queued(firc_al_probes_t *p, const char *host);
 
 void firc_al_probes_counts(const firc_al_probes_t *p, int64_t now, uint32_t *used_hour, uint32_t *queued);
 

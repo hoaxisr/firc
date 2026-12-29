@@ -457,6 +457,7 @@ test("the journal words hosts answers and HTTPS cuts", async ({ page }) => {
       decision: "hosts",
       resolver: "local",
       group: { id: "0a000001", name: "Home" },
+      fakes: [],
       reals: [],
     },
     {
@@ -469,6 +470,7 @@ test("the journal words hosts answers and HTTPS cuts", async ({ page }) => {
       rcode: "NOERROR",
       decision: "https-cut",
       resolver: "local",
+      fakes: [],
       reals: [],
     },
   ];

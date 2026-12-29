@@ -187,6 +187,101 @@ describe("TunnelsStore and a switch made in the router", () => {
   });
 });
 
+describe("TunnelsStore switch to a node", () => {
+  const routed = (answer: unknown) => ({
+    "/tunnels": { tunnels: [tunnel("main", { order: ["0000000a:A", "0000000a:B"] })] },
+    "/tunnels/state": { tunnels: [stateOf("main")] },
+    "/tunnels/main/nodes/first": answer,
+  });
+
+  it("gives the saved tunnel and an untouched draft the router's order without a save", async () => {
+    const s = stub(routed({ order: ["0000000a:B", "0000000a:A"], active: false }));
+    const store = new TunnelsStore();
+    await store.load();
+    await store.pollState();
+    const seen = store.statesSeq;
+    assert.deepStrictEqual(await store.switchNode("main", "0000000a:B"), {
+      active: false,
+      after: seen,
+    });
+    const sent = s.requests.find((r) => r.path === "/tunnels/main/nodes/first");
+    assert.deepStrictEqual([sent?.method, sent?.body], ["POST", { key: "0000000a:B" }]);
+    assert.deepStrictEqual(store.data[0].order, ["0000000a:B", "0000000a:A"]);
+    assert.deepStrictEqual(store.savedOf("main")?.order, ["0000000a:B", "0000000a:A"]);
+    assert.strictEqual(store.canSave, false);
+  });
+
+  it("keeps other unsaved edits and moves the key to the front of the draft's own order", async () => {
+    stub(routed({ order: ["0000000a:B", "0000000a:A"], active: true }));
+    const store = new TunnelsStore();
+    await store.load();
+    store.data[0].interval = 90;
+    store.data[0].order = ["0000000a:C", "0000000a:A", "0000000a:B"];
+    assert.strictEqual((await store.switchNode("main", "0000000a:B")).active, true);
+    assert.deepStrictEqual(store.data[0].order, ["0000000a:B", "0000000a:C", "0000000a:A"]);
+    assert.strictEqual(store.data[0].interval, 90);
+    assert.deepStrictEqual(store.savedOf("main")?.order, ["0000000a:B", "0000000a:A"]);
+    store.data[0].interval = 60;
+    store.data[0].order = ["0000000a:B", "0000000a:A"];
+    assert.strictEqual(store.canSave, false);
+  });
+
+  it("counts only states asked for after the router answered the switch", async () => {
+    const gates: (() => void)[] = [];
+    let hold = false;
+    stub({
+      ...routed({ order: ["0000000a:B", "0000000a:A"], active: false }),
+      "/tunnels/state": async () => {
+        if (hold) await new Promise<void>((r) => gates.push(r));
+        return { tunnels: [stateOf("main")] };
+      },
+    });
+    const store = new TunnelsStore();
+    await store.load();
+    hold = true;
+    const early = store.pollState();
+    const answer = await store.switchNode("main", "0000000a:B");
+    if (typeof answer === "string") throw new Error(answer);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.strictEqual(gates.length, 2);
+    gates[0]();
+    await early;
+    assert.ok(store.statesSeq > 0 && store.statesSeq <= answer.after);
+    gates[1]();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.ok(store.statesSeq > answer.after);
+  });
+
+  it("holds Save while the switch is in flight", async () => {
+    let release = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    stub(
+      routed(async () => {
+        await held;
+        return { order: ["0000000a:B", "0000000a:A"], active: false };
+      }),
+    );
+    const store = new TunnelsStore();
+    await store.load();
+    store.data[0].interval = 90;
+    assert.strictEqual(store.canSave, true);
+    const going = store.switchNode("main", "0000000a:B");
+    assert.strictEqual(store.canSave, false);
+    release();
+    await going;
+    assert.strictEqual(store.canSave, true);
+  });
+
+  it("answers a refusal in words and changes nothing", async () => {
+    stub(routed({ __status: 400, __body: { error: "node is excluded", code: "excluded" } }));
+    const store = new TunnelsStore();
+    await store.load();
+    assert.strictEqual(await store.switchNode("main", "0000000a:B"), "The node is excluded");
+    assert.deepStrictEqual(store.data[0].order, ["0000000a:A", "0000000a:B"]);
+    assert.deepStrictEqual(store.savedOf("main")?.order, ["0000000a:A", "0000000a:B"]);
+  });
+});
+
 describe("TunnelsStore load and dirty", () => {
   // Catches a loaded set that already reads dirty, which would arm the save button and the unload guard.
   it("a fresh load is clean", async () => {

@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "firc/pages.h"
+
 #define NIL UINT32_MAX
 #define NAME_CAP 256
 
@@ -16,7 +18,7 @@ typedef struct addr_slot {
     link_t l;
     firc_ip_t real;
     char group[FIRC_ID_STR_LEN];
-    char name[NAME_CAP];
+    char *name;
 } addr_slot_t;
 
 typedef struct pair_slot {
@@ -24,7 +26,7 @@ typedef struct pair_slot {
     firc_ip_t client;
     uint8_t family;
     firc_recall_answer_t answer;
-    char name[NAME_CAP];
+    char *name;
 } pair_slot_t;
 
 typedef bool (*eq_fn)(const void *slot, const void *key);
@@ -56,11 +58,11 @@ static bool table_init(table_t *t, size_t max, size_t stride, eq_fn eq)
     if (max == 0 || max > (1u << 28)) { return false; }
     size_t cap = 1;
     while (cap < 2 * max) { cap <<= 1; }
-    t->slots = calloc(max, stride);
-    t->index = calloc(cap, sizeof(uint32_t));
+    t->slots = firc_pages_new(max, stride);
+    t->index = firc_pages_new(cap, sizeof(uint32_t));
     if (t->slots == NULL || t->index == NULL) {
-        free(t->slots);
-        free(t->index);
+        firc_pages_free(t->slots);
+        firc_pages_free(t->index);
         t->slots = NULL;
         t->index = NULL;
         return false;
@@ -75,8 +77,8 @@ static bool table_init(table_t *t, size_t max, size_t stride, eq_fn eq)
 
 static void table_fini(table_t *t)
 {
-    free(t->slots);
-    free(t->index);
+    firc_pages_free(t->slots);
+    firc_pages_free(t->index);
 }
 
 static void lru_unlink(table_t *t, uint32_t s)
@@ -192,7 +194,7 @@ static bool ip_eq(const firc_ip_t *a, const firc_ip_t *b)
     return a->len == b->len && memcmp(a->b, b->b, a->len) == 0;
 }
 
-static bool name_key(const char *name, char out[NAME_CAP])
+static size_t name_key(const char *name, char out[NAME_CAP])
 {
     size_t n = 0;
     for (; name != NULL && name[n] != '\0' && n < NAME_CAP - 1; n++) {
@@ -200,7 +202,7 @@ static bool name_key(const char *name, char out[NAME_CAP])
         out[n] = c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
     }
     out[n] = '\0';
-    return n > 0;
+    return n;
 }
 
 typedef struct pair_key {
@@ -253,6 +255,8 @@ firc_recall_t *firc_recall_new(size_t max_addrs, size_t max_pairs, int64_t horiz
 void firc_recall_free(firc_recall_t *r)
 {
     if (r == NULL) { return; }
+    for (uint32_t i = 0; i < r->addrs.count; i++) { free(((addr_slot_t *)r->addrs.slots)[i].name); }
+    for (uint32_t i = 0; i < r->pairs.count; i++) { free(((pair_slot_t *)r->pairs.slots)[i].name); }
     table_fini(&r->addrs);
     table_fini(&r->pairs);
     free(r);
@@ -263,12 +267,21 @@ void firc_recall_real(firc_recall_t *r, const firc_ip_t *real, const char *name,
 {
     (void)now;
     char key[NAME_CAP];
-    if (r == NULL || !ip_ok(real) || !name_key(name, key)) { return; }
-    uint32_t s = table_put(&r->addrs, ip_hash(FNV_OFFSET, real), real);
-    addr_slot_t *slot = &((addr_slot_t *)r->addrs.slots)[s];
+    if (r == NULL || !ip_ok(real)) { return; }
+    if (name_key(name, key) == 0) { return; }
+    uint32_t h = ip_hash(FNV_OFFSET, real), had = table_find(&r->addrs, h, real);
+    bool same = had != NIL && strcmp(((addr_slot_t *)r->addrs.slots)[had].name, key) == 0;
+    char *own = same ? NULL : strdup(key);
+    if (own == NULL && !same) { return; }
+    addr_slot_t *slot = &((addr_slot_t *)r->addrs.slots)[table_put(&r->addrs, h, real)];
     slot->real = *real;
-    memcpy(slot->name, key, sizeof(key));
-    snprintf(slot->group, sizeof(slot->group), "%s", group_id != NULL ? group_id : "");
+    if (!same) {
+        free(slot->name);
+        slot->name = own;
+    }
+    size_t n = group_id != NULL ? strnlen(group_id, sizeof(slot->group) - 1) : 0;
+    if (n > 0) { memcpy(slot->group, group_id, n); }
+    slot->group[n] = '\0';
 }
 
 bool firc_recall_by_real(const firc_recall_t *r, const firc_ip_t *real, char *name_out,
@@ -287,13 +300,20 @@ void firc_recall_answer(firc_recall_t *r, const firc_ip_t *client, const char *n
                         unsigned family, uint8_t decision, const firc_ip_t *fake, int64_t now)
 {
     char name_k[NAME_CAP];
-    if (r == NULL || !ip_ok(client) || !family_ok(family) || !name_key(name, name_k)) { return; }
+    if (r == NULL || !ip_ok(client) || !family_ok(family)) { return; }
+    if (name_key(name, name_k) == 0) { return; }
     pair_key_t key = {client, name_k, (uint8_t)family};
-    uint32_t s = table_put(&r->pairs, pair_hash(&key), &key);
-    pair_slot_t *slot = &((pair_slot_t *)r->pairs.slots)[s];
+    uint32_t h = pair_hash(&key);
+    bool same = table_find(&r->pairs, h, &key) != NIL;
+    char *own = same ? NULL : strdup(name_k);
+    if (own == NULL && !same) { return; }
+    pair_slot_t *slot = &((pair_slot_t *)r->pairs.slots)[table_put(&r->pairs, h, &key)];
     slot->client = *client;
     slot->family = (uint8_t)family;
-    memcpy(slot->name, name_k, sizeof(name_k));
+    if (!same) {
+        free(slot->name);
+        slot->name = own;
+    }
     slot->answer.at = now;
     slot->answer.decision = decision;
     if (ip_ok(fake) && fake->len == (family == FIRC_RECALL_V4 ? 4 : 16)) {
@@ -307,7 +327,7 @@ bool firc_recall_last_answer(const firc_recall_t *r, const firc_ip_t *client, co
                              unsigned family, int64_t now, firc_recall_answer_t *out)
 {
     char name_k[NAME_CAP];
-    if (r == NULL || !ip_ok(client) || !family_ok(family) || !name_key(name, name_k)) {
+    if (r == NULL || !ip_ok(client) || !family_ok(family) || name_key(name, name_k) == 0) {
         return false;
     }
     pair_key_t key = {client, name_k, (uint8_t)family};

@@ -14,6 +14,7 @@ import {
   PORTS_MAX_SLOTS,
   portsSlots,
   portToken,
+  siteUrl,
   splitPorts,
 } from "../../src/utils/rule-validators";
 
@@ -345,4 +346,29 @@ Deno.test("a bad token says why", () => {
   deepStrictEqual(portToken("000053"), { problem: "syntax" });
   deepStrictEqual(portToken("1-2-3"), { problem: "syntax" });
   deepStrictEqual(portToken(""), { problem: "syntax" });
+});
+
+describe("siteUrl", () => {
+  it("gives an address only for a domain or namespace rule that names a site", () => {
+    strictEqual(siteUrl("domain", "a-1.example.com"), "https://a-1.example.com/");
+    strictEqual(siteUrl("namespace", " Example.com. "), "https://example.com/");
+    for (const [type, text] of [
+      ["wildcard", "example.com"],
+      ["regex", "example.com"],
+      ["subnet", "10.0.0.0/8"],
+      ["namespace", "ru"],
+      ["domain", "10.0.0.1"],
+      ["domain", "*.example.com"],
+      ["domain", "example.com/path"],
+      ["domain", "user@example.com"],
+      ["domain", "a..com"],
+      ["domain", ""],
+      ["domain", "a.0x1"],
+      ["domain", "a.0x"],
+      ["namespace", "0x7f.0x1"],
+      ["domain", "1.2.3.0x4"],
+    ]) {
+      strictEqual(siteUrl(type, text), null, `${type} ${text}`);
+    }
+  });
 });

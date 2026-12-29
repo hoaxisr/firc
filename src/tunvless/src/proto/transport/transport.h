@@ -211,6 +211,7 @@ struct xh_state {
     struct xconn *priv[2];
     int err;
     int wait_ms;
+    int loop;
     int (*stop)(void *u);
     void *stop_u;
     uint64_t until_ms;
@@ -576,7 +577,8 @@ static inline uint64_t tr_mono_ms(void) {
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 void transport_set_loop(struct transport *t);
-int transport_idle(const struct transport *t);
+int transport_full(const struct transport *t, int udp);
+int transport_up_fd(const struct transport *t);
 int transport_due(struct transport *t, uint64_t now_ms, int *next_ms);
 long transport_mask_room(struct transport *t);
 

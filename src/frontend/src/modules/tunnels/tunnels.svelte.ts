@@ -10,6 +10,7 @@ import type {
   Tunnel,
   TunnelHeader,
   TunnelHeadersRes,
+  TunnelNodeFirst,
   TunnelPreview,
   TunnelPreviewRow,
   TunnelProbeRow,
@@ -19,6 +20,7 @@ import type {
 import { overlay, toast } from "../../utils/events";
 import { fetcher, HttpError } from "../../utils/fetcher";
 import { inboundRefusal } from "./inbounds";
+import { switchedOrder, switchRefusal } from "./node-card";
 import { lacksTestFile } from "./speed-choice";
 import { deviceProblem, fetchViaRefusal, restartingDevices } from "./tunnel-editor";
 import {
@@ -46,9 +48,11 @@ export class TunnelsStore {
   loaded = $state(false);
   fetchError = $state(false);
   saving = $state(false);
+  switching = $state(0);
   fieldError = $state<TunnelFieldError | null>(null);
   states = $state<TunnelState[]>([]);
   statesAt = $state(0);
+  statesSeq = $state(0);
   headerDefaults = $state<TunnelHeader[]>([]);
   polling = $state(false);
   nodeRows = $state<Record<string, TunnelPreviewRow[]>>({});
@@ -91,7 +95,7 @@ export class TunnelsStore {
   }
 
   get canSave() {
-    return this.dirty && !this.saving && !this.deviceBlocked;
+    return this.dirty && !this.saving && this.switching === 0 && !this.deviceBlocked;
   }
 
   revealDeviceProblem() {
@@ -377,6 +381,35 @@ export class TunnelsStore {
     }
   }
 
+  async switchNode(id: string, key: string): Promise<{ active: boolean; after: number } | string> {
+    this.switching++;
+    try {
+      const answer = await fetcher.post<TunnelNodeFirst>(
+        `/tunnels/${encodeURIComponent(id)}/nodes/first`,
+        { key },
+        { quiet: true },
+      );
+      this.#takeOrder(id, answer?.order ?? [], key);
+      const after = this.#seq;
+      void this.pollState();
+      return { active: answer?.active === true, after };
+    } catch (error) {
+      return switchRefusal(error, t);
+    } finally {
+      this.switching--;
+    }
+  }
+
+  #takeOrder(id: string, order: string[], key: string) {
+    const base = JSON.parse(this.#baseline) as Tunnel[];
+    const saved = base.find((tn) => tn.id === id);
+    if (!saved) return;
+    const draft = this.data.find((tn) => tn.id === id);
+    if (draft) draft.order = switchedOrder(draft.order, saved.order, order, key);
+    saved.order = [...order];
+    this.#baseline = JSON.stringify(base);
+  }
+
   async preview(tunnel: Tunnel, signal?: AbortSignal): Promise<TunnelPreview> {
     return await fetcher<TunnelPreview>("/tunnels/preview", {
       method: "POST",
@@ -452,6 +485,7 @@ export class TunnelsStore {
       this.#taken = seq;
       this.states = answer?.tunnels ?? [];
       this.statesAt = performance.now();
+      this.statesSeq = seq;
       this.#followSwitches();
       if (this.#pollFailing) console.info("Tunnel state polls answer again");
       this.#pollFailing = false;

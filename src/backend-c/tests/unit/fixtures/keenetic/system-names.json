@@ -1,0 +1,226 @@
+[
+ {
+  "show": {
+   "interface": {
+    "system-name": "eth2"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "eth2"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "eth2"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "eth2"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "eth2"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "eth2.1"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "eth3"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "eth3"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "ra0"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "ra0"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "ra1"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "ra2"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "ra3"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "ra4"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "ra5"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "ra6"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "apcli0"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "rai0"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "rai0"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "rai1"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "rai2"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "rai3"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "rai4"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "rai5"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "rai6"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "apclii0"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "br0"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "ppp0"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "opkgtun0"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "nwg0"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "nwg1"
+   }
+  }
+ },
+ {
+  "show": {
+   "interface": {
+    "system-name": "nwg2"
+   }
+  }
+ }
+]

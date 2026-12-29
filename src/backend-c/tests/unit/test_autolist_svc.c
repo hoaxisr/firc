@@ -92,7 +92,7 @@ static firc_autolist_svc_t *start(seen_t *seen) {
     firc_err_t err;
     firc_autolist_svc_t *s = firc_autolist_svc_start(&deps, &err);
     if (s != NULL) {
-        firc_autolist_params_t p = {2, 60, 1};
+        firc_autolist_params_t p = {2, 60, 1, false};
         firc_autolist_svc_set_params(s, &p);
     }
     return s;
@@ -762,7 +762,7 @@ TEST syns_into_the_configured_pool_never_nominate(void) {
     firc_err_t err;
     firc_autolist_svc_t *s = firc_autolist_svc_start(&deps, &err);
     ASSERT(s != NULL);
-    firc_autolist_params_t p = {2, 60, 1};
+    firc_autolist_params_t p = {2, 60, 1, false};
     firc_autolist_svc_set_params(s, &p);
     ASSERT(unanswered_at(s, SERVER, "www.instagram.com", 50001));
     ASSERT_EQ(0, seen.nominated);

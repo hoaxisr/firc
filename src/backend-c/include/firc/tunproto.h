@@ -62,6 +62,7 @@ typedef enum {
     FIRC_TEV_PINLOST,
     FIRC_TEV_BW,
     FIRC_TEV_BW_NODE,
+    FIRC_TEV_FLOWEND,
     FIRC_TEV_BAD
 } firc_tev_kind_t;
 
@@ -92,6 +93,7 @@ typedef struct {
     int expect;
     bool drift;
     bool check_ok;
+    bool check_hand;
     int hs_ms;
     int ttfb_ms;
     char code[24];
@@ -126,6 +128,16 @@ typedef struct {
 } firc_tev_t;
 
 void firc_tun_event_parse(const char *line, size_t len, firc_tev_t *out);
+
+typedef struct {
+    bool udp, fallback;
+    firc_ip_t src, dst;
+    uint16_t sport, dport;
+    int index, pos;
+    char strategy[FIRC_DSY_STRATEGY_MAX + 1];
+} firc_tun_flow_t;
+
+bool firc_tun_flow_parse(const char *line, size_t len, uint32_t *req, firc_tun_flow_t *out);
 
 bool firc_tun_code_ok(const char *s);
 #define FIRC_DSY_QUIC_N 25

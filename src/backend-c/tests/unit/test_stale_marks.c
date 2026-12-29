@@ -374,7 +374,7 @@ TEST a_group_s_subnet_rules_become_prefixes(void) {
     for (size_t i = 0; i < 5; i++) {
         firc_rule_t *r = firc_rule_new();
         ASSERT(r != NULL);
-        ASSERT_EQ(FIRC_OK, firc_strset(&r->type, types[i]));
+        ASSERT_EQ(FIRC_OK, firc_rule_set_type(r, types[i]));
         ASSERT_EQ(FIRC_OK, firc_strset(&r->rule, pats[i]));
         r->enable = on[i];
         ASSERT_EQ(FIRC_OK, firc_group_add_rule(g, r));
@@ -403,7 +403,7 @@ TEST a_group_with_no_subnet_rules_is_not_a_failure(void) {
     ASSERT(g != NULL);
     firc_rule_t *r = firc_rule_new();
     ASSERT(r != NULL);
-    ASSERT_EQ(FIRC_OK, firc_strset(&r->type, FIRC_RULE_DOMAIN));
+    ASSERT_EQ(FIRC_OK, firc_rule_set_type(r, FIRC_RULE_DOMAIN));
     ASSERT_EQ(FIRC_OK, firc_strset(&r->rule, "example.com"));
     r->enable = true;
     ASSERT_EQ(FIRC_OK, firc_group_add_rule(g, r));

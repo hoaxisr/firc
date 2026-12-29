@@ -5,11 +5,12 @@ const PATHS: Record<string, string> = {
   settings: "/settings",
 };
 
-export type JournalView = "events" | "stats" | "unopened" | "capture";
+export type JournalView = "events" | "stats" | "connections" | "unopened" | "capture";
 
 const JOURNAL_VIEWS: Record<JournalView, string> = {
   events: "/journal",
   stats: "/journal/stats",
+  connections: "/journal/connections",
   unopened: "/journal/unopened",
   capture: "/journal/capture",
 };

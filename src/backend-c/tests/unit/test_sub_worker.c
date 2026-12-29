@@ -21,6 +21,7 @@
 #include "firc/hash.h"
 #include "firc/httpd.h"
 #include "firc/listcache.h"
+#include "firc/listindex.h"
 #include "firc/log.h"
 #include "firc/loop.h"
 #include "firc/sub_fetch.h"
@@ -1120,6 +1121,8 @@ static bool path_exists(const char *p) {
     return stat(p, &st) == 0;
 }
 
+static size_t cdir_entries(void);
+
 static bool room_no(uint64_t t, uint64_t f, uint64_t held, uint64_t size) {
     (void)t;
     (void)f;
@@ -1158,6 +1161,50 @@ TEST cache_first_with_a_file_parses_it_and_fetches_nothing(void) {
     ASSERT_EQm("no stub listens, so any fetch would have reported", 0u, s.n_fetch);
 
     sink_free(&s);
+    PASS();
+}
+
+TEST a_job_with_a_shell_brings_the_index_with_its_overrides(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    static sink_t s;
+    sink_init(&s);
+    firc_sub_job_t job = job_for(0xD1, "/a", 1);
+    job.shell = firc_group_list_new();
+    bool off = false;
+    ASSERT_EQ(FIRC_OK, firc_group_list_set_override(job.shell, &(firc_sub_rule_key_t){.text = "two.example"}, NULL,
+                                                    &off));
+
+    firc_sub_job_run(&job, NULL, NULL, sink_emit, &s);
+    const firc_sub_event_t *r = sink_nth(&s, FIRC_SUB_EV_RESULT, 0);
+    ASSERT(r != NULL && r->rules.index != NULL);
+    ASSERT(firc_matcher_match(r->rules.index->names, "one.example"));
+    ASSERT_FALSE(firc_matcher_match(r->rules.index->names, "two.example"));
+
+    firc_group_list_free(job.shell);
+    free(job.url);
+    sink_free(&s);
+    harness_stop(h);
+    PASS();
+}
+
+static bool emit_look_at_cache(void *ud, firc_sub_event_t *ev) {
+    if (ev->kind == FIRC_SUB_EV_RESULT) { *(size_t *)ud = cdir_entries(); }
+    firc_sub_event_free(ev);
+    return true;
+}
+
+TEST a_result_is_posted_before_its_body_is_written(void) {
+    ASSERT(cdir_make());
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    firc_sub_job_t job = job_for(0xD2, "/a", 1);
+    size_t files = 99;
+    firc_sub_job_run(&job, g_cdir, NULL, emit_look_at_cache, &files);
+    ASSERT_EQ((size_t)0, files);
+    ASSERT(cache_holds(job.url, g_body_a));
+    free(job.url);
+    harness_stop(h);
     PASS();
 }
 
@@ -2162,6 +2209,8 @@ int main(int argc, char **argv) {
     RUN_TEST(a_worker_freed_before_it_starts_frees_what_it_holds);
     RUN_TEST(cache_first_with_a_file_parses_it_and_fetches_nothing);
     RUN_TEST(cache_first_without_a_file_fetches);
+    RUN_TEST(a_job_with_a_shell_brings_the_index_with_its_overrides);
+    RUN_TEST(a_result_is_posted_before_its_body_is_written);
     RUN_TEST(cache_first_with_an_unparsable_file_fetches);
     RUN_TEST(without_cache_first_the_file_is_not_read);
     RUN_TEST(a_parsed_fetch_is_written_to_the_cache);

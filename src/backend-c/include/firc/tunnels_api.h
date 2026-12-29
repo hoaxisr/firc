@@ -30,6 +30,7 @@ typedef struct firc_tunnels_ctx {
     const char *binary;
     const char *sysfs_net;
     tun_probe_call_t *probe;
+    unsigned probes;
     firc_speedtest_t *speed;
     const char *iperf3;
     firc_doh_t *doh;

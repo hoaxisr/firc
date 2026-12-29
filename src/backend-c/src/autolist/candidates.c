@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "firc/stamp.h"
+
 typedef struct {
     char domain[FIRC_AUTOLIST_CAND_NAME];
     int64_t until;
@@ -78,6 +80,13 @@ firc_al_cand_t *firc_al_cands_note(firc_al_cands_t *c, const char *domain, const
         if (!seen) { e->clients[e->n_clients++] = *client; }
     }
     return e;
+}
+
+uint64_t firc_al_cand_stamp(const firc_al_cand_t *c) {
+    uint64_t h = firc_stamp_str(firc_stamp_str(FIRC_STAMP_START, c->domain), c->host);
+    h = firc_stamp_num(h, c->state);
+    h = firc_stamp_num(h, c->why);
+    return firc_stamp_num(h, c->by_domain);
 }
 
 firc_al_cand_t *firc_al_cands_find(firc_al_cands_t *c, const char *domain) {

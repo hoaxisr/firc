@@ -16,6 +16,7 @@ typedef struct {
     uint8_t prefix;
     bool peer;
     uint8_t addr[16];
+    bool down;
 } firc_ifaddr_t;
 
 firc_err_t firc_ifaddr_list(firc_ifaddr_t **out, size_t *n);

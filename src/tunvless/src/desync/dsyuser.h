@@ -58,4 +58,16 @@ void dsy_builtin_label(int number, char *out, size_t cap);
 void dsy_user_files_free(struct dsy_user_files *f);
 size_t dsy_user_scan(const char *dir, char names[][33], struct dsy_user *users, size_t cap);
 
+#define DSY_ORDER_FILE ".order"
+#define DSY_ORDER_TEXT_MAX 16384
+#define DSY_ORDER_NAMES_MAX 256
+
+struct dsy_order {
+    char names[DSY_ORDER_NAMES_MAX][33];
+    size_t n, above;
+};
+
+int dsy_order_parse(const char *text, size_t len, struct dsy_order *o);
+int dsy_order_read(const char *dir, struct dsy_order *o);
+
 #endif

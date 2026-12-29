@@ -23,6 +23,28 @@ static firc_event_t bypass_event(const char *name) {
     return e;
 }
 
+static void fill_runs(unsigned char *p, size_t n, size_t run, size_t gap) {
+    for (size_t i = 0; i < n; i++) { p[i] = i % (run + gap) < run ? (unsigned char)(1 + i % 255) : 0; }
+}
+
+TEST a_dns_event_comes_back_byte_for_byte(void) {
+    static const size_t runs[][2] = {{1, 1}, {1, 2}, {1, 3}, {2, 3}, {1, 254}, {1, 255}, {1, 256}, {255, 3},
+                                     {256, 3}, {254, 1}, {1, 0}, {0, 1}, {3, 400}, {400, 4}, {4, 4}, {4, 8}};
+    static firc_event_t want[16], got[16];
+    firc_event_reset_for_test();
+    memset(want, 0, sizeof(want));
+    for (size_t i = 0; i < 16; i++) {
+        fill_runs((unsigned char *)&want[i].u, sizeof(want[i].u), runs[i][0], runs[i][1]);
+        want[i].kind = FIRC_EVENT_DNS;
+        want[i].at = -1 - (int64_t)i;
+        firc_event_put(&want[i]);
+    }
+    uint64_t next = 0;
+    ASSERT_EQ_FMT((size_t)16, firc_event_read(0, got, 16, &next, NULL), "%zu");
+    for (size_t i = 0; i < 16; i++) { ASSERT_MEM_EQ(&want[i], &got[i], sizeof(want[i])); }
+    PASS();
+}
+
 /* Catches: a seq that does not rise, a cursor that repeats the last event, or kinds mixed up. */
 TEST events_come_back_in_order_by_cursor(void) {
     firc_event_reset_for_test();
@@ -394,6 +416,7 @@ TEST an_info_line_survives_any_number_of_debug_lines(void) {
 }
 
 SUITE(events) {
+    RUN_TEST(a_dns_event_comes_back_byte_for_byte);
     RUN_TEST(events_come_back_in_order_by_cursor);
     RUN_TEST(a_reader_that_fell_behind_is_told_how_many_events_it_missed);
     RUN_TEST(a_page_smaller_than_the_backlog_continues_where_it_stopped);

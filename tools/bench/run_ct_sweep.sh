@@ -13,6 +13,7 @@ CONCURRENCY="${CONCURRENCY:-10}"
 die() { echo "$*" >&2; exit 1; }
 [ -S "$SOCKET" ] || die "no daemon socket at $SOCKET (is fircd running?)"
 command -v socat >/dev/null 2>&1 || die "socat is required"
+command -v iptables >/dev/null 2>&1 || die "iptables is required"
 for t in ctfill dnsload; do
     [ -x "$BIN/$t" ] || die "$BIN/$t is missing -- build it for this target first"
 done
@@ -26,9 +27,13 @@ ct_count() {
     echo 0
 }
 
-# The daemon answers at once and rebuilds behind it, so passes pile up as on a flapping interface.
+CHAIN=FIRCBENCH
+flip_table() { iptables -t mangle -N "$CHAIN" 2>/dev/null || iptables -t mangle -X "$CHAIN" 2>/dev/null; }
+trap 'iptables -t mangle -X "$CHAIN" 2>/dev/null' EXIT
+
 poke_hook() {
-    body='{"type":"ip6tables-restore","table":"mangle"}'
+    flip_table || echo "the mangle table was not changed" >&2
+    body='{"type":"iptables","table":"mangle"}'
     len=$(printf "%s" "$body" | wc -c)
     socat - "UNIX-CONNECT:$SOCKET" >/dev/null 2>&1 <<EOF
 POST /api/v1/system/hooks/netfilterd HTTP/1.1

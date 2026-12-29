@@ -426,11 +426,14 @@ describe("a strategy in words", () => {
     assert.strictEqual(ru1("fake", "vk.com"), "поддельное приветствие vk.com");
     assert.strictEqual(ru1("fake"), "поддельное приветствие");
     assert.strictEqual(describeParts([{ kind: "fake", arg: "" }], en, "en"), "fake hello");
-    assert.strictEqual(ru1("split", "midsld"), "разрез в имени сайта");
+    assert.strictEqual(ru1("split", "midsld"), "разрез в домене сайта");
     assert.strictEqual(ru1("disorder", "2"), "разрез в начале, в обратном порядке");
-    assert.strictEqual(ru1("hostfake", "google.com"), "поддельное имя google.com внутри запроса");
-    assert.strictEqual(ru1("hostfake"), "поддельное имя сайта внутри запроса");
-    assert.strictEqual(ru1("fakedsplit", "midsld"), "разрез в имени сайта, между частями подделки");
+    assert.strictEqual(ru1("hostfake", "google.com"), "поддельный домен google.com внутри запроса");
+    assert.strictEqual(ru1("hostfake"), "поддельный домен внутри запроса");
+    assert.strictEqual(
+      ru1("fakedsplit", "midsld"),
+      "разрез в домене сайта, между частями подделки",
+    );
     assert.strictEqual(
       ru1("fakeddisorder", "1"),
       "разрез в начале, между частями подделки, в обратном порядке",
@@ -447,25 +450,25 @@ describe("a strategy in words", () => {
   it("names each place of the cut once, in the order of the list", () => {
     assert.strictEqual(
       ru1("split", "1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1"),
-      "разрез в начале, перед именем сайта и в имени сайта",
+      "разрез в начале, перед доменом сайта и в домене сайта",
     );
     assert.strictEqual(
       ru1("split", "1,midsld,1220"),
-      "разрез в начале, в имени сайта и после байта 1220",
+      "разрез в начале, в домене сайта и после байта 1220",
     );
     assert.strictEqual(ru1("split", "-10"), "разрез в конце");
     assert.strictEqual(ru1("split", "extlen+3"), "разрез extlen+3");
   });
 
   it("a cut at an edge of the site name is beside the name, one past the edge is in it", () => {
-    assert.strictEqual(ru1("split", "host"), "разрез перед именем сайта");
-    assert.strictEqual(ru1("split", "host-5"), "разрез перед именем сайта");
-    assert.strictEqual(ru1("split", "host+0"), "разрез перед именем сайта");
-    assert.strictEqual(ru1("split", "host+1"), "разрез в имени сайта");
-    assert.strictEqual(ru1("split", "endhost"), "разрез после имени сайта");
-    assert.strictEqual(ru1("split", "endhost+2"), "разрез после имени сайта");
-    assert.strictEqual(ru1("split", "endhost-1"), "разрез в имени сайта");
-    assert.strictEqual(ru1("split", "sld,endsld"), "разрез в имени сайта");
+    assert.strictEqual(ru1("split", "host"), "разрез перед доменом сайта");
+    assert.strictEqual(ru1("split", "host-5"), "разрез перед доменом сайта");
+    assert.strictEqual(ru1("split", "host+0"), "разрез перед доменом сайта");
+    assert.strictEqual(ru1("split", "host+1"), "разрез в домене сайта");
+    assert.strictEqual(ru1("split", "endhost"), "разрез после домена сайта");
+    assert.strictEqual(ru1("split", "endhost+2"), "разрез после домена сайта");
+    assert.strictEqual(ru1("split", "endhost-1"), "разрез в домене сайта");
+    assert.strictEqual(ru1("split", "sld,endsld"), "разрез в домене сайта");
   });
 
   it("a QUIC part has a text in both languages, with the right plural", () => {
@@ -512,7 +515,7 @@ describe("a strategy in words", () => {
         "in two IP fragments, cut after byte 8, the second one first",
       ],
       ["reverse", "", "куски в обратном порядке", "the pieces in reverse order"],
-      ["hostlast", "", "кусок с именем сайта последним", "the piece with the site name goes last"],
+      ["hostlast", "", "кусок с доменом сайта последним", "the piece with the site name goes last"],
       [
         "syndata",
         "",
@@ -546,14 +549,14 @@ describe("a strategy in words", () => {
   });
 
   it("the QUIC marker of the name start is told apart from its middle", () => {
-    assert.strictEqual(ru1("split", "sni+1"), "разрез после первой буквы имени сайта");
+    assert.strictEqual(ru1("split", "sni+1"), "разрез после первой буквы домена");
     assert.strictEqual(
       ru1("split", "sni+1,endhost-1"),
-      "разрез после первой буквы имени сайта и перед последней",
+      "разрез после первой буквы домена и перед последней",
     );
-    assert.strictEqual(ru1("split", "midsld"), "разрез в имени сайта");
-    assert.strictEqual(ru1("split", "sni"), "разрез перед именем сайта");
-    assert.strictEqual(ru1("split", "sni+2"), "разрез в имени сайта");
+    assert.strictEqual(ru1("split", "midsld"), "разрез в домене сайта");
+    assert.strictEqual(ru1("split", "sni"), "разрез перед доменом сайта");
+    assert.strictEqual(ru1("split", "sni+2"), "разрез в домене сайта");
   });
 
   it("puts the parts in stage order and has no text for none", () => {
@@ -564,11 +567,11 @@ describe("a strategy in words", () => {
     ];
     assert.strictEqual(
       describeParts(parts, tr, "ru"),
-      "поддельное приветствие www.google.com, разрез в начале и в имени сайта, в обратном порядке, с перекрытием",
+      "поддельное приветствие www.google.com, разрез в начале и в домене сайта, в обратном порядке, с перекрытием",
     );
     assert.strictEqual(
       describeParts(parts, en, "en"),
-      "fake hello of www.google.com, cut at the start and in the site name, in reverse order, with an overlap",
+      "fake hello of www.google.com, cut at the beginning and in the site name, in reverse order, with an overlap",
     );
     assert.strictEqual(describeParts([], tr, "ru"), "");
     assert.strictEqual(describeParts(undefined, tr, "ru"), "");

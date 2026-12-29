@@ -11,9 +11,11 @@
 #include "firc/fakeip.h"
 #include "firc/ifaddr.h"
 #include "firc/poolhist.h"
+#include "firc/conntrack.h"
 #include "firc/tunnels.h"
 
 typedef struct firc_update firc_update_t;
+typedef struct firc_tunrun firc_tunrun_t;
 
 typedef struct firc_system_ctx {
     void *policies; /* Keenetic policy resolver; NULL before main starts it, empty before its first read */
@@ -39,6 +41,9 @@ typedef struct firc_system_ctx {
     struct dnsstat_scratch *dnsstat_scratch; /* the stats route's, owned, freed with the store */
     const firc_fakeip_t *pool; /* the address pool, read on the loop thread; NULL if none */
     firc_poolhist_t poolhist; /* its day of entry counts, loop thread only */
+    firc_tunrun_t *tunrun;
+    firc_ct_t *(*ct_open)(void);
+    struct conns *conns;
 } firc_system_ctx_t;
 
 void firc_system_register_routes(firc_httpd_t *h, firc_system_ctx_t *ctx);

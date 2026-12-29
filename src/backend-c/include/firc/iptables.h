@@ -80,6 +80,7 @@ int firc_ipt_refusal(const firc_ipt_t *ipt);
 const char *firc_ipt_refused_table(const firc_ipt_t *ipt);
 /* Whether a table firc wrote no longer has the shape firc left. Reads the kernel; NULL-safe. */
 bool firc_ipt_tables_moved(firc_ipt_t *ipt);
+bool firc_ipt_take_healed(firc_ipt_t *ipt);
 uint64_t firc_ipt_mark_writes(const firc_ipt_t *ipt);
 
 /* Writes chain (unjumped) into table and takes it away again, outside the registrations; FIRC_ERR_IO when refused. */

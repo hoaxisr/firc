@@ -49,8 +49,9 @@ export function computeOverlaps(groups: OverlapGroup[]): Map<string, RuleOverlap
   const earlier = new Map<string, { group: OverlapGroup; rule: Rule }[]>();
   const overlaps = new Map<string, RuleOverlap>();
   for (const group of groups) {
+    if (!group.enable) continue;
     for (const rule of group.rules) {
-      if (!rule.rule.trim()) continue;
+      if (!rule.enable || !rule.rule.trim()) continue;
       const key = ruleKey(rule);
       let before = earlier.get(key);
       if (!before) {
@@ -70,7 +71,7 @@ export function computeOverlaps(groups: OverlapGroup[]): Map<string, RuleOverlap
           ruleId: named.rule.id,
         });
       }
-      if (group.enable && rule.enable) before.push({ group, rule });
+      before.push({ group, rule });
     }
   }
   return overlaps;

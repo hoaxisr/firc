@@ -93,6 +93,8 @@ function preciseText(code: string, t: T): string | null {
   switch (code) {
     case "dns":
       return t("the node's name does not resolve");
+    case "service":
+      return t("the node answers but does not pass the group's service check");
     case "tcp_refused":
       return t("the node refused the TCP connection: nothing listens on the port");
     case "tcp_unreachable":

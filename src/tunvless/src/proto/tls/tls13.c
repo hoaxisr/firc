@@ -116,7 +116,7 @@ static int read_full(struct tls13 *t, unsigned char *buf, size_t n) {
         if (r == 0) return TLS13_ECLOSED;
         if (r < 0) {
             if (errno == EINTR) continue;
-            if (t->fm && errno == EPROTO) return TR_EMASK;
+            if (fm_masked(t->fm) && errno == EPROTO) return TR_EMASK;
             /* The handshake socket is blocking with SO_RCVTIMEO, so EAGAIN here means only
              * that the node did not answer in time: not an I/O error (see TLS13_ETIMEOUT). */
             if (errno == EAGAIN || errno == EWOULDBLOCK) return TLS13_ETIMEOUT;
@@ -168,7 +168,7 @@ static int rbuf_fill(struct tls13 *t, int may_wait) {
     if (r == 0) return TLS13_ECLOSED;
     if (r < 0) {
         if (errno == EINTR) return 0;
-        if (t->fm && errno == EPROTO) return TR_EMASK;
+        if (fm_masked(t->fm) && errno == EPROTO) return TR_EMASK;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return TLS13_EAGAIN;
         return TLS13_EIO;
     }

@@ -235,6 +235,23 @@ xray_start stale "$p" && {
 }
 fi
 
+echo "venc: two servers with one key"
+if [ "${VENC_ONLY:-}" != reality ]; then
+port; p=$PORT
+port; p2=$PORT
+gen_server twin1 "$p" "$(cat "$W/dec-m")" "$UUID"
+gen_server twin2 "$p2" "$(cat "$W/dec-m")" "$UUID"
+xray_start twin1 "$p" && xray_start twin2 "$p2" && {
+	q="encryption=$(cat "$W/enc-m")&type=tcp&security=none"
+	STEER_VENC_TRACE=1 "$PROBE" bulk "vless://$UUID@localhost:$p?$q#a vless://$UUID@localhost:$p2?$q#b" "$ECHO" 1 6 >"$W/twin.out" 2>&1 && rc=0 || rc=$?
+	[ $rc -eq 0 ] || sed 's/^/      /' "$W/twin.out"
+	result "six connections in turn" $rc
+	[ "$(grep -c 'full handshake' "$W/twin.out")" -eq 2 ] && [ "$(grep -c '0-RTT with ticket' "$W/twin.out")" -eq 4 ] && rc=0 || rc=1
+	result "each server gets the ticket it issued" $rc
+	xray_stop
+}
+fi
+
 echo "venc: REALITY with the X25519MLKEM768 hybrid and an ML-DSA-65 signature"
 DEST=${VENC_DEST:-www.apple.com}
 if python3 -c "import socket,sys; socket.create_connection(('$DEST',443),3).close()" 2>/dev/null; then

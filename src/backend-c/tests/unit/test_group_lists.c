@@ -377,7 +377,7 @@ TEST an_update_that_removes_the_list_keeps_the_hand_rules(void) {
     ASSERT(r != NULL);
     r->id = id_of(9);
     r->enable = true;
-    ASSERT_EQ(FIRC_OK, firc_strset(&r->type, FIRC_RULE_DOMAIN));
+    ASSERT_EQ(FIRC_OK, firc_rule_set_type(r, FIRC_RULE_DOMAIN));
     ASSERT_EQ(FIRC_OK, firc_strset(&r->rule, "hand.example"));
     ASSERT_EQ(FIRC_OK, firc_group_add_rule(built, r));
     ASSERT_EQ(FIRC_OK, firc_app_update_group(g_fx.app, id_of(1), built));
@@ -467,6 +467,10 @@ static size_t capture_apply(firc_app_t *app, firc_sub_event_t *ev, char *out, si
     return (size_t)n;
 }
 
+static bool retype(firc_group_list_t *l, const char *text, const char *type) {
+    return firc_group_list_set_override(l, &(firc_sub_rule_key_t){.text = text}, type, NULL) == FIRC_OK;
+}
+
 static int count_lines(const char *s) {
     int n = 0;
     for (; *s; s++) {
@@ -480,12 +484,15 @@ TEST a_list_full_of_junk_says_it_once(void) {
     firc_group_t *g = group_with_list(1, URL_A, 3600);
     ASSERT(g != NULL);
     ASSERT_EQ(FIRC_OK, firc_strset(&g->name, "adblock"));
+    ASSERT(retype(g->lists[0], "one.example", "subnet"));
+    ASSERT(retype(g->lists[0], "two.example", "subnet6"));
+    ASSERT(retype(g->lists[0], "10.0.0.0/8", "namespace"));
     ASSERT_EQ(FIRC_OK, firc_app_add_group(g_fx.app, g));
 
     firc_sub_event_t *ev = group_parsed_event(g_fx.app, id_of(1), 0);
-    firc_sub_rules_push(&ev->rules, "010.0.0.1", "subnet", true, test_random_id());
-    firc_sub_rules_push(&ev->rules, "aa:bb:cc:dd:ee:ff", "subnet6", true, test_random_id());
-    firc_sub_rules_push(&ev->rules, "^[a-z", "regex", true, test_random_id());
+    firc_sub_rules_push(&ev->rules, "one.example", "namespace", true, test_random_id());
+    firc_sub_rules_push(&ev->rules, "two.example", "namespace", true, test_random_id());
+    firc_sub_rules_push(&ev->rules, "10.0.0.0/8", "subnet", true, test_random_id());
     firc_sub_rules_push(&ev->rules, "example.com", "namespace", true, test_random_id());
 
     char out[4096];
@@ -500,7 +507,7 @@ TEST a_list_full_of_junk_says_it_once(void) {
     ASSERT_EQ_FMTm("one line for the count, none from the matcher", 1, count_lines(out), "%d");
     ASSERTm("the count", strstr(out, "3 line(s)") != NULL);
     ASSERTm("names the group", strstr(out, "adblock") != NULL);
-    ASSERTm("the first example", strstr(out, "010.0.0.1") != NULL);
+    ASSERTm("the first example", strstr(out, "one.example") != NULL);
     ASSERTm("...and the reason", strstr(out, "an IPv4 address or prefix") != NULL);
 
     g_fx_open = false;
@@ -939,7 +946,7 @@ TEST a_list_sync_resyncs_only_its_own_group(void) {
     ASSERT(r2 != NULL);
     r2->id = test_random_id();
     r2->enable = true;
-    ASSERT_EQ(FIRC_OK, firc_strset(&r2->type, FIRC_RULE_SUBNET));
+    ASSERT_EQ(FIRC_OK, firc_rule_set_type(r2, FIRC_RULE_SUBNET));
     ASSERT_EQ(FIRC_OK, firc_strset(&r2->rule, "10.0.0.0/8"));
     ASSERT_EQ(FIRC_OK, firc_group_add_rule(g2, r2));
     ASSERT_EQ(FIRC_OK, firc_app_add_group(g_nfx.app, g2));
@@ -1061,10 +1068,11 @@ TEST a_routed_group_warns_once_not_on_every_resync(void) {
     test_group_set_list(g);
     ASSERT(g->n_lists != 0);
     ASSERT_EQ(FIRC_OK, firc_strset(&g->lists[0]->url, URL_A));
+    ASSERT(retype(g->lists[0], "two.example", "subnet"));
     ASSERT_EQ(FIRC_OK, firc_app_add_group(g_nfx.app, g));
 
     firc_sub_event_t *ev = group_parsed_event(g_nfx.app, id_of(1), 0);
-    firc_sub_rules_push(&ev->rules, "010.0.0.1", "subnet", true, test_random_id());
+    firc_sub_rules_push(&ev->rules, "two.example", "namespace", true, test_random_id());
     firc_sub_rules_push(&ev->rules, "one.example", "namespace", true, test_random_id());
 
     char out[4096];

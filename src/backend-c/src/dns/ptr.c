@@ -49,16 +49,12 @@ firc_ptr_t *firc_ptr_new(firc_loop_t *loop, uint32_t timeout_ms)
     p->loop = loop;
     p->timeout_ms = timeout_ms;
     p->fd = -1;
-    for (size_t i = 0; i < SLOTS; i++) {
-        p->slots[i].owner = p;
-        p->slots[i].timer = -1;
-    }
     return p;
 }
 
 static void stop_timer(slot_t *s)
 {
-    if (s->timer >= 0) {
+    if (s->used && s->timer >= 0) {
         (void)firc_loop_del_timer(s->owner->loop, s->timer);
         s->timer = -1;
     }
@@ -318,6 +314,8 @@ firc_ptr_state_t firc_ptr_get(firc_ptr_t *p, const firc_ip_t *ip, const char *up
     if (s != NULL && !expired(s, now_ms)) { return answer(s, out, cap); }
     if (s == NULL) { s = victim(p); }
     stop_timer(s);
+    s->owner = p;
+    s->timer = -1;
     s->used = true;
     s->ip = *ip;
     s->seq = ++p->seq;

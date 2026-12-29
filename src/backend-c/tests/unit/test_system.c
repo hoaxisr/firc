@@ -2,6 +2,7 @@
 #include "tmpdirs.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -29,6 +30,7 @@
 #include "firc/loop.h"
 #include "firc/system.h"
 #include "firc/tunnels.h"
+#include "fake_conntrack.h"
 
 static void *g_policies;
 
@@ -95,7 +97,7 @@ int __wrap_getifaddrs(struct ifaddrs **ifap);
 int __wrap_getifaddrs(struct ifaddrs **ifap) {
     if (g_ifs == NULL) { return __real_getifaddrs(ifap); }
     size_t n = 0;
-    while (g_ifs[n].name != NULL && n < sizeof g_ifa / sizeof g_ifa[0]) { n++; }
+    while (n < sizeof g_ifa / sizeof g_ifa[0] && g_ifs[n].name != NULL) { n++; }
     memset(g_ifa, 0, sizeof g_ifa);
     for (size_t i = 0; i < n; i++) {
         g_ifa[i].ifa_name = (char *)g_ifs[i].name;
@@ -219,7 +221,7 @@ static int connect_tcp(uint16_t port) {
 }
 
 static ssize_t recv_response(int fd, char *buf, size_t cap) {
-    struct timeval tv = {5, 0};
+    struct timeval tv = {60, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     size_t total = 0;
     char *body_start = NULL;
@@ -616,9 +618,11 @@ TEST a_dns_event_is_answered_with_every_field(void) {
     e.u.dns.decision = FIRC_DNS_ISSUED;
     snprintf(e.u.dns.group_id, sizeof(e.u.dns.group_id), "d663876a");
     snprintf(e.u.dns.group_name, sizeof(e.u.dns.group_name), "media");
-    e.u.dns.fake = (firc_ip_t){{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 5}, 16};
-    e.u.dns.reals[0] = (firc_ip_t){{0x2a, 0, 0x14, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, 16};
-    e.u.dns.n_reals = 1;
+    for (uint8_t i = 1; i <= 5; i++) {
+        const firc_ip_t fake = {{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, i}, 16};
+        const firc_ip_t real = {{0x2a, 0, 0x14, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, i}, 16};
+        firc_event_dns_add(&e.u.dns, &fake, &real);
+    }
     e.u.dns.resolver = FIRC_DNS_RESOLVER_FALLBACK_SINK;
     firc_event_put(&e);
     firc_event_t bare;
@@ -646,10 +650,17 @@ TEST a_dns_event_is_answered_with_every_field(void) {
     cJSON *g = cJSON_GetObjectItemCaseSensitive(d, "group");
     ASSERT_STR_EQ("d663876a", cJSON_GetObjectItemCaseSensitive(g, "id")->valuestring);
     ASSERT_STR_EQ("media", cJSON_GetObjectItemCaseSensitive(g, "name")->valuestring);
-    ASSERT_STR_EQ("fd00::1:5", cJSON_GetObjectItemCaseSensitive(d, "fake")->valuestring);
+    static const char *const k_fakes[] = {"fd00::1:1", "fd00::1:2", "fd00::1:3", "fd00::1:4"};
+    static const char *const k_reals[] = {"2a00:1450::1", "2a00:1450::2", "2a00:1450::3", "2a00:1450::4"};
+    cJSON *fakes = cJSON_GetObjectItemCaseSensitive(d, "fakes");
     cJSON *reals = cJSON_GetObjectItemCaseSensitive(d, "reals");
-    ASSERT_EQ_FMT(1, cJSON_GetArraySize(reals), "%d");
-    ASSERT_STR_EQ("2a00:1450::1", cJSON_GetArrayItem(reals, 0)->valuestring);
+    ASSERT_EQ_FMT(4, cJSON_GetArraySize(fakes), "%d");
+    ASSERT_EQ_FMT(4, cJSON_GetArraySize(reals), "%d");
+    for (int i = 0; i < 4; i++) {
+        ASSERT_STR_EQ(k_fakes[i], cJSON_GetArrayItem(fakes, i)->valuestring);
+        ASSERT_STR_EQ(k_reals[i], cJSON_GetArrayItem(reals, i)->valuestring);
+    }
+    ASSERT_EQ_FMT(1, cJSON_GetObjectItemCaseSensitive(d, "more")->valueint, "%d");
 
     cJSON *b = cJSON_GetArrayItem(events, 1);
     ASSERT_STR_EQ("no-match", cJSON_GetObjectItemCaseSensitive(b, "decision")->valuestring);
@@ -657,7 +668,8 @@ TEST a_dns_event_is_answered_with_every_field(void) {
     ASSERT_STR_EQ("NXDOMAIN", cJSON_GetObjectItemCaseSensitive(b, "rcode")->valuestring);
     ASSERT_STR_EQ("A", cJSON_GetObjectItemCaseSensitive(b, "qtype")->valuestring);
     ASSERTm("no group object without a group", cJSON_GetObjectItemCaseSensitive(b, "group") == NULL);
-    ASSERTm("no fake without one", cJSON_GetObjectItemCaseSensitive(b, "fake") == NULL);
+    ASSERT_EQ_FMT(0, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(b, "fakes")), "%d");
+    ASSERTm("nothing left out", cJSON_GetObjectItemCaseSensitive(b, "more") == NULL);
     ASSERT_EQ_FMT(0, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(b, "reals")), "%d");
     cJSON_Delete(out);
     harness_stop(h);
@@ -2335,6 +2347,329 @@ TEST a_stop_drops_a_deferred_hosts_answer(void) {
     PASS();
 }
 
+static firc_ct_t *g_ct;
+
+static firc_ct_t *take_ct(void) {
+    firc_ct_t *ct = g_ct;
+    g_ct = NULL;
+    return ct;
+}
+
+static void give_ct(harness_t *h) { h->ctx.ct_open = take_ct; }
+
+typedef struct {
+    const char *path;
+    int status;
+    cJSON *out;
+} bg_req_t;
+
+static void *bg_request(void *ud) {
+    bg_req_t *r = ud;
+    r->status = do_request("GET", r->path, NULL, &r->out);
+    return NULL;
+}
+
+TEST a_slow_read_is_not_repeated_for_ten_times_its_length_in_either_scope(void) {
+    fake_ct_t *k = fake_ct_start(&g_ct);
+    ASSERT(k != NULL);
+    const uint8_t cl[4] = {192, 0, 2, 10}, real[4] = {198, 51, 100, 7}, wan[4] = {192, 0, 2, 99};
+    fake_ct_add(k, AF_INET, cl, real, real, 0);
+    fake_ct_last_left_as(k, wan);
+    fake_ct_last_state(k, 0x0e, 3);
+    fake_ct_delay_dumps(k, 150);
+    g_before_loop = give_ct;
+    harness_t *h = harness_start(false);
+    ASSERT(h != NULL);
+    cJSON *firc = NULL, *all = NULL, *later = NULL;
+    ASSERT_EQ(200, do_request("GET", "/api/v1/system/connections", NULL, &firc));
+    ASSERT_EQ(200, do_request("GET", "/api/v1/system/connections?scope=all", NULL, &all));
+    struct timespec ts = {2, 300 * 1000 * 1000};
+    nanosleep(&ts, NULL);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/system/connections?scope=all", NULL, &later));
+    ASSERT_EQ_FMT((size_t)2, fake_ct_dumps(k), "%zu");
+    ASSERT(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(firc, "tookMs")) >= 300);
+    ASSERT_EQ(0, (int)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(firc, "shown")));
+    ASSERT_EQ(1, (int)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(all, "shown")));
+    ASSERT_EQ(1, (int)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(later, "shown")));
+    double at = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(firc, "at"));
+    ASSERT(at == cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(all, "at")));
+    ASSERT(at == cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(later, "at")));
+    cJSON_Delete(firc);
+    cJSON_Delete(all);
+    cJSON_Delete(later);
+    harness_stop(h);
+    g_before_loop = NULL;
+    fake_ct_stop(k);
+    PASS();
+}
+
+TEST requests_during_a_read_share_it_and_a_fresh_answer_is_given_again(void) {
+    fake_ct_t *k = fake_ct_start(&g_ct);
+    ASSERT(k != NULL);
+    const uint8_t cl[4] = {192, 0, 2, 10}, real[4] = {198, 51, 100, 7}, wan[4] = {192, 0, 2, 99};
+    fake_ct_add(k, AF_INET, cl, real, real, 0);
+    fake_ct_last_left_as(k, wan);
+    fake_ct_last_state(k, 0x0e, 3);
+    fake_ct_delay_dumps(k, 300);
+    g_before_loop = give_ct;
+    harness_t *h = harness_start(false);
+    ASSERT(h != NULL);
+    int64_t asked = mono_ms();
+    bg_req_t first = {.path = "/api/v1/system/connections"};
+    pthread_t th;
+    ASSERT_EQ(0, pthread_create(&th, NULL, bg_request, &first));
+    struct timespec ts = {0, 100 * 1000 * 1000};
+    nanosleep(&ts, NULL);
+    cJSON *all = NULL;
+    ASSERT_EQ(200, do_request("GET", "/api/v1/system/connections?scope=all", NULL, &all));
+    pthread_join(th, NULL);
+    ASSERT_EQ(200, first.status);
+    ASSERT_EQ(0, (int)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(first.out, "firc")));
+    ASSERT_EQ(1, (int)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(first.out, "past")));
+    ASSERT_EQ(0, (int)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(first.out, "shown")));
+    ASSERT_EQ(1, (int)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(all, "shown")));
+    cJSON *row = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(all, "connections"), 0);
+    ASSERT_STR_EQ("192.0.2.10", cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row, "client")));
+    ASSERT_STR_EQ("198.51.100.7", cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row, "real")));
+    ASSERT(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(all, "tookMs")) >= 300);
+    ASSERT_EQ_FMT((size_t)2, fake_ct_dumps(k), "%zu");
+    cJSON *again = NULL;
+    ASSERT_EQ(200, do_request("GET", "/api/v1/system/connections?scope=all", NULL, &again));
+    ASSERT_EQ(1, (int)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(again, "shown")));
+    double at = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(first.out, "at"));
+    ASSERT(at >= (double)asked && at < (double)asked + 200);
+    ASSERT(at == cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(all, "at")));
+    ASSERT(at == cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(again, "at")));
+    ASSERT_EQ_FMT((size_t)2, fake_ct_dumps(k), "%zu");
+    cJSON_Delete(first.out);
+    cJSON_Delete(all);
+    cJSON_Delete(again);
+    harness_stop(h);
+    g_before_loop = NULL;
+    fake_ct_stop(k);
+    PASS();
+}
+
+TEST a_connection_read_both_families_refuse_is_an_error_with_a_code(void) {
+    fake_ct_t *k = fake_ct_start(&g_ct);
+    ASSERT(k != NULL);
+    fake_ct_fail_next_dump(k, EPERM);
+    fake_ct_fail_dump_of(k, AF_INET6, EPERM);
+    g_before_loop = give_ct;
+    harness_t *h = harness_start(false);
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(503, do_request("GET", "/api/v1/system/connections", NULL, &out));
+    ASSERT_STR_EQ("conntrack-denied", cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(out, "code")));
+    ASSERT(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(out, "error")) != NULL);
+    ASSERT(cJSON_GetObjectItemCaseSensitive(out, "connections") == NULL);
+    cJSON_Delete(out);
+    ASSERT_EQ(400, do_request("GET", "/api/v1/system/connections?scope=most", NULL, NULL));
+    harness_stop(h);
+    g_before_loop = NULL;
+    fake_ct_stop(k);
+    PASS();
+}
+
+TEST a_connection_read_the_table_overran_says_so(void) {
+    fake_ct_t *k = fake_ct_start(&g_ct);
+    ASSERT(k != NULL);
+    fake_ct_fail_next_dump(k, ENOBUFS);
+    fake_ct_fail_dump_of(k, AF_INET6, ENOBUFS);
+    g_before_loop = give_ct;
+    harness_t *h = harness_start(false);
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(503, do_request("GET", "/api/v1/system/connections", NULL, &out));
+    ASSERT_STR_EQ("conntrack-overflow", cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(out, "code")));
+    cJSON_Delete(out);
+    harness_stop(h);
+    g_before_loop = NULL;
+    fake_ct_stop(k);
+    PASS();
+}
+
+TEST a_connection_read_that_lost_one_family_answers_the_other_as_partial(void) {
+    fake_ct_t *k = fake_ct_start(&g_ct);
+    ASSERT(k != NULL);
+    const uint8_t cl[4] = {192, 0, 2, 10}, real[4] = {198, 51, 100, 7}, wan[4] = {192, 0, 2, 99};
+    fake_ct_add(k, AF_INET, cl, real, real, 0);
+    fake_ct_last_left_as(k, wan);
+    fake_ct_last_state(k, 0x0e, 3);
+    fake_ct_fail_dump_of(k, AF_INET6, EPERM);
+    g_before_loop = give_ct;
+    harness_t *h = harness_start(false);
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("GET", "/api/v1/system/connections?scope=all", NULL, &out));
+    ASSERT(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(out, "partial")));
+    ASSERT_EQ(1, (int)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(out, "shown")));
+    cJSON_Delete(out);
+    harness_stop(h);
+    g_before_loop = NULL;
+    fake_ct_stop(k);
+    PASS();
+}
+
+TEST a_client_that_leaves_mid_read_does_not_spoil_the_read(void) {
+    fake_ct_t *k = fake_ct_start(&g_ct);
+    ASSERT(k != NULL);
+    const uint8_t cl[4] = {192, 0, 2, 10}, real[4] = {198, 51, 100, 7}, wan[4] = {192, 0, 2, 99};
+    fake_ct_add(k, AF_INET, cl, real, real, 0);
+    fake_ct_last_left_as(k, wan);
+    fake_ct_last_state(k, 0x0e, 3);
+    fake_ct_delay_dumps(k, 200);
+    g_before_loop = give_ct;
+    harness_t *h = harness_start(false);
+    ASSERT(h != NULL);
+    int fd = connect_tcp(TEST_PORT);
+    ASSERT(fd >= 0);
+    const char *req = "GET /api/v1/system/connections?scope=all HTTP/1.1\r\nHost: x\r\n\r\n";
+    ASSERT_EQ((ssize_t)strlen(req), send(fd, req, strlen(req), 0));
+    struct timespec ts = {0, 100 * 1000 * 1000};
+    nanosleep(&ts, NULL);
+    close(fd);
+    nanosleep(&ts, NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("GET", "/api/v1/system/connections?scope=all", NULL, &out));
+    ASSERT_EQ(1, (int)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(out, "shown")));
+    ASSERT_EQ_FMT((size_t)2, fake_ct_dumps(k), "%zu");
+    cJSON_Delete(out);
+    harness_stop(h);
+    g_before_loop = NULL;
+    fake_ct_stop(k);
+    PASS();
+}
+
+TEST a_stop_during_a_read_waits_no_longer_than_the_read_s_budget(void) {
+    fake_ct_t *k = fake_ct_start(&g_ct);
+    ASSERT(k != NULL);
+    fake_ct_delay_dumps(k, 5000);
+    g_before_loop = give_ct;
+    harness_t *h = harness_start(false);
+    ASSERT(h != NULL);
+    bg_req_t r = {.path = "/api/v1/system/connections"};
+    pthread_t th;
+    ASSERT_EQ(0, pthread_create(&th, NULL, bg_request, &r));
+    struct timespec ts = {0, 100 * 1000 * 1000};
+    nanosleep(&ts, NULL);
+    int64_t t0 = mono_ms();
+    harness_stop(h);
+    pthread_join(th, NULL);
+    int64_t took = mono_ms() - t0;
+    g_before_loop = NULL;
+    cJSON_Delete(r.out);
+    fake_ct_stop(k);
+    ASSERT(r.status != 200);
+    ASSERT_LT(took, 2000);
+    PASS();
+}
+
+static const firc_id_t G_RULES = {{3, 3, 3, 3}};
+
+static void add_rule_group(harness_t *h) {
+    firc_group_t *g = named_group(G_RULES, "rules", "nwg0");
+    firc_rule_t *r = firc_rule_new();
+    firc_rule_set_type(r, "domain");
+    firc_strset(&r->rule, "hand.example");
+    r->enable = true;
+    r->id = (firc_id_t){{5, 5, 5, 5}};
+    firc_group_add_rule(g, r);
+    firc_group_list_t *l = firc_group_list_new();
+    l->id = (firc_id_t){{9, 9, 9, 9}};
+    firc_strset(&l->url, "https://a.example/1");
+    firc_id_t none = {0};
+    firc_sub_rules_push(&l->rules, "video.example", "namespace", true, none);
+    firc_sub_rules_push(&l->rules, "^stream[0-9]+\\.example$", "regex", true, none);
+    firc_group_add_list(g, l);
+    firc_app_add_group(h->app, g);
+}
+
+static const firc_id_t G_SLOW = {{6, 6, 6, 6}};
+
+static void add_slow_group(harness_t *h) {
+    firc_group_t *g = named_group(G_SLOW, "slow", "nwg0");
+    firc_group_list_t *l = firc_group_list_new();
+    l->id = (firc_id_t){{7, 7, 7, 7}};
+    firc_strset(&l->url, "https://a.example/slow");
+    firc_id_t none = {0};
+    char re[64];
+    for (int i = 0; i < 300000; i++) {
+        snprintf(re, sizeof re, "^r%d\\.example$", i);
+        firc_sub_rules_push(&l->rules, re, "regex", true, none);
+    }
+    firc_group_add_list(g, l);
+    firc_app_add_group(h->app, g);
+}
+
+TEST a_rule_lookup_queues_one_more_and_shares_one_for_the_same_name(void) {
+    g_before_loop = add_slow_group;
+    harness_t *h = harness_start(false);
+    ASSERT(h != NULL);
+    bg_req_t a = {.path = "/api/v1/system/connections/rule?group=06060606&name=none.example"};
+    bg_req_t b = {.path = "/api/v1/system/connections/rule?group=06060606&name=None.Example"};
+    bg_req_t q = {.path = "/api/v1/system/connections/rule?group=06060606&name=r299999.example"};
+    pthread_t ta, tb, tq;
+    struct timespec ts = {0, 20 * 1000 * 1000};
+    ASSERT_EQ(0, pthread_create(&ta, NULL, bg_request, &a));
+    nanosleep(&ts, NULL);
+    ASSERT_EQ(0, pthread_create(&tb, NULL, bg_request, &b));
+    nanosleep(&ts, NULL);
+    ASSERT_EQ(0, pthread_create(&tq, NULL, bg_request, &q));
+    nanosleep(&ts, NULL);
+    ASSERT_EQ(429, do_request("GET", "/api/v1/system/connections/rule?group=06060606&name=x.example", NULL, NULL));
+    pthread_join(ta, NULL);
+    pthread_join(tb, NULL);
+    pthread_join(tq, NULL);
+    ASSERT_EQ(404, a.status);
+    ASSERT_EQ(404, b.status);
+    ASSERT_EQ(200, q.status);
+    ASSERT_STR_EQ("^r299999\\.example$", cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(q.out, "rule")));
+    cJSON_Delete(a.out);
+    cJSON_Delete(b.out);
+    cJSON_Delete(q.out);
+    harness_stop(h);
+    g_before_loop = NULL;
+    PASS();
+}
+
+static const char *str_of(cJSON *o, const char *key) {
+    return cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(o, key));
+}
+
+TEST the_rule_a_name_matched_is_found_by_hand_or_in_a_list(void) {
+    g_before_loop = add_rule_group;
+    harness_t *h = harness_start(false);
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("GET", "/api/v1/system/connections/rule?group=03030303&name=Hand.Example", NULL, &out));
+    ASSERT_STR_EQ("hand.example", str_of(out, "rule"));
+    ASSERT_STR_EQ("domain", str_of(out, "type"));
+    ASSERT_EQ(NULL, cJSON_GetObjectItemCaseSensitive(out, "list"));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/system/connections/rule?group=03030303&name=a.video.example", NULL, &out));
+    ASSERT_STR_EQ("video.example", str_of(out, "rule"));
+    ASSERT_STR_EQ("namespace", str_of(out, "type"));
+    ASSERT_STR_EQ("09090909", str_of(out, "list"));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/system/connections/rule?group=03030303&name=stream42.example", NULL, &out));
+    ASSERT_STR_EQ("^stream[0-9]+\\.example$", str_of(out, "rule"));
+    ASSERT_STR_EQ("regex", str_of(out, "type"));
+    ASSERT_STR_EQ("09090909", str_of(out, "list"));
+    cJSON_Delete(out);
+    ASSERT_EQ(404, do_request("GET", "/api/v1/system/connections/rule?group=03030303&name=other.example", NULL, &out));
+    ASSERT_STR_EQ("no rule matches", str_of(out, "error"));
+    cJSON_Delete(out);
+    ASSERT_EQ(404, do_request("GET", "/api/v1/system/connections/rule?group=04040404&name=hand.example", NULL, &out));
+    ASSERT_STR_EQ("no such group", str_of(out, "error"));
+    cJSON_Delete(out);
+    ASSERT_EQ(400, do_request("GET", "/api/v1/system/connections/rule?group=xyz&name=hand.example", NULL, NULL));
+    ASSERT_EQ(400, do_request("GET", "/api/v1/system/connections/rule?group=03030303", NULL, NULL));
+    harness_stop(h);
+    g_before_loop = NULL;
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -2396,5 +2731,14 @@ int main(int argc, char **argv) {
     RUN_TEST(a_start_with_the_stats_off_allocates_nothing);
     RUN_TEST(a_switch_on_without_memory_stays_off);
     RUN_TEST(a_start_without_memory_is_turned_on_by_a_later_put);
+    RUN_TEST(a_connection_read_both_families_refuse_is_an_error_with_a_code);
+    RUN_TEST(a_connection_read_the_table_overran_says_so);
+    RUN_TEST(a_connection_read_that_lost_one_family_answers_the_other_as_partial);
+    RUN_TEST(a_client_that_leaves_mid_read_does_not_spoil_the_read);
+    RUN_TEST(a_stop_during_a_read_waits_no_longer_than_the_read_s_budget);
+    RUN_TEST(the_rule_a_name_matched_is_found_by_hand_or_in_a_list);
+    RUN_TEST(a_rule_lookup_queues_one_more_and_shares_one_for_the_same_name);
+    RUN_TEST(requests_during_a_read_share_it_and_a_fresh_answer_is_given_again);
+    RUN_TEST(a_slow_read_is_not_repeated_for_ten_times_its_length_in_either_scope);
     GREATEST_MAIN_END();
 }

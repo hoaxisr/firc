@@ -47,6 +47,7 @@ typedef struct firc_autolist_params {
     uint32_t fail_threshold;
     uint32_t fail_secs;
     uint32_t retrans_threshold;
+    bool keep_subdomains;
 } firc_autolist_params_t;
 
 typedef struct firc_autolist_flow {
@@ -152,6 +153,8 @@ void firc_autolist_bypass_seen(firc_autolist_t *a, const firc_ip_t *client, cons
                                int64_t now);
 
 /* Visible rows of both quotas, newest last_at first; out may be NULL to count. */
+const firc_autolist_addr_t *firc_autolist_address_at(const firc_autolist_t *a, int64_t now, size_t i);
+uint64_t firc_autolist_addr_stamp(const firc_autolist_addr_t *a);
 size_t firc_autolist_addresses(const firc_autolist_t *a, int64_t now, firc_autolist_addr_t *out, size_t cap);
 
 /* Hides the row for a day; false when no visible row has the key. */

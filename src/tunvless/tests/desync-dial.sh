@@ -127,7 +127,7 @@ start_tun() {
 exec 7<>"$tmp/in"
 
 start_tun "$tmp/mem.bin"
-check "nodeless desync tunnel reports ready" '{"type":"ready","dev":"dsd0","tcpPort":3600,"tcpPort6":0}' "$(grep '"ready"' "$EV" | head -1)"
+check "nodeless desync tunnel reports ready" '{"type":"ready","proto":1,"version":"'"$("$BIN" -V | sed 's/^tunvless //')"'","dev":"dsd0","tcpPort":3600,"tcpPort6":0}' "$(grep '"ready"' "$EV" | head -1)"
 check "the memory file is created at start" yes "$([ -s "$tmp/mem.bin" ] && echo yes || echo no)"
 check "a map command is acknowledged" '{"type":"map","count":1}' "$(grep '"type":"map"' "$EV" | head -1)"
 
@@ -155,6 +155,27 @@ check "a TLS flow through the redirect relays both ways" OK \
     "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT" 2>&1 | tail -n 1)"
 check "a second flow also relays" OK \
     "$(ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT" 2>&1 | tail -n 1)"
+
+HOLD='
+import socket, ssl, time
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+t = ctx.wrap_socket(socket.create_connection(("198.18.0.5", 443), 8), server_hostname="dsd.test")
+t.sendall(b"ping")
+print("UP" if t.recv(16) == b"ping" else "BAD", flush=True)
+time.sleep(4)
+'
+ip netns exec dsd-c timeout 20 python3 -I -c "$HOLD" >"$tmp/hold.out" 2>&1 &
+HP=$!
+wait_in "$tmp/hold.out" UP
+printf 'flows 41\n' >&7
+wait_in "$EV" '"type":"flowend","req":41'
+check "flows: the open desync flow is named by its client and its strategy" 1 \
+    "$(grep -cE '^flow 41 tcp 10\.77\.0\.1 [0-9]+ 198\.18\.0\.5 443 strategy [a-z0-9:_.-]+$' "$EV")"
+check "flows: the list ends with its count" '{"type":"flowend","req":41,"count":1}' \
+    "$(grep '"type":"flowend","req":41' "$EV")"
+wait "$HP" 2>/dev/null
 
 CLIENT_RAW='
 import socket
@@ -2123,6 +2144,51 @@ printf '%s\n' '--lua-desync=multisplit:pos=5' >"$tmp/strategies/aaa"
 TUN_EXTRA="--desync-strategies $tmp/strategies"
 start_tun "$tmp/memu.bin"
 TUN_EXTRA=""
+DSY_NAMES=o1.test=cut:5,o2.test=cut:5,o3.test=cut:5,o4.test=cut:5
+export DSY_NAMES
+start_peer srv
+unset DSY_NAMES
+first_try() {
+    grep -F "tunvless[debug]: desync $1: strategy " "$tmp/tun.log" | grep -vF ": strategy none " | grep -E ' (win|loss) ' |
+        head -n 1 | cut -d' ' -f5
+}
+wait_count_log() {
+    i=0
+    while [ $i -lt 50 ] && [ "$(grep -cxF "$2" "$tmp/tun.log")" -lt "$1" ]; do
+        sleep 0.2
+        i=$((i + 1))
+    done
+}
+printf 'aaa\n*\nseven\n' >"$tmp/strategies/.order"
+printf 'order\n' >&7
+wait_in "$tmp/tun.log" 'desync strategy order set'
+check "the_order_line_reads_the_file_again: once" 1 "$(grep -cxF 'tunvless[debug]: desync strategy order set' "$tmp/tun.log")"
+ip netns exec dsd-c timeout 30 python3 -I -c "$CLIENT_SRV" o1.test 1 30 >/dev/null 2>&1
+ip netns exec dsd-c timeout 30 python3 -I -c "$CLIENT_SRV" o2.test 1 30 >/dev/null 2>&1
+check "an_own_strategy_above_leads_on_every_new_name: the first name" user:aaa "$(first_try o1.test)"
+check "an_own_strategy_above_leads_on_every_new_name: the next name too" user:aaa "$(first_try o2.test)"
+printf 'aaa\naaa\n' >"$tmp/strategies/.order"
+printf 'order\n' >&7
+wait_in "$tmp/tun.log" 'desync strategy order not read'
+check "a_file_that_is_no_order_is_automatic: one warning" 1 \
+    "$(grep -cxF "tunvless[warn]: desync strategy order not read from $tmp/strategies/.order: Invalid argument; the order is automatic" "$tmp/tun.log")"
+printf 'aaa\n*\nseven\n' >"$tmp/strategies/.order"
+stop_tun
+L="$(wc -l <"$tmp/tun.log")"
+TUN_EXTRA="--desync-strategies $tmp/strategies"
+start_tun "$tmp/memu.bin"
+TUN_EXTRA=""
+check "an_order_on_disk_is_read_at_the_start: once" 1 \
+    "$(tail -n +$((L + 1)) "$tmp/tun.log" | grep -cxF 'tunvless[debug]: desync strategy order set')"
+ip netns exec dsd-c timeout 30 python3 -I -c "$CLIENT_SRV" o3.test 1 30 >/dev/null 2>&1
+check "an_order_on_disk_is_read_at_the_start: the own strategy above leads" user:aaa "$(first_try o3.test)"
+printf '*\naaa\nseven\n' >"$tmp/strategies/.order"
+printf 'order\n' >&7
+wait_count_log 3 'tunvless[debug]: desync strategy order set'
+ip netns exec dsd-c timeout 20 python3 -I -c "$CLIENT_SRV" o4.test 1 30 >/dev/null 2>&1
+check "an_own_strategy_below_waits_for_the_built_ins: a built-in plays first" 1 \
+    "$(first_try o4.test | grep -cE '^(golden|silver):')"
+rm -f "$tmp/strategies/.order"
 stop_tun
 check "user_row_follows_its_strategy: a strategy sorted before it moves the remembered row with it" "$ULAST" \
     "$(DUMP --users aaa,big,seven "$tmp/memu.bin" cut7.test top)"

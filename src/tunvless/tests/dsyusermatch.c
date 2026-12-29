@@ -1909,6 +1909,113 @@ static void put(const char *dir, const char *name, const char *text) {
     fclose(f);
 }
 
+static void render_order(const struct dsy_order *o, char *out, size_t cap) {
+    size_t at = 0;
+    out[0] = 0;
+    for (size_t i = 0; i <= o->n && at < cap; i++) {
+        if (i == o->above) at += (size_t)snprintf(out + at, cap - at, "|");
+        if (i < o->n) at += (size_t)snprintf(out + at, cap - at, "%s%s", o->names[i], i + 1 < o->n && i + 1 != o->above ? "," : "");
+    }
+}
+
+static void order_text(const char *what, const char *text, size_t len, int rc, const char *want) {
+    static struct dsy_order o;
+    char got[512], label[128];
+    memset(&o, 0x5a, sizeof o);
+    snprintf(label, sizeof label, "order %s: parsed", what);
+    check(label, rc, dsy_order_parse(text, len, &o));
+    if (rc) return;
+    render_order(&o, got, sizeof got);
+    snprintf(label, sizeof label, "order %s: names", what);
+    check_str(label, want, got);
+}
+
+#define ORDER_TEXT(what, lit, rc, want) order_text(what, lit, sizeof lit - 1, rc, want)
+
+static void an_order_is_one_name_per_line_and_a_star(void) {
+    ORDER_TEXT("above and below", "a\n*\nb\n", 0, "a|b");
+    ORDER_TEXT("crlf", "b\r\na\r\n*\r\n", 0, "b,a|");
+    ORDER_TEXT("no star is all above", "a\nb", 0, "a,b|");
+    ORDER_TEXT("empty lines", "\n\na\n\n*\n\n", 0, "a|");
+    ORDER_TEXT("a star alone", "*\n", 0, "|");
+    ORDER_TEXT("an empty file", "", 0, "|");
+    ORDER_TEXT("all below", "*\nx-1\ny_2\n", 0, "|x-1,y_2");
+    ORDER_TEXT("32 characters", "abcdefghijklmnopqrstuvwxyz012345\n", 0, "abcdefghijklmnopqrstuvwxyz012345|");
+    ORDER_TEXT("two stars", "a\n*\n*\n", -1, "");
+    ORDER_TEXT("a repeated name", "a\nb\na\n", -1, "");
+    ORDER_TEXT("a name on both sides", "a\n*\na\n", -1, "");
+    ORDER_TEXT("a capital", "A\n", -1, "");
+    ORDER_TEXT("33 characters", "abcdefghijklmnopqrstuvwxyz0123456\n", -1, "");
+    ORDER_TEXT("a space inside", "a b\n", -1, "");
+    ORDER_TEXT("a space before", " a\n", -1, "");
+    ORDER_TEXT("a lone cr inside", "a\rb\n", -1, "");
+    ORDER_TEXT("a zero byte", "a\n\0b\n", -1, "");
+    ORDER_TEXT("a zero byte after a name", "a\0\n", -1, "");
+    ORDER_TEXT("a dot file", ".order\n", -1, "");
+    ORDER_TEXT("two stars on a line", "**\n", -1, "");
+}
+
+#undef ORDER_TEXT
+
+static void an_order_has_room_for_256_names_in_16384_bytes(void) {
+    static char text[DSY_ORDER_TEXT_MAX + 2];
+    static struct dsy_order o;
+    size_t at = 0;
+    for (int i = 0; i < 256; i++) at += (size_t)snprintf(text + at, sizeof text - at, "n%d\n", i);
+    check("order 256 names: taken", 0, dsy_order_parse(text, at, &o));
+    check("order 256 names: all of them", 256, (long)o.n);
+    check_str("order 256 names: the last", "n255", o.names[255]);
+    at += (size_t)snprintf(text + at, sizeof text - at, "n256\n");
+    check("order 257 names: refused", -1, dsy_order_parse(text, at, &o));
+    memset(text, '\n', sizeof text);
+    check("order 16384 bytes: taken", 0, dsy_order_parse(text, DSY_ORDER_TEXT_MAX, &o));
+    check("order 16385 bytes: refused", -1, dsy_order_parse(text, DSY_ORDER_TEXT_MAX + 1, &o));
+}
+
+static void an_order_is_read_from_the_strategies_directory(void) {
+    char dir[] = "/tmp/dsyorderXXXXXX", path[64], got[64];
+    static struct dsy_order o;
+    static char big[DSY_ORDER_TEXT_MAX + 1];
+    if (!mkdtemp(dir)) {
+        check("order read: mkdtemp", 0, -1);
+        return;
+    }
+    snprintf(path, sizeof path, "%s/.order", dir);
+    check("order read: no directory given", 0, dsy_order_read(NULL, &o));
+    check("order read: no file", 0, dsy_order_read(dir, &o));
+    put(dir, ".order", "k\n*\nj\n");
+    check("order read: a file", 1, dsy_order_read(dir, &o));
+    render_order(&o, got, sizeof got);
+    check_str("order read: its names", "k|j", got);
+    put(dir, ".order", "*\n");
+    check("order read: a star alone is no order", 0, dsy_order_read(dir, &o));
+    put(dir, ".order", "");
+    check("order read: an empty file is no order", 0, dsy_order_read(dir, &o));
+    put(dir, ".order", "k\nk\n");
+    check("order read: a file that is no order", -1, dsy_order_read(dir, &o));
+    memset(big, '\n', sizeof big);
+    FILE *f = fopen(path, "w");
+    if (f) {
+        fwrite(big, 1, sizeof big, f);
+        fclose(f);
+    }
+    check("order read: over 16384 bytes", -1, dsy_order_read(dir, &o));
+    unlink(path);
+    put(dir, "real", "k\n");
+    if (symlink("real", path)) check("order read: symlink", 0, -1);
+    check("order read: a link is not followed", -1, dsy_order_read(dir, &o));
+    unlink(path);
+    mkdir(path, 0755);
+    check("order read: a directory", -1, dsy_order_read(dir, &o));
+    rmdir(path);
+    if (mkfifo(path, 0644)) check("order read: mkfifo", 0, -1);
+    check("order read: a fifo", -1, dsy_order_read(dir, &o));
+    unlink(path);
+    snprintf(path, sizeof path, "%s/real", dir);
+    unlink(path);
+    rmdir(dir);
+}
+
 static void scan_takes_the_first_32_valid(void) {
     char dir[] = "/tmp/dsyuserXXXXXX";
     char names[40][33];
@@ -3790,6 +3897,9 @@ int main(void) {
     names();
     scan_takes_the_first_32_valid();
     scan_skips_a_silver_duplicate();
+    an_order_is_one_name_per_line_and_a_star();
+    an_order_has_room_for_256_names_in_16384_bytes();
+    an_order_is_read_from_the_strategies_directory();
     dsy_cand_free(cand, ncand);
     return unit_done("dsyusermatch");
 }

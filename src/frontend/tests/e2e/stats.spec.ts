@@ -487,7 +487,7 @@ test.describe("DNS stats", () => {
     await setup(page, [EXAMPLE_GROUP, ADS_GROUP, LOW_GROUP]);
     let pop = await openBlock(page, "graph.facebook.com");
     await expect(pop.locator(".bp-warn")).toHaveText(
-      "сейчас этим именем владеет «Example Group» выше — блокировка не сработает, пока она выше",
+      "сейчас этот домен забирает «Example Group» выше — блокировка не сработает, пока она выше",
     );
     await page.keyboard.press("Escape");
     await expect(pop).toHaveCount(0);

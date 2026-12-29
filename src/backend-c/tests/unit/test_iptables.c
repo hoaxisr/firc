@@ -254,16 +254,16 @@ static void stage_dnsor(firc_ipt_t *ipt, const char *addr) {
     (void)add(ipt, "nat", "FIRC_DNSOR", line);
 }
 
-/* Catches: an incremental commit moving a jump someone put a rule above, or a full commit leaving it below. */
-TEST a_full_commit_puts_our_jumps_back_in_place(void) {
+TEST a_full_commit_or_one_over_a_rewritten_table_puts_our_jumps_back_in_place(void) {
     firc_fake_ipt_t *f;
     firc_ipt_t *ipt = engine(&f);
-    stage_dnsor(ipt, "192.168.1.1");
-    ASSERT_EQ_FMT(FIRC_OK, firc_ipt_commit(ipt), "%d");
     static const char *other[] = {"-i", "eth0", "-j", "ACCEPT"};
     static const char *ours[] = {"-j", "FIRC_DNSOR"};
-    const char *const *rules[2] = {other, ours};
-    size_t lens[2] = {4, 2};
+    const char *const *rules[] = {other, ours, other};
+    size_t lens[] = {4, 2, 4};
+    ASSERT_EQ(FIRC_OK, firc_fake_ipt_set_initial_rules(f, "nat", "PREROUTING", rules, lens, 1));
+    stage_dnsor(ipt, "192.168.1.1");
+    ASSERT_EQ_FMT(FIRC_OK, firc_ipt_commit(ipt), "%d");
     ASSERT_EQ(FIRC_OK, firc_fake_ipt_set_initial_rules(f, "nat", "PREROUTING", rules, lens, 2));
     char first[160];
     stage_dnsor(ipt, "192.168.1.2");
@@ -274,6 +274,11 @@ TEST a_full_commit_puts_our_jumps_back_in_place(void) {
     ASSERT_EQ_FMT(FIRC_OK, firc_ipt_commit_full(ipt), "%d");
     first_rule(f, "nat", "PREROUTING", first, sizeof(first));
     ASSERT_STR_EQm("a full commit puts it first", "-A PREROUTING -j FIRC_DNSOR", first);
+    ASSERT_EQ(FIRC_OK, firc_fake_ipt_set_initial_rules(f, "nat", "PREROUTING", rules, lens, 3));
+    stage_dnsor(ipt, "192.168.1.2");
+    ASSERT_EQ_FMT(FIRC_OK, firc_ipt_commit(ipt), "%d");
+    first_rule(f, "nat", "PREROUTING", first, sizeof(first));
+    ASSERT_STR_EQm("a rewritten table gets it first", "-A PREROUTING -j FIRC_DNSOR", first);
     ASSERT(has(f, "nat", "-A PREROUTING -i eth0 -j ACCEPT"));
     firc_ipt_free(ipt);
     PASS();
@@ -513,7 +518,7 @@ int main(int argc, char **argv) {
     RUN_TEST(registrations_do_not_outlive_their_commit);
     RUN_TEST(an_unchanged_staging_costs_no_read);
     RUN_TEST(a_commit_puts_back_what_a_rewrite_took);
-    RUN_TEST(a_full_commit_puts_our_jumps_back_in_place);
+    RUN_TEST(a_full_commit_or_one_over_a_rewritten_table_puts_our_jumps_back_in_place);
     RUN_TEST(a_cancel_between_tables_leaves_the_rest_owed);
     RUN_TEST(the_probe_chain_is_written_and_taken_away);
     RUN_TEST(a_patch_names_a_chain_its_table_has);

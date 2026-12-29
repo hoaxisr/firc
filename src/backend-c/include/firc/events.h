@@ -17,7 +17,8 @@
 #define FIRC_EVENT_SOURCE 16
 #define FIRC_EVENT_NAME 256
 #define FIRC_EVENT_GROUP_NAME 48
-#define FIRC_EVENT_REALS 4
+#define FIRC_EVENT_ADDRS 8
+#define FIRC_EVENT_ADDR_BYTES 128
 
 typedef enum firc_event_kind {
     FIRC_EVENT_LOG = 0,
@@ -72,10 +73,10 @@ typedef struct firc_event_dns {
     uint8_t decision;                /* firc_dns_decision_t */
     char group_id[FIRC_ID_STR_LEN];  /* "" when no group */
     char group_name[FIRC_EVENT_GROUP_NAME];
-    firc_ip_t fake;                  /* len 0: none put in the answer */
-    firc_ip_t reals[FIRC_EVENT_REALS];
-    uint8_t n_reals;
-    uint8_t resolver; /* firc_dns_resolver_t */
+    uint8_t resolver;
+    uint8_t n_addrs, fake_len, real_len;
+    uint8_t more;
+    uint8_t addrs[FIRC_EVENT_ADDR_BYTES];
 } firc_event_dns_t;
 
 /* A flow the capture judged not routed by firc; last_* is the recall's last answer for (client, name). */
@@ -105,11 +106,14 @@ typedef struct firc_event {
     } u;
 } firc_event_t;
 
-/* A bypass event shares the dns ring, so the union must not grow past 448 bytes. */
-_Static_assert(sizeof(firc_event_t) <= 448, "a bypass event must not grow the journal ring");
+_Static_assert(sizeof(firc_event_t) <= 496, "a bypass event must not grow the journal ring");
 
-/* Copies e into its kind's ring and stamps seq. Thread-safe; never allocates or logs. */
 void firc_event_put(firc_event_t *e);
+
+void firc_event_dns_add(firc_event_dns_t *d, const firc_ip_t *fake, const firc_ip_t *real);
+bool firc_event_dns_at(const firc_event_dns_t *d, size_t i, firc_ip_t *fake, firc_ip_t *real);
+
+uint64_t firc_event_last(void);
 
 /* Records a log event; source NULL or "" is fircd itself. */
 void firc_event_put_log(firc_log_level_t level, int64_t at, const char *source, const char *text);

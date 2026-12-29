@@ -46,6 +46,7 @@ struct firc_ipt {
     const char *refused_table;
     char report[512];
     size_t report_len;
+    bool healed;
 };
 
 static int table_index(const char *name) {
@@ -325,6 +326,7 @@ static firc_err_t write_regs(firc_ipt_t *ipt, int ti, const regs_t *t, bool full
         n++;
     }
     firc_xt_stage_t stage = {chains, n, ipt->prefix, full};
+    if (ipt->known[ti] && !firc_xt_shape_is(ipt->xt, k_tables[ti], &ipt->shape[ti])) { ipt->healed = true; }
     firc_err_t err = firc_xt_commit(ipt->xt, k_tables[ti], &stage, ipt->cancel);
     free(chains);
     return err;
@@ -608,6 +610,12 @@ bool firc_ipt_tables_moved(firc_ipt_t *ipt) {
     return false;
 }
 
+bool firc_ipt_take_healed(firc_ipt_t *ipt) {
+    bool healed = ipt != NULL && ipt->healed;
+    if (healed) { ipt->healed = false; }
+    return healed;
+}
+
 static firc_err_t commit_kind(firc_ipt_t *ipt, bool full) {
     if (ipt == NULL) { return FIRC_ERR_INVAL; }
     ipt->refusal = 0;
@@ -621,6 +629,7 @@ static firc_err_t commit_kind(firc_ipt_t *ipt, bool full) {
             FIRC_DEBUG("x_tables %s %s: changed since firc wrote it, read again", fam_name(ipt), k_tables[t]);
             written_drop(ipt, t);
             ipt->known[t] = false;
+            ipt->healed = true;
         }
     }
     bool due[N_TABLES];
@@ -645,7 +654,7 @@ static firc_err_t commit_kind(firc_ipt_t *ipt, bool full) {
         int t = steps[s].table;
         struct timespec t0;
         clock_gettime(CLOCK_MONOTONIC, &t0);
-        err = write_regs(ipt, t, steps[s].part ? &part : &ipt->staged[t], full);
+        err = write_regs(ipt, t, steps[s].part ? &part : &ipt->staged[t], full || !ipt->known[t]);
         report_add(ipt, steps[s].part ? "nat (first part)" : k_tables[t], ms_since(&t0), err);
         if (err != FIRC_OK) {
             ipt->refusal = firc_xt_refusal(ipt->xt);

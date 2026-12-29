@@ -34,7 +34,7 @@ static firc_ruleset_snapshot_t *make_snap(const gspec_t *g, size_t n) {
         }
         firc_rule_t *r = firc_rule_new();
         r->id = (firc_id_t){{g[i].id, 1, 0, 0}};
-        firc_strset(&r->type, "namespace");
+        firc_rule_set_type(r, "namespace");
         firc_strset(&r->rule, g[i].ns);
         r->enable = true;
         firc_group_add_rule(grp, r);

@@ -8,7 +8,7 @@
   import { addPicked, keepFocus, pressGuard } from "../dialog-guards.svelte";
   import { ownRows, strategies } from "../strategies.svelte";
   import { hostOf } from "../strategy-check.svelte";
-  import { search, slows, type Find, type SearchTunnel } from "../strategy-search.svelte";
+  import { search, type Find, type SearchTunnel } from "../strategy-search.svelte";
   import OtherCheck from "./OtherCheck.svelte";
   import StrategyCandidate from "./StrategyCandidate.svelte";
   import StrategyFootNotes from "./StrategyFootNotes.svelte";
@@ -18,7 +18,7 @@
   import { ChevronRight } from "../../../components/ui/icons";
   import type { StrategySet } from "../../../types";
   import { HttpError } from "../../../utils/fetcher";
-  import { reasonText, refusesTunnel } from "../strategies";
+  import { reasonText, refusesTunnel, slows } from "../strategies";
   import {
     alikeText,
     cellView,

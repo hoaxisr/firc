@@ -41,6 +41,7 @@ firc_err_t firc_autolist_svc_drain(firc_autolist_svc_t *s, int which);
 
 void firc_autolist_svc_counts(const firc_autolist_svc_t *s, uint64_t *failures, uint64_t *listed);
 
+const firc_autolist_addr_t *firc_autolist_svc_address_at(const firc_autolist_svc_t *s, size_t i);
 size_t firc_autolist_svc_addresses(const firc_autolist_svc_t *s, firc_autolist_addr_t *out, size_t cap);
 
 bool firc_autolist_svc_addr_dismiss(firc_autolist_svc_t *s, const firc_ip_t *server, uint8_t proto, uint16_t port);

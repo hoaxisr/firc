@@ -272,6 +272,25 @@ export function withoutStaleStrategies<
   };
 }
 
+export function lostByMove(
+  rules: { answer?: string; type?: string; strategy?: object; strategyError?: string }[],
+  from: { interface: string | string[] },
+  to: { interface: string | string[] },
+) {
+  const kept = (group: { interface: string | string[] }) =>
+    withoutStaleStrategies(withoutStaleAnswers({ interface: group.interface, rules })).rules;
+  const before = kept(from);
+  const after = kept(to);
+  const lost = (["answer", "strategy"] as const).map((field) => ({
+    field,
+    rows: before.flatMap((rule, i) => (rule[field] && !after[i][field] ? [i] : [])),
+  }));
+  return {
+    rules: new Set(lost.flatMap(({ rows }) => rows)).size,
+    fields: lost.flatMap(({ field, rows }) => (rows.length > 0 ? [field] : [])),
+  };
+}
+
 export function withoutStale<
   T extends {
     interface: string | string[];

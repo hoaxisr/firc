@@ -6,11 +6,13 @@
   import Tooltip from "../../../components/ui/Tooltip.svelte";
   import { t } from "../../../data/locale.svelte";
   import { GROUPS_STORE_CONTEXT, type GroupsStore } from "../groups.svelte";
+  import SiteLink from "./SiteLink.svelte";
 
   import { TriangleAlert } from "../../../components/ui/icons";
-  import { answerMode } from "../../../data/iface-choices";
+  import { answerMode, isSink } from "../../../data/iface-choices";
   import { RULE_TYPES, ruleTakesPorts, type ListRule } from "../../../types";
-  import { isSinkAnswer, VALIDATOP_MAP } from "../../../utils/rule-validators";
+  import { isSinkAnswer, siteUrl, VALIDATOP_MAP } from "../../../utils/rule-validators";
+  import { ifaceList } from "../iface-list";
 
   type Props = {
     rule: ListRule;
@@ -33,10 +35,11 @@
   }
 
   let overlap = $derived(store.ruleOverlap(rule.id));
-  let mode = $derived.by(() => {
-    const group = store.data.find((g) => g.id === group_id);
-    return group ? answerMode(group) : "none";
-  });
+  let group = $derived(store.data.find((g) => g.id === group_id));
+  let mode = $derived(group ? answerMode(group) : "none");
+  let site = $derived(
+    group && !ifaceList(group).some(isSink) ? siteUrl(rule.type, rule.rule) : null,
+  );
   let hostsGroup = $derived(mode === "hosts");
   let typeOptions = $derived(
     hostsGroup
@@ -79,8 +82,15 @@
     </div>
     <div class="list-rule-pattern" class:with-answers={mode !== "none"}>
       <div class="label">{t("Pattern")}</div>
-      <div class="list-rule-value pattern-value" class:unroutable={isPatternUnroutable()}>
-        {rule.rule}
+      <div class="pattern-field">
+        <div
+          class="list-rule-value pattern-value"
+          class:unroutable={isPatternUnroutable()}
+          title={rule.rule}
+        >
+          {rule.rule}
+        </div>
+        {#if site}<SiteLink href={site} />{/if}
       </div>
       {#if rule.answer && (hostsGroup || (mode === "routed" && !isSinkAnswer(rule.answer)))}
         <span class="list-rule-spec list-rule-answer">→ {rule.answer}</span>
@@ -144,6 +154,13 @@
     grid-column: 4;
   }
 
+  .pattern-field {
+    display: flex;
+    align-items: center;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
   .list-rule-value {
     border: none;
     background-color: transparent;
@@ -153,9 +170,7 @@
     border-bottom: 1px solid transparent;
     min-width: 0;
     padding: 2px 0;
-    min-height: 1.5rem;
-    display: flex;
-    align-items: center;
+    line-height: 1.5rem;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -167,7 +182,7 @@
     justify-content: flex-start;
   }
 
-  .list-rule-pattern.with-answers > .pattern-value {
+  .list-rule-pattern.with-answers > .pattern-field {
     flex: 0 1 19rem;
   }
 
@@ -296,8 +311,15 @@
       justify-content: flex-start;
     }
 
-    .list-rule-pattern > .list-rule-spec {
+    .list-rule-pattern > .list-rule-spec,
+    .list-rule-pattern > .changed-tag {
       grid-column: 2;
+      justify-self: start;
+    }
+
+    .list-rule-pattern > :global(:has(> .duplicate-indicator)) {
+      grid-column: 3;
+      grid-row: 1;
     }
 
     .list-rule-actions {

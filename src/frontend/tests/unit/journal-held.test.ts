@@ -23,6 +23,7 @@ const dns = (): JournalEvent => ({
   qtype: "A",
   rcode: "NOERROR",
   decision: "no-match",
+  fakes: [],
   reals: [],
 });
 const bypass = (): JournalEvent => ({

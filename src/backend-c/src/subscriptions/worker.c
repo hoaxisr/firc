@@ -9,6 +9,7 @@
 #include <time.h>
 
 #include "firc/listcache.h"
+#include "firc/listindex.h"
 #include "firc/log.h"
 #include "firc/sub_fetch.h"
 #include "firc/subparse.h"
@@ -175,6 +176,13 @@ typedef enum cache_outcome {
     CACHE_CANCELED,
 } cache_outcome_t;
 
+static void index_rules(const firc_sub_job_t *job, firc_sub_rules_t *rules)
+{
+    if (job->shell == NULL) { return; }
+    firc_sub_apply_overrides(job->shell, rules);
+    (void)firc_list_index(rules);
+}
+
 static cache_outcome_t cache_load(run_ctx_t *c, const char *dir, const char *key,
                                   firc_sub_event_t *res)
 {
@@ -209,6 +217,7 @@ static cache_outcome_t cache_load(run_ctx_t *c, const char *dir, const char *key
     res->unconstrained = st.unconstrained;
     res->result = FIRC_SUB_RESULT_PARSED;
     res->from_cache = true;
+    index_rules(c->job, &res->rules);
     res->cached_at = (int64_t)mtime;
     post(c, res);
     return CACHE_POSTED;
@@ -364,15 +373,13 @@ static void job_run(const firc_sub_job_t *job, const char *cache_dir, warned_set
 
     firc_sub_parse_stats_t st;
     firc_err_t perr = firc_sub_parse_rules_stats(body, len, &res->rules, &st, parse_progress, &c);
-    if (perr == FIRC_OK && cache_dir != NULL) {
-        cache_store(job, cache_dir, ws, key, body, len, res->hash);
-    }
-    free(body);
     if (perr == FIRC_ERR_CANCELED) {
+        free(body);
         firc_sub_event_free(res);
         return;
     }
     if (perr != FIRC_OK) {
+        free(body);
         res->result = FIRC_SUB_RESULT_ERROR;
         res->err = perr;
         res->why = st.why;
@@ -383,7 +390,12 @@ static void job_run(const firc_sub_job_t *job, const char *cache_dir, warned_set
     res->unconstrained = st.unconstrained;
 
     res->result = FIRC_SUB_RESULT_PARSED;
+    index_rules(job, &res->rules);
+    uint8_t hash[FIRC_SHA256_DIGEST_LEN];
+    memcpy(hash, res->hash, sizeof(hash));
     post(&c, res);
+    if (cache_dir != NULL) { cache_store(job, cache_dir, ws, key, body, len, hash); }
+    free(body);
 }
 
 void firc_sub_job_run(const firc_sub_job_t *job, const char *cache_dir, firc_cancel_t *cancel,
@@ -496,12 +508,19 @@ static bool same_list(const firc_sub_job_t *a, const firc_sub_job_t *b)
     return firc_id_equal(a->group_id, b->group_id) && firc_id_equal(a->list_id, b->list_id);
 }
 
+static void job_clear(firc_sub_job_t *job)
+{
+    free(job->url);
+    firc_group_list_free(job->shell);
+    job->url = NULL;
+    job->shell = NULL;
+}
+
 firc_err_t firc_sub_worker_enqueue(firc_sub_worker_t *w, firc_sub_job_t *job)
 {
     if (w == NULL || job == NULL || job->url == NULL) {
         if (job != NULL) {
-            free(job->url);
-            job->url = NULL;
+            job_clear(job);
         }
         return FIRC_ERR_INVAL;
     }
@@ -509,15 +528,14 @@ firc_err_t firc_sub_worker_enqueue(firc_sub_worker_t *w, firc_sub_job_t *job)
     pthread_mutex_lock(&w->mu);
     if (w->stopping) {
         pthread_mutex_unlock(&w->mu);
-        free(job->url);
-        job->url = NULL;
+        job_clear(job);
         return FIRC_ERR_STATE;
     }
 
     if (w->has_running && same_list(&w->running, job)) {
         /* already being fetched: a follow-up replaces any earlier one rather than queueing behind it */
         if (w->has_follow_up) {
-            free(w->follow_up.url);
+            job_clear(&w->follow_up);
         }
         w->follow_up = *job;
         w->has_follow_up = true;
@@ -531,21 +549,21 @@ firc_err_t firc_sub_worker_enqueue(firc_sub_worker_t *w, firc_sub_job_t *job)
         }
         if (slot < w->n_waiting) {
             /* the newer job's seq is the one that counts, so it replaces the older one in place */
-            free(w->waiting[slot].url);
+            job_clear(&w->waiting[slot]);
             w->waiting[slot] = *job;
         } else {
             /* a pending follow-up counts against capacity too, so the queue's bound stays constant */
             if (w->n_waiting + (w->has_follow_up ? 1u : 0u) >= w->cap) {
                 pthread_mutex_unlock(&w->mu);
-                free(job->url);
-                job->url = NULL;
+                job_clear(job);
                 return FIRC_ERR_LIMIT;
             }
             w->waiting[w->n_waiting++] = *job;
         }
     }
 
-    job->url = NULL; /* the worker owns it now */
+    job->url = NULL;
+    job->shell = NULL;
     pthread_cond_signal(&w->cv);
     pthread_mutex_unlock(&w->mu);
     return FIRC_OK;
@@ -577,7 +595,7 @@ static void *worker_main(void *arg)
         job_run(&w->running, w->cache_dir, &w->warned, &w->st, w->cancel, w->emit, w->ud);
 
         pthread_mutex_lock(&w->mu);
-        free(w->running.url);
+        job_clear(&w->running);
         memset(&w->running, 0, sizeof(w->running));
         w->has_running = false;
         pthread_cond_broadcast(&w->cv);
@@ -667,13 +685,13 @@ void firc_sub_worker_free(firc_sub_worker_t *w)
     }
 
     for (size_t i = 0; i < w->n_waiting; i++) {
-        free(w->waiting[i].url);
+        job_clear(&w->waiting[i]);
     }
     if (w->has_follow_up) {
-        free(w->follow_up.url);
+        job_clear(&w->follow_up);
     }
     if (w->has_running) {
-        free(w->running.url); /* only reachable if the thread never ran */
+        job_clear(&w->running);
     }
     free(w->waiting);
     pthread_cond_destroy(&w->cv);

@@ -1,0 +1,5 @@
+fircd is linked statically against libatomic from GCC.
+
+libatomic is free software under the GNU General Public License, version 3
+or later (the text is in LICENSE), with the GCC Runtime Library Exception,
+version 3.1: https://www.gnu.org/licenses/gcc-exception-3.1.html

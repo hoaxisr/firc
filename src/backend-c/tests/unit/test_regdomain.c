@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "firc/match.h"
 #include "firc/regdomain.h"
 
 static const char *reg(const char *host) {
@@ -104,6 +105,38 @@ TEST what_an_exclude_entry_may_be(void) {
     PASS();
 }
 
+static bool taken_as_a_rule(const char *name) {
+    return !firc_autolist_exclude_ok(name) || firc_rule_is_usable("namespace", name, NULL);
+}
+
+TEST what_an_exclude_entry_may_be_is_always_a_namespace_rule(void) {
+    char name[300];
+    int ok = 0;
+    for (int c = 1; c < 256; c++) {
+        static const char *const shapes[][2] = {
+            {"", ".example.com"}, {"a", "b.example.com"}, {"example.co", ""}, {"", ""}};
+        for (size_t k = 0; k < sizeof(shapes) / sizeof(shapes[0]); k++) {
+            snprintf(name, sizeof(name), "%s%c%s", shapes[k][0], c, shapes[k][1]);
+            ASSERTm(name, taken_as_a_rule(name));
+            ok += firc_autolist_exclude_ok(name);
+        }
+    }
+    ASSERT_EQm("38 characters in four places and a dot in the middle", 38 * 4 + 1, ok);
+    for (int label = 62; label <= 65; label++) {
+        snprintf(name, sizeof(name), "%.*s.example", label,
+                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        ASSERT_EQ(label <= 63, firc_autolist_exclude_ok(name));
+        ASSERT(taken_as_a_rule(name));
+    }
+    for (int len = 252; len <= 255; len++) {
+        for (int i = 0; i < len; i++) { name[i] = i % 50 == 49 ? '.' : 'a'; }
+        name[len] = '\0';
+        ASSERT_EQ(len <= 253, firc_autolist_exclude_ok(name));
+        ASSERT(taken_as_a_rule(name));
+    }
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -118,5 +151,6 @@ int main(int argc, char **argv) {
     RUN_TEST(names_without_a_registrable_part);
     RUN_TEST(an_exclude_holds_its_subdomains);
     RUN_TEST(what_an_exclude_entry_may_be);
+    RUN_TEST(what_an_exclude_entry_may_be_is_always_a_namespace_rule);
     GREATEST_MAIN_END();
 }

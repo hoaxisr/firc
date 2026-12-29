@@ -9,6 +9,7 @@
 #include "firc/hostsval.h"
 #include "firc/ifacename.h"
 #include "firc/ipset_to_link.h"
+#include "firc/listindex.h"
 #include "firc/resolver_addr.h"
 #include "firc/tunproto.h"
 #include "firc/utf8.h"
@@ -32,12 +33,35 @@ firc_rule_t *firc_rule_new(void)
     return calloc(1, sizeof(firc_rule_t));
 }
 
+static bool rule_type_shared(const char *type)
+{
+    return type != NULL && firc_rule_type_intern(type) == type;
+}
+
+static void rule_type_free(firc_rule_t *r)
+{
+    if (!rule_type_shared(r->type)) { free((void *)r->type); }
+}
+
+firc_err_t firc_rule_set_type(firc_rule_t *r, const char *type)
+{
+    const char *next = type;
+    if (firc_rule_type_index(type) != 0) {
+        next = firc_rule_type_intern(type);
+    } else if (type != NULL && (next = strdup(type)) == NULL) {
+        return FIRC_ERR_NOMEM;
+    }
+    rule_type_free(r);
+    r->type = next;
+    return FIRC_OK;
+}
+
 void firc_rule_free(firc_rule_t *r)
 {
     if (r == NULL) {
         return;
     }
-    free(r->type);
+    rule_type_free(r);
     free(r->rule);
     free(r->proto);
     free(r->ports);
@@ -262,7 +286,7 @@ firc_err_t firc_rule_dup(const firc_rule_t *r, firc_rule_t **out)
     d->id = r->id;
     d->enable = r->enable;
     d->autolist_by_domain = r->autolist_by_domain;
-    firc_err_t err = firc_strset(&d->type, r->type);
+    firc_err_t err = firc_rule_set_type(d, r->type);
     if (err == FIRC_OK) { err = firc_strset(&d->rule, r->rule); }
     if (err == FIRC_OK) { err = firc_strset(&d->proto, r->proto); }
     if (err == FIRC_OK) { err = firc_strset(&d->ports, r->ports); }
@@ -447,12 +471,30 @@ void firc_sub_rules_free(firc_sub_rules_t *rs)
     if (rs == NULL) {
         return;
     }
+    firc_list_index_drop(rs);
     free(rs->text);
     free(rs->v);
     memset(rs, 0, sizeof(*rs));
 }
 
-/* proto/ports non-empty (NULL and "" both mean none) selects the spec form */
+static uint64_t mix(uint64_t h)
+{
+    h = (h ^ (h >> 33)) * UINT64_C(0xff51afd7ed558ccd);
+    h = (h ^ (h >> 33)) * UINT64_C(0xc4ceb9fe1a85ec53);
+    return h ^ (h >> 33);
+}
+
+static uint64_t fnv(uint64_t h, const char *s, size_t n)
+{
+    for (size_t i = 0; i < n; i++) { h = (h ^ (uint8_t)s[i]) * UINT64_C(0x100000001b3); }
+    return h;
+}
+
+static uint64_t rule_hash(uint8_t type, const char *parts, size_t n)
+{
+    return mix(fnv((UINT64_C(0xcbf29ce484222325) ^ type) * UINT64_C(0x100000001b3), parts, n));
+}
+
 static firc_err_t push_parts(firc_sub_rules_t *rs, const char *text, const char *type, bool enable,
                              firc_id_t id, const char *proto, const char *ports, const char *answer)
 {
@@ -463,6 +505,7 @@ static firc_err_t push_parts(firc_sub_rules_t *rs, const char *text, const char 
     size_t ql = spec ? strlen(ports != NULL ? ports : "") + 1 : 0;
     size_t al = has_answer ? strlen(answer) + 1 : 0;
     size_t len = tl + pl + ql + al;
+    firc_list_index_drop(rs);
     if (rs->text_len + len > rs->text_cap) {
         size_t cap = rs->text_cap == 0 ? 4096 : rs->text_cap;
         while (cap < rs->text_len + len) {
@@ -500,6 +543,7 @@ static firc_err_t push_parts(firc_sub_rules_t *rs, const char *text, const char 
     r->type = r->list_type = firc_rule_type_index(type);
     r->enable = enable;
     r->flags = (uint8_t)((spec ? FIRC_SUB_RULE_HAS_SPEC : 0) | (has_answer ? FIRC_SUB_RULE_HAS_ANSWER : 0));
+    rs->digest += rule_hash((uint8_t)(r->type | (unsigned)r->flags << 4u), at, len);
     rs->text_len += len;
     rs->n++;
     return FIRC_OK;
@@ -564,6 +608,8 @@ firc_err_t firc_sub_rules_copy(firc_sub_rules_t *dst, const firc_sub_rules_t *sr
         memcpy(out.v, src->v, src->n * sizeof(*out.v));
         out.text_len = out.text_cap = src->text_len;
         out.n = out.cap = src->n;
+        out.digest = src->digest;
+        out.stamp = src->stamp;
     }
     firc_sub_rules_move(dst, &out);
     return FIRC_OK;
@@ -733,13 +779,61 @@ firc_err_t firc_group_list_set_override(firc_group_list_t *l, const firc_sub_rul
     return FIRC_OK;
 }
 
+static firc_sub_override_t *override_copy(const firc_sub_override_t *from)
+{
+    firc_sub_override_t *o = firc_sub_override_new();
+    if (o == NULL) { return NULL; }
+    if (firc_strset(&o->rule, from->rule) != FIRC_OK || firc_strset(&o->list_type, from->list_type) != FIRC_OK ||
+        firc_strset(&o->proto, from->proto) != FIRC_OK || firc_strset(&o->ports, from->ports) != FIRC_OK ||
+        firc_strset(&o->answer, from->answer) != FIRC_OK || firc_strset(&o->type, from->type) != FIRC_OK) {
+        firc_sub_override_free(o);
+        return NULL;
+    }
+    o->has_enable = from->has_enable;
+    o->enable = from->enable;
+    return o;
+}
+
+firc_err_t firc_group_list_copy_overrides(firc_group_list_t *dst, const firc_group_list_t *src)
+{
+    for (size_t i = 0; i < src->n_overrides; i++) {
+        firc_sub_override_t *o = override_copy(src->overrides[i]);
+        if (o == NULL || grow_array((void ***)&dst->overrides, dst->n_overrides) != FIRC_OK) {
+            firc_sub_override_free(o);
+            return FIRC_ERR_NOMEM;
+        }
+        dst->overrides[dst->n_overrides++] = o;
+    }
+    return FIRC_OK;
+}
+
+uint64_t firc_group_list_overrides_stamp(const firc_group_list_t *l)
+{
+    if (l->n_overrides == 0) { return 0; }
+    uint64_t h = UINT64_C(0xcbf29ce484222325);
+    for (size_t i = 0; i < l->n_overrides; i++) {
+        const firc_sub_override_t *o = l->overrides[i];
+        const char *parts[] = {o->rule, o->list_type, o->proto, o->ports, o->answer, o->type,
+                               !o->has_enable ? NULL : o->enable ? "1" : "0"};
+        for (size_t k = 0; k < sizeof(parts) / sizeof(parts[0]); k++) {
+            const char *p = parts[k] != NULL ? parts[k] : "";
+            h = fnv(h, p, strlen(p) + 1);
+        }
+    }
+    return mix(h);
+}
+
 void firc_sub_apply_overrides(const firc_group_list_t *l, firc_sub_rules_t *rules)
 {
-    if (l == NULL || rules == NULL || l->n_overrides == 0) {
-        return;
-    }
-    /* linear in both rules and overrides: the override set is small, a lookup structure would cost more to build */
+    uint64_t stamp = firc_group_list_overrides_stamp(l);
+    if (rules->stamp == stamp) { return; }
+    firc_list_index_drop(rules);
+    rules->stamp = stamp;
     for (size_t i = 0; i < rules->n; i++) {
+        rules->v[i].type = rules->v[i].list_type;
+        rules->v[i].enable = true;
+    }
+    for (size_t i = 0; l->n_overrides > 0 && i < rules->n; i++) {
         firc_sub_rule_key_t key = {.text = firc_sub_rules_text(rules, i),
                                    .list_type = firc_sub_rules_list_type(rules, i),
                                    .proto = firc_sub_rules_proto(rules, i),
@@ -786,6 +880,7 @@ firc_err_t firc_app_config_init_defaults(firc_app_config_t *c)
     c->autolist.fail_time = 60 * FIRC_DURATION_SEC;
     c->autolist.retrans_threshold = 3;
     c->autolist.recheck = false;
+    c->autolist.keep_subdomains = false;
     c->autolist.recheck_interval = 6 * 3600 * FIRC_DURATION_SEC;
 
     firc_err_t err;

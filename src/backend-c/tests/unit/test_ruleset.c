@@ -255,12 +255,11 @@ TEST a_rebuilt_rule_array_shares_the_rest_in_order(void) {
     PASS();
 }
 
-/* catches: a field left out of the copy, or a string shared with the original */
-TEST a_duplicated_rule_has_every_field_in_strings_of_its_own(void) {
+TEST a_duplicated_rule_shares_only_the_name_of_a_known_type(void) {
     firc_rule_t *r = firc_rule_new();
     ASSERT(r != NULL);
     r->id = (firc_id_t){{1, 2, 3, 4}};
-    ASSERT_EQ(FIRC_OK, firc_strset(&r->type, "subnet"));
+    ASSERT_EQ(FIRC_OK, firc_rule_set_type(r, "subnet"));
     ASSERT_EQ(FIRC_OK, firc_strset(&r->rule, "10.0.0.0/8"));
     r->enable = true;
     ASSERT_EQ(FIRC_OK, firc_strset(&r->proto, "tcp"));
@@ -276,8 +275,15 @@ TEST a_duplicated_rule_has_every_field_in_strings_of_its_own(void) {
     const char *b[] = {d->type, d->rule, d->proto, d->ports, d->comment, d->autolist};
     for (size_t i = 0; i < 6; i++) {
         ASSERT_STR_EQ(a[i], b[i]);
-        ASSERT(a[i] != b[i]);
+        ASSERT(i == 0 ? a[i] == b[i] : a[i] != b[i]);
     }
+    firc_rule_free(d);
+    ASSERT_EQ(FIRC_OK, firc_rule_set_type(r, "of no kind"));
+    ASSERT_EQ(FIRC_OK, firc_rule_dup(r, &d));
+    ASSERT_STR_EQ("of no kind", d->type);
+    ASSERT(r->type != d->type);
+    ASSERT_EQ(FIRC_OK, firc_rule_set_type(r, "domain"));
+    ASSERT_STR_EQ("domain", r->type);
     firc_rule_free(r);
     r = firc_rule_new();
     ASSERT(r != NULL);
@@ -1157,7 +1163,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_ruleset_started_blocked_writes_no_default);
     RUN_TEST(a_list_with_an_unusable_entry_routes_nothing);
     RUN_TEST(a_hosts_group_is_never_configured_into_the_kernel);
-    RUN_TEST(a_duplicated_rule_has_every_field_in_strings_of_its_own);
+    RUN_TEST(a_duplicated_rule_shares_only_the_name_of_a_known_type);
     RUN_TEST(a_rebuilt_rule_array_shares_the_rest_in_order);
     GREATEST_MAIN_END();
 }

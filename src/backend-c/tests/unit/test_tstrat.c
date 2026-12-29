@@ -1487,6 +1487,155 @@ TEST strat_dir_follows_the_env(void)
     PASS();
 }
 
+static const char *order_file(void)
+{
+    static char text[512];
+    char path[256];
+    snprintf(path, sizeof path, "%s/.order", dir);
+    FILE *f = fopen(path, "r");
+    if (f == NULL)
+        return "<none>";
+    size_t n = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    text[n] = 0;
+    return text;
+}
+
+static void put_order_file(const char *text)
+{
+    char path[256];
+    snprintf(path, sizeof path, "%s/.order", dir);
+    FILE *f = fopen(path, "w");
+    fputs(text, f);
+    fclose(f);
+}
+
+static int order(const char *const *above, size_t na, const char *const *below, size_t nb)
+{
+    const char *all[8];
+    memset(&no, 0, sizeof no);
+    for (size_t i = 0; i < na + nb; i++)
+        all[i] = i < na ? above[i] : below[i - na];
+    return firc_strat_order_put(dir, all, na + nb, na, &no);
+}
+
+TEST an_order_is_written_as_lines_around_a_star(void)
+{
+    char path[256];
+    struct stat st;
+    put("a", OK_A);
+    put("b", OK_B);
+    put("broken", BAD_ARG);
+    ASSERT_EQ(204, order((const char *const[]){"broken", "a"}, 2, (const char *const[]){"b"}, 1));
+    ASSERT_STR_EQ("broken\na\n*\nb\n", order_file());
+    snprintf(path, sizeof path, "%s/.order", dir);
+    ASSERT_EQ(0, stat(path, &st));
+    ASSERT_EQ(0644, st.st_mode & 07777);
+    ASSERT_EQ(204, order(NULL, 0, (const char *const[]){"a"}, 1));
+    ASSERT_STR_EQ("*\na\n", order_file());
+    ASSERT_EQ(204, order((const char *const[]){"b"}, 1, NULL, 0));
+    ASSERT_STR_EQ("b\n*\n", order_file());
+    snprintf(path, sizeof path, "%s/..order.tmp", dir);
+    ASSERT_EQ(-1, access(path, F_OK));
+    ASSERT_EQ(204, order(NULL, 0, NULL, 0));
+    ASSERT_STR_EQ("<none>", order_file());
+    ASSERT_EQ(204, order(NULL, 0, NULL, 0));
+    PASS();
+}
+
+TEST an_order_takes_only_the_names_the_list_gives(void)
+{
+    put("a", OK_A);
+    put("b", OK_B);
+    put("Bad", OK_A);
+    ASSERT_EQ(204, order((const char *const[]){"b"}, 1, (const char *const[]){"a"}, 1));
+    ASSERT_EQ(400, order((const char *const[]){"Bad"}, 1, NULL, 0));
+    ASSERT_STR_EQ("name", no.code);
+    ASSERT_STR_EQ("Bad", no.arg);
+    ASSERT_STR_EQ("name must match ^[a-z0-9][a-z0-9_-]{0,31}$", no.why);
+    ASSERT_EQ(400, order((const char *const[]){"b", "a"}, 2, (const char *const[]){"a"}, 1));
+    ASSERT_STR_EQ("twice", no.code);
+    ASSERT_STR_EQ("a", no.arg);
+    ASSERT_STR_EQ("a is given twice", no.why);
+    ASSERT_EQ(400, order((const char *const[]){"b", "zz"}, 2, NULL, 0));
+    ASSERT_STR_EQ("unknown", no.code);
+    ASSERT_STR_EQ("zz", no.arg);
+    ASSERT_STR_EQ("no strategy named zz", no.why);
+    ASSERT_EQ(400, order(NULL, 0, (const char *const[]){".order"}, 1));
+    ASSERT_STR_EQ("name", no.code);
+    ASSERT_STR_EQ("b\n*\na\n", order_file());
+    PASS();
+}
+
+TEST a_failed_write_keeps_the_old_order(void)
+{
+    char path[256];
+    put("a", OK_A);
+    put("b", OK_B);
+    ASSERT_EQ(204, order((const char *const[]){"a"}, 1, (const char *const[]){"b"}, 1));
+    snprintf(path, sizeof path, "%s/..order.tmp", dir);
+    ASSERT_EQ(0, mkdir(path, 0755));
+    snprintf(path, sizeof path, "%s/..order.tmp/x", dir);
+    FILE *f = fopen(path, "w");
+    ASSERT(f != NULL);
+    fclose(f);
+    ASSERT_EQ(500, order((const char *const[]){"b"}, 1, NULL, 0));
+    ASSERT_STR_EQ("io", no.code);
+    ASSERT_STR_EQ("a\n*\nb\n", order_file());
+    PASS();
+}
+
+TEST a_failed_rename_leaves_no_temp_behind(void)
+{
+    char path[256];
+    put("a", OK_A);
+    snprintf(path, sizeof path, "%s/.order", dir);
+    ASSERT_EQ(0, mkdir(path, 0755));
+    snprintf(path, sizeof path, "%s/.order/x", dir);
+    FILE *f = fopen(path, "w");
+    ASSERT(f != NULL);
+    fclose(f);
+    ASSERT_EQ(500, order((const char *const[]){"a"}, 1, NULL, 0));
+    ASSERT_STR_EQ("io", no.code);
+    snprintf(path, sizeof path, "%s/..order.tmp", dir);
+    ASSERT_EQ(-1, access(path, F_OK));
+    PASS();
+}
+
+TEST deleting_a_strategy_drops_its_line(void)
+{
+    char why[256];
+    put("a", OK_A);
+    put("b", OK_B);
+    put("c", G1);
+    ASSERT_EQ(204, order((const char *const[]){"c", "a"}, 2, (const char *const[]){"b"}, 1));
+    ASSERT_EQ(204, del(dir, "a", why, sizeof why));
+    ASSERT_STR_EQ("c\n*\nb\n", order_file());
+    ASSERT_EQ(204, del(dir, "b", why, sizeof why));
+    ASSERT_STR_EQ("c\n*\n", order_file());
+    put("d", OK_A);
+    put_order_file("d\nd\n");
+    ASSERT_EQ(204, del(dir, "d", why, sizeof why));
+    ASSERT_STR_EQ("d\nd\n", order_file());
+    put_order_file("c\r\n");
+    ASSERT_EQ(204, del(dir, "c", why, sizeof why));
+    ASSERT_STR_EQ("<none>", order_file());
+    PASS();
+}
+
+TEST the_order_file_is_no_strategy(void)
+{
+    put("a", OK_A);
+    size_t before = list();
+    ASSERT(before != (size_t)-1);
+    ASSERT_EQ(204, order((const char *const[]){"a"}, 1, NULL, 0));
+    firc_strat_store_drop();
+    ASSERT_EQ(before, list());
+    ASSERT(by_name("a") != NULL);
+    ASSERT_EQ(NULL, by_name(".order"));
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -1566,5 +1715,11 @@ int main(int argc, char **argv)
     RUN_TEST(a_refused_quic_file_is_still_for_quic);
     RUN_TEST(a_scan_with_a_read_error_is_not_kept);
     RUN_TEST(a_crowd_of_files_is_not_kept);
+    RUN_TEST(an_order_is_written_as_lines_around_a_star);
+    RUN_TEST(an_order_takes_only_the_names_the_list_gives);
+    RUN_TEST(a_failed_write_keeps_the_old_order);
+    RUN_TEST(a_failed_rename_leaves_no_temp_behind);
+    RUN_TEST(deleting_a_strategy_drops_its_line);
+    RUN_TEST(the_order_file_is_no_strategy);
     GREATEST_MAIN_END();
 }

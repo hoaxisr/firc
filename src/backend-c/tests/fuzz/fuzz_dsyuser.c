@@ -60,11 +60,25 @@ static void one(const char *text, size_t cap) {
     if (rc == 0 && (cap != 1 || cand[0].state != DSY_CAND_OK || cand[0].u.ident != u.ident)) { abort(); }
 }
 
+static struct dsy_order order;
+
+static void ordered(const uint8_t *data, size_t size) {
+    int rc = dsy_order_parse((const char *)data, size, &order);
+    if ((rc != 0 && rc != -1) || order.above > order.n || order.n > DSY_ORDER_NAMES_MAX || (rc && order.n)) { abort(); }
+    for (size_t i = 0; i < order.n; i++) {
+        if (!dsy_user_name_ok(order.names[i])) { abort(); }
+        for (size_t k = 0; k < i; k++) {
+            if (!strcmp(order.names[k], order.names[i])) { abort(); }
+        }
+    }
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     char *text = malloc(size + 1);
     size_t cap = size % 8 ? DSY_SPLIT_MAX : 3, n = 0;
     struct dsy_user u;
     if (!text) { return 0; }
+    ordered(data, size);
     memcpy(text, data, size);
     text[size] = '\0';
     memset(cand, 0xA5, sizeof *cand);

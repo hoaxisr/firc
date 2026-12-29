@@ -199,7 +199,7 @@ BODY {"groups":[{"active":"eth0","cloudflare":false,"devices":{"allow":[],"deny"
 ---
 STEP 41 GET /api/v1/groups/40404040/lists/41414141/rules
 STATUS 200
-BODY {"matched":2,"offset":0,"rules":[{"enable":true,"id":"<SUBRULE-0>","rule":"one.example","type":"namespace"},{"enable":true,"id":"<SUBRULE-1>","rule":"two.example","type":"namespace"}],"total":2}
+BODY {"matched":2,"offset":0,"rules":[{"enable":true,"id":"<PREVIEWRULE-0>","rule":"one.example","type":"namespace"},{"enable":true,"id":"<PREVIEWRULE-1>","rule":"two.example","type":"namespace"}],"total":2}
 ---
 STEP 42 GET /api/v1/groups/40404040/lists/deadbeef/rules
 STATUS 404
@@ -268,7 +268,7 @@ BODY {"tunnels":[{"active":["A"],"backoffS":"<LIVE>","device":"tunvless0","enabl
 STEP 57 POST /api/v1/tunnels/preview
 REQBODY {"tunnel":{"description":"PRAW-1","device":"tunvless0","exclude":[],"filter":"^(NL|DE)-","id":"t1","order":["0000000b:DE-1"],"sources":[{"id":"0000000a","kind":"link","link":"vless://00000000-0000-4000-8000-000000000001@a.example.invalid:443?security=none#A"},{"headers":{"X-Device-OS":""},"id":"0000000b","interval":3600,"kind":"subscription","name":"Stub","url":"http://127.0.0.1:18099/tunnels-sub.txt?token=fake"}]}}
 STATUS 200
-BODY {"matched":4,"nodes":[{"excluded":false,"isNew":false,"key":"0000000b:DE-1","name":"DE-1","overCap":false,"skipReason":"","source":"Stub"},{"excluded":false,"isNew":true,"key":"0000000a:A","name":"A","overCap":false,"skipReason":"","source":"link"},{"excluded":false,"isNew":true,"key":"0000000b:NL-1","name":"NL-1","overCap":false,"skipReason":"","source":"Stub"},{"excluded":false,"isNew":true,"key":"0000000b:NL-2","name":"NL-2","overCap":false,"skipReason":"","source":"Stub"}],"subscriptions":[{"cached":true,"name":"Stub"}],"total":4}
+BODY {"matched":4,"nodes":[{"excluded":false,"info":{"host":"de-1.example.invalid","port":443,"proto":"vless","security":"none","transport":"tcp"},"isNew":false,"key":"0000000b:DE-1","name":"DE-1","overCap":false,"skipReason":"","source":"Stub"},{"excluded":false,"info":{"host":"a.example.invalid","port":443,"proto":"vless","security":"none","transport":"tcp"},"isNew":true,"key":"0000000a:A","name":"A","overCap":false,"skipReason":"","source":"link"},{"excluded":false,"info":{"host":"nl-1.example.invalid","port":443,"proto":"vless","security":"none","transport":"tcp"},"isNew":true,"key":"0000000b:NL-1","name":"NL-1","overCap":false,"skipReason":"","source":"Stub"},{"excluded":false,"info":{"host":"nl-2.example.invalid","port":443,"proto":"vless","security":"none","transport":"tcp"},"isNew":true,"key":"0000000b:NL-2","name":"NL-2","overCap":false,"skipReason":"","source":"Stub"}],"subscriptions":[{"cached":true,"name":"Stub"}],"total":4}
 ---
 STEP 58 POST /api/v1/tunnels/preview
 REQBODY {"tunnel":{"description":"PRAW-1","device":"tunvless0","exclude":[],"filter":"(","id":"t1","order":["0000000b:DE-1"],"sources":[{"id":"0000000a","kind":"link","link":"vless://00000000-0000-4000-8000-000000000001@a.example.invalid:443?security=none#A"},{"headers":{"X-Device-OS":""},"id":"0000000b","interval":3600,"kind":"subscription","name":"Stub","url":"http://127.0.0.1:18099/tunnels-sub.txt?token=fake"}]}}

@@ -55,6 +55,10 @@ firc_err_t firc_matcher_add(firc_matcher_t *m, const char *type, const char *rul
 /* Keeps a pointer to domain/namespace text instead of copying; text must outlive the matcher unchanged. */
 firc_err_t firc_matcher_add_borrowed(firc_matcher_t *m, const char *type, const char *rule);
 
+firc_err_t firc_matcher_reserve(firc_matcher_t *m, size_t domains, size_t namespaces);
+
+firc_err_t firc_matcher_add_part(firc_matcher_t *m, firc_matcher_t *part);
+
 bool firc_matcher_match(firc_matcher_t *m, const char *domain);
 
 #endif /* FIRC_MATCH_H */

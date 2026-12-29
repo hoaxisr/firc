@@ -51,12 +51,14 @@ XTABLES_SRCS := \
 # No external library dependencies.
 CORE_SRCS := \
     src/util/err.c \
+    src/util/runsort.c \
     src/util/disabled_flag.c \
     src/util/ready_fd.c \
     src/util/atomic_write.c \
     src/util/queue.c \
     src/util/bytebuf.c \
     src/util/cancel.c \
+    src/util/stamp.c \
     src/util/rand.c \
     src/util/instance_lock.c \
     src/util/spawn.c \
@@ -71,6 +73,7 @@ CORE_SRCS := \
     src/logging/logrep.c \
     src/platform/loop.c \
     src/platform/kmod.c \
+    src/platform/pages.c \
     src/dns/wire.c \
     src/netlink/nlattr_iter.c \
     src/dns/rewrite.c \
@@ -111,6 +114,8 @@ CONFIG_SRCS := \
     src/rules/match.c \
     src/rules/hostsval.c \
     src/rules/hosts.c \
+    src/rules/listindex.c \
+    src/rules/subnets.c \
     src/rules/snapshot.c \
     src/rules/devices.c \
     src/subscriptions/subparse.c \
@@ -155,8 +160,10 @@ API_SRCS := \
     src/api/app.c \
     src/api/groups.c \
     src/api/system.c \
+    src/api/connections.c \
     src/api/settings_api.c \
     src/api/capture.c \
+    src/api/changes.c \
     src/api/staticfiles.c \
     src/api/group_lists.c \
     src/api/list_catalog.c \
@@ -180,6 +187,7 @@ TUNNELS_SRCS := \
     src/tunnels/tunsup.c \
     src/tunnels/tunnet.c \
     src/tunnels/tunrun.c \
+    src/tunnels/tunstamp.c \
     src/tunnels/tunnodes.c \
     src/tunnels/tunsubs.c \
     src/tunnels/tunprobe.c \
@@ -266,6 +274,7 @@ INTERFACES_SRCS := \
     src/interfaces/ifcheck.c \
     src/interfaces/ifwatch.c \
     src/interfaces/keenetic_rci.c \
+    src/interfaces/ownnets.c \
     src/interfaces/keenetic_policy.c \
     src/interfaces/keenetic_resolvers.c \
     src/interfaces/opkgtun.c \
@@ -462,7 +471,7 @@ $(BUILDDIR)/tests/test_tfiles: tests/unit/test_tfiles.c $(LIB_OBJS) $(TEST_SUPPO
 	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) $(TFILES_WRAP) -o $@ $< \
 	    $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
 
-STRATEGIES_API_WRAP := -Wl,--wrap=firc_tunrun_restart_desync,--wrap=firc_tunrun_desync_own,--wrap=cJSON_CreateObject,--wrap=firc_tunrun_config,--wrap=firc_tunrun_mark_of,--wrap=firc_stratcheck_start,--wrap=firc_stratcheck_find,--wrap=firc_stratcheck_finds,--wrap=firc_stratcheck_view
+STRATEGIES_API_WRAP := -Wl,--wrap=firc_tunrun_restart_desync,--wrap=firc_tunrun_desync_order,--wrap=firc_tunrun_desync_own,--wrap=cJSON_CreateObject,--wrap=firc_tunrun_config,--wrap=firc_tunrun_mark_of,--wrap=firc_stratcheck_start,--wrap=firc_stratcheck_find,--wrap=firc_stratcheck_finds,--wrap=firc_stratcheck_view
 
 $(BUILDDIR)/tests/test_strategies_api: tests/unit/test_strategies_api.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
 	@mkdir -p $(dir $@)
@@ -535,6 +544,7 @@ routing: $(ROUTECHECK)
 	FIRC_ROUTECHECK=$(abspath $(ROUTECHECK)) sh tests/routing/run_barrier_routing.sh
 	FIRC_ROUTECHECK=$(abspath $(ROUTECHECK)) sh tests/routing/run_egress_routing.sh
 	FIRC_ROUTECHECK=$(abspath $(ROUTECHECK)) sh tests/routing/run_wan_in_routing.sh
+	FIRC_ROUTECHECK=$(abspath $(ROUTECHECK)) sh tests/routing/run_wide_lan_routing.sh
 	FIRC_ROUTECHECK=$(abspath $(ROUTECHECK)) sh tests/routing/run_local_rst_routing.sh
 	FIRC_ROUTECHECK=$(abspath $(ROUTECHECK)) sh tests/routing/run_xt_nat.sh v4
 	FIRC_ROUTECHECK=$(abspath $(ROUTECHECK)) sh tests/routing/run_xt_nat.sh v6

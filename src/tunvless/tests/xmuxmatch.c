@@ -1650,6 +1650,118 @@ static void t_overflow_by_stream_cap(void) {
     gl_end();
 }
 
+static void t_overflow_by_a_spent_window(void) {
+    gl_begin(0);
+    struct tr_node n = gl_node(g_p.port, "xmux.maxConnections=1\n");
+    gl_attach(0, &n, g_key);
+    UNTIL(gl_ready(0) && P_NSID(0) == 1);
+    turns(5);
+    struct xconn *x = g_t[0].xh.f.one.x;
+    int32_t win = x->h2.send_win_conn;
+    x->h2.send_win_conn = 1482;
+    check("spent window: a new flow does not take the link", XA_WAIT, gl_attach(1, &n, g_key));
+    UNTIL(gl_ready(1) && P_ACCEPTS() == 2);
+    check("spent window: it has a link of its own", 1, g_t[1].xh.f.one.x && g_t[1].xh.f.one.x != x);
+    check("spent window: and is served", 1, gl_echo(1, "past"));
+    x->h2.send_win_conn = 1483;
+    check("spent window: an MSS free, the link is used again", XA_READY, gl_attach(2, &n, g_key));
+    check("spent window: the first one", 1, g_t[2].xh.f.one.x == x);
+    x->h2.send_win_conn = 0;
+    int waits = gl_attach(3, &n, g_key);
+    check("spent window: the other link is taken", 1, waits == XA_READY && g_t[3].xh.f.one.x == g_t[1].xh.f.one.x);
+    x->h2.send_win_conn = win;
+    gl_end();
+}
+
+static struct xconn *spent_link(int i, const struct tr_node *n) {
+    gl_attach(i, n, g_key);
+    UNTIL(gl_ready(i) && P_NSID(i) >= 1);
+    turns(5);
+    struct xconn *x = g_t[i].xh.f.one.x;
+    if (x) x->h2.send_win_conn = 1000;
+    return x;
+}
+
+static void no_more_dials(void) {
+    P_SET(shut, 1);
+    UNTIL(p_get(12, 0, 0) < 0);
+}
+
+static void t_extra_dial_fails_link_kept(void) {
+    gl_begin(0);
+    struct tr_node n = gl_node(g_p.port, "xmux.maxConnections=1\nxmux.hMaxRequestTimes=2\n");
+    struct xconn *x = spent_link(0, &n);
+    struct xm_client *cl = g_t[0].xh.f.cl;
+    no_more_dials();
+    check("extra dial: a new flow waits for a second link", XA_WAIT, gl_attach(1, &n, g_key));
+    UNTIL(done_rc(1) != 1);
+    check("extra dial: it failed, the flow has the live link", 1, !done_rc(1) && g_t[1].xh.f.one.x == x);
+    check("extra dial: one dial for it", 2, g_jobs);
+    check("extra dial: the client is kept", 0, cl->closed);
+    check("extra dial: and runs both flows, one request each", 1, cl->running == 2 && cl->left_requests == 0);
+    check("extra dial: the flow is served", 1, gl_echo(1, "kept"));
+    gl_end();
+}
+
+static void t_extra_dial_fails_next_flows(void) {
+    gl_begin(0);
+    struct tr_node n = gl_node(g_p.port, "xmux.maxConnections=1\n");
+    struct xconn *x = spent_link(0, &n), *y = spent_link(1, &n);
+    check("after a failed dial: two links", 1, x && y && x != y);
+    no_more_dials();
+    check("after a failed dial: both spent, a third is tried", XA_WAIT, gl_attach(2, &n, g_key));
+    UNTIL(done_rc(2) != 1);
+    check("after a failed dial: it had a live link", 0, done_rc(2));
+    int jobs = g_jobs;
+    check("after a failed dial: the next flow waits for nothing", XA_READY, gl_attach(3, &n, g_key));
+    check("after a failed dial: and dials nothing", jobs, g_jobs);
+    y->h2.send_win_conn = 60000;
+    check("after a failed dial: a link with a window goes first", 1,
+          gl_attach(4, &n, g_key) == XA_READY && g_t[4].xh.f.one.x == y);
+    y->h2.send_win_conn = 1000;
+    g_now += 29900;
+    turns(3);
+    check("after a failed dial: 29.9 s later still so", XA_READY, gl_attach(5, &n, g_key));
+    g_now += 200;
+    check("after a failed dial: 30 s later a third link is tried again", XA_WAIT, gl_attach(6, &n, g_key));
+    gl_end();
+}
+
+static void t_extra_dial_hangs(void) {
+    gl_begin(0);
+    struct tr_node n = gl_node(g_p.port, "xmux.maxConnections=1\n");
+    struct xconn *x = spent_link(0, &n);
+    g_hold = 1;
+    check("hanging dial: a new flow waits", XA_WAIT, gl_attach(1, &n, g_key));
+    uint64_t t0 = g_now;
+    for (g_now = t0 + 1000; g_now < t0 + 8000; g_now += 1000) turn();
+    check("hanging dial: up to the dial timeout", 1, done_rc(1));
+    g_now = t0 + 8000;
+    turns(2);
+    check("hanging dial: then it has the live link", 1, !done_rc(1) && g_t[1].xh.f.one.x == x);
+    check("hanging dial: the next flow does not wait", 1, gl_attach(2, &n, g_key) == XA_READY && g_t[2].xh.f.one.x == x);
+    check("hanging dial: served", 1, gl_echo(2, "now"));
+    gl_end();
+}
+
+static void t_second_link_lost_client_kept(void) {
+    for (int goaway = 0; goaway < 2; goaway++) {
+        gl_begin(0);
+        struct tr_node n = gl_node(g_p.port, "xmux.maxConnections=1\n");
+        struct xconn *x = spent_link(0, &n);
+        spent_link(1, &n);
+        struct xm_client *cl = g_t[0].xh.f.cl;
+        check("link lost: both links of one client", 1, g_t[1].xh.f.cl == cl && g_t[1].xh.f.one.x != x && cl->conn_n == 2);
+        p_cmd(1, !goaway, goaway, 0);
+        UNTIL(cl->conn_n == 1);
+        turns(3);
+        check(goaway ? "link lost: a GOAWAY that refused a stream" : "link lost: a cut stream", 0, cl->closed);
+        x->h2.send_win_conn = 60000;
+        check("link lost: a new flow has the live one", 1, gl_attach(2, &n, g_key) == XA_READY && g_t[2].xh.f.one.x == x);
+        gl_end();
+    }
+}
+
 static void t_links_cap_closes_idle(void) {
     static const uint32_t s[] = { 1, 0 };
     gl_begin(0);
@@ -3204,6 +3316,50 @@ static void t_feed_stall_bounded(void) {
     gl_end();
 }
 
+static void t_feed_passes_another_full_link(void) {
+    static struct tr_node n0, n1;
+    static char k1[4];
+    gl_begin(0);
+    p_rcvbuf(16384);
+    P_SET(split, 2);
+    P_SET(swin, 1048576);
+    tr_xmux_up_budget = 4194304;
+    g_fh = 0xcbf29ce484222325ull;
+    g_fw = 0;
+    n1 = gl_mode("xmux.maxConnections=1\n", "packet-up");
+    gl_attach(1, &n1, k1);
+    UNTIL(gl_ready(1) && P_NSID(0) == 1);
+    turns(3);
+    n0 = gl_mode("xmux.maxConnections=1\n", "packet-up");
+    gl_attach(0, &n0, g_key);
+    UNTIL(gl_ready(0) && P_NSID(1) == 1);
+    turns(3);
+    for (int i = 0; i < 6; i++) {
+        fed_batch(0);
+        g_now += 30;
+        UNTIL(!g_t[0].xh.f.bat.n && P_UPB(1) == g_fw);
+    }
+    int sb = 4096;
+    setsockopt(g_t[1].xh.f.down.x->link.fd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof sb);
+    p_noread(0);
+    for (uint64_t dl = ms_now() + 3000; xc_queued() < XC_OUT_HIGH && ms_now() < dl;) {
+        long r = transport_room(&g_t[1]);
+        if (r > 0) transport_write(&g_t[1], gl_big, (size_t)r);
+        g_now += 30;
+        turn();
+    }
+    check("other full link: its queue fills the loop past high water", 1, xc_queued() >= XC_OUT_HIGH);
+    long b0 = (long)P_UPB(1);
+    check("other full link: one 1000000 batch on the second link", 1000000, fed_batch(0));
+    g_now += 30;
+    UNTIL(!g_t[0].xh.f.feed && P_UPB(1) == b0 + 1000000);
+    check("other full link: the body fed in full", 0, (long)g_t[0].xh.f.feed);
+    check("other full link: its bytes arrived whole", b0 + 1000000, (long)P_UPB(1));
+    check("other full link: bytes in order", 1, P_UPH(1) == g_fh);
+    check("other full link: the first still full", 1, xc_queued() >= XC_OUT_HIGH);
+    gl_end();
+}
+
 static long su_write(int i) {
     long r = transport_room(&g_t[i]);
     if (r <= 0) return r;
@@ -3484,7 +3640,7 @@ static void t_feed_rotates(void) {
     check("rotates: both POSTs open in one pass", 1, open0);
     check("rotates: room before it past four MSS", 1, g_rf[0] > 4 * XC_MSS);
     check("rotates: opening pass, the first takes the room", 1, g_rs_n > 0 && g_rs[0].pass == 0 && near(g_rs[0].n, g_rf[0]));
-    check("rotates: opening pass, the second waits at a full queue", 1, g_rs_n > 1 && g_rs[1].pass > 0);
+    check("rotates: opening pass, the second gets one MSS at a full queue", 1, g_rs_n > 1 && g_rs[1].pass == 0 && g_rs[1].n == XC_MSS);
     int alt = 1, steady = 0, shares = 1, prev_both = 0;
     uint32_t want = x;
     for (int i = 0; i < g_rs_n;) {
@@ -4680,6 +4836,137 @@ static void t_paused_link_disarmed(void) {
     gl_end();
 }
 
+static void t_dl_extra_dial_fails(void) {
+    for (int side = 0; side < 2; side++) {
+        gl_begin(0);
+        P_SET(split, 2);
+        struct tr_node n = gl_dl("xmux.maxConnections=1\n", "xmux.maxConnections=1\n", "stream-up");
+        gl_attach_dl(0, &n, g_key);
+        UNTIL(gl_ready(0) && P_NSID_AT(0) == 1 && P_NSID_AT(1) == 1);
+        turns(5);
+        struct xh_flow *a = &g_t[0].xh.f, *b = &g_t[1].xh.f;
+        struct xconn *up = a->up.x, *down = a->down.x;
+        (side ? down : up)->h2.send_win_conn = 1000;
+        if (side) P_SET(shut2, 1);
+        else P_SET(shut, 1);
+        UNTIL(p_get(side ? 16 : 22, 0, 0) < 0);
+        check("dl extra dial: waits", XA_WAIT, gl_attach_dl(1, &n, g_key));
+        UNTIL(done_rc(1) != 1);
+        check(side ? "dl extra dial: the block's failed" : "dl extra dial: the main one failed", 1,
+              !done_rc(1) && b->up.x == up && b->down.x == down);
+        check("dl extra dial: same clients, each running both", 1,
+              b->cl == a->cl && b->cl_dl == a->cl_dl && a->cl->running == 2 && a->cl_dl->running == 2);
+        gl_end();
+    }
+}
+
+static void t_dl_lost_client_replaced(void) {
+    for (int side = 0; side < 2; side++) {
+        gl_begin(0);
+        P_SET(split, 2);
+        struct tr_node n = gl_dl("xmux.maxConnections=1\n", "xmux.maxConnections=1\n", "stream-up");
+        gl_attach_dl(0, &n, g_key);
+        UNTIL(gl_ready(0) && P_NSID_AT(0) == 1 && P_NSID_AT(1) == 1);
+        struct xh_flow *a = &g_t[0].xh.f, *b = &g_t[1].xh.f;
+        struct xm_client *lost = side ? a->cl_dl : a->cl;
+        p_cmd(p_first_on(side), 1, 0, 0);
+        UNTIL(lost->closed);
+        if (side) P_SET(shut2, 1);
+        else P_SET(shut, 1);
+        UNTIL(p_get(side ? 16 : 22, 0, 0) < 0);
+        g_hold = 1;
+        check("dl lost client: waits for a new one", XA_WAIT, gl_attach_dl(1, &n, g_key));
+        job_at(0);
+        turns(3);
+        check("dl lost client: retried", 1, b->wait_n == 1 && b->wait && g_job_n == 1);
+        check(side ? "dl lost client: under a new block client" : "dl lost client: under a new main client", 0,
+              (side ? b->cl_dl : b->cl)->closed);
+        gl_end();
+    }
+}
+
+static void t_refused_takes_a_spent_link(void) {
+    gl_begin(0);
+    P_SET(split, 2);
+    struct tr_node m = gl_mode("xmux.maxConnections=1\n", "stream-up");
+    gl_attach(0, &m, g_key);
+    UNTIL(gl_ready(0) && P_NSID(0) == 2);
+    struct tr_node n = gl_dl("xmux.maxConnections=1\n", "xmux.maxConnections=1\n", "stream-up");
+    gl_attach_dl(1, &n, g_key);
+    UNTIL(gl_ready(1) && P_NSID(0) == 3 && P_NSID_AT(1) == 1);
+    struct xconn *up = g_t[1].xh.f.up.x, *down = g_t[1].xh.f.down.x;
+    P_SET(lim, 3);
+    P_SET(over_left, 1);
+    P_SET(over, 1);
+    check("refused, spent: started", XA_READY, gl_attach_dl(2, &n, g_key));
+    UNTIL(read_wakes(2) > 0);
+    up->h2.send_win_conn = down->h2.send_win_conn = 1000;
+    check("refused, spent: the read reports no error", 0, gl_read(2));
+    check("refused, spent: on both live links again", 1, g_t[2].xh.f.up.x == up && g_t[2].xh.f.down.x == down);
+    check("refused, spent: nothing dialed", 2, g_jobs);
+    gl_end();
+}
+
+static void t_refused_get_takes_a_spent_link(void) {
+    gl_begin(0);
+    P_SET(split, 2);
+    struct tr_node n = gl_mode("xmux.maxConnections=1\n", "packet-up");
+    gl_attach(0, &n, g_key);
+    UNTIL(gl_ready(0) && P_NSID(0) == 1);
+    struct xconn *x = g_t[0].xh.f.down.x;
+    P_SET(lim, 1);
+    P_SET(over_left, 1);
+    P_SET(over, 1);
+    check("refused GET, spent: started", XA_READY, gl_attach(1, &n, g_key));
+    UNTIL(read_wakes(1) > 0);
+    x->h2.send_win_conn = 1000;
+    check("refused GET, spent: the read reports no error", 0, gl_read(1));
+    check("refused GET, spent: on the live link again", 1, g_t[1].xh.f.down.x == x);
+    check("refused GET, spent: nothing dialed", 1, g_jobs);
+    gl_end();
+}
+
+static void t_post_takes_a_spent_link(void) {
+    gl_begin(0);
+    P_SET(split, 2);
+    struct tr_node n = gl_mode("xmux.maxConnections=1\n", "packet-up");
+    gl_attach(0, &n, g_key);
+    UNTIL(gl_ready(0) && P_NSID(0) == 1);
+    p_cmd(0, 0, 1, 1);
+    UNTIL(g_t[0].xh.f.down.x->h2.goaway);
+    turns(3);
+    gl_attach(1, &n, g_key);
+    UNTIL(gl_ready(1) && P_ACCEPTS() == 2);
+    turns(3);
+    g_t[1].xh.f.down.x->h2.send_win_conn = 1000;
+    check("post, spent: sent", 0, gl_post(0, "s0"));
+    UNTIL(P_UPN(1) == 2);
+    check("post, spent: on the live link", 1, p_up_is(1, "s0"));
+    check("post, spent: nothing dialed", 2, g_jobs);
+    gl_end();
+}
+
+static void t_full_link_second_wait(void) {
+    gl_begin(1);
+    struct tr_node n = gl_node(g_p.port, "xmux.maxConnections=1\n");
+    gl_attach(0, &n, g_key);
+    UNTIL(gl_ready(0) && P_NSID(0) == 1);
+    turns(5);
+    g_hold = 1;
+    check("full link: a second flow waits for a dial", XA_WAIT, gl_attach(1, &n, g_key));
+    uint64_t t0 = g_now;
+    for (g_now = t0 + 1000; g_now <= t0 + 8000; g_now += 1000) turn();
+    turns(2);
+    check("full link: retried at the dial timeout", 1, g_t[1].xh.f.wait_n);
+    for (g_now = t0 + 9000; g_now < t0 + 16000; g_now += 1000) turn();
+    check("full link: with a whole wait of its own", 1, done_rc(1));
+    g_now = t0 + 17000;
+    turns(2);
+    check("full link: then it fails", TR_ECONNTIMEOUT, done_rc(1));
+    check("full link: the live link's client is kept", 0, g_t[0].xh.f.cl->closed);
+    gl_end();
+}
+
 static void glue(void) {
     signal(SIGPIPE, SIG_IGN);
     gl_big_fill();
@@ -4718,6 +5005,11 @@ static void glue(void) {
     t_reset_before_headers();
     t_close_sends_fin();
     t_overflow_by_stream_cap();
+    t_overflow_by_a_spent_window();
+    t_extra_dial_fails_link_kept();
+    t_extra_dial_fails_next_flows();
+    t_extra_dial_hangs();
+    t_second_link_lost_client_kept();
     t_links_cap_closes_idle();
     t_links_cap_shares_busy();
     t_mgrs_cap();
@@ -4756,6 +5048,7 @@ static void glue(void) {
     t_post_ramps_past_out_high();
     t_post_fed_across_passes();
     t_feed_stall_bounded();
+    t_feed_passes_another_full_link();
     t_stream_stall_bounded();
     t_next_post_waits_for_body();
     t_batch_fills_while_body_drains();
@@ -4777,6 +5070,12 @@ static void glue(void) {
     t_swept_post_client_kept();
     t_dead_post_link_redials();
     t_dl_two_pools();
+    t_dl_extra_dial_fails();
+    t_dl_lost_client_replaced();
+    t_refused_takes_a_spent_link();
+    t_refused_get_takes_a_spent_link();
+    t_post_takes_a_spent_link();
+    t_full_link_second_wait();
     t_dl_waits_for_both();
     t_dl_waits_for_main();
     t_dl_defaults_per_block();

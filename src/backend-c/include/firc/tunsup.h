@@ -100,8 +100,10 @@ typedef enum {
     FIRC_TUN_CMD_WAKE,
     FIRC_TUN_CMD_EPOCH,
     FIRC_TUN_CMD_CLEAR,
+    FIRC_TUN_CMD_ORDER,
     FIRC_TUN_CMD_FALLBACK,
-    FIRC_TUN_CMD_PINS
+    FIRC_TUN_CMD_PINS,
+    FIRC_TUN_CMD_FIRST
 } firc_tun_cmd_t;
 
 firc_err_t firc_tunsup_command(firc_tunsup_t *s, const char *id, firc_tun_cmd_t kind, const char *text, size_t len,
@@ -162,6 +164,13 @@ typedef void (*firc_dsy_ask_fn)(firc_err_t err, const firc_dsy_entry_t *rows, si
 
 firc_err_t firc_tunsup_desync_ask(firc_tunsup_t *s, const char *id, const char *forget, bool quic, firc_dsy_ask_fn fn,
                                   void *ud);
+
+#define FIRC_TUN_FLOWS_MAX 4096
+
+typedef void (*firc_tun_flows_fn)(firc_err_t err, firc_tun_flow_t *rows, size_t n, void *ud);
+
+firc_err_t firc_tunsup_flows_ask(firc_tunsup_t *s, const char *id, int wait_ms, firc_tun_flows_fn fn, void *ud);
+size_t firc_tunsup_node_walks_for_test(void);
 
 typedef struct {
     char id[48];

@@ -247,6 +247,13 @@ static bool stamp_of(const char *dir, const char *files, stamp_t *out)
            stamp_dir(files, is_file_of_ours, UINT64_C(0x84222325cbf29ce4), out);
 }
 
+uint64_t firc_strat_stamp(void)
+{
+    stamp_t now;
+    (void)stamp_of(firc_strat_dir(), firc_strat_files_dir(), &now);
+    return now.sum;
+}
+
 static bool is_kept(const char *dir, const char *files)
 {
     stamp_t now;
@@ -687,6 +694,87 @@ int firc_strat_add_all(const char *dir, const firc_strat_new_t *v, size_t n, fir
     return rc;
 }
 
+static int order_write(const char *dir, const char *const *names, size_t n, size_t above)
+{
+    char tmp[FIRC_STRAT_PATH], dst[FIRC_STRAT_PATH];
+    if (n == 0) {
+        int err = firc_strat_path(dst, dir, DSY_ORDER_FILE) ? ENAMETOOLONG : unlink(dst) == 0 ? 0 : errno;
+        if (err == 0)
+            firc_strat_sync_dir(dir);
+        return err == ENOENT ? 0 : err;
+    }
+    char *text = malloc(n * 33 + 3);
+    size_t len = 0;
+    if (text == NULL)
+        return ENOMEM;
+    for (size_t i = 0; i <= n; i++) {
+        if (i == above)
+            len += (size_t)sprintf(text + len, "*\n");
+        if (i < n)
+            len += (size_t)sprintf(text + len, "%.32s\n", names[i]);
+    }
+    int err = firc_strat_paths(tmp, dst, dir, DSY_ORDER_FILE) ? ENAMETOOLONG : firc_strat_stage(tmp, text, len);
+    free(text);
+    if (err == 0 && rename(tmp, dst) != 0) {
+        err = errno;
+        unlink(tmp);
+    }
+    if (err == 0)
+        firc_strat_sync_dir(dir);
+    return err;
+}
+
+static void order_drop(const char *dir, const char *name)
+{
+    struct dsy_order *o = calloc(1, sizeof *o);
+    const char *names[DSY_ORDER_NAMES_MAX];
+    size_t n = 0, above = 0;
+    bool named = false;
+    if (o == NULL || dsy_order_read(dir, o) != 1) {
+        free(o);
+        return;
+    }
+    for (size_t i = 0; i < o->n; i++) {
+        if (strcmp(o->names[i], name) == 0) {
+            named = true;
+            continue;
+        }
+        above += i < o->above;
+        names[n++] = o->names[i];
+    }
+    if (named)
+        (void)order_write(dir, names, n, above);
+    free(o);
+}
+
+static int order_judge(const firc_strat_store_t *s, const char *const *v, size_t at, firc_strat_no_t *no)
+{
+    const char *name = v[at];
+    if (!dsy_user_name_ok(name))
+        return firc_strat_refuse(no, 400, DSY_NO_NAME, name, "%s", DSY_USER_NAME_RULE);
+    for (size_t i = 0; i < at; i++)
+        if (strcmp(v[i], name) == 0)
+            return firc_strat_refuse(no, 400, (struct dsy_code){"twice"}, name, "%s is given twice", name);
+    if (row_of(s, name) == NULL)
+        return firc_strat_refuse(no, 400, (struct dsy_code){"unknown"}, name, "no strategy named %s", name);
+    return 204;
+}
+
+int firc_strat_order_put(const char *dir, const char *const *names, size_t n, size_t above, firc_strat_no_t *no)
+{
+    const firc_strat_store_t *s;
+    memset(no, 0, sizeof no[0]);
+    if (n > DSY_ORDER_NAMES_MAX)
+        return firc_strat_refuse(no, 400, DSY_NO_VALUE, "order", "at most %d names", DSY_ORDER_NAMES_MAX);
+    int rc = firc_strat_store_open(dir, &s);
+    rc = rc != 0 ? firc_strat_failed(no, rc) : 204;
+    for (size_t i = 0; rc == 204 && i < n; i++)
+        rc = order_judge(s, names, i, no);
+    firc_strat_store_close();
+    int err = rc == 204 ? order_write(dir, names, n, above) : 0;
+    return err != 0 ? firc_strat_failed(no, err) : rc;
+}
+
 int firc_strat_remove(const char *dir, const char *name, bool *changed, firc_strat_no_t *no)
 {
     *changed = false;
@@ -708,6 +796,7 @@ int firc_strat_remove(const char *dir, const char *name, bool *changed, firc_str
         }
         if (unlink(path) == 0) {
             firc_strat_sync_dir(dir);
+            order_drop(dir, name);
             *changed = !known || firc_strat_plays_otherwise(dir, &was);
             return 204;
         }

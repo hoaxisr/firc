@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { answerConfirm } from "./pages/confirm";
+import { dragTo, hover, pick, touchPointer } from "./pages/drag";
 import { state, stubDaemon, tunnel, TunnelsPage, unfoldStrategies } from "./pages/TunnelsPage";
 
 type Row = Record<string, any>;
@@ -92,6 +93,10 @@ type Seen = {
   failFiles: number;
   refuse: { status: number; json: Row } | null;
   beforeDelete: ((name: string) => void) | null;
+  order: { above: string[]; below: string[] } | undefined;
+  orders: Row[];
+  refuseOrder: Row | null;
+  holdOrder: Promise<void> | null;
 };
 
 const inUse = (names: string[]) => ({
@@ -114,6 +119,10 @@ async function strategyDaemon(page: Page, init: Partial<Seen>): Promise<Seen> {
     gone: "",
     refuse: null,
     beforeDelete: null,
+    order: undefined,
+    orders: [],
+    refuseOrder: null,
+    holdOrder: null,
     ...init,
   };
   const last = (url: string) => new URL(url).pathname.split("/").at(-1) ?? "";
@@ -122,7 +131,16 @@ async function strategyDaemon(page: Page, init: Partial<Seen>): Promise<Seen> {
     if (request.method() === "GET") {
       seen.gets++;
       if (seen.failGets-- > 0) return route.fulfill({ status: 500, json: { error: "down" } });
-      return route.fulfill({ json: { strategies: seen.rows, running: seen.running } });
+      const order = seen.order ? { order: seen.order } : {};
+      return route.fulfill({ json: { strategies: seen.rows, running: seen.running, ...order } });
+    }
+    if (request.method() === "PUT" && last(request.url()) === "order") {
+      const body = request.postDataJSON();
+      seen.orders.push(body);
+      await seen.holdOrder;
+      if (seen.refuseOrder) return route.fulfill({ status: 400, json: seen.refuseOrder });
+      seen.order = body.above.length || body.below.length ? body : undefined;
+      return route.fulfill({ status: 204, body: "" });
     }
     if (request.method() === "POST") {
       const body = request.postDataJSON();
@@ -224,7 +242,7 @@ async function setup(page: Page, options: Options = {}) {
   }
   const section = page.locator("[data-strategies]");
   if (options.desync !== false) await expect(section).toBeVisible();
-  const rows = section.locator("[data-strategies-own] [data-strategy-row]");
+  const rows = section.locator("[data-strategies-own] > [data-strategy-row]");
   const row = (name: string) =>
     section.locator(`[data-strategies-own] [data-strategy-row="user:${name}"]`);
   const statusOf = (name: string) => row(name).locator("[data-strategy-status]");
@@ -322,7 +340,7 @@ test.describe("The strategies block", () => {
       "--qnum is not used",
       "and 2 more",
     ]);
-    await expect(more).toContainText("cut at the start and in the site name");
+    await expect(more).toContainText("cut at the beginning and in the site name");
     await expect(more).toContainText("Latest sites: a.ru, b.ru, c.ru, d.ru and 1 more");
     await page.keyboard.press("Enter");
     await expect(more).toHaveCount(0);
@@ -358,7 +376,7 @@ test.describe("The strategies block", () => {
     await expect(sites).toHaveAttribute("aria-expanded", "false");
     expect(await ids()).toEqual(["quic:1", "quic:2"]);
     await expect(rows.nth(0)).toContainText(
-      "по 4 мусорных пакета перед каждым из первых 4, разрез после первой буквы имени сайта и перед последней",
+      "по 4 мусорных пакета перед каждым из первых 4, разрез после первой буквы домена и перед последней",
     );
     await expect(rows.nth(1)).toHaveText("QUIC №2");
     await quic.click();
@@ -627,7 +645,7 @@ test.describe("The strategies block", () => {
     await answerConfirm(page, true);
     await expect(files.nth(2).getByRole("alert")).toContainText("by hand");
     await expect(section.getByRole("alert")).toHaveCount(1);
-    await rows.nth(2).getByRole("button", { name, exact: true }).click();
+    await rows.nth(1).getByRole("button", { name, exact: true }).click();
     await expect(section.locator("[data-strategy-more]")).toHaveCount(1);
     await row("fresh").getByRole("button", { name: "Delete the strategy fresh" }).click();
     await answerConfirm(page, true);
@@ -1140,5 +1158,283 @@ test.describe("The strategies block", () => {
     await expect(page.locator("[data-strategies]")).toHaveCount(0);
     await expect.poll(() => polls, { timeout: 10000 }).toBeGreaterThanOrEqual(2);
     expect(seen.gets).toBe(0);
+  });
+});
+
+test.describe("The order of own strategies", () => {
+  test.use({ viewport: { width: 1280, height: 1400 } });
+
+  const items = (section: Locator) =>
+    section
+      .locator("[data-strategies-own] > li")
+      .evaluateAll((all) =>
+        all.map((li) =>
+          li.hasAttribute("data-strategies-builtins")
+            ? "*"
+            : (li.getAttribute("data-strategy-row") ?? "").replace(/^(user|file):/, ""),
+        ),
+      );
+  const grip = (section: Locator, name: string) => section.locator(`[data-order-grip="${name}"]`);
+  const builtins = (section: Locator) => section.locator("[data-strategies-builtins]");
+  const AUTO = "Туннель пробует новые ваши стратегии первыми и запоминает, что сработало";
+  const PLACED =
+    "Для нового домена туннель пробует их сверху вниз. Что сработало, запоминает и дальше берёт сразу";
+
+  test("without a saved order own strategies stand by name above the built-in row", async ({
+    page,
+  }) => {
+    const { section } = await setup(page, { locale: "ru" });
+    expect(await items(section)).toEqual([
+      "Bad Name",
+      "fresh",
+      "loser",
+      "needy",
+      "opener",
+      "pinned",
+      "*",
+    ]);
+    await expect(section.locator("[data-strategies-about]")).toHaveText(AUTO);
+    await expect(section.locator("[data-order-auto]")).toHaveCount(0);
+    await expect(builtins(section)).toContainText("Встроенные стратегии: 7");
+    await expect(builtins(section)).not.toContainText("Стратегии ниже");
+    await expect(section.locator("[data-order-grip]")).toHaveCount(6);
+    await expect(grip(section, "opener")).toHaveAccessibleName("Переместить opener");
+    await expect(grip(section, "opener")).toHaveAccessibleDescription("Перетащите или нажмите ↑ ↓");
+    await expect(
+      builtins(section).getByRole("button", { name: "Встроенные для сайтов: 5" }),
+    ).toBeVisible();
+  });
+
+  test("a drop below the built-in row shows at once, saves, and the automatic order undoes it", async ({
+    page,
+  }) => {
+    let release = () => {};
+    const { section, seen } = await setup(page, {
+      locale: "ru",
+      seen: { holdOrder: new Promise<void>((resolve) => (release = resolve)) },
+    });
+    await dragTo(page, grip(section, "opener"), builtins(section), "after");
+    await expect
+      .poll(() => items(section))
+      .toEqual(["Bad Name", "fresh", "loser", "needy", "pinned", "*", "opener"]);
+    await expect.poll(() => seen.orders.length).toBe(1);
+    expect(seen.orders[0]).toEqual({
+      above: ["fresh", "loser", "needy", "pinned"],
+      below: ["opener"],
+    });
+    await expect(section.getByRole("status")).toHaveText("opener: место 6 из 6, после встроенных");
+    await expect(builtins(section)).toContainText(
+      "Стратегии ниже пробуются, только если встроенные не открыли домен",
+    );
+    release();
+    await expect(section.locator("[data-strategies-about]")).toHaveText(PLACED);
+    const auto = section.getByRole("button", { name: "Вернуть автоматический порядок" });
+    await auto.click();
+    await expect.poll(() => seen.orders.at(-1)).toEqual({ above: [], below: [] });
+    await expect(section.locator("[data-strategies-about]")).toHaveText(AUTO);
+    expect(await items(section)).toEqual([
+      "Bad Name",
+      "fresh",
+      "loser",
+      "needy",
+      "opener",
+      "pinned",
+      "*",
+    ]);
+    await expect(auto).toHaveCount(0);
+    await expect(builtins(section)).not.toContainText("Стратегии ниже");
+    await expect(grip(section, "Bad Name")).toHaveCount(0);
+    await expect(grip(section, "fresh")).toBeFocused();
+  });
+
+  test("a saved order comes from the router and a reload during a drop keeps the new one", async ({
+    page,
+  }) => {
+    let release = () => {};
+    const { section, seen } = await setup(page, {
+      seen: {
+        order: { above: ["pinned"], below: ["opener", "fresh", "loser", "needy"] },
+        holdOrder: new Promise<void>((resolve) => (release = resolve)),
+      },
+    });
+    expect(await items(section)).toEqual([
+      "Bad Name",
+      "pinned",
+      "*",
+      "opener",
+      "fresh",
+      "loser",
+      "needy",
+    ]);
+    await expect(section.locator("[data-strategies-about]")).toHaveText(
+      "For a new domain the tunnel tries them from top to bottom. It remembers what worked and uses it right away after that",
+    );
+    await dragTo(
+      page,
+      grip(section, "needy"),
+      section.locator('[data-strategy-row="user:pinned"]'),
+      "before",
+    );
+    const placed = ["Bad Name", "needy", "pinned", "*", "opener", "fresh", "loser"];
+    await expect.poll(() => items(section)).toEqual(placed);
+    await twoPolls(seen);
+    expect(await items(section)).toEqual(placed);
+    release();
+    await expect
+      .poll(() => seen.order)
+      .toEqual({
+        above: ["needy", "pinned"],
+        below: ["opener", "fresh", "loser"],
+      });
+    await twoPolls(seen);
+    expect(await items(section)).toEqual(placed);
+  });
+
+  test("a refused order goes back to the saved one and says why", async ({ page }) => {
+    const { section, seen } = await setup(page, {
+      locale: "ru",
+      seen: {
+        order: { above: ["pinned"], below: ["opener", "fresh", "loser", "needy"] },
+        refuseOrder: { error: "no strategy named loser", code: "unknown", arg: "loser" },
+      },
+    });
+    const before = await items(section);
+    await dragTo(page, grip(section, "loser"), builtins(section), "before");
+    await expect.poll(() => seen.orders.length).toBe(1);
+    await expect(section.locator("[data-order-refused]")).toHaveText(
+      "Порядок не сохранён. На роутере нет стратегии loser: её удалили",
+    );
+    await expect(section.locator("[data-order-refused]")).toHaveAttribute("role", "alert");
+    expect(await items(section)).toEqual(before);
+    await page.getByRole("tab", { name: "Группы" }).click();
+    await page.getByRole("tab", { name: "Туннели" }).click();
+    await expect(section.locator("[data-order-refused]")).toHaveCount(0);
+    seen.refuseOrder = null;
+    await dragTo(page, grip(section, "loser"), builtins(section), "before");
+    await expect(section.locator("[data-order-refused]")).toHaveCount(0);
+  });
+
+  test("arrows on a grip move the row, keep the focus and tell the new place", async ({ page }) => {
+    const { section, seen } = await setup(page);
+    const pinned = grip(section, "pinned");
+    await pinned.focus();
+    await page.keyboard.press("ArrowDown");
+    await expect
+      .poll(() => items(section))
+      .toEqual(["Bad Name", "fresh", "loser", "needy", "opener", "*", "pinned"]);
+    await expect(pinned).toBeFocused();
+    await expect(section.getByRole("status")).toHaveText(
+      "pinned: place 6 of 6, after the built-in ones",
+    );
+    await expect
+      .poll(() => seen.orders.at(-1))
+      .toEqual({
+        above: ["fresh", "loser", "needy", "opener"],
+        below: ["pinned"],
+      });
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("ArrowUp");
+    await page.keyboard.press("ArrowUp");
+    await expect
+      .poll(() => items(section))
+      .toEqual(["Bad Name", "fresh", "loser", "needy", "pinned", "opener", "*"]);
+    await expect(pinned).toBeFocused();
+    await expect(section.getByRole("status")).toHaveText(
+      "pinned: place 4 of 6, before the built-in ones",
+    );
+    await grip(section, "*").focus();
+    await page.keyboard.press("ArrowUp");
+    await expect(grip(section, "*")).toBeFocused();
+    await expect(section.getByRole("status")).toHaveText("Built-in strategies: place 5 of 6");
+    await expect
+      .poll(() => seen.orders.at(-1))
+      .toEqual({
+        above: ["fresh", "loser", "needy", "pinned"],
+        below: ["opener"],
+      });
+  });
+
+  test("a row with a name the router refuses is no place to move to and starts no order", async ({
+    page,
+  }) => {
+    const { section, seen } = await setup(page);
+    await grip(section, "fresh").focus();
+    await page.keyboard.press("ArrowUp");
+    await expect(grip(section, "fresh")).toBeFocused();
+    await dragTo(
+      page,
+      grip(section, "loser"),
+      section.locator('[data-strategy-row="file:Bad Name"]'),
+      "before",
+    );
+    await expect(page.locator(".dnd-slot")).toHaveCount(0);
+    await twoPolls(seen);
+    expect(seen.orders).toEqual([]);
+    expect(await items(section)).toEqual([
+      "Bad Name",
+      "fresh",
+      "loser",
+      "needy",
+      "opener",
+      "pinned",
+      "*",
+    ]);
+    await grip(section, "fresh").focus();
+    await page.keyboard.press("ArrowDown");
+    await expect
+      .poll(() => seen.orders)
+      .toEqual([{ above: ["loser", "fresh", "needy", "opener", "pinned"], below: [] }]);
+    await expect(section.getByRole("status")).toHaveText(
+      "fresh: place 2 of 6, before the built-in ones",
+    );
+  });
+
+  test("a strategy with a window part says it slows the connection", async ({ page }) => {
+    const wide = own("wide", { parts: [{ kind: "window", arg: "1" }] });
+    const { statusOf } = await setup(page, {
+      locale: "ru",
+      seen: { rows: [...BUILTIN, wide, own("fresh")] },
+    });
+    await expect(statusOf("wide")).toHaveText(
+      "За последние сутки не пробовалась. Замедляет соединение",
+    );
+    await expect(statusOf("fresh")).toHaveText("За последние сутки не пробовалась");
+  });
+
+  test("with no own strategies there is nothing about order", async ({ page }) => {
+    const { section } = await setup(page, { locale: "ru", seen: { rows: [...BUILTIN] } });
+    await expect(section.locator("[data-strategies-empty]")).toBeVisible();
+    await expect(section.locator("[data-order-grip]")).toHaveCount(0);
+    await expect(section.locator("[data-strategies-builtins]")).toHaveCount(0);
+    await expect(section).not.toContainText("Встроенные стратегии");
+    await expect(section).not.toContainText("ниже");
+    await expect(section.getByRole("button", { name: "Встроенные для сайтов: 5" })).toBeVisible();
+  });
+});
+
+test.describe("The order of own strategies by touch", () => {
+  test.skip(({ browserName }) => browserName !== "chromium", "CDP touch input is Chromium-only");
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
+
+  test("the built-in row moves to the top by a touch drag on its grip", async ({ page }) => {
+    const { section, seen } = await setup(page, {
+      locale: "ru",
+      phone: true,
+      seen: { rows: [...BUILTIN, own("alpha"), own("beta")] },
+    });
+    const pointer = await touchPointer(page);
+    await pick(page, pointer, section.locator('[data-order-grip="*"]'));
+    await hover(page, pointer, section.locator('[data-strategy-row="user:alpha"]'), "before");
+    await pointer.up();
+    await expect.poll(() => seen.orders.at(-1)).toEqual({ above: [], below: ["alpha", "beta"] });
+    await twoPolls(seen);
+    await expect
+      .poll(() =>
+        section
+          .locator("[data-strategies-own] > li")
+          .first()
+          .evaluate((li) => li.hasAttribute("data-strategies-builtins")),
+      )
+      .toBe(true);
   });
 });

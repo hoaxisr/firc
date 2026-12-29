@@ -2665,6 +2665,35 @@ TEST add_then_delete_during_a_restart_coalesces(void)
     PASS();
 }
 
+static bool stdin_ends_with(fx_t *f, const void *arg)
+{
+    const dev_text_t *d = arg;
+    const char *in = stdin_of(f, d->dev);
+    size_t n = strlen(in), k = strlen(d->text);
+    return n >= k && strcmp(in + n - k, d->text) == 0;
+}
+
+TEST an_order_is_told_to_every_running_desync_tunnel(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    setenv("FAKE_MODE", "desync", 1);
+    setenv("FAKE_STDIN_DIR", f.dir, 1);
+    setenv("FAKE_STDIN_APPEND", "1", 1);
+    firc_tunrun_desync_order(f.run);
+    apply_yaml(&f, "tunnels:\n" DS_TUN("d", "0", "") "  - id: off\n    device: tunvless1\n    desync: true\n"
+                   "    enable: false\n" DS_TUN("e", "2", ""));
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "d", FIRC_TUN_ST_UP, 3000));
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "e", FIRC_TUN_ST_UP, 3000));
+    firc_tunrun_desync_order(f.run);
+    ASSERT(run_until(&f, stdin_ends_with, &(dev_text_t){"tunvless0", "\norder\n"}, 3000));
+    ASSERT(run_until(&f, stdin_ends_with, &(dev_text_t){"tunvless2", "\norder\n"}, 3000));
+    ASSERT_EQ(0, starts_of(&f, "tunvless1"));
+    ASSERT_EQ(1, starts_of(&f, "tunvless0"));
+    fx_down(&f);
+    PASS();
+}
+
 TEST a_desync_child_without_a_port_still_gets_its_pins(void)
 {
     static fx_t f;
@@ -7957,6 +7986,7 @@ SUITE(tunrun)
     RUN_TEST(desync_ready_sends_pinall_before_mapall);
     RUN_TEST(a_desync_child_without_a_port_still_gets_its_pins);
     RUN_TEST(add_then_delete_during_a_restart_coalesces);
+    RUN_TEST(an_order_is_told_to_every_running_desync_tunnel);
     RUN_TEST(a_short_pins_ack_resends_pinall_once_and_leaves_the_map_alone);
     RUN_TEST(a_short_map_ack_leaves_the_pin_counter_at_zero);
     RUN_TEST(a_pin_delta_that_cannot_be_sent_is_followed_by_pinall);

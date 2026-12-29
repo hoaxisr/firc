@@ -323,9 +323,10 @@ static uint32_t hash_n(const char *s, size_t n)
     return h;
 }
 
-static firc_err_t name_set_grow(name_set_t *set)
+static firc_err_t name_set_grow(name_set_t *set, size_t names)
 {
     size_t new_cap = set->cap == 0 ? 16 : set->cap * 2;
+    while (names * 4 > new_cap * 3) { new_cap *= 2; }
     name_slot_t *ns = calloc(new_cap, sizeof(*ns));
     if (ns == NULL) {
         return FIRC_ERR_NOMEM;
@@ -351,7 +352,7 @@ static firc_err_t name_set_insert(name_set_t *set, const char *s, bool *fresh)
 {
     *fresh = false;
     if (set->cap == 0 || set->len * 4 >= set->cap * 3) {
-        firc_err_t err = name_set_grow(set);
+        firc_err_t err = name_set_grow(set, 0);
         if (err != FIRC_OK) {
             return err;
         }
@@ -389,16 +390,25 @@ static bool name_set_has(const name_set_t *set, const char *s, size_t n)
     return false;
 }
 
+typedef struct text_block {
+    struct text_block *next;
+    size_t used, cap;
+    char text[];
+} text_block_t;
+
+#define TEXT_BLOCK_MAX 4096u
+
 struct firc_matcher {
     pcre2_match_data *md;
     pcre2_match_context *mctx;
     name_set_t exact;
     name_set_t ns;
     bool ns_empty_rule; /* namespace rule "": matches "" and names ending in '.' */
-    char **owned; /* the copies this matcher made; every one, borrowing or not */
-    size_t n_owned, cap_owned;
+    text_block_t *texts;
     firc_rule_matcher_t **scan; /* wildcard + regex */
     size_t n_scan, cap_scan;
+    firc_matcher_t **parts;
+    size_t n_parts;
 };
 
 firc_matcher_t *firc_matcher_new(void)
@@ -419,14 +429,16 @@ void firc_matcher_free(firc_matcher_t *m)
     }
     free(m->exact.slots);
     free(m->ns.slots);
-    for (size_t i = 0; i < m->n_owned; i++) {
-        free(m->owned[i]);
+    for (text_block_t *b = m->texts; b != NULL;) {
+        text_block_t *next = b->next;
+        free(b);
+        b = next;
     }
-    free(m->owned);
     for (size_t i = 0; i < m->n_scan; i++) {
         firc_rule_matcher_free(m->scan[i]);
     }
     free(m->scan);
+    free(m->parts);
     free(m);
 }
 
@@ -459,52 +471,32 @@ static size_t grown_capacity(size_t cap, size_t elem, size_t initial)
     return cap * 2;
 }
 
-static firc_err_t matcher_own(firc_matcher_t *m, char *copy)
+static char *matcher_copy(firc_matcher_t *m, const char *rule)
 {
-    if (m->n_owned == m->cap_owned) {
-        size_t cap = m->cap_owned == 0 ? 16 : m->cap_owned * 2;
-        char **grown = realloc(m->owned, cap * sizeof(*grown));
-        if (grown == NULL) {
-            return FIRC_ERR_NOMEM;
-        }
-        m->owned = grown;
-        m->cap_owned = cap;
+    size_t len = strlen(rule) + 1;
+    text_block_t *b = m->texts;
+    if (b == NULL || b->cap - b->used < len) {
+        size_t cap = b == NULL ? 128 : b->cap * 2 < TEXT_BLOCK_MAX ? b->cap * 2 : TEXT_BLOCK_MAX;
+        if (cap < len) { cap = len; }
+        b = malloc(sizeof(*b) + cap);
+        if (b == NULL) { return NULL; }
+        *b = (text_block_t){.next = m->texts, .cap = cap};
+        m->texts = b;
     }
-    m->owned[m->n_owned++] = copy;
-    return FIRC_OK;
+    char *copy = b->text + b->used;
+    memcpy(copy, rule, len);
+    b->used += firc_rule_fold_name(copy) + 1;
+    return copy;
 }
 
-/* folds a group's rule here too -- folding only in firc_rule_matcher_new left "Google.COM" matching nothing */
 static firc_err_t add_name(firc_matcher_t *m, name_set_t *set, const char *rule, bool borrow)
 {
-    char *copy = NULL;
-    const char *text = rule;
-    if (!borrow || !firc_rule_is_folded(rule)) {
-        copy = strdup(rule);
-        if (copy == NULL) {
-            return FIRC_ERR_NOMEM;
-        }
-        firc_rule_fold_name(copy);
-        text = copy;
-    }
+    const bool own = !borrow || !firc_rule_is_folded(rule);
+    const char *text = own ? matcher_copy(m, rule) : rule;
+    if (text == NULL) { return FIRC_ERR_NOMEM; }
     bool fresh = false;
     firc_err_t err = name_set_insert(set, text, &fresh);
-    if (err == FIRC_OK && fresh && copy != NULL) {
-        err = matcher_own(m, copy);
-        if (err != FIRC_OK) {
-            /* set has no general delete; safe here only because this slot was the last one written */
-            for (size_t i = 0; i < set->cap; i++) {
-                if (set->slots[i].s == text) {
-                    set->slots[i].s = NULL;
-                    set->len--;
-                    break;
-                }
-            }
-        }
-    }
-    if (err != FIRC_OK || !fresh) {
-        free(copy);
-    }
+    if (own && !fresh) { m->texts->used = (size_t)(text - m->texts->text); }
     return err;
 }
 
@@ -571,6 +563,21 @@ firc_err_t firc_matcher_add_borrowed(firc_matcher_t *m, const char *type, const 
     return matcher_add(m, type, rule, true);
 }
 
+firc_err_t firc_matcher_reserve(firc_matcher_t *m, size_t domains, size_t namespaces)
+{
+    if (domains > 0 && name_set_grow(&m->exact, domains) != FIRC_OK) { return FIRC_ERR_NOMEM; }
+    return namespaces > 0 ? name_set_grow(&m->ns, namespaces) : FIRC_OK;
+}
+
+firc_err_t firc_matcher_add_part(firc_matcher_t *m, firc_matcher_t *part)
+{
+    firc_matcher_t **grown = realloc(m->parts, (m->n_parts + 1) * sizeof(*grown));
+    if (grown == NULL) { return FIRC_ERR_NOMEM; }
+    m->parts = grown;
+    m->parts[m->n_parts++] = part;
+    return FIRC_OK;
+}
+
 bool firc_matcher_match(firc_matcher_t *m, const char *domain)
 {
     size_t len = strlen(domain);
@@ -594,6 +601,9 @@ bool firc_matcher_match(firc_matcher_t *m, const char *domain)
         if (rule_match_in(m->scan[i], domain, len, m->md, m->mctx)) {
             return true;
         }
+    }
+    for (size_t i = 0; i < m->n_parts; i++) {
+        if (firc_matcher_match(m->parts[i], domain)) { return true; }
     }
     return false;
 }

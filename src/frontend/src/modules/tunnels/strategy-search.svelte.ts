@@ -2,13 +2,8 @@ import { strategies, strategyFailure } from "./strategies.svelte";
 import { hostOf } from "./strategy-check.svelte";
 import { ask, StrategyRun } from "./strategy-run.svelte";
 
-import type {
-  StrategyCheckRes,
-  StrategyFindsRes,
-  StrategyFound,
-  StrategyPart,
-  StrategySet,
-} from "../../types";
+import type { StrategyCheckRes, StrategyFindsRes, StrategyFound, StrategySet } from "../../types";
+import { slows } from "./strategies";
 
 const DIALOG_MS = 1000;
 const BLOCK_MS = 3000;
@@ -25,9 +20,6 @@ export type Find = StrategyFound & { family: number; opened: number; tried: numb
 export type FindFamily = { family: number; rows: Find[]; hidden: number; open: boolean };
 export type SearchTunnel = { id: string; name: string; enable: boolean };
 export type SearchWatch = "off" | "block" | "dialog";
-
-export const slows = ({ parts }: { parts: StrategyPart[] }) =>
-  parts.some(({ kind }) => kind === "window");
 
 function remembered(key: string): string {
   try {

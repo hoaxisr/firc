@@ -1,4 +1,5 @@
 #include "firc/log.h"
+#include "firc/listindex.h"
 #include "firc/rulesnap.h"
 
 #include <stdlib.h>
@@ -169,7 +170,13 @@ static firc_err_t append_group(firc_ruleset_snapshot_t *snap, const firc_group_t
     }
     if (err == FIRC_OK) { err = pins_add(b.gs, g); }
     for (size_t k = 0; err == FIRC_OK && k < g->n_lists; k++) {
-        const firc_sub_rules_t *lr = &g->lists[k]->rules;
+        firc_sub_rules_t *lr = &g->lists[k]->rules;
+        if (mode != ANSWERS_HOSTS) {
+            const firc_list_index_t *ix = firc_list_index(lr);
+            if (ix == NULL) { err = FIRC_ERR_NOMEM; }
+            if (ix != NULL && ix->names != NULL) { err = firc_matcher_add_part(b.gs->matcher, ix->names); }
+            if (ix == NULL || ix->names != NULL) { continue; }
+        }
         for (size_t j = 0; err == FIRC_OK && j < lr->n; j++) {
             err = entry_add_rule(&b, mode, firc_sub_rules_type(lr, j), firc_sub_rules_text(lr, j),
                                  firc_sub_rules_answer(lr, j), firc_sub_rules_enable(lr, j), true);

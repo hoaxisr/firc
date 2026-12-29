@@ -11,6 +11,7 @@
 
 #include "stack.h"
 #include "vldial.h"
+#include "xconn.h"
 
 static int fails;
 
@@ -119,6 +120,11 @@ int main(void) {
         vless_dialer.clear(&sess);
         /* catches: a cleared xhttp session's state overwritten by the main link's descriptor */
         check("xhttp: clearing the session leaves its mode", XH_PACKET_UP, sess.t.xh.mode);
+
+        struct xconn post = { .link.fd = 41 }, get = { .link.fd = 42 };
+        sess.t.xh.priv[0] = &post;
+        sess.t.xh.priv[1] = &get;
+        check("xhttp: a split download names the link of its POSTs", 41, vless_dialer.fd_up(&sess));
     }
 
     printf(fails ? "\nFAILED: %d\n" : "\nall checks passed\n", fails);

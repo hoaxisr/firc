@@ -69,6 +69,8 @@ void firc_speedtest_cancel(firc_speedtest_t *s);
 /* The phase; tunnel and key name the job's node while it is not IDLE. */
 firc_st_phase_t firc_speedtest_phase(const firc_speedtest_t *s, const char **tunnel, const char **key);
 
+uint64_t firc_speedtest_stamp(const firc_speedtest_t *s);
+
 /* The kept result of (tunnel, key) measured under fp; NULL for none. */
 const firc_st_result_t *firc_speedtest_result(const firc_speedtest_t *s, const char *tunnel, const char *key,
                                               uint64_t fp);

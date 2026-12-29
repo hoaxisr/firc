@@ -14,6 +14,7 @@
 #include "firc/atomic_write.h"
 #include "firc/json.h"
 #include "firc/log.h"
+#include "firc/pages.h"
 #include "firc/tunaddr.h"
 #include "firc/tunnels.h"
 
@@ -1691,10 +1692,10 @@ static bool make_pipe(firc_opkgtun_t *m)
 
 firc_opkgtun_t *firc_opkgtun_start(const firc_opkgtun_io_t *io)
 {
-    firc_opkgtun_t *m = calloc(1, sizeof *m);
+    firc_opkgtun_t *m = firc_pages_new(1, sizeof *m);
     if (m == NULL) { return NULL; }
     if (!make_pipe(m)) {
-        free(m);
+        firc_pages_free(m);
         return NULL;
     }
     m->io = *io;
@@ -1716,7 +1717,7 @@ firc_opkgtun_t *firc_opkgtun_start(const firc_opkgtun_io_t *io)
         pthread_mutex_destroy(&m->mu);
         close(m->rfd);
         close(m->wfd);
-        free(m);
+        firc_pages_free(m);
         return NULL;
     }
     m->started = true;
@@ -1830,5 +1831,5 @@ void firc_opkgtun_stop(firc_opkgtun_t *m)
     pthread_mutex_destroy(&m->mu);
     close(m->rfd);
     close(m->wfd);
-    free(m);
+    firc_pages_free(m);
 }

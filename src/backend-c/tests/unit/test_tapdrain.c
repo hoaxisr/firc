@@ -30,7 +30,7 @@ static firc_ruleset_snapshot_t *make_snap(void) {
     g->devices.n_allow = 2;
     firc_rule_t *r = firc_rule_new();
     r->id = (firc_id_t){{1, 1, 0, 0}};
-    firc_strset(&r->type, "namespace");
+    firc_rule_set_type(r, "namespace");
     firc_strset(&r->rule, "example.com");
     r->enable = true;
     firc_group_add_rule(g, r);

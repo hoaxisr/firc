@@ -10,10 +10,12 @@ typedef struct {
     firc_nf_prefix_t prefix;
     uint8_t proto;
     const char *ports;
+    bool wide;
 } narrow_t;
 
 typedef struct {
     firc_nf_prefixes_t bare[2];
+    firc_nf_nets_t returned;
     bool lengths[2][2][129];
     narrow_t *narrow;
     size_t n_narrow;
@@ -27,9 +29,21 @@ typedef struct {
     size_t *unsure;
 } sweep_t;
 
-static firc_err_t index_build(index_t *x, const firc_misrouted_group_t *g) {
-    firc_err_t err = firc_nf_prefixes_bare(g->v4, g->n4, g->v6, g->n6, 4, &x->bare[0]);
-    if (err == FIRC_OK) { err = firc_nf_prefixes_bare(g->v4, g->n4, g->v6, g->n6, 6, &x->bare[1]); }
+static void index_return(index_t *x, const firc_nf_nets_t *nets, const firc_nf_prefix_t *wide) {
+    for (size_t k = 0; nets != NULL && k < nets->n; k++) {
+        const firc_nf_nets_t one = {.v = {nets->v[k]}, .n = 1};
+        if (!firc_nf_wide(&one, wide->family, wide->addr, wide->cidr)) { continue; }
+        bool known = false;
+        for (size_t j = 0; j < x->returned.n && !known; j++) {
+            known = memcmp(&x->returned.v[j], &nets->v[k], sizeof(nets->v[k])) == 0;
+        }
+        if (!known) { x->returned.v[x->returned.n++] = nets->v[k]; }
+    }
+}
+
+static firc_err_t index_build(index_t *x, const firc_misrouted_group_t *g, const firc_nf_nets_t *nets) {
+    firc_err_t err = firc_nf_prefixes_bare(g->v4, g->n4, g->v6, g->n6, 4, nets, &x->bare[0]);
+    if (err == FIRC_OK) { err = firc_nf_prefixes_bare(g->v4, g->n4, g->v6, g->n6, 6, nets, &x->bare[1]); }
     if (err != FIRC_OK) { return err; }
     for (int f = 0; f < 2; f++) { firc_nf_prefixes_lengths(&x->bare[f], x->lengths[f]); }
     size_t n = g->n4 + g->n6 - x->bare[0].n - x->bare[1].n;
@@ -38,17 +52,21 @@ static firc_err_t index_build(index_t *x, const firc_misrouted_group_t *g) {
     if (x->narrow == NULL) { return FIRC_ERR_NOMEM; }
     for (size_t i = 0; i < g->n4; i++) {
         const firc_ipv4_subnet_t *s = &g->v4[i];
-        if (firc_subnet4_is_bare(s)) { continue; }
+        if (firc_subnet4_is_bare(s, nets)) { continue; }
         narrow_t *r = &x->narrow[x->n_narrow++];
-        *r = (narrow_t){.prefix = {.family = 4, .cidr = s->cidr}, .proto = s->proto, .ports = s->ports};
+        *r = (narrow_t){.prefix = {.family = 4, .cidr = s->cidr}, .proto = s->proto, .ports = s->ports,
+                        .wide = firc_nf_wide(nets, 4, s->addr, s->cidr)};
         memcpy(r->prefix.addr, s->addr, 4);
+        if (r->wide) { index_return(x, nets, &r->prefix); }
     }
     for (size_t i = 0; i < g->n6; i++) {
         const firc_ipv6_subnet_t *s = &g->v6[i];
-        if (firc_subnet6_is_bare(s)) { continue; }
+        if (firc_subnet6_is_bare(s, nets)) { continue; }
         narrow_t *r = &x->narrow[x->n_narrow++];
-        *r = (narrow_t){.prefix = {.family = 6, .cidr = s->cidr}, .proto = s->proto, .ports = s->ports};
+        *r = (narrow_t){.prefix = {.family = 6, .cidr = s->cidr}, .proto = s->proto, .ports = s->ports,
+                        .wide = firc_nf_wide(nets, 6, s->addr, s->cidr)};
         memcpy(r->prefix.addr, s->addr, 16);
+        if (r->wide) { index_return(x, nets, &r->prefix); }
     }
     return FIRC_OK;
 }
@@ -61,7 +79,7 @@ static bool in_prefix(const uint8_t *addr, const uint8_t *base, unsigned len) {
 }
 
 static bool port_listed(const char *ports, unsigned port) {
-    if (ports[0] == '\0') { return true; }
+    if (firc_ports_text(ports)[0] == '\0') { return true; }
     for (const char *p = ports; *p != '\0';) {
         char *end = NULL;
         unsigned long lo = strtoul(p, &end, 10), hi = lo;
@@ -73,14 +91,25 @@ static bool port_listed(const char *ports, unsigned port) {
     return false;
 }
 
+static bool returned_for(const index_t *x, const firc_ct_flow_t *f) {
+    uint8_t family = f->family == AF_INET6 ? 6 : 4;
+    for (size_t k = 0; k < x->returned.n; k++) {
+        const firc_nf_prefix_t *c = &x->returned.v[k];
+        if (c->family == family && in_prefix(f->dst, c->addr, c->cidr)) { return true; }
+    }
+    return false;
+}
+
 static bool covers(index_t *x, const firc_ct_flow_t *f) {
     bool six = f->family == AF_INET6;
     firc_nf_prefix_t host = {.family = six ? 6 : 4, .cidr = six ? 128 : 32};
     memcpy(host.addr, f->dst, six ? 16 : 4);
     if (firc_nf_prefixes_cover(&x->bare[six], x->lengths[six], &host)) { return true; }
+    bool returned = returned_for(x, f);
     for (size_t i = 0; i < x->n_narrow; i++) {
         const narrow_t *r = &x->narrow[i];
-        if (r->prefix.family == host.family && in_prefix(f->dst, r->prefix.addr, r->prefix.cidr) &&
+        if (r->prefix.family == host.family && !(r->wide && returned) &&
+            in_prefix(f->dst, r->prefix.addr, r->prefix.cidr) &&
             (r->proto == 0 || (r->proto == f->proto && port_listed(r->ports, f->dport)))) {
             return true;
         }
@@ -161,18 +190,33 @@ static admits_t admits(const firc_misrouted_t *m, const firc_misrouted_group_t *
     return allowed ? ADMITS_YES : ADMITS_NO;
 }
 
+static bool taken_before_its_return(const sweep_t *s, const firc_ct_flow_t *f) {
+    uint32_t field = f->mark & FIRC_MARK_GROUP_MASK;
+    bool six = f->family == AF_INET6;
+    if ((f->mark & FIRC_MARK_HANDLED) == 0 || field == 0 || firc_mark_is_firmware(f->mark) ||
+        own_addr(s->m, f->family, f->src) ||
+        (s->pool_len[six] > 0 && in_prefix(f->dst, s->pool[six].b, s->pool_len[six]))) {
+        return false;
+    }
+    for (size_t i = 0; i < s->m->n_groups; i++) {
+        if (s->m->groups[i].mark == field) { return returned_for(&s->index[i], f) && !covers(&s->index[i], f); }
+    }
+    return false;
+}
+
 static bool misrouted(void *ud, const firc_ct_flow_t *f) {
     const sweep_t *s = ud;
     const firc_misrouted_t *m = s->m;
     bool six = f->family == AF_INET6;
+    if (taken_before_its_return(s, f)) { return true; }
     if ((f->mark & FIRC_MARK_HANDLED) != 0 &&
         ((f->mark & FIRC_MARK_GROUP_MASK) == 0 || firc_mark_is_firmware(f->mark))) {
         return false;
     }
     bool plain = memcmp(f->reply_dst, f->src, sizeof(f->src)) == 0;
     if (plain ? memcmp(f->reply_src, f->dst, sizeof(f->dst)) != 0 : !left_by(m, f, NULL)) { return false; }
-    if (not_unicast(f->family, f->dst) || own_addr(m, f->family, f->dst) || behind_lan(m, f->family, f->dst) ||
-        own_addr(m, f->family, f->src) || !behind_lan(m, f->family, f->src)) {
+    if (not_unicast(f->family, f->dst) || own_addr(m, f->family, f->dst) || own_addr(m, f->family, f->src) ||
+        !behind_lan(m, f->family, f->src)) {
         return false;
     }
     if (s->pool_len[six] > 0 && in_prefix(f->dst, s->pool[six].b, s->pool_len[six])) { return false; }
@@ -211,7 +255,9 @@ firc_err_t firc_misrouted_sweep(firc_ct_t *ct, const firc_misrouted_t *m, size_t
         }
     }
     firc_err_t err = FIRC_OK;
-    for (size_t i = 0; i < m->n_groups && err == FIRC_OK; i++) { err = index_build(&s.index[i], &m->groups[i]); }
+    for (size_t i = 0; i < m->n_groups && err == FIRC_OK; i++) {
+        err = index_build(&s.index[i], &m->groups[i], m->nets);
+    }
     if (err == FIRC_OK) { err = firc_ct_flush_wanted(ct, misrouted, &s, dropped); }
     for (size_t i = 0; i < m->n_groups; i++) {
         firc_nf_prefixes_clear(&s.index[i].bare[0]);

@@ -1,10 +1,12 @@
 <script lang="ts">
   import Button from "../../../components/ui/Button.svelte";
   import { locale, t } from "../../../data/locale.svelte";
+  import OrderGrip from "./OrderGrip.svelte";
   import QuicBadge from "./QuicBadge.svelte";
   import StrategyNotes from "./StrategyNotes.svelte";
 
   import { ChevronRight } from "../../../components/ui/icons";
+  import { draggable, droppable, type Edge } from "../../../lib/dnd";
   import type { StrategyRow } from "../../../types";
   import {
     allSites,
@@ -23,6 +25,8 @@
     oncheck,
     onremove,
     onupload,
+    onstep,
+    ondrop,
   }: {
     row: StrategyRow;
     running: boolean;
@@ -31,6 +35,8 @@
     oncheck: () => void;
     onremove: () => void;
     onupload: (name: string, file: File) => void;
+    onstep: (by: -1 | 1) => void;
+    ondrop: (moved: string, edge: Edge) => void;
   } = $props();
 
   const uid = $props.id();
@@ -52,8 +58,32 @@
   }
 </script>
 
-<li class="item" data-strategy-row={row.id || `file:${row.name}`}>
+<li
+  class="item"
+  data-strategy-row={row.id || `file:${row.name}`}
+  use:draggable={{
+    data: { key: row.name },
+    scope: "strategy-order",
+    handle: ".grip",
+    chip: () => ({ parts: [row.name] }),
+  }}
+  use:droppable={{
+    data: { key: row.name },
+    scope: "strategy-order",
+    canDrop: (source: { key: string }) => Boolean(row.id) && source.key !== row.name,
+    onDrop: (source: { key: string }, _target, edge) => ondrop(source.key, edge),
+  }}
+>
   <div class="head">
+    {#if row.id}
+      <OrderGrip
+        label={t("Move {name}").replace("{name}", () => row.name)}
+        item={row.name}
+        {onstep}
+      />
+    {:else}
+      <span></span>
+    {/if}
     <span class="dot {status.tone}" data-strategy-dot={status.tone} aria-hidden="true"></span>
     <button
       type="button"
@@ -139,10 +169,10 @@
   .head {
     position: relative;
     display: grid;
-    grid-template-columns: 20px minmax(0, 1fr) auto;
+    grid-template-columns: 24px 20px minmax(0, 1fr) auto;
     align-items: center;
     gap: 2px 8px;
-    padding: 10px 14px;
+    padding: 10px 14px 10px 4px;
   }
   .dot {
     box-sizing: border-box;
@@ -203,7 +233,7 @@
     transform: rotate(90deg);
   }
   .told {
-    grid-column: 2;
+    grid-column: 3;
     min-width: 0;
   }
   .status {
@@ -218,7 +248,7 @@
   .acts {
     position: relative;
     z-index: 1;
-    grid-column: 3;
+    grid-column: 4;
     grid-row: 1 / 3;
     display: flex;
     align-items: center;
@@ -235,7 +265,7 @@
   }
   .failure,
   .more {
-    padding: 0 14px 10px 42px;
+    padding: 0 14px 10px 64px;
     font-size: 0.85rem;
     overflow-wrap: anywhere;
   }
@@ -262,10 +292,10 @@
   }
   @media (max-width: 700px) {
     .head {
-      grid-template-columns: 20px minmax(0, 1fr);
+      grid-template-columns: 24px 20px minmax(0, 1fr);
     }
     .acts {
-      grid-column: 2;
+      grid-column: 3;
       grid-row: auto;
       margin: 4px 0 0 -0.7rem;
     }

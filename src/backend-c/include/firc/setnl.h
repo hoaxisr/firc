@@ -29,6 +29,8 @@ firc_err_t firc_setnl_probe(firc_setnl_t *s, firc_setnl_caps_t *out);
    On failure scratch is destroyed and live is untouched. */
 firc_err_t firc_setnl_replace(firc_setnl_t *s, const char *live, const char *scratch, uint8_t family,
                               const firc_nf_prefix_t *v, size_t n);
+firc_err_t firc_setnl_update(firc_setnl_t *s, const char *live, uint8_t family, const firc_nf_prefixes_t *was,
+                             const firc_nf_prefixes_t *now);
 /* An absent set is FIRC_OK; a set in use is FIRC_ERR_AGAIN; a NULL or empty name sends nothing. */
 firc_err_t firc_setnl_destroy(firc_setnl_t *s, const char *name);
 /* Calls fn once per set the kernel holds. */

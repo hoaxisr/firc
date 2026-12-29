@@ -49,7 +49,7 @@ test.describe("The group card on a phone", () => {
     const sw = await box(c.locator("button.enable-group"));
     const tags = await box(c.locator(".group-badges"));
     const iface = await box(c.locator(".iface-select [data-select-trigger]"));
-    const dots = await box(c.locator("[data-dropdown-menu-trigger]").last());
+    const dots = await box(c.locator(".m-bottom [data-dropdown-menu-trigger]"));
     const expander = await box(c.locator("[data-collapsible-trigger]"));
 
     expect(Math.abs(midY(sw) - midY(name))).toBeLessThan(8);

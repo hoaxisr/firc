@@ -46,8 +46,9 @@ export type DnsEvent = {
   decision: DnsDecision;
   resolver?: DnsResolverSource;
   group?: { id: string; name: string };
-  fake?: string;
+  fakes: string[];
   reals: string[];
+  more?: number;
 };
 
 export type BypassEvent = {

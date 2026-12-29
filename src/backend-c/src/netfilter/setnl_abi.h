@@ -12,6 +12,8 @@
 #define SETNL_CMD_SWAP 6
 #define SETNL_CMD_LIST 7
 #define SETNL_CMD_ADD 9
+#define SETNL_CMD_DEL 10
+#define SETNL_CMD_TEST 11
 #define SETNL_CMD_TYPE 13
 
 #define SETNL_ATTR_PROTOCOL 1
