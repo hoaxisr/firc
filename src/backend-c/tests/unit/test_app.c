@@ -3034,7 +3034,7 @@ TEST save_config_round_trips(void) {
     snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
     snprintf(groups, sizeof(groups), "%s/groups.yaml", dir);
 
-    ASSERT_EQ(FIRC_OK, firc_app_save_config(app, conf, "0.1"));
+    ASSERT_EQ(FIRC_OK, firc_app_save_config(app, conf));
 
     firc_config_t reloaded;
     firc_config_init_defaults(&reloaded);
@@ -3048,7 +3048,7 @@ TEST save_config_round_trips(void) {
 
     ASSERT_EQ(0, unlink(conf));
     firc_app_add_group(app, make_group("second-group", false));
-    ASSERT_EQ(FIRC_OK, firc_app_save_groups(app, conf, "0.1"));
+    ASSERT_EQ(FIRC_OK, firc_app_save_groups(app, conf));
     ASSERT_EQ_FMTm("the settings file was not rewritten", -1, access(conf, F_OK), "%d");
 
     firc_config_t after;
@@ -4144,7 +4144,7 @@ TEST a_save_whose_second_group_fails_keeps_all_three(void) {
     char conf[64], groups[64];
     snprintf(conf, sizeof(conf), "%s/firc.conf", dir);
     snprintf(groups, sizeof(groups), "%s/groups.yaml", dir);
-    ASSERT_EQ(FIRC_OK, firc_app_save_groups(l.app, conf, ""));
+    ASSERT_EQ(FIRC_OK, firc_app_save_groups(l.app, conf));
     FILE *f = fopen(groups, "r");
     ASSERT(f != NULL);
     char body[8192];
@@ -7317,7 +7317,7 @@ TEST a_deleted_rule_hands_its_clash_to_the_next_rule(void) {
     firc_group_t next = {0};
     ASSERT_EQ(FIRC_OK, firc_group_add_rule(&next, kept));
     bool unsaved = false;
-    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(l.app, rs, &next, NULL, NULL, &unsaved));
+    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(l.app, rs, &next, NULL, &unsaved));
     const firc_group_t *ga = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(8)));
     ASSERT_EQ_FMT((size_t)1, ga->n_rules, "%zu");
     char buf[512];
@@ -7341,7 +7341,7 @@ TEST an_unpinned_group_s_edited_rule_takes_over_its_clash(void) {
     firc_group_t next = {0};
     ASSERT_EQ(FIRC_OK, firc_group_add_rule(&next, edit_rule(FIRC_RULE_DOMAIN, "x.test")));
     bool unsaved = false;
-    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(l.app, rs, &next, NULL, NULL, &unsaved));
+    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(l.app, rs, &next, NULL, &unsaved));
     const firc_group_t *gb = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(9)));
     ASSERT_STR_EQ("x.test", gb->rules[0]->rule);
     char buf[512];
@@ -7350,7 +7350,7 @@ TEST an_unpinned_group_s_edited_rule_takes_over_its_clash(void) {
     ASSERT_EQ_FMT(walked, firc_app_pin_walked_for_test(l.app), "%zu");
     firc_group_t other = {0};
     ASSERT_EQ(FIRC_OK, firc_group_add_rule(&other, edit_rule(FIRC_RULE_DOMAIN, "y.test")));
-    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(l.app, rs, &other, NULL, NULL, &unsaved));
+    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(l.app, rs, &other, NULL, &unsaved));
     gb = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(9)));
     ASSERT_EQ(NULL, firc_app_pin_clash(l.app, gb, gb->rules[0], buf, sizeof buf));
     const firc_group_t *ga = firc_ruleset_group(firc_app_find_group_by_id(l.app, tag_id(8)));
@@ -7395,7 +7395,7 @@ TEST an_edited_pin_is_sent_without_a_dns_query(void) {
     firc_group_t next = {0};
     ASSERT_EQ(FIRC_OK, firc_group_add_rule(&next, edited));
     bool unsaved = false;
-    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(l.app, rs, &next, NULL, NULL, &unsaved));
+    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(l.app, rs, &next, NULL, &unsaved));
     ASSERT_EQ(2, rec.calls);
     ASSERT_STR_EQ("pins\ncut7.test tcp=golden:4\n\n", rec.text);
     locked_app_down(&l);
@@ -7419,7 +7419,7 @@ TEST an_edit_that_leaves_every_pin_alone_walks_nothing(void) {
     firc_group_t next = {0};
     ASSERT_EQ(FIRC_OK, firc_group_add_rule(&next, edited));
     bool unsaved = false;
-    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(l.app, rs, &next, NULL, NULL, &unsaved));
+    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(l.app, rs, &next, NULL, &unsaved));
     ASSERT_STR_EQ("other.test", firc_ruleset_group(rs)->rules[0]->rule);
     ASSERT_EQ_FMT(walked, firc_app_pin_walked_for_test(l.app), "%zu");
     rs = firc_app_find_group_by_id(l.app, tag_id(7));
@@ -7428,7 +7428,7 @@ TEST an_edit_that_leaves_every_pin_alone_walks_nothing(void) {
     edited->strategy_tcp = strdup("golden:4");
     firc_group_t pinned = {0};
     ASSERT_EQ(FIRC_OK, firc_group_add_rule(&pinned, edited));
-    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(l.app, rs, &pinned, NULL, NULL, &unsaved));
+    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(l.app, rs, &pinned, NULL, &unsaved));
     ASSERT(firc_app_pin_walked_for_test(l.app) > walked);
     locked_app_down(&l);
     PASS();
@@ -14287,7 +14287,7 @@ TEST a_live_check_setting_reaches_the_watcher(void) {
     next.check.interval = 45 * FIRC_DURATION_SEC;
     bool applied[FIRC_SETTINGS_COUNT];
     firc_err_t live = FIRC_OK;
-    ASSERT_EQ(FIRC_OK, firc_app_put_settings(l.app, &next, NULL, "", applied, &live));
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(l.app, &next, NULL, applied, &live));
     ASSERT_EQ(1, g_hooked);
     ASSERT_EQ(45 * FIRC_DURATION_SEC, g_hooked_interval);
     firc_app_config_t file;
@@ -14301,17 +14301,17 @@ TEST a_live_check_setting_reaches_the_watcher(void) {
     memset(&next, 0, sizeof(next));
     ASSERT_EQ(FIRC_OK, firc_app_config_copy(&next, firc_app_saved_settings(l.app)));
     next.dns_proxy.upstream.port = (uint16_t)(next.dns_proxy.upstream.port + 1);
-    ASSERT_EQ(FIRC_OK, firc_app_put_settings(l.app, &next, NULL, "", applied, &live));
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(l.app, &next, NULL, applied, &live));
     ASSERT_EQm("the check resolves through the common upstream", 3, g_hooked);
     memset(&next, 0, sizeof(next));
     ASSERT_EQ(FIRC_OK, firc_app_config_copy(&next, firc_app_saved_settings(l.app)));
     next.dns_proxy.unmatched_ttl = next.dns_proxy.unmatched_ttl + FIRC_DURATION_SEC;
-    ASSERT_EQ(FIRC_OK, firc_app_put_settings(l.app, &next, NULL, "", applied, &live));
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(l.app, &next, NULL, applied, &live));
     ASSERT_EQm("a setting the check does not read leaves it alone", 3, g_hooked);
     memset(&next, 0, sizeof(next));
     ASSERT_EQ(FIRC_OK, firc_app_config_copy(&next, firc_app_saved_settings(l.app)));
     firc_strset(&next.check.url, "http://saved.test/gen_204");
-    ASSERT_EQ(FIRC_OK, firc_app_put_settings(l.app, &next, NULL, "", applied, &live));
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(l.app, &next, NULL, applied, &live));
     ASSERT_EQ(4, g_hooked);
     ASSERT_STR_EQ("http://saved.test/gen_204", g_hooked_url);
     memset(&file, 0, sizeof(file));

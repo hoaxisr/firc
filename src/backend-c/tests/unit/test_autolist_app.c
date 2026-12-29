@@ -2071,7 +2071,7 @@ static void unsaved_edits_on_loop(firc_loop_t *loop, void *ud) {
             if (j->err == FIRC_OK) { j->err = firc_group_add_rule(&next, put); }
         }
         bool unsaved = false;
-        if (j->err == FIRC_OK) { j->err = firc_app_set_hand_rules(j->app, rs, &next, NULL, NULL, &unsaved); }
+        if (j->err == FIRC_OK) { j->err = firc_app_set_hand_rules(j->app, rs, &next, NULL, &unsaved); }
     }
     atomic_store(&j->done, true);
 }
@@ -2290,7 +2290,7 @@ static void unsaved_marked_rule_on_loop(firc_loop_t *loop, void *ud) {
     }
     bool unsaved = false;
     if (j->err == FIRC_OK) {
-        j->err = firc_app_set_hand_rules(j->app, rs, &next, NULL, NULL, &unsaved);
+        j->err = firc_app_set_hand_rules(j->app, rs, &next, NULL, &unsaved);
     } else {
         firc_rule_free(r);
     }

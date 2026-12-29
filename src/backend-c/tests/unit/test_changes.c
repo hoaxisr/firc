@@ -1297,7 +1297,7 @@ static bool put_setting(void (*edit)(firc_app_config_t *c))
         return false;
     }
     edit(&n);
-    return firc_app_put_settings(hx.app, &n, NULL, "0", applied, &live) == FIRC_OK;
+    return firc_app_put_settings(hx.app, &n, NULL, applied, &live) == FIRC_OK;
 }
 
 static void s_restart(firc_app_config_t *c) { c->fakeip.max_names = 4321; }

@@ -51,7 +51,7 @@ static char *emit_settings(const firc_app_config_t *app) {
     shell.app = *app;
     char *out = NULL;
     size_t len = 0;
-    if (firc_config_save_buffer_part(&shell, "0.7.0", FIRC_CFG_SETTINGS, &out, &len) != FIRC_OK) {
+    if (firc_config_save_buffer_part(&shell, FIRC_CFG_SETTINGS, &out, &len) != FIRC_OK) {
         return NULL;
     }
     return out;

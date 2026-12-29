@@ -515,8 +515,7 @@ static void emit_app(emitter_ctx_t *ctx, const firc_app_config_t *a)
     map_end(ctx); /* app */
 }
 
-firc_err_t firc_config_save_buffer_part(const firc_config_t *cfg, const char *version,
-                                        unsigned parts, char **out, size_t *out_len)
+firc_err_t firc_config_save_buffer_part(const firc_config_t *cfg, unsigned parts, char **out, size_t *out_len)
 {
     emitter_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -545,9 +544,6 @@ firc_err_t firc_config_save_buffer_part(const firc_config_t *cfg, const char *ve
     const firc_app_config_t *a = &cfg->app;
 
     map_start(&ctx);
-    emit_plain(&ctx, "configVersion");
-    emit_string(&ctx, version);
-
     if (parts & FIRC_CFG_SETTINGS) { emit_app(&ctx, a); }
 
     if (parts & FIRC_CFG_GROUPS) {
@@ -582,19 +578,16 @@ firc_err_t firc_config_save_buffer_part(const firc_config_t *cfg, const char *ve
     return *out != NULL ? FIRC_OK : FIRC_ERR_NOMEM;
 }
 
-firc_err_t firc_config_save_buffer(const firc_config_t *cfg, const char *version,
-                                   char **out, size_t *out_len)
+firc_err_t firc_config_save_buffer(const firc_config_t *cfg, char **out, size_t *out_len)
 {
-    return firc_config_save_buffer_part(cfg, version, FIRC_CFG_SETTINGS | FIRC_CFG_GROUPS, out,
-                                        out_len);
+    return firc_config_save_buffer_part(cfg, FIRC_CFG_SETTINGS | FIRC_CFG_GROUPS, out, out_len);
 }
 
-firc_err_t firc_config_save_part_file(const firc_config_t *cfg, const char *version,
-                                      unsigned parts, const char *path)
+firc_err_t firc_config_save_part_file(const firc_config_t *cfg, unsigned parts, const char *path)
 {
     char *data = NULL;
     size_t len = 0;
-    firc_err_t err = firc_config_save_buffer_part(cfg, version, parts, &data, &len);
+    firc_err_t err = firc_config_save_buffer_part(cfg, parts, &data, &len);
     if (err != FIRC_OK) {
         return err;
     }
@@ -604,9 +597,9 @@ firc_err_t firc_config_save_part_file(const firc_config_t *cfg, const char *vers
     return err;
 }
 
-firc_err_t firc_config_save_file(const firc_config_t *cfg, const char *version, const char *path)
+firc_err_t firc_config_save_file(const firc_config_t *cfg, const char *path)
 {
-    return firc_config_save_part_file(cfg, version, FIRC_CFG_SETTINGS | FIRC_CFG_GROUPS, path);
+    return firc_config_save_part_file(cfg, FIRC_CFG_SETTINGS | FIRC_CFG_GROUPS, path);
 }
 
 firc_err_t firc_config_groups_path(const char *conf_path, char *out, size_t cap)

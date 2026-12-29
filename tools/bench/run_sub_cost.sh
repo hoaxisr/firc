@@ -56,7 +56,6 @@ sed -e 's/port: 8080/port: 18080/' \
 
 # A large interval keeps the ticker from syncing during a measured run.
 cat > "$CONF/groups.yaml" <<EOF
-configVersion: 0.7.0
 groups:
   - id: $GROUP_ID
     name: bench

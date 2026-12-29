@@ -435,7 +435,6 @@ static harness_t *harness_start_ex(bool with_worker, bool with_config) {
     firc_app_deps_t deps = {.cfg = &h->cfg,
                             .loop = h->loop,
                             .config_path = with_config ? h->cfg_path : NULL,
-                            .config_version = with_config ? "0.7.0" : NULL,
                             .lists_cache_dir = with_config ? h->lists_dir : NULL,
                             .wall_s = lists_wall_s};
     g_lists_wall_s = 0;
@@ -445,7 +444,6 @@ static harness_t *harness_start_ex(bool with_worker, bool with_config) {
     h->ctx.app = h->app;
     if (with_config) {
         h->ctx.config_path = h->cfg_path;
-        h->ctx.config_version = "0.7.0";
     }
 
     if (firc_httpd_create(h->loop, &h->tcp) != FIRC_OK) { return NULL; }
@@ -3050,7 +3048,7 @@ TEST patching_a_rule_writes_an_override(void) {
 
     char *saved = NULL;
     size_t len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&h->cfg, "0.7.0", FIRC_CFG_GROUPS, &saved, &len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&h->cfg, FIRC_CFG_GROUPS, &saved, &len));
     ASSERTm("the file carries an override", strstr(saved, "overrides:") != NULL);
     ASSERTm("naming the edited rule by its text", strstr(saved, "b.example.com") != NULL);
     ASSERTm("with the type the edit gave it", strstr(saved, "type: domain") != NULL);
@@ -3082,7 +3080,7 @@ TEST a_second_edit_keeps_the_first(void) {
 
     char *saved = NULL;
     size_t len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&h->cfg, "0.7.0", FIRC_CFG_GROUPS, &saved, &len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&h->cfg, FIRC_CFG_GROUPS, &saved, &len));
     ASSERTm("the first edit is still there", strstr(saved, "a.example.com") != NULL);
     ASSERTm("with its enable", strstr(saved, "enable: false") != NULL);
     ASSERTm("and so is the second", strstr(saved, "b.example.com") != NULL);
@@ -3109,7 +3107,7 @@ TEST setting_the_type_back_to_the_guess_removes_the_override(void) {
 
     char *saved = NULL;
     size_t len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&h->cfg, "0.7.0", FIRC_CFG_GROUPS, &saved, &len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&h->cfg, FIRC_CFG_GROUPS, &saved, &len));
     ASSERTm("the disagreement is stored", strstr(saved, "type: domain") != NULL);
     free(saved);
 
@@ -3119,7 +3117,7 @@ TEST setting_the_type_back_to_the_guess_removes_the_override(void) {
     ASSERT(on_loop(h, NULL, NULL));
 
     saved = NULL;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&h->cfg, "0.7.0", FIRC_CFG_GROUPS, &saved, &len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&h->cfg, FIRC_CFG_GROUPS, &saved, &len));
     ASSERTm("and agreeing again leaves nothing behind", strstr(saved, "overrides: []") != NULL);
     ASSERT_FALSEm("no entry for a rule nobody disagrees with", strstr(saved, "b.example.com") != NULL);
     free(saved);
@@ -3204,7 +3202,7 @@ TEST patching_a_singbox_rule_measures_against_the_lists_type(void) {
 
     char *saved = NULL;
     size_t len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&h->cfg, "0.7.0", FIRC_CFG_GROUPS, &saved, &len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&h->cfg, FIRC_CFG_GROUPS, &saved, &len));
     ASSERTm("the override is stored", strstr(saved, "a.com") != NULL);
     free(saved);
 
@@ -3214,7 +3212,7 @@ TEST patching_a_singbox_rule_measures_against_the_lists_type(void) {
     out = NULL;
 
     saved = NULL;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&h->cfg, "0.7.0", FIRC_CFG_GROUPS, &saved, &len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&h->cfg, FIRC_CFG_GROUPS, &saved, &len));
     ASSERTm("back to the list's own type, the override is cleared", strstr(saved, "a.com") == NULL);
     free(saved);
     harness_stop(h);
@@ -3332,7 +3330,7 @@ TEST a_line_list_override_carries_no_list_type(void) {
 
     char *saved = NULL;
     size_t len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&h->cfg, "0.7.0", FIRC_CFG_GROUPS, &saved, &len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&h->cfg, FIRC_CFG_GROUPS, &saved, &len));
     ASSERTm("the override is stored", strstr(saved, "a.example.com") != NULL);
     ASSERT_FALSEm("but carries no list_type: a.example.com has no twin",
                   strstr(saved, "list_type") != NULL);
@@ -3358,7 +3356,7 @@ TEST a_singbox_twins_override_carries_list_type_and_only_that_twin(void) {
 
     char *saved = NULL;
     size_t len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&h->cfg, "0.7.0", FIRC_CFG_GROUPS, &saved, &len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&h->cfg, FIRC_CFG_GROUPS, &saved, &len));
     ASSERTm("the override is stored", strstr(saved, "a.com") != NULL);
     ASSERTm("and carries list_type: a.com has a twin of the other type",
             strstr(saved, "list_type") != NULL);
@@ -4698,7 +4696,7 @@ TEST a_patched_rule_keys_its_override_by_answer(void) {
 
     char *saved = NULL;
     size_t len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&h->cfg, "0.7.0", FIRC_CFG_GROUPS, &saved, &len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&h->cfg, FIRC_CFG_GROUPS, &saved, &len));
     ASSERTm(saved, strstr(saved, "answer: 5.6.7.8") != NULL);
     ASSERT_FALSEm("two answers of one name are not twins of one type", strstr(saved, "list_type") != NULL);
     free(saved);

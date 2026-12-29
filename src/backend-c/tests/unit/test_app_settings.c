@@ -74,7 +74,7 @@ static char *emit(const firc_app_config_t *a) {
     shell.app = *a;
     char *out = NULL;
     size_t len = 0;
-    return firc_config_save_buffer_part(&shell, "0.7.0", FIRC_CFG_SETTINGS, &out, &len) == FIRC_OK
+    return firc_config_save_buffer_part(&shell, FIRC_CFG_SETTINGS, &out, &len) == FIRC_OK
                ? out
                : NULL;
 }
@@ -98,7 +98,7 @@ TEST saving_drop_https_reaches_the_proxy_at_once(void) {
     ASSERT_EQ(FIRC_OK, firc_app_config_copy(&next, firc_app_saved_settings(r.app)));
     next.dns_proxy.drop_https = true;
     bool applied[FIRC_SETTINGS_COUNT];
-    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, "0.7.0", applied, NULL));
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, applied, NULL));
     firc_app_config_clear(&next);
     ASSERT(firc_dnsproxy_drop_https(r.proxy));
     ASSERT(applied[row("app.dnsProxy.dropHttps")]);
@@ -115,7 +115,7 @@ TEST the_live_apply_sets_the_group_timeout(void) {
     ASSERT_EQ(FIRC_OK, firc_app_config_copy(&next, firc_app_saved_settings(r.app)));
     next.dns_proxy.group_timeout = 700 * FIRC_DURATION_MS;
     bool applied[FIRC_SETTINGS_COUNT];
-    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, "0.7.0", applied, NULL));
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, applied, NULL));
     firc_app_config_clear(&next);
     ASSERT_EQ(700u, firc_dnsproxy_group_timeout_ms(r.proxy));
     ASSERT(applied[row("app.dnsProxy.groupTimeout")]);
@@ -147,7 +147,7 @@ TEST a_put_applies_the_live_settings_and_holds_the_rest(void) {
     firc_app_config_t next;
     ASSERT_EQ(FIRC_OK, edited(r.app, &next));
     bool applied[FIRC_SETTINGS_COUNT];
-    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, "0.7.0", applied, NULL));
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, applied, NULL));
     firc_app_config_clear(&next);
 
     for (size_t i = 0; i < FIRC_SETTINGS_COUNT; i++) {
@@ -183,7 +183,7 @@ TEST a_put_writes_firc_conf_and_not_groups_yaml(void) {
 
     firc_app_config_t next;
     ASSERT_EQ(FIRC_OK, edited(r.app, &next));
-    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, conf, "0.7.0", NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, conf, NULL, NULL));
     firc_app_config_clear(&next);
 
     char *text = slurp(conf);
@@ -207,7 +207,7 @@ TEST turning_the_update_check_on_reaches_the_running_copy(void) {
     ASSERT_EQ(FIRC_OK, firc_app_config_copy(&next, firc_app_saved_settings(r.app)));
     next.update.check = true;
     bool applied[FIRC_SETTINGS_COUNT];
-    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, "0.7.0", applied, NULL));
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, applied, NULL));
     firc_app_config_clear(&next);
     ASSERT(firc_app_running_settings(r.app)->update.check);
     ASSERT(firc_app_saved_settings(r.app)->update.check);
@@ -232,7 +232,7 @@ TEST a_put_that_changes_nothing_writes_nothing(void) {
     memset(&next, 0, sizeof(next));
     ASSERT_EQ(FIRC_OK, firc_app_config_copy(&next, firc_app_saved_settings(r.app)));
     bool applied[FIRC_SETTINGS_COUNT];
-    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, conf, "0.7.0", applied, NULL));
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, conf, applied, NULL));
     firc_app_config_clear(&next);
     ASSERT(access(conf, F_OK) != 0);
     for (size_t i = 0; i < FIRC_SETTINGS_COUNT; i++) { ASSERT_FALSE(applied[i]); }
@@ -246,7 +246,7 @@ TEST a_put_whose_file_cannot_be_written_changes_nothing(void) {
     ASSERT(rig_up(&r));
     firc_app_config_t next;
     ASSERT_EQ(FIRC_OK, edited(r.app, &next));
-    ASSERT(firc_app_put_settings(r.app, &next, "/nonexistent-firc-dir/firc.conf", "0.7.0", NULL, NULL) !=
+    ASSERT(firc_app_put_settings(r.app, &next, "/nonexistent-firc-dir/firc.conf", NULL, NULL) !=
            FIRC_OK);
     firc_app_config_clear(&next);
     ASSERT_EQ(65536u, firc_app_saved_settings(r.app)->fakeip.max_names);
@@ -265,7 +265,7 @@ TEST a_reload_leaves_the_daemon_as_a_put_does(void) {
     ASSERT_EQ(FIRC_OK, edited(a.app, &na));
     ASSERT_EQ(FIRC_OK, edited(b.app, &nb));
     bool by_put[FIRC_SETTINGS_COUNT], by_reload[FIRC_SETTINGS_COUNT];
-    ASSERT_EQ(FIRC_OK, firc_app_put_settings(a.app, &na, NULL, "0.7.0", by_put, NULL));
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(a.app, &na, NULL, by_put, NULL));
     ASSERT_EQ(FIRC_OK, firc_app_reload_settings(b.app, &nb, by_reload));
     firc_app_config_clear(&na);
     firc_app_config_clear(&nb);
@@ -299,10 +299,10 @@ TEST save_config_writes_the_saved_settings(void) {
     snprintf(groups, sizeof(groups), "%s/groups.yaml", dir);
     firc_app_config_t next;
     ASSERT_EQ(FIRC_OK, edited(r.app, &next));
-    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, "0.7.0", NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, NULL, NULL));
     firc_app_config_clear(&next);
 
-    ASSERT_EQ(FIRC_OK, firc_app_save_config(r.app, conf, "0.7.0"));
+    ASSERT_EQ(FIRC_OK, firc_app_save_config(r.app, conf));
     char *text = slurp(conf);
     ASSERT(text != NULL);
     ASSERT(strstr(text, "maxNames: 4096\n") != NULL);
@@ -344,7 +344,7 @@ TEST a_put_and_a_reload_both_switch_the_stats(void) {
     ASSERT_EQ(FIRC_OK, stats_off(a.app, &na));
     ASSERT_EQ(FIRC_OK, stats_off(b.app, &nb));
     bool by_put[FIRC_SETTINGS_COUNT], by_reload[FIRC_SETTINGS_COUNT];
-    ASSERT_EQ(FIRC_OK, firc_app_put_settings(a.app, &na, NULL, "0.7.0", by_put, NULL));
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(a.app, &na, NULL, by_put, NULL));
     ASSERT_EQ(FIRC_OK, firc_app_reload_settings(b.app, &nb, by_reload));
     firc_app_config_clear(&na);
     firc_app_config_clear(&nb);
@@ -361,14 +361,14 @@ TEST a_put_and_a_reload_both_switch_the_stats(void) {
     memset(&again, 0, sizeof(again));
     ASSERT_EQ(FIRC_OK, firc_app_config_copy(&again, firc_app_saved_settings(a.app)));
     again.dns_proxy.disable_drop_aaaa = true;
-    ASSERT_EQ(FIRC_OK, firc_app_put_settings(a.app, &again, NULL, "0.7.0", NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(a.app, &again, NULL, NULL, NULL));
     firc_app_config_clear(&again);
     ASSERTm("a save that leaves the flag alone does not switch", sa.calls == 1);
 
     memset(&again, 0, sizeof(again));
     ASSERT_EQ(FIRC_OK, firc_app_config_copy(&again, firc_app_saved_settings(a.app)));
     again.dns_proxy.disable_stats = false;
-    ASSERT_EQ(FIRC_OK, firc_app_put_settings(a.app, &again, NULL, "0.7.0", NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(a.app, &again, NULL, NULL, NULL));
     firc_app_config_clear(&again);
     ASSERT_EQ(2, sa.calls);
     ASSERT(sa.on);
@@ -386,7 +386,7 @@ TEST a_failed_switch_on_stays_off_and_reports_nomem(void) {
     spy.calls = 0;
     firc_app_config_t next;
     ASSERT_EQ(FIRC_OK, stats_off(r.app, &next));
-    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, "0.7.0", NULL, NULL));
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, NULL, NULL));
     firc_app_config_clear(&next);
 
     spy.answer = FIRC_ERR_NOMEM;
@@ -395,7 +395,7 @@ TEST a_failed_switch_on_stays_off_and_reports_nomem(void) {
     next.dns_proxy.disable_stats = false;
     bool applied[FIRC_SETTINGS_COUNT];
     firc_err_t live = FIRC_OK;
-    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, "0.7.0", applied, &live));
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, applied, &live));
     firc_app_config_clear(&next);
     ASSERT_EQ(FIRC_ERR_NOMEM, live);
     ASSERT_EQ(2, spy.calls);
@@ -406,7 +406,7 @@ TEST a_failed_switch_on_stays_off_and_reports_nomem(void) {
     spy.answer = FIRC_OK;
     memset(&next, 0, sizeof(next));
     ASSERT_EQ(FIRC_OK, firc_app_config_copy(&next, firc_app_saved_settings(r.app)));
-    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, "0.7.0", applied, &live));
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, applied, &live));
     firc_app_config_clear(&next);
     ASSERT_EQ(FIRC_OK, live);
     ASSERT_EQm("the same PUT again retries the switch", 3, spy.calls);
@@ -453,7 +453,7 @@ TEST a_put_that_changes_nothing_applies_and_logs_nothing(void) {
     ASSERT_EQ(FIRC_OK, firc_app_config_copy(&next, firc_app_saved_settings(r.app)));
     bool applied[FIRC_SETTINGS_COUNT];
     firc_err_t live = FIRC_ERR_INVAL;
-    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, "0.7.0", applied, &live));
+    ASSERT_EQ(FIRC_OK, firc_app_put_settings(r.app, &next, NULL, applied, &live));
     FIRC_INFO("marker");
     firc_log_set_fd(STDOUT_FILENO);
     firc_log_set_output_floor(FIRC_LOG_INFO);

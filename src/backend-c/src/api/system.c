@@ -1030,8 +1030,7 @@ static void handle_save_config(firc_http_req_t *req, firc_http_res_t *res, void 
         firc_http_res_write(res, 200, NULL, NULL, 0);
         return;
     }
-    firc_err_t err =
-        firc_app_save_config(ctx->app, ctx->config_path, ctx->config_version ? ctx->config_version : "");
+    firc_err_t err = firc_app_save_config(ctx->app, ctx->config_path);
     if (err != FIRC_OK) {
         firc_http_res_write_error(res, 500, firc_err_str(err));
         return;

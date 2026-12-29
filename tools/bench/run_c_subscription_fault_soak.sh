@@ -26,7 +26,6 @@ pkill -9 -f subscription_fault_stub.py 2>/dev/null
 sleep 1
 
 cat > "$CFG" <<EOF
-configVersion: 0.7.0
 app:
   httpWeb:
     enabled: true

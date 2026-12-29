@@ -80,9 +80,6 @@ int main(void)
     emit(&e, &ev);
 
     map_start(&e);
-    plain(&e, "configVersion");
-    plain(&e, "0.99.0");
-
     plain(&e, "app");
     map_start(&e);
     {

@@ -93,7 +93,6 @@ static harness_t *harness_start_tuned_mode(const char *dns_addr, uint16_t dns_po
     if (h->app == NULL) { return NULL; }
     h->ctx.app = h->app;
     h->ctx.config_path = conf_writable ? h->conf : "/nonexistent/firc.conf";
-    h->ctx.config_version = "0.7.0";
     h->ctx.self_restart_disabled = self_restart_disabled;
     if (firc_httpd_create(h->loop, &h->tcp) != FIRC_OK) { return NULL; }
     firc_system_register_routes(h->tcp, &h->ctx);

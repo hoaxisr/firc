@@ -68,7 +68,6 @@ typedef struct firc_app_deps {
     uint64_t (*mono_ms)(void); /* NULL takes CLOCK_MONOTONIC */
     int64_t (*wall_s)(void); /* NULL takes time() */
     const char *config_path; /* nullable; NULL means write nothing */
-    const char *config_version;
     const char *lists_cache_dir; /* nullable; NULL keeps no list body on disk */
 } firc_app_deps_t;
 
@@ -247,7 +246,7 @@ firc_err_t firc_app_sync_group(firc_app_t *app, firc_ruleset_t *rs);
  * ones) and syncs it; a failed sync puts the old rules back and syncs again, saving nothing. Owns both
  * arrays from the call on. Saves groups.yaml beside save_path on success; *unsaved: only the save failed. */
 firc_err_t firc_app_set_hand_rules(firc_app_t *app, firc_ruleset_t *rs, firc_group_t *next, const char *save_path,
-                                   const char *version, bool *unsaved);
+                                   bool *unsaved);
 void firc_app_drop_hand_rules(const firc_ruleset_t *rs, firc_group_t *next);
 
 /* disables, frees and removes every group */
@@ -342,12 +341,10 @@ const firc_app_config_t *firc_app_running_settings(const firc_app_t *app);
  * setting; NULL conf_path writes nothing. FIRC_OK takes and zeroes next; error leaves it the caller's. live_err
  * (may be NULL) reports a live-apply failure that happens after the write already landed. */
 firc_err_t firc_app_put_settings(firc_app_t *app, firc_app_config_t *next, const char *conf_path,
-                                 const char *version, bool applied[FIRC_SETTINGS_COUNT],
-                                 firc_err_t *live_err);
+                                 bool applied[FIRC_SETTINGS_COUNT], firc_err_t *live_err);
 
 /* the WebUI took port instead of the saved one: running and saved both say port, even when rewriting firc.conf fails */
-firc_err_t firc_app_move_web_port(firc_app_t *app, uint16_t port, const char *conf_path,
-                                  const char *version);
+firc_err_t firc_app_move_web_port(firc_app_t *app, uint16_t port, const char *conf_path);
 
 /* SIGHUP: the re-read app block becomes the saved copy, live settings apply as in a PUT; writes nothing */
 firc_err_t firc_app_reload_settings(firc_app_t *app, const firc_app_config_t *from_file,
@@ -384,9 +381,8 @@ firc_iface_role_t firc_iface_role_for_test(const char *name, unsigned flags, boo
 bool firc_iface_listed_for_test(const char *name); /* test seam: the list's filter */
 
 /* two files sharing one path; _save_groups writes only groups.yaml; _save_config writes both, from the saved copy */
-firc_err_t firc_app_save_groups(firc_app_t *app, const char *conf_path,
-                                const char *version);
-firc_err_t firc_app_save_config(firc_app_t *app, const char *conf_path, const char *version);
+firc_err_t firc_app_save_groups(firc_app_t *app, const char *conf_path);
+firc_err_t firc_app_save_config(firc_app_t *app, const char *conf_path);
 
 /* asks the committer to abort and rebuild; FIRC_ERR_STATE without one */
 firc_err_t firc_app_force_commit_iptables(firc_app_t *app);

@@ -2109,7 +2109,6 @@ int main(int argc, char **argv)
         .start_idx = cfg.app.netfilter.start_mark_table_index,
         /* The one file the app writes on its own: the automatic list's rule changes, over the last saved groups. */
         .config_path = d.config_path,
-        .config_version = FIRC_VERSION,
         .lists_cache_dir = FIRC_LISTS_CACHE_DIR,
     };
     d.app = firc_app_create(&app_deps);
@@ -2278,14 +2277,12 @@ int main(int argc, char **argv)
         .app = d.app,
         .tunrun = d.tunrun,
         .config_path = config_path,
-        .config_version = FIRC_VERSION,
         .via_idle = d.tunrun != NULL ? via_idle : NULL,
         .via_idle_ud = d.tunrun,
     };
     firc_system_ctx_t system_ctx = {
         .app = d.app,
         .config_path = config_path,
-        .config_version = FIRC_VERSION,
         .self_restart_disabled = disabled_at_start,
         .tunnels = firc_tunrun_config(d.tunrun),
         .tunrun = d.tunrun,

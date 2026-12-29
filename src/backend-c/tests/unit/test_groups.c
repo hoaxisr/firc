@@ -154,7 +154,6 @@ static harness_t *harness_start_full(bool kernels, const char *tunnels) {
     if (kernels) { firc_app_set_running(h->app, true); }
     h->ctx.app = h->app;
     h->ctx.config_path = NULL;
-    h->ctx.config_version = NULL;
     if (firc_httpd_create(h->loop, &h->tcp) != FIRC_OK) { return NULL; }
     firc_groups_register_routes(h->tcp, &h->ctx);
     if (firc_httpd_listen_tcp(h->tcp, "127.0.0.1", TEST_PORT) != FIRC_OK) { return NULL; }
@@ -869,7 +868,7 @@ static char *saved_groups_of(harness_t *h) {
     c.n_groups = 1;
     char *out = NULL;
     size_t len = 0;
-    return firc_config_save_buffer_part(&c, "0.0.0", FIRC_CFG_GROUPS, &out, &len) == FIRC_OK ? out : NULL;
+    return firc_config_save_buffer_part(&c, FIRC_CFG_GROUPS, &out, &len) == FIRC_OK ? out : NULL;
 }
 
 TEST a_put_moves_a_live_group_between_list_lengths_both_ways(void) {
@@ -4329,7 +4328,7 @@ TEST a_failed_sync_puts_the_old_rules_back_everywhere(void) {
     g_sync_calls = 0;
     g_sync_fails = 1;
     bool unsaved = true;
-    ASSERT_EQ(FIRC_ERR_NOMEM, firc_app_set_hand_rules(h->app, rs, &next, conf, "v", &unsaved));
+    ASSERT_EQ(FIRC_ERR_NOMEM, firc_app_set_hand_rules(h->app, rs, &next, conf, &unsaved));
     ASSERT_EQ(2, g_sync_calls);
     ASSERT_FALSE(unsaved);
     ASSERT(g->rules == old_array && g->n_rules == 2 && g->rules[0] == old0 && g->rules[1] == old1);
@@ -4361,7 +4360,7 @@ TEST a_good_sync_takes_the_new_rules_and_saves(void) {
     snprintf(yaml, sizeof(yaml), "%s/groups.yaml", dir);
     g_sync_calls = 0;
     bool unsaved = true;
-    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(h->app, rs, &next, conf, "v", &unsaved));
+    ASSERT_EQ(FIRC_OK, firc_app_set_hand_rules(h->app, rs, &next, conf, &unsaved));
     ASSERT_EQ(1, g_sync_calls);
     ASSERT_FALSE(unsaved);
     ASSERT(g->n_rules == 2 && g->rules[0] == kept && g->rules[1] == added);
@@ -4388,7 +4387,7 @@ TEST a_rule_listed_twice_is_refused_with_nothing_changed(void) {
     ASSERT_EQ(FIRC_OK, firc_group_add_rule(&next, twice));
     g_sync_calls = 0;
     bool unsaved = true;
-    ASSERT_EQ(FIRC_ERR_INVAL, firc_app_set_hand_rules(h->app, rs, &next, NULL, NULL, &unsaved));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_app_set_hand_rules(h->app, rs, &next, NULL, &unsaved));
     ASSERT_EQ(0, g_sync_calls);
     ASSERT_FALSE(unsaved);
     ASSERT(g->rules == old_array && g->n_rules == 1);

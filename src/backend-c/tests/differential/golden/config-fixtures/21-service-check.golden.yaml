@@ -1,4 +1,3 @@
-configVersion: 0.99.0
 app:
   httpWeb:
     enabled: true

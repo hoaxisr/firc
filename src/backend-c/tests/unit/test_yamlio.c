@@ -117,7 +117,7 @@ TEST a_value_nested_deeper_than_the_loader_follows_still_loads(void)
     PASS();
 }
 
-TEST any_config_version_loads(void)
+TEST an_old_version_line_is_ignored(void)
 {
     static const char *const docs[] = {
         "configVersion: 1.2.3\n",
@@ -144,24 +144,6 @@ TEST an_empty_document_is_refused(void)
         ASSERT_EQ(FIRC_ERR_STATE, load_str(&cfg, docs[i]));
         firc_config_clear(&cfg);
     }
-    PASS();
-}
-
-TEST a_saved_non_zero_version_loads_back(void)
-{
-    firc_config_t cfg;
-    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
-    char *out = NULL;
-    size_t len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer(&cfg, "1~git20261005154241.a39456ba", &out, &len));
-    ASSERT(strstr(out, "configVersion: 1~git20261005154241.a39456ba") != NULL);
-
-    firc_config_t back;
-    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
-    ASSERT_EQ(FIRC_OK, firc_config_load_buffer(&back, out, len));
-    free(out);
-    firc_config_clear(&back);
-    firc_config_clear(&cfg);
     PASS();
 }
 
@@ -215,7 +197,7 @@ TEST device_selector_round_trips_and_an_empty_one_is_not_written(void)
 
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer(&cfg, "0.99.0", &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer(&cfg, &out, &out_len));
     ASSERT(strstr(out, "policy:Kids") != NULL);
     ASSERT(strstr(out, "192.168.1.5") != NULL);
     ASSERTm("one devices key: the group without a selector gets none",
@@ -412,7 +394,7 @@ TEST a_subnet_rule_keeps_its_proto_and_ports(void)
 
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.99.0", FIRC_CFG_GROUPS, &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
     ASSERT(strstr(out, "proto: udp\n") != NULL);
     ASSERT(strstr(out, "ports: 53,1000-2000\n") != NULL);
     ASSERTm("written once, for the rule that has them",
@@ -437,7 +419,7 @@ TEST check_interface_round_trips(void) {
     ASSERT_STR_EQ("add", cfg.app.autolist.mode);
     char *out = NULL;
     size_t len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.99.0", FIRC_CFG_SETTINGS, &out, &len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_SETTINGS, &out, &len));
     ASSERT(strstr(out, "checkInterface: ppp0") != NULL);
     firc_config_init_defaults(&back);
     ASSERT_EQ(FIRC_OK, load_str(&back, out));
@@ -477,7 +459,7 @@ TEST a_rule_keeps_the_host_the_autolist_added_it_for(void)
     ASSERT_EQ(NULL, cfg.groups[0]->rules[1]->autolist);
     char *out = NULL;
     size_t len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.99.0", FIRC_CFG_GROUPS, &out, &len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &len));
     ASSERT(strstr(out, "autolist: www.example.com") != NULL);
     firc_config_t back;
     firc_config_init_defaults(&back);
@@ -511,7 +493,7 @@ TEST a_domain_listed_rule_keeps_its_flag(void)
     ASSERT_FALSEm("a rule with no marker was never listed", cfg.groups[0]->rules[2]->autolist_by_domain);
     char *out = NULL;
     size_t len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.99.0", FIRC_CFG_GROUPS, &out, &len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &len));
     const char *first = strstr(out, "autolistByDomain: true");
     ASSERTm(out, first != NULL);
     ASSERTm(out, strstr(first + 1, "autolistByDomain") == NULL);
@@ -564,20 +546,18 @@ TEST the_two_halves_hold_the_whole_config(void)
 
     char *whole = NULL, *settings = NULL, *groups = NULL;
     size_t whole_len = 0, settings_len = 0, groups_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer(&cfg, "0.99.0", &whole, &whole_len));
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.99.0", FIRC_CFG_SETTINGS, &settings,
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer(&cfg, &whole, &whole_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_SETTINGS, &settings,
                                                     &settings_len));
     ASSERT_EQ(FIRC_OK,
-              firc_config_save_buffer_part(&cfg, "0.99.0", FIRC_CFG_GROUPS, &groups, &groups_len));
+              firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &groups, &groups_len));
 
-    ASSERTm("settings carry the app block", strstr(settings, "\napp:\n") != NULL);
-    ASSERT_FALSEm("and not the groups", strstr(settings, "\ngroups:") != NULL);
+    ASSERTm("settings carry the app block", strncmp(settings, "app:\n", 5) == 0);
+    ASSERT_FALSEm("and not the groups", strstr(settings, "groups:") != NULL);
     ASSERT_FALSEm("nor a list", strstr(settings, "\n  lists:") != NULL);
-    ASSERTm("groups carry the groups", strstr(groups, "\ngroups:\n") != NULL);
+    ASSERTm("groups carry the groups", strncmp(groups, "groups:\n", 8) == 0);
     ASSERTm("and their lists with them", strstr(groups, "\n  lists:\n") != NULL);
     ASSERT_FALSEm("and not the app block", strstr(groups, "\napp:") != NULL);
-    ASSERTm("each says its version", strstr(settings, "configVersion: 0.99.0") != NULL);
-    ASSERTm("each says its version", strstr(groups, "configVersion: 0.99.0") != NULL);
 
     firc_config_t back;
     ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
@@ -586,7 +566,7 @@ TEST the_two_halves_hold_the_whole_config(void)
 
     char *again = NULL;
     size_t again_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer(&back, "0.99.0", &again, &again_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer(&back, &again, &again_len));
     ASSERT_EQ_FMT(whole_len, again_len, "%zu");
     ASSERT_STR_EQ(whole, again);
 
@@ -649,10 +629,9 @@ TEST save_shape_matches_committed_fixture(void)
 
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer(&cfg, "0.99.0", &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer(&cfg, &out, &out_len));
 
     const char *want =
-        "configVersion: 0.99.0\n"
         "app:\n"
         "  httpWeb:\n"
         "    enabled: true\n"
@@ -743,7 +722,7 @@ TEST quoted_id_shapes(void)
     ASSERT_EQ(FIRC_OK, load_str(&cfg, doc));
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer(&cfg, "0.99.0", &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer(&cfg, &out, &out_len));
     ASSERT(strstr(out, "- id: \"12345678\"\n") != NULL);
     ASSERT(strstr(out, "- id: \"666e0000\"\n") != NULL);
     free(out);
@@ -973,7 +952,7 @@ TEST an_old_idle_window_is_dropped_by_the_next_save(void)
     ASSERT_EQ(FIRC_OK, load_str(&cfg, "configVersion: 0.1.0\napp:\n  addressPool:\n    ttlClamp: 90s\n    idleWindow: 12h\n"));
     char *out = NULL;
     size_t len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer(&cfg, "0.7.0", &out, &len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer(&cfg, &out, &len));
     ASSERT(strstr(out, "idleWindow") == NULL);
     ASSERT(strstr(out, "ttlClamp: 1m30s") != NULL);
     free(out);
@@ -1008,7 +987,7 @@ TEST a_file_with_show_all_interfaces_still_loads(void)
     ASSERT_EQ(FIRC_OK, load_str(&cfg, "configVersion: 0.7.0\napp:\n  showAllInterfaces: [1]\n"));
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_SETTINGS, &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_SETTINGS, &out, &out_len));
     ASSERT_EQ(NULL, strstr(out, "showAllInterfaces"));
     free(out);
     firc_config_clear(&cfg);
@@ -1025,7 +1004,7 @@ TEST the_update_check_survives_load_and_save(void)
     ASSERT(cfg.app.update.check);
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_SETTINGS, &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_SETTINGS, &out, &out_len));
     ASSERT(strstr(out, "  update:\n    check: true\n") != NULL);
     firc_config_t back;
     ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
@@ -1049,7 +1028,7 @@ TEST a_log_level_in_the_file_loads_as_an_unknown_key(void)
     ASSERT_EQ(FIRC_OK, load_str(&cfg, "configVersion: 0.7.0\napp:\n  logLevel: loud\n"));
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_SETTINGS, &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_SETTINGS, &out, &out_len));
     ASSERT(strstr(out, "logLevel") == NULL);
     free(out);
     firc_config_clear(&cfg);
@@ -1074,7 +1053,7 @@ TEST a_conf_that_still_names_a_skin_loads_and_drops_it(void)
     ASSERT_EQ(FIRC_OK, load_str(&cfg, "configVersion: 0.7.0\napp:\n  httpWeb:\n    skin: custom\n"));
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_SETTINGS, &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_SETTINGS, &out, &out_len));
     ASSERT_FALSE(strstr(out, "skin") != NULL);
     free(out);
     firc_config_clear(&cfg);
@@ -1090,7 +1069,7 @@ TEST a_conf_that_still_names_the_fake_ptr_switch_loads_and_drops_it(void)
     ASSERTm("control: the keys around it are still read", cfg.app.dns_proxy.disable_drop_aaaa);
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_SETTINGS, &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_SETTINGS, &out, &out_len));
     ASSERT_EQ(NULL, strstr(out, "FakePTR"));
     free(out);
     firc_config_clear(&cfg);
@@ -1173,7 +1152,7 @@ TEST a_saved_group_list_carries_edits_not_rules(void)
     char *out = NULL;
     size_t out_len = 0;
     ASSERT_EQ(FIRC_OK,
-              firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
+              firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
 
     ASSERTm("the file has an overrides list", strstr(out, "overrides:") != NULL);
     ASSERTm("naming the edited rule by its text", strstr(out, "edited.example.com") != NULL);
@@ -1204,7 +1183,7 @@ TEST a_group_list_with_no_edits_writes_an_empty_list(void)
     char *out = NULL;
     size_t out_len = 0;
     ASSERT_EQ(FIRC_OK,
-              firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
+              firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
     ASSERT(strstr(out, "overrides: []") != NULL);
     ASSERT_FALSEm("a hundred rules add nothing to the file",
                   strstr(out, "n99.example.com") != NULL);
@@ -1268,7 +1247,7 @@ TEST an_override_with_a_full_key_round_trips(void)
     char *out = NULL;
     size_t out_len = 0;
     ASSERT_EQ(FIRC_OK,
-              firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
+              firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
     ASSERTm("list_type is saved", strstr(out, "list_type: subnet") != NULL);
     ASSERTm("proto is saved", strstr(out, "proto: udp") != NULL);
     ASSERTm("ports is saved", strstr(out, "ports: \"53\"") != NULL);
@@ -1450,7 +1429,7 @@ TEST a_rules_comment_round_trips_through_yaml(void)
 
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.99.0", FIRC_CFG_GROUPS, &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
     ASSERT(strstr(out, "comment:") != NULL);
     ASSERTm("written once, for the rule that has one", strstr(strstr(out, "comment:") + 1, "comment:") == NULL);
 
@@ -1461,7 +1440,7 @@ TEST a_rules_comment_round_trips_through_yaml(void)
     ASSERT(back.groups[0]->rules[1]->comment == NULL);
     char *again = NULL;
     size_t again_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&back, "0.99.0", FIRC_CFG_GROUPS, &again, &again_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&back, FIRC_CFG_GROUPS, &again, &again_len));
     ASSERT_EQ_FMT(out_len, again_len, "%zu");
     ASSERT_MEM_EQ(out, again, out_len);
     free(again);
@@ -1492,7 +1471,7 @@ TEST a_groups_icon_round_trips_and_none_is_not_written(void)
 
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.99.0", FIRC_CFG_GROUPS, &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
     ASSERT(strstr(out, "icon: orz3.Color!YouTube\n") != NULL);
     ASSERTm("written once, for the group that has one", strstr(strstr(out, "icon:") + 1, "icon:") == NULL);
 
@@ -1503,7 +1482,7 @@ TEST a_groups_icon_round_trips_and_none_is_not_written(void)
     ASSERT(back.groups[1]->icon == NULL);
     char *again = NULL;
     size_t again_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&back, "0.99.0", FIRC_CFG_GROUPS, &again, &again_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&back, FIRC_CFG_GROUPS, &again, &again_len));
     ASSERT_EQ_FMT(out_len, again_len, "%zu");
     ASSERT_MEM_EQ(out, again, out_len);
     free(again);
@@ -1539,7 +1518,7 @@ TEST a_group_check_url_round_trips_and_none_is_not_written(void)
     ASSERT(cfg.groups[2]->check == NULL);
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.99.0", FIRC_CFG_GROUPS, &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
     ASSERT(strstr(out, "check: https://chatgpt.com/\n") != NULL);
     ASSERTm("written once", strstr(strstr(out, "check:") + 1, "check:") == NULL);
     free(out);
@@ -1696,7 +1675,7 @@ TEST an_override_with_no_type_writes_no_type_key(void)
     char *out = NULL;
     size_t len = 0;
     ASSERT_EQ(FIRC_OK,
-              firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &len));
+              firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &len));
     ASSERTm("the entry is there", strstr(out, "ads.example.com") != NULL);
     ASSERTm("with its enable", strstr(strstr(out, "ads.example.com"), "enable: false") != NULL);
     ASSERT_FALSEm("and no type key at all", strstr(out, "type:") != NULL);
@@ -1732,7 +1711,7 @@ TEST an_override_with_no_spec_writes_no_spec_keys(void)
     char *out = NULL;
     size_t len = 0;
     ASSERT_EQ(FIRC_OK,
-              firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &len));
+              firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &len));
     ASSERTm("the entry is there", strstr(out, "ads.example.com") != NULL);
     ASSERT_FALSEm("no list_type key", strstr(out, "list_type:") != NULL);
     ASSERT_FALSEm("no proto key", strstr(out, "proto:") != NULL);
@@ -1761,7 +1740,7 @@ TEST enabling_a_legacy_override_by_its_full_key_survives_a_reload(void)
     char *out = NULL;
     size_t out_len = 0;
     ASSERT_EQ(FIRC_OK,
-              firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
+              firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
     ASSERT_FALSEm("nothing left to disagree about -- the legacy entry is adopted and cleared",
                   strstr(out, "ads.example.com") != NULL);
     firc_config_clear(&cfg);
@@ -1802,7 +1781,7 @@ TEST a_type_edit_on_a_legacy_overridden_rule_survives_a_reload(void)
     char *out = NULL;
     size_t out_len = 0;
     ASSERT_EQ(FIRC_OK,
-              firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
+              firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
     firc_config_clear(&cfg);
 
     firc_config_t back;
@@ -1862,7 +1841,7 @@ TEST a_mac_entry_is_loaded_and_saved_canonical(void)
 
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer(&cfg, "0.99.0", &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer(&cfg, &out, &out_len));
     ASSERT(strstr(out, "mac:aa:bb:cc:dd:ee:0f") != NULL);
     ASSERT(strstr(out, "mac:aa:bb:cc:dd:ee:10") != NULL);
     ASSERT_FALSEm("no trace of the form it was written in", strstr(out, "AA-BB") != NULL);
@@ -1932,7 +1911,7 @@ TEST a_group_without_resolve_tunnels_and_writes_no_resolve_key(void)
     ASSERT(cfg.groups[0]->resolve.server == NULL || cfg.groups[0]->resolve.server[0] == '\0');
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
     ASSERT_FALSEm("no resolve key for the default", strstr(out, "resolve") != NULL);
     free(out);
     firc_config_clear(&cfg);
@@ -1966,7 +1945,7 @@ TEST a_group_resolve_round_trips(void)
 
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
     firc_config_t back;
     ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
     ASSERT_EQ(FIRC_OK, load_str(&back, out));
@@ -2049,7 +2028,7 @@ TEST a_resolve_server_list_loads_and_a_bad_one_names_its_entry(void)
     ASSERT_STR_EQ("1.1.1.1, [2620:fe::fe]:853", cfg.groups[0]->resolve.server);
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
     firc_config_t back;
     ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
     ASSERT_EQ(FIRC_OK, load_str(&back, out));
@@ -2294,7 +2273,7 @@ TEST a_group_list_round_trips(void)
     char *out = NULL;
     size_t out_len = 0;
     ASSERT_EQ(FIRC_OK,
-              firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
+              firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
     const char *rules_pos = strstr(out, "rules:");
     const char *list_pos = strstr(out, "lists:");
     ASSERT(rules_pos != NULL);
@@ -2306,7 +2285,7 @@ TEST a_group_list_round_trips(void)
     cfg.groups[0]->lists[0]->last_update = 1700000000;
     char *again = NULL;
     size_t again_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &again, &again_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &again, &again_len));
     ASSERT_FALSEm("last_update is not written", strstr(again, "last_update") != NULL);
     free(again);
 
@@ -2444,7 +2423,7 @@ TEST lists_round_trip_three(void)
     ASSERT_EQ(3, (int)cfg.groups[0]->n_lists);
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
     firc_config_t back;
     ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
     ASSERT_EQ(FIRC_OK, load_str(&back, out));
@@ -2494,7 +2473,7 @@ TEST fetch_via_round_trips_and_is_always_written(void)
     for (size_t i = 0; i < 5; i++) { ASSERT_STR_EQ(want[i], cfg.groups[0]->lists[i]->fetch_via); }
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
     const char *d = strstr(out, "https://d.example/d.txt");
     ASSERTm(out, d != NULL);
     ASSERTm(out, strstr(d, "fetchVia: wan\n") != NULL);
@@ -2597,7 +2576,7 @@ TEST a_list_without_an_id_gets_one(void)
     id_text(cfg.groups[0]->lists[0]->id, want);
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
     ASSERTm(out, strstr(out, want) != NULL);
     free(out);
     firc_config_clear(&cfg);
@@ -2747,7 +2726,7 @@ TEST a_group_with_no_lists_writes_no_list_key(void)
     ASSERT_EQ(FIRC_OK, load_str(&cfg, LISTS_HEAD));
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
     ASSERT(strstr(out, "list") == NULL);
     free(out);
     firc_config_clear(&cfg);
@@ -2773,7 +2752,7 @@ TEST a_group_without_a_list_writes_no_list_key(void)
     char *out = NULL;
     size_t out_len = 0;
     ASSERT_EQ(FIRC_OK,
-              firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
+              firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
     ASSERT_FALSEm("no list key for a manual group", strstr(out, "list:") != NULL);
 
     firc_config_t back;
@@ -2790,7 +2769,7 @@ static char *save_groups(const firc_config_t *cfg)
 {
     char *out = NULL;
     size_t len = 0;
-    if (firc_config_save_buffer_part(cfg, "0.0.0", FIRC_CFG_GROUPS, &out, &len) != FIRC_OK) { return NULL; }
+    if (firc_config_save_buffer_part(cfg, FIRC_CFG_GROUPS, &out, &len) != FIRC_OK) { return NULL; }
     return out;
 }
 
@@ -3075,7 +3054,7 @@ TEST a_routing_group_loads_with_fallback_off(void)
     ASSERT_FALSE(cfg.groups[0]->resolve.fallback);
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
     ASSERT(strstr(out, "fallback: false\n") != NULL);
     firc_config_t back;
     ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
@@ -3111,7 +3090,7 @@ TEST group_timeout_round_trips_through_yaml(void)
     ASSERT_EQ(2500 * FIRC_DURATION_MS, cfg.app.dns_proxy.group_timeout);
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_SETTINGS, &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_SETTINGS, &out, &out_len));
     ASSERT(strstr(out, "    timeout: 5s\n    groupTimeout: 2.5s\n") != NULL);
     firc_config_t back;
     ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
@@ -3662,7 +3641,7 @@ TEST an_override_answer_round_trips_in_its_canonical_form(void)
 
     char *out = NULL;
     size_t out_len = 0;
-    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, "0.7.0", FIRC_CFG_GROUPS, &out, &out_len));
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &out_len));
     ASSERTm(out, strstr(out, "answer: 2001:db8::10") != NULL || strstr(out, "answer: \"2001:db8::10\"") != NULL);
     ASSERTm(out, strstr(out, "10.0.0.1") != NULL);
     firc_config_clear(&cfg);
@@ -3810,9 +3789,8 @@ int main(int argc, char **argv)
     RUN_TEST(rules_of_each_group_stay_in_their_group_and_order);
     RUN_TEST(a_file_broken_after_its_rules_is_refused_whole);
     RUN_TEST(a_value_nested_deeper_than_the_loader_follows_still_loads);
-    RUN_TEST(any_config_version_loads);
+    RUN_TEST(an_old_version_line_is_ignored);
     RUN_TEST(an_empty_document_is_refused);
-    RUN_TEST(a_saved_non_zero_version_loads_back);
     RUN_TEST(overlay_and_defaults);
     RUN_TEST(device_selector_round_trips_and_an_empty_one_is_not_written);
     RUN_TEST(a_device_entry_that_is_nothing_fails_the_load);

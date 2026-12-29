@@ -71,7 +71,7 @@ migrate_list() {
     sh "$POSTINST" --migrate-only "$WORK/$1.yaml"
     check "the migrated file" "$GOLDEN/migrate-lists-$1-expected.yaml" "$WORK/$1.yaml"
     check "the backup it kept" "$GOLDEN/migrate-lists-$1.yaml" "$WORK/$1.yaml.pre-0027.bak"
-    "$CONFIGTOOL" resave "$WORK/$1.yaml" 0.99.0 2> "$WORK/$1.said" |
+    "$CONFIGTOOL" resave "$WORK/$1.yaml" 2> "$WORK/$1.said" |
         sed -n '/^groups:/,$p' |
         awk -v given="$(sed -n 's/^ *-* *id: //p' "$GOLDEN/migrate-lists-$1.yaml" | tr '\n' ' ')" '
             BEGIN { n = split(given, g, " "); for (i = 1; i <= n; i++) { K[g[i]] = 1 } }

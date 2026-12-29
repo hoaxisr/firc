@@ -40,7 +40,7 @@ echo "== differential: config load/save fixtures (vs golden)"
 for fixture in "$DIR"/fixtures/*.yaml; do
     name=$(basename "$fixture" .yaml)
     golden="$GOLDEN/config-fixtures/$name.golden.yaml"
-    "$CONFIGTOOL" resave "$fixture" 0.99.0 > "$OUT/$name.c.yaml"
+    "$CONFIGTOOL" resave "$fixture" > "$OUT/$name.c.yaml"
     if ! diff -u "$golden" "$OUT/$name.c.yaml" > "$OUT/$name.diff" 2>&1; then
         echo "   REGRESSION in $name (vs golden):"
         head -20 "$OUT/$name.diff"
@@ -51,7 +51,7 @@ for fixture in "$DIR"/fixtures/*.yaml; do
 done
 
 echo "== differential: missing-file behaviour (defaults, vs golden)"
-"$CONFIGTOOL" resave /nonexistent/config.yaml 0.99.0 > "$OUT/missing.c.yaml"
+"$CONFIGTOOL" resave /nonexistent/config.yaml > "$OUT/missing.c.yaml"
 if ! diff -u "$GOLDEN/config-fixtures/missing.golden.yaml" "$OUT/missing.c.yaml" \
      > "$OUT/missing.diff" 2>&1; then
     echo "   REGRESSION in defaults (vs golden):"

@@ -43,7 +43,6 @@ func main() {
 	mixed := []string{"domain", "namespace", "wildcard", "regex"}
 
 	var b strings.Builder
-	b.WriteString("configVersion: 0.7.0\n")
 	b.WriteString("app:\n")
 	fmt.Fprintf(&b, "  httpWeb:\n    enabled: true\n    auth:\n      enabled: false\n    host:\n      address: \"%s\"\n      port: 8080\n    skin: default\n", *hostAddr)
 	fmt.Fprintf(&b, "  dnsProxy:\n    host:\n      address: \"%s\"\n      port: %d\n    upstream:\n      address: %s\n      port: %d\n", *hostAddr, *hostPort, *upstream, *upstreamPt)

@@ -10,7 +10,7 @@
 #include "firc/tunnels.h"
 #include "firc/yamlio.h"
 
-static int cmd_resave(const char *path, const char *version)
+static int cmd_resave(const char *path)
 {
     firc_config_t cfg;
     if (firc_config_init_defaults(&cfg) != FIRC_OK) {
@@ -29,7 +29,7 @@ static int cmd_resave(const char *path, const char *version)
     }
     char *out = NULL;
     size_t out_len = 0;
-    err = firc_config_save_buffer(&cfg, version, &out, &out_len);
+    err = firc_config_save_buffer(&cfg, &out, &out_len);
     if (err != FIRC_OK) {
         printf("ERROR\n");
         firc_config_clear(&cfg);
@@ -175,8 +175,8 @@ static int cmd_tunnels_resave(const char *in, const char *out)
 int main(int argc, char **argv)
 {
     firc_log_set_fd(2); /* keep stdout clean for differential comparison */
-    if (argc >= 2 && strcmp(argv[1], "resave") == 0 && argc == 4) {
-        return cmd_resave(argv[2], argv[3]);
+    if (argc >= 2 && strcmp(argv[1], "resave") == 0 && argc == 3) {
+        return cmd_resave(argv[2]);
     }
     if (argc == 4 && strcmp(argv[1], "tunnels-resave") == 0) {
         return cmd_tunnels_resave(argv[2], argv[3]);
@@ -191,7 +191,7 @@ int main(int argc, char **argv)
         return cmd_duration();
     }
     fprintf(stderr,
-            "usage: firc-configtool resave <file> <version> | tunnels-resave <in> <out> | match | "
+            "usage: firc-configtool resave <file> | tunnels-resave <in> <out> | match | "
             "subparse | duration\n");
     return 2;
 }

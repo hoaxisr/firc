@@ -1116,7 +1116,7 @@ cJSON *firc_groups_group_json(firc_app_t *app, firc_pin_view_t *pins, const firc
 
 bool firc_groups_maybe_save(firc_groups_ctx_t *ctx, firc_http_req_t *req, firc_http_res_t *res) {
     if (!firc_http_req_query_is_true(req, "save") || !ctx->config_path) { return true; }
-    firc_err_t err = firc_app_save_groups(ctx->app, ctx->config_path, ctx->config_version ? ctx->config_version : "");
+    firc_err_t err = firc_app_save_groups(ctx->app, ctx->config_path);
     if (err == FIRC_OK) { return true; }
     FIRC_ERROR("failed to save config file: %s", firc_err_str(err));
     char msg[160];
@@ -1150,7 +1150,7 @@ static bool hand_rules_set(firc_groups_ctx_t *ctx, firc_ruleset_t *rs, firc_grou
         write_group_error(res, pin_why, fieldbuf, id);
         return false;
     }
-    firc_err_t err = firc_app_set_hand_rules(ctx->app, rs, next, path, ctx->config_version, &unsaved);
+    firc_err_t err = firc_app_set_hand_rules(ctx->app, rs, next, path, &unsaved);
     if (err == FIRC_OK) { return true; }
     if (!unsaved) {
         if (err == FIRC_ERR_INVAL && why != NULL) {

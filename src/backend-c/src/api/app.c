@@ -294,7 +294,6 @@ struct firc_app {
     firc_app_sync_listener_fn sync_listener;
     void *sync_listener_ud;
     const char *config_path; /* borrowed; NULL means an applied sync writes no file */
-    const char *config_version;
     const char *lists_cache_dir;
     /* _Atomic/relaxed: committer reads it per pass while the loop writes it; a plain bool here is a data race */
     _Atomic bool tap_open;
@@ -1978,7 +1977,6 @@ firc_app_t *firc_app_create(const firc_app_deps_t *deps) {
     const firc_fakeip_drop_hook_t drop_hook = {pin_gone, pins_gone_done, app};
     firc_fakeip_set_drop_hook(app->pool, &drop_hook);
     app->config_path = deps->config_path;
-    app->config_version = deps->config_version;
     app->lists_cache_dir = deps->lists_cache_dir;
     app->start_idx = deps->start_idx;
     if (app->loop != NULL && (app->al_ptr = firc_ptr_new(app->loop, 3000)) == NULL) {
@@ -2452,7 +2450,7 @@ void firc_app_drop_hand_rules(const firc_ruleset_t *rs, firc_group_t *next) {
 }
 
 firc_err_t firc_app_set_hand_rules(firc_app_t *app, firc_ruleset_t *rs, firc_group_t *next, const char *save_path,
-                                   const char *version, bool *unsaved) {
+                                   bool *unsaved) {
     *unsaved = false;
     firc_group_t *g = firc_ruleset_group_mut(rs);
     if (rules_listed_twice(next->rules, next->n_rules) || hand_rules_refused(g, next)) {
@@ -2482,7 +2480,7 @@ firc_err_t firc_app_set_hand_rules(firc_app_t *app, firc_ruleset_t *rs, firc_gro
     }
     free_rules_not_in(old, n_old, g->rules, g->n_rules, false);
     if (save_path == NULL) { return FIRC_OK; }
-    err = firc_app_save_groups(app, save_path, version != NULL ? version : "");
+    err = firc_app_save_groups(app, save_path);
     if (err != FIRC_OK) { *unsaved = true; }
     return err;
 }
@@ -4213,7 +4211,7 @@ firc_err_t firc_app_reload_groups(firc_app_t *app, firc_group_t **groups, size_t
     return FIRC_OK;
 }
 
-firc_err_t firc_app_save_groups(firc_app_t *app, const char *conf_path, const char *version) {
+firc_err_t firc_app_save_groups(firc_app_t *app, const char *conf_path) {
     /* derived here rather than carried alongside conf_path, so the two paths cannot drift apart */
     char groups_path[4096];
     firc_err_t err = firc_config_groups_path(conf_path, groups_path, sizeof(groups_path));
@@ -4223,7 +4221,7 @@ firc_err_t firc_app_save_groups(firc_app_t *app, const char *conf_path, const ch
     size_t len = 0;
     char **urls = NULL;
     size_t n = 0;
-    err = firc_config_save_buffer_part(app->cfg, version, FIRC_CFG_GROUPS, &data, &len);
+    err = firc_config_save_buffer_part(app->cfg, FIRC_CFG_GROUPS, &data, &len);
     if (err == FIRC_OK) { err = copy_saved_urls(app, &urls, &n); }
     if (err == FIRC_OK) { err = firc_atomic_write(groups_path, data, len); }
     free(data);
@@ -4269,14 +4267,14 @@ void firc_app_publish_counts_for_test(const firc_app_t *app, uint64_t *out_snaps
     if (out_saves != NULL) { *out_saves = app->groups_saves; }
 }
 
-firc_err_t firc_app_save_config(firc_app_t *app, const char *conf_path, const char *version) {
+firc_err_t firc_app_save_config(firc_app_t *app, const char *conf_path) {
     /* settings first, groups second, each its own atomic write; writes the SAVED copy, not cfg->app */
     firc_config_t shell;
     memset(&shell, 0, sizeof(shell));
     shell.app = app->saved; /* shallow: never cleared */
-    firc_err_t err = firc_config_save_part_file(&shell, version, FIRC_CFG_SETTINGS, conf_path);
+    firc_err_t err = firc_config_save_part_file(&shell, FIRC_CFG_SETTINGS, conf_path);
     if (err != FIRC_OK) { return err; }
-    return firc_app_save_groups(app, conf_path, version);
+    return firc_app_save_groups(app, conf_path);
 }
 
 const firc_app_config_t *firc_app_saved_settings(const firc_app_t *app) { return &app->saved; }
@@ -4369,8 +4367,7 @@ static firc_err_t adopt_saved(firc_app_t *app, firc_app_config_t *next,
 }
 
 firc_err_t firc_app_put_settings(firc_app_t *app, firc_app_config_t *next, const char *conf_path,
-                                 const char *version, bool applied[FIRC_SETTINGS_COUNT],
-                                 firc_err_t *live_err) {
+                                 bool applied[FIRC_SETTINGS_COUNT], firc_err_t *live_err) {
     if (applied != NULL) { memset(applied, 0, FIRC_SETTINGS_COUNT * sizeof(bool)); }
     if (live_err != NULL) { *live_err = FIRC_OK; }
     bool changed = false;
@@ -4387,7 +4384,7 @@ firc_err_t firc_app_put_settings(firc_app_t *app, firc_app_config_t *next, const
         firc_config_t shell;
         memset(&shell, 0, sizeof(shell));
         shell.app = *next; /* shallow: never cleared */
-        firc_err_t err = firc_config_save_part_file(&shell, version, FIRC_CFG_SETTINGS, conf_path);
+        firc_err_t err = firc_config_save_part_file(&shell, FIRC_CFG_SETTINGS, conf_path);
         if (err != FIRC_OK) { return err; }
     }
     firc_err_t lerr = adopt_saved(app, next, applied);
@@ -4395,15 +4392,14 @@ firc_err_t firc_app_put_settings(firc_app_t *app, firc_app_config_t *next, const
     return FIRC_OK;
 }
 
-firc_err_t firc_app_move_web_port(firc_app_t *app, uint16_t port, const char *conf_path,
-                                  const char *version) {
+firc_err_t firc_app_move_web_port(firc_app_t *app, uint16_t port, const char *conf_path) {
     app->cfg->app.http_web.host.port = port;
     firc_app_config_t next;
     memset(&next, 0, sizeof(next));
     firc_err_t err = firc_app_config_copy(&next, &app->saved);
     if (err == FIRC_OK) {
         next.http_web.host.port = port;
-        err = firc_app_put_settings(app, &next, conf_path, version, NULL, NULL);
+        err = firc_app_put_settings(app, &next, conf_path, NULL, NULL);
     }
     if (err != FIRC_OK) {
         firc_app_config_clear(&next);
@@ -5607,8 +5603,7 @@ static firc_err_t autolist_save_change(firc_app_t *app, const firc_group_t *live
     for (size_t i = 0; err == FIRC_OK && i < n; i++) { err = put_saved_rule(dg, fresh[i], is_new[i]); }
     char *data = NULL;
     size_t len = 0;
-    const char *version = app->config_version != NULL ? app->config_version : "";
-    if (err == FIRC_OK) { err = firc_config_save_buffer_part(&disk, version, FIRC_CFG_GROUPS, &data, &len); }
+    if (err == FIRC_OK) { err = firc_config_save_buffer_part(&disk, FIRC_CFG_GROUPS, &data, &len); }
     firc_config_clear(&disk);
     if (err == FIRC_OK) { err = firc_atomic_write(groups_path, data, len); }
     free(data);
@@ -5630,7 +5625,7 @@ static firc_err_t autolist_set_rules(firc_app_t *app, firc_ruleset_t *rs, firc_g
     }
     bool unsaved = false;
     firc_err_t err = fresh == NULL || is_new == NULL ? FIRC_ERR_NOMEM : FIRC_OK;
-    if (err == FIRC_OK) { err = firc_app_set_hand_rules(app, rs, next, NULL, NULL, &unsaved); }
+    if (err == FIRC_OK) { err = firc_app_set_hand_rules(app, rs, next, NULL, &unsaved); }
     if (err == FIRC_OK) {
         unsaved = true;
         err = autolist_save_change(app, firc_ruleset_group(rs), fresh, is_new, n);

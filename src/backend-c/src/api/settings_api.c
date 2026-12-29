@@ -373,7 +373,7 @@ firc_err_t firc_system_listen_web(firc_system_ctx_t *ctx, firc_httpd_t *h, const
     ctx->web_port = bound;
     if (bound != ports[0]) {
         ctx->web_moved_from = ports[0];
-        firc_err_t serr = firc_app_move_web_port(ctx->app, bound, ctx->config_path, ctx->config_version);
+        firc_err_t serr = firc_app_move_web_port(ctx->app, bound, ctx->config_path);
         if (serr != FIRC_OK) {
             FIRC_WARN("HTTP WebUI port %u is in use; listening on %u, but saving it failed: %s", ports[0],
                       bound, firc_err_str(serr));
@@ -468,9 +468,7 @@ static void handle_put_settings(firc_http_req_t *req, firc_http_res_t *res, void
     } else {
         bool applied[FIRC_SETTINGS_COUNT];
         firc_err_t live_err = FIRC_OK;
-        err = firc_app_put_settings(ctx->app, &next, ctx->config_path,
-                                    ctx->config_version != NULL ? ctx->config_version : "", applied,
-                                    &live_err);
+        err = firc_app_put_settings(ctx->app, &next, ctx->config_path, applied, &live_err);
         if (err != FIRC_OK) {
             FIRC_ERROR("settings: firc.conf not written: %s", firc_err_str(err));
             firc_http_res_write_error(res, 500, firc_err_str(err));

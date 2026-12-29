@@ -176,7 +176,6 @@ static harness_t *harness_start(bool with_config_path) {
         char dir[] = "/tmp/firc_system_test_XXXXXX";
         if (tmpdirs_make(dir) != NULL) { snprintf(h->config_path, sizeof(h->config_path), "%s/firc.conf", dir); }
         h->ctx.config_path = h->config_path;
-        h->ctx.config_version = "0.1";
     }
 
     if (firc_loop_create(&h->loop) != FIRC_OK) { return NULL; }
