@@ -71,6 +71,11 @@ export type Fold = {
 export const connKey = (c: Conn) =>
   [c.id, c.proto, c.client, c.port, c.dstPort, c.fake ?? c.real ?? ""].join("|");
 
+export function oncePerId(conns: Conn[]): Conn[] {
+  const seen = new Set<number>();
+  return conns.filter((c) => !seen.has(c.id) && seen.add(c.id));
+}
+
 const growth = (before: number | undefined, now: number | undefined, seconds: number) =>
   before === undefined || now === undefined || now < before || seconds <= 0
     ? null
@@ -94,6 +99,75 @@ export function measure(prev: Measured | null, res: { at: number; connections: C
   const seconds = prev ? (res.at - prev.sample.at) / 1000 : 0;
   return { sample, speed: rates(prev?.sample.conns ?? null, sample.conns, seconds) };
 }
+
+export const TRAFFIC_WINDOW_MS = 300_000;
+
+type Moved = { down: number; up: number };
+type Tick = { at: number; seconds: number; moved: Map<string, Moved> };
+
+export type Traffic = {
+  last: { at: number; conns: Map<string, Conn>; whole: boolean } | null;
+  ticks: Tick[];
+  conns: Conn[];
+  sums: Map<string, Moved>;
+  seconds: number;
+};
+
+const grown = (before: number | undefined, now: number | undefined) =>
+  now === undefined || before === undefined || now < before ? 0 : now - before;
+
+const withWay = (c: Conn, old: Conn | undefined): Conn => {
+  const known = (x: Conn | undefined) =>
+    x?.tunnel && (x.tunnel.node || x.tunnel.strategy || x.tunnel.fallback);
+  return old && known(old) && !known(c) && c.tunnel?.id === old.tunnel!.id
+    ? { ...c, tunnel: old.tunnel }
+    : c;
+};
+
+export function collect(
+  prev: Traffic | null,
+  res: { at: number; connections: Conn[] },
+  whole: boolean,
+): Traffic {
+  if (prev?.last?.at === res.at) return prev;
+  const newest = prev?.last?.at ?? prev?.ticks.at(-1)?.at ?? 0;
+  const base = res.at < newest ? null : prev;
+  const last = base?.last ?? null;
+  const known = new Map((base?.conns ?? []).map((c) => [connKey(c), c]));
+  const conns = new Map(
+    res.connections.map((c) => {
+      const key = connKey(c);
+      return [key, withWay(c, last?.conns.get(key) ?? known.get(key))];
+    }),
+  );
+  let ticks = base?.ticks ?? [];
+  if (last) {
+    const moved = new Map<string, Moved>();
+    for (const [key, c] of conns) {
+      const old = last.conns.get(key) ?? (last.whole && whole ? { down: 0, up: 0 } : null);
+      if (!old) continue;
+      const m = { down: grown(old.down, c.down), up: grown(old.up, c.up) };
+      if (m.down + m.up > 0) moved.set(key, m);
+    }
+    ticks = [...ticks, { at: res.at, seconds: (res.at - last.at) / 1000, moved }];
+  }
+  ticks = ticks.filter((k) => k.at > res.at - TRAFFIC_WINDOW_MS);
+  const sums = new Map<string, Moved>();
+  for (const k of ticks)
+    for (const [key, m] of k.moved) {
+      const s = sums.get(key);
+      sums.set(key, { down: (s?.down ?? 0) + m.down, up: (s?.up ?? 0) + m.up });
+    }
+  return {
+    last: { at: res.at, conns, whole },
+    ticks,
+    conns: [...sums.keys()].map((key) => conns.get(key) ?? known.get(key)!),
+    sums,
+    seconds: ticks.reduce((s, k) => s + k.seconds, 0),
+  };
+}
+
+export const pauseTraffic = (tr: Traffic | null): Traffic | null => tr && { ...tr, last: null };
 
 const SECOND_LEVEL = new Set(["com", "co", "net", "org", "gov", "edu", "ac", "mil"]);
 
@@ -127,13 +201,10 @@ export function toRows(
   macs: Map<string, string>,
   t: T,
 ): Row[] {
-  const seen = new Set<number>();
-  return conns.flatMap((c) => {
-    if (seen.has(c.id)) return [];
-    seen.add(c.id);
+  return conns.map((c) => {
+    const key = connKey(c);
     const mac = c.mac?.toLowerCase();
     const [wayKey, way] = wayOf(c, t);
-    const key = connKey(c);
     return {
       c,
       key,
@@ -264,11 +335,31 @@ export function isPick(l: DLink, pick: Pick | null): boolean {
   );
 }
 
+const LEAD = 1.25;
+
+function settle(nodes: DNode[], before: string[]): DNode[] {
+  const known = new Set(before);
+  const v = keepOrder(
+    before,
+    [...nodes].sort((a, b) => b.value - a.value),
+    (n) => n.id,
+  );
+  for (let i = 1; i < v.length; i++) {
+    for (let j = i; j > 0; j--) {
+      const lead = known.has(v[j].id) && known.has(v[j - 1].id) ? LEAD : 1;
+      if (v[j].value <= v[j - 1].value * lead) break;
+      [v[j - 1], v[j]] = [v[j], v[j - 1]];
+    }
+  }
+  return v;
+}
+
 export function layoutDiagram(
   rows: Row[],
   max: number,
   height: number,
   gap: number,
+  before: string[] = [],
 ): { nodes: DNode[]; links: DLink[] } {
   const moving = rows
     .map((r) => ({ r, down: r.rate.down ?? 0, up: r.rate.up ?? 0 }))
@@ -303,7 +394,7 @@ export function layoutDiagram(
       n.up += m.up;
       n.count += 1;
     }
-    const sorted = [...byKey.values()].sort((a, b) => b.value - a.value);
+    const sorted = settle([...byKey.values()], before);
     if (sorted.length <= max) return sorted;
     const rest = sorted.slice(max - 1);
     const keys = rest.flatMap((n) => n.keys).sort();

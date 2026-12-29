@@ -15,12 +15,15 @@
   import { formatSize } from "../tunnels/sub-usage";
   import { formatRate } from "../tunnels/tunnel-editor";
   import {
+    collect,
     failureText,
     fold,
     isPast,
     keepOrder,
     matchesConn,
     measure,
+    oncePerId,
+    pauseTraffic,
     picked,
     ruleQuery,
     ruleView,
@@ -36,6 +39,7 @@
     type Row,
     type RuleAnswer,
     type SortBy,
+    type Traffic,
   } from "./connections";
   import { deviceNames, namedHosts } from "./journal";
 
@@ -60,6 +64,7 @@
   let pick = $state<(Pick & { label: string }) | null>(null);
   let data = $state.raw<ConnsRes | null>(null);
   let speed = $state.raw(new Map<string, Rate>());
+  let traffic = $state.raw<Traffic | null>(null);
   let failure = $state<string | null>(null);
   let visible = $state(typeof document === "undefined" || document.visibilityState === "visible");
   let openRow = $state<string | null>(null);
@@ -89,6 +94,11 @@
   const shown = $derived(pick ? searched.filter((r) => picked(r, pick!)) : searched);
   const total = $derived(data ? (scope === "firc" ? data.firc : data.firc + data.past) : 0);
   const withDiagram = $derived(!narrow && diagramOn.current && !failure);
+  const flows = $derived(
+    withDiagram && traffic
+      ? toRows(traffic.conns, traffic.sums, names, macs, t).filter((r) => matchesConn(r, query))
+      : [],
+  );
 
   const shape = $derived(JSON.stringify([view, sortBy, scope, query, pick?.label ?? ""]));
 
@@ -184,9 +194,15 @@
           signal: asked.signal,
         });
         if (stopped) return;
-        const conns = res.connections ?? [];
+        const conns = oncePerId(res.connections ?? []);
+        const all = wanted === "firc" ? res.firc : res.firc + res.past;
         measured = measure(measured, { at: res.at, connections: conns });
         speed = measured.speed;
+        traffic = collect(
+          traffic,
+          { at: res.at, connections: conns },
+          !res.partial && res.shown >= all,
+        );
         data = { ...res, connections: conns };
         failure = null;
         wait = Math.max(MIN_WAIT_MS, 10 * (res.tookMs ?? 0));
@@ -194,6 +210,7 @@
         if (stopped) return;
         failure = codeOf(e);
         measured = null;
+        traffic = pauseTraffic(traffic);
         speed = new Map();
       } finally {
         clearTimeout(deadline);
@@ -206,6 +223,7 @@
       request?.abort();
       if (timer) clearTimeout(timer);
       measured = null;
+      traffic = pauseTraffic(traffic);
     };
   });
 
@@ -216,6 +234,7 @@
     data = null;
     pick = null;
     measured = null;
+    traffic = null;
     speed = new Map();
   }
 
@@ -479,11 +498,13 @@
               .replace("{total}", () => String(total))}</span
           >
         {/if}
-        <span class="total">↓ <b>{rateText(sums.down)}</b> ↑ <b>{rateText(sums.up)}</b></span>
+        <span class="total"
+          >{t("now")} ↓ <b>{rateText(sums.down)}</b> ↑ <b>{rateText(sums.up)}</b></span
+        >
       </div>
     {/if}
-    {#if withDiagram && data && data.connections.length > 0}
-      <ConnDiagram rows={searched} {pick} onpick={(p) => (pick = p)} />
+    {#if withDiagram && data && (data.connections.length > 0 || flows.length > 0)}
+      <ConnDiagram rows={flows} seconds={traffic?.seconds ?? 0} {pick} onpick={(p) => (pick = p)} />
     {/if}
     {#if pick}
       <div class="picked">
@@ -499,7 +520,9 @@
       </p>
     {:else if shown.length === 0}
       <p class="empty">
-        {t("Nothing matches the search.")}
+        {pick && searched.length > 0
+          ? t("These connections are closed already.")
+          : t("Nothing matches the search.")}
         <button type="button" class="link" onclick={showAll}>{t("Show all")}</button>
       </p>
     {:else}

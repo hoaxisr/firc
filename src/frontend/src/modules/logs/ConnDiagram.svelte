@@ -2,10 +2,11 @@
   import { locale, t } from "../../data/locale.svelte";
 
   import { counted } from "../../utils/plural";
-  import { formatRate } from "../tunnels/tunnel-editor";
+  import { formatSize } from "../tunnels/sub-usage";
   import {
     isPick,
     layoutDiagram,
+    TRAFFIC_WINDOW_MS,
     type DLink,
     type DNode,
     type Pick,
@@ -14,10 +15,12 @@
 
   let {
     rows,
+    seconds,
     pick,
     onpick,
   }: {
     rows: Row[];
+    seconds: number;
     pick: (Pick & { label: string }) | null;
     onpick: (p: (Pick & { label: string }) | null) => void;
   } = $props();
@@ -31,7 +34,16 @@
   let width = $state(0);
   let hoverId = $state<string | null>(null);
 
-  const layout = $derived(layoutDiagram(rows, MAX, HEIGHT, GAP));
+  let before: string[] = [];
+
+  const layout = $derived.by(() => {
+    const next = layoutDiagram(rows, MAX, HEIGHT, GAP, before);
+    before = next.nodes.map((n) => n.id);
+    return next;
+  });
+  const clock = $derived(
+    `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`,
+  );
   const hover = $derived(layout.links.find((l) => l.id === hoverId) ?? null);
   const anyPicked = $derived(layout.links.some((l) => isPick(l, pick)));
   const xs = $derived([0, Math.round(width * 0.36), Math.round(width * 0.7)]);
@@ -57,11 +69,11 @@
     return points.length > chars ? `${points.slice(0, chars - 1).join("")}…` : text;
   }
 
-  const speedText = (down: number, up: number) =>
-    `↓ ${formatRate(down, t)} · ↑ ${formatRate(up, t)}`;
+  const bytesText = (down: number, up: number) =>
+    `↓ ${formatSize(down, t)} · ↑ ${formatSize(up, t)}`;
 
   const tipOf = (l: DLink) =>
-    `${fullName(l.from)} → ${fullName(l.to)}: ${speedText(l.down, l.up)}, ${counted(
+    `${fullName(l.from)} → ${fullName(l.to)}: ${bytesText(l.down, l.up)}, ${counted(
       l.count,
       locale.current,
       t("{n} connection"),
@@ -93,17 +105,23 @@
 
 <div class="diagram" bind:clientWidth={width}>
   <div class="dh">
-    <span class="dt">{t("Speed now")}</span>
+    <span class="dt">{t("Traffic in the last 5 minutes")}</span>
+    {#if seconds > 0 && seconds < TRAFFIC_WINDOW_MS / 1000 - 5}
+      <span class="got">{t("collected: {time}").replace("{time}", () => clock)}</span>
+    {/if}
     <span class="cols" aria-hidden="true">{t("device → group → way out")}</span>
   </div>
   {#if layout.nodes.length === 0}
     <p class="still">
-      {rows.length === 0
-        ? t("Nothing to draw.")
-        : t("Nothing is moving now. Speed shows from the second answer on.")}
+      {seconds > 0 ? t("Nothing went through in this time.") : t("Collecting…")}
     </p>
   {:else if width > 0}
-    <svg {width} height={HEIGHT + PAD * 2} role="group" aria-label={t("Speed now")}>
+    <svg
+      {width}
+      height={HEIGHT + PAD * 2}
+      role="group"
+      aria-label={t("Traffic in the last 5 minutes")}
+    >
       {#each layout.links as l (l.id)}
         <path
           class="line"
@@ -143,7 +161,7 @@
         >
         <text x={xs[n.col] + BAR + 8} y={top + h / 2 + 4} class:more={n.more > 0} aria-hidden="true"
           >{fit(fullName(n), room[n.col] - 64)}<tspan class="v" dx="6"
-            >{formatRate(n.value, t)}</tspan
+            >{formatSize(n.value, t)}</tspan
           ></text
         >
       {/each}
@@ -171,6 +189,10 @@
   }
   .dt {
     font-weight: 600;
+  }
+  .got {
+    color: var(--text-2);
+    font-size: 0.82rem;
   }
   .cols {
     margin-left: auto;

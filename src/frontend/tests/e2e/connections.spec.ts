@@ -440,9 +440,46 @@ test("a line into the more node follows the present answer", async ({ page }) =>
   await expect(more).toHaveCount(1);
   await more.focus();
   const tip = page.locator(".diagram .tip");
-  await expect(tip).toContainText("↓ 200 Kbit/s");
+  await expect(tip).toContainText("↓ 48.8 KB");
   await page.clock.runFor(2000);
-  await expect(tip).toContainText("↓ 400 Kbit/s");
+  await expect(tip).toContainText("↓ 146.5 KB");
   await blur(page);
   await expect(tip).toHaveText("Click a line to show only its connections");
+});
+
+test("the diagram keeps the traffic of a closed connection for five minutes", async ({ page }) => {
+  await setup(page, (n) =>
+    answer(
+      [
+        conn(1, { down: 1048576 * Math.min(n, 3) }),
+        ...(n === 2
+          ? [
+              conn(2, {
+                client: "192.168.1.6",
+                name: "ya.ru",
+                group: { id: "g2", name: "Mail" },
+                down: 524288,
+                up: 0,
+              }),
+            ]
+          : []),
+      ],
+      { at: n > 3 ? 400_000 + n : n * 2000 },
+    ),
+  );
+  await expect(page.locator(".diagram")).toContainText("Collecting…");
+  await page.clock.runFor(4000);
+  await expect(page.locator(".diagram .got")).toHaveText("collected: 0:04");
+  const mail = page.locator('.diagram path.hit[aria-label^="Laptop → Mail"]');
+  await expect(mail).toHaveAttribute("aria-label", /↓ 512 KB/);
+  await mail.dispatchEvent("click");
+  await expect(page.locator(".empty")).toContainText("These connections are closed already.");
+  await page.getByRole("button", { name: "Show all" }).first().click();
+  await expect(page.locator('.diagram path.hit[aria-label^="TV → Video"]')).toHaveAttribute(
+    "aria-label",
+    /↓ 2 MB/,
+  );
+  await page.clock.runFor(2000);
+  await expect(mail).toHaveCount(0);
+  await expect(page.locator(".diagram")).toContainText("Nothing went through in this time.");
 });

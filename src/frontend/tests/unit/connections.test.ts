@@ -2,6 +2,7 @@ import assert from "node:assert";
 import { describe, it } from "jsr:@std/testing@1.0.19/bdd";
 
 import {
+  collect,
   connKey,
   failureText,
   fold,
@@ -10,6 +11,8 @@ import {
   layoutDiagram,
   matchesConn,
   measure,
+  oncePerId,
+  pauseTraffic,
   picked,
   rates,
   ruleQuery,
@@ -157,20 +160,6 @@ describe("toRows", () => {
     assert.strictEqual(way({ fake: "198.18.0.9" }).way, "through firc, its group is gone");
   });
 
-  it("keeps the first of two rows with one id", () => {
-    const rows = toRows(
-      [conn(1, { name: "a" }), conn(1, { name: "b", port: 7 })],
-      new Map(),
-      names,
-      macs,
-      t,
-    );
-    assert.deepStrictEqual(
-      rows.map((r) => r.domain),
-      ["a"],
-    );
-  });
-
   it("takes the name, else the real address, else the fake", () => {
     assert.strictEqual(way({ name: "a.example" }).domain, "a.example");
     assert.strictEqual(way({}).domain, "1.1.1.1");
@@ -297,6 +286,108 @@ describe("sortRows", () => {
   });
 });
 
+describe("oncePerId", () => {
+  it("keeps the first of two connections with one id", () => {
+    const kept = oncePerId([conn(1, { name: "a" }), conn(1, { name: "b", port: 7 }), conn(2)]);
+    assert.deepStrictEqual(
+      kept.map((c) => [c.id, c.name]),
+      [
+        [1, "a"],
+        [2, undefined],
+      ],
+    );
+  });
+});
+
+describe("collect", () => {
+  const MIN = 60_000;
+  const answers = (...list: [number, Conn[], boolean?][]) =>
+    list.reduce<ReturnType<typeof collect> | null>(
+      (p, [at, connections, whole = true]) => collect(p, { at, connections }, whole),
+      null,
+    )!;
+  const total = (tr: ReturnType<typeof collect>, c: Conn) => tr.sums.get(connKey(c));
+
+  it("adds up what each connection moved between the answers", () => {
+    const tr = answers(
+      [1000, [conn(1, { down: 500, up: 50 })]],
+      [3000, [conn(1, { down: 700, up: 60 })]],
+      [6000, [conn(1, { down: 1500, up: 60 })]],
+    );
+    assert.deepStrictEqual(total(tr, conn(1)), { down: 1000, up: 10 });
+    assert.strictEqual(tr.seconds, 5);
+  });
+
+  it("keeps what a connection moved after it is closed", () => {
+    const tr = answers(
+      [1000, [conn(1, { down: 500 })]],
+      [3000, [conn(1, { down: 900 })]],
+      [5000, []],
+    );
+    assert.deepStrictEqual(total(tr, conn(1)), { down: 400, up: 0 });
+    assert.deepStrictEqual(
+      tr.conns.map((c) => c.id),
+      [1],
+    );
+  });
+
+  it("counts a new connection from its first byte only between two whole answers", () => {
+    const fresh = conn(2, { down: 300, up: 30 });
+    assert.deepStrictEqual(total(answers([1000, []], [3000, [fresh]]), fresh), {
+      down: 300,
+      up: 30,
+    });
+    assert.strictEqual(total(answers([1000, [], false], [3000, [fresh]]), fresh), undefined);
+    assert.strictEqual(total(answers([1000, []], [3000, [fresh], false]), fresh), undefined);
+    assert.strictEqual(total(answers([1000, [fresh]]), fresh), undefined);
+  });
+
+  it("forgets what is older than five minutes", () => {
+    const old = answers(
+      [0, [conn(1, { down: 0 }), conn(2, { down: 0 })]],
+      [2000, [conn(1, { down: 100 }), conn(2, { down: 0 })]],
+      [4000, [conn(1, { down: 100 }), conn(2, { down: 70 })]],
+    );
+    const kept = collect(old, { at: 2000 + 5 * MIN, connections: [] }, true);
+    assert.deepStrictEqual(total(kept, conn(1)), undefined);
+    assert.deepStrictEqual(total(kept, conn(2)), { down: 70, up: 0 });
+    assert.deepStrictEqual(
+      kept.conns.map((c) => c.id),
+      [2],
+    );
+    assert.strictEqual(kept.seconds, 300);
+  });
+
+  it("does not count the time and the bytes of a pause", () => {
+    const before = answers([1000, [conn(1, { down: 0 })]], [3000, [conn(1, { down: 10 })]]);
+    const back = collect(
+      pauseTraffic(before),
+      { at: 63_000, connections: [conn(1, { down: 9000 })] },
+      true,
+    );
+    const next = collect(back, { at: 65_000, connections: [conn(1, { down: 9005 })] }, true);
+    assert.deepStrictEqual(total(next, conn(1)), { down: 15, up: 0 });
+    assert.strictEqual(next.seconds, 4);
+  });
+
+  it("leaves a repeated answer alone and starts over when the router's clock went back", () => {
+    const tr = answers([1000, [conn(1, { down: 0 })]], [3000, [conn(1, { down: 10 })]]);
+    assert.strictEqual(collect(tr, { at: 3000, connections: [] }, true), tr);
+    const over = collect(tr, { at: 500, connections: [conn(1, { down: 80 })] }, true);
+    assert.deepStrictEqual([over.conns.length, over.seconds], [0, 0]);
+  });
+
+  it("remembers the node when an answer comes without it", () => {
+    const tunnel = { id: "t", node: { key: "s:de", name: "Germany" } };
+    const tr = answers(
+      [1000, [conn(1, { down: 0, tunnel })]],
+      [3000, [conn(1, { down: 5, tunnel })]],
+      [5000, [conn(1, { down: 9, tunnel: { id: "t" } })]],
+    );
+    assert.deepStrictEqual(tr.conns[0].tunnel, tunnel);
+  });
+});
+
 describe("keepOrder", () => {
   it("keeps the shown order, drops gone rows and adds new ones at the end", () => {
     const next = [{ k: "c" }, { k: "a" }, { k: "d" }];
@@ -380,6 +471,20 @@ describe("layoutDiagram", () => {
       layoutDiagram(rows, 6, 110, 10).nodes.map((n) => n.detail),
       ["10.0.0.1", "a", "t"],
     );
+  });
+
+  it("moves a node up only when it is a quarter ahead", () => {
+    const at = (a: number, b: number) =>
+      build([mk(1, "10.0.0.1", "g", "n", a), mk(2, "10.0.0.2", "g", "n", b)]);
+    const devices = (rows: ReturnType<typeof build>, before: string[]) =>
+      layoutDiagram(rows, 6, 110, 10, before)
+        .nodes.filter((n) => n.col === 0)
+        .map((n) => n.label);
+    const before = ["0:10.0.0.1", "0:10.0.0.2"];
+    assert.deepStrictEqual(devices(at(100, 124), before), ["10.0.0.1", "10.0.0.2"]);
+    assert.deepStrictEqual(devices(at(100, 126), before), ["10.0.0.2", "10.0.0.1"]);
+    assert.deepStrictEqual(devices(at(100, 101), []), ["10.0.0.2", "10.0.0.1"]);
+    assert.deepStrictEqual(devices(at(100, 101), ["0:10.0.0.1"]), ["10.0.0.2", "10.0.0.1"]);
   });
 
   it("draws nothing for rows without speed", () => {
