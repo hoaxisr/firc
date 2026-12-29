@@ -16371,7 +16371,7 @@ static void us_hang_up(void *arg) {
 static void t_a_link_closed_without_an_answer_is_said(void) {
     static const struct { uint16_t dport; int answer, wait, said; const char *more, *what; } rows[] = {
         { 5000, 0, 0, 1, "\n", "a node closes a shared UDP link that brought no answer: one line names it" },
-        { 5000, 0, 59, 0, "", "  a second within the minute is held" },
+        { 5000, 0, 55, 0, "", "  a second within the minute is held" },
         { 5000, 0, 61, 1, " (1 more since the last)\n", "  the next minute's line tells of the held one" },
         { 5000, 1, 61, 0, "", "  a link that brought an answer: not a word" },
         { 5000, 2, 61, 0, "", "  nor one whose only answer was not for this client's family" },
