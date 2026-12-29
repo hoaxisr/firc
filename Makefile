@@ -1,7 +1,7 @@
 -include .config
 
 PKG_NAME := firc
-PKG_DESCRIPTION := DNS-based routing application
+PKG_DESCRIPTION := FakeIP-based routing with built-in VLESS/HYSTERIA2/TrustTunnel
 PKG_LICENSE := GPL-3.0-or-later
 PKG_URL := https://github.com/hoaxisr/firc
 PKG_MAINTAINER := hoaxisr <https://github.com/hoaxisr>

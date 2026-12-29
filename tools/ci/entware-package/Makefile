@@ -37,14 +37,14 @@ endif
 define Package/firc
   SECTION:=net
   CATEGORY:=Network
-  TITLE:=DNS-based routing application
+  TITLE:=FakeIP-based routing application
   URL:=https://github.com/hoaxisr/firc
   DEPENDS:=+libyaml +libpcre2 +libmnl +libcurl +libopenssl +zlib +cJSON +socat +ca-bundle
   CONFLICTS:=tunvless
 endef
 
 define Package/firc/description
- DNS-based routing application for Entware.
+ FakeIP-based routing with built-in VLESS/HYSTERIA2/TrustTunnel
 endef
 
 define Package/firc/conffiles
