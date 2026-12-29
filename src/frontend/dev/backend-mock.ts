@@ -250,6 +250,7 @@ if (!DATA.groups.some((g: any) => g.id === "d5d5d5d5")) {
         strategy: { tcp: "user:fresh" },
       },
       { enable: true, id: "d5d5d504", rule: "149.154.160.0/20", type: "subnet" },
+      { enable: true, id: "d5d5d506", rule: "46", type: "dscp" },
     ],
   });
 }
@@ -1057,6 +1058,23 @@ function answerRefusal(answer: string): string | null {
   return ok ? null : "a name has no empty label";
 }
 
+function dscpRefusal(group: any): { error: string; field: string; group: string } | null {
+  const iface = listOf(group);
+  const answersNames = iface.length === 1 && ["block", "dns", "hosts"].includes(iface[0]);
+  for (const [i, rule] of (group?.rules ?? []).entries()) {
+    if (rule?.type !== "dscp") continue;
+    const error = answersNames
+      ? "a group whose interface is block, dns or hosts cannot hold dscp rules"
+      : rule.answer
+        ? "a dscp rule has no answer"
+        : rule.strategy
+          ? "a dscp rule has no strategy"
+          : "";
+    if (error) return { error, field: `rules[${i}].type`, group: group.id };
+  }
+  return null;
+}
+
 function hostsRefusal(group: any): { error: string; field: string; group: string } | null {
   const only =
     Array.isArray(group?.interface) && group.interface.length === 1
@@ -1108,6 +1126,9 @@ function hostsRefusal(group: any): { error: string; field: string; group: string
 function ruleRefusal(rule: any): string | null {
   const comment = commentRefusal(rule);
   if (comment) return comment;
+  if (rule?.type === "dscp" && !/^([1-9]|[1-5][0-9]|6[0-3])$/.test(rule.rule)) {
+    return "a dscp value is a number from 1 to 63";
+  }
   const rawProto = rule?.proto;
   const rawPorts = rule?.ports;
   const protoGiven = rawProto !== undefined && rawProto !== null;
@@ -1257,6 +1278,8 @@ app.put(`${API_BASE}/groups`, async (c) => {
       const refusal = ruleRefusal(rule);
       if (refusal) return c.json({ error: refusal }, 400);
     }
+    const dscp = dscpRefusal(group);
+    if (dscp) return c.json(dscp, 400);
     const hosts = hostsRefusal(group);
     if (hosts) return c.json(hosts, 400);
     const pin = strategyRefusal(
@@ -1373,6 +1396,9 @@ app.patch(`${API_BASE}/groups/:id/lists/:lid/rules`, async (c) => {
     }
     if (edit.answer !== undefined) {
       return c.json({ error: "a list rule's answer comes from the list itself" }, 400);
+    }
+    if (edit.type === "dscp") {
+      return c.json({ error: "a list cannot hold a dscp rule" }, 400);
     }
     const rule = (list.rules ?? []).find((r: any) => r.id === edit.id);
     if (!rule) return c.json({ error: "rule not found" }, 404);

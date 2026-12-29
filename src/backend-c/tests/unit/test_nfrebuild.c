@@ -1492,7 +1492,12 @@ typedef struct {
     firc_dns_pipeline_t *pipeline;
 } tun_rig_t;
 
-static bool g_rig_v6, g_rig_pipeline;
+static bool g_rig_v6, g_rig_pipeline, g_rig_raw;
+
+static void with_raw(firc_fake_ipt_t *f, firc_xt_t *xt) {
+    firc_fake_xt_add_raw(firc_fake_ipt_xt(f));
+    firc_xt_probe_seal(xt);
+}
 
 static bool tun_rig_build(tun_rig_t *r, bool target, const char *lack, uint8_t rev, firc_loop_t *loop) {
     memset(r, 0, sizeof(*r));
@@ -1504,11 +1509,14 @@ static bool tun_rig_build(tun_rig_t *r, bool target, const char *lack, uint8_t r
     if (lack != NULL) { firc_fake_xt_lack(firc_fake_ipt_xt(r->fake), target, lack, rev); }
     firc_xt_t *xt = firc_fake_ipt_as_xt(r->fake);
     (void)firc_xt_probe(xt);
+    if (g_rig_raw) { with_raw(r->fake, xt); }
     r->ipt = firc_ipt_new(xt, "FIRC_");
     if (g_rig_v6) {
         r->fake6 = firc_fake_ipt_new(FIRC_IPT_PROTO_IPV6);
         seed_foreign_rules(r->fake6);
-        r->ipt6 = firc_ipt_new(firc_fake_ipt_as_xt(r->fake6), "FIRC_");
+        firc_xt_t *xt6 = firc_fake_ipt_as_xt(r->fake6);
+        if (g_rig_raw) { with_raw(r->fake6, xt6); }
+        r->ipt6 = firc_ipt_new(xt6, "FIRC_");
     }
     firc_netfilter_register_base_chains(r->ipt, r->ipt6);
     r->kernel = fake_rtnl_start(&r->rtnl);
@@ -2848,6 +2856,117 @@ TEST a_kernel_without_addrtype_still_writes_the_subnet_rules(void) {
     PASS();
 }
 
+enum { TABLES = 6 };
+
+typedef struct {
+    char *text[TABLES];
+} tables_t;
+
+static tables_t tables_of(tun_rig_t *r) {
+    return (tables_t){{firc_fake_ipt_print(r->fake, "mangle"), firc_fake_ipt_print(r->fake, "nat"),
+                       firc_fake_ipt_print(r->fake, "filter"), firc_fake_ipt_print(r->fake, "raw_out"),
+                       firc_fake_ipt_print(r->fake6, "mangle"), firc_fake_ipt_print(r->fake6, "raw_out")}};
+}
+
+static bool tables_same(tables_t *a, tables_t *b) {
+    bool same = true;
+    for (size_t i = 0; i < TABLES; i++) {
+        same = same && a->text[i] != NULL && b->text[i] != NULL && strcmp(a->text[i], b->text[i]) == 0;
+        free(b->text[i]);
+        b->text[i] = NULL;
+    }
+    return same;
+}
+
+static void tables_free(tables_t *t) {
+    for (size_t i = 0; i < TABLES; i++) { free(t->text[i]); }
+}
+
+static firc_err_t switch_dscp(tun_rig_t *r, uint8_t tag, bool on) {
+    firc_ruleset_t *rs = firc_app_find_group_by_id(r->app, tag_id(tag));
+    firc_group_t *g = firc_ruleset_group_mut(rs);
+    firc_rule_t *last = g->n_rules > 0 ? g->rules[g->n_rules - 1] : NULL;
+    if (last == NULL || strcmp(last->type, FIRC_RULE_DSCP) != 0) {
+        last = a_rule(FIRC_RULE_DSCP, "46");
+        firc_group_add_rule(g, last);
+    }
+    last->enable = on;
+    firc_err_t err = firc_app_sync_group(r->app, rs);
+    return err == FIRC_OK ? firc_app_rebuild_netfilter(r->app, NULL) : err;
+}
+
+static bool dscp_rig_up(tun_rig_t *r, const char *lack) {
+    g_rig_v6 = g_rig_raw = true;
+    bool up = tun_rig_up_lacking(r, false, lack, 0);
+    g_rig_v6 = g_rig_raw = false;
+    return up;
+}
+
+static bool two_groups_on_one_tunnel(tun_rig_t *r) {
+    firc_ip_t f1 = {{0}, 0}, f2 = {{0}, 0};
+    if (!add_tun_group(r, 1, "tunvless3", "a.example", "0.0.0.0/0", &f1) ||
+        !add_tun_group(r, 2, "tunvless3", "b.example", NULL, &f2)) {
+        return false;
+    }
+    set_port(r, 3, 3603);
+    return firc_app_rebuild_netfilter(r->app, NULL) == FIRC_OK;
+}
+
+TEST a_dscp_rule_adds_its_lines_and_leaves_none_behind(void) {
+    tun_rig_t r;
+    ASSERT(dscp_rig_up(&r, NULL));
+    ASSERT(two_groups_on_one_tunnel(&r));
+    tables_t before = tables_of(&r);
+    size_t redirects = rule_count(r.fake, "nat", "FIRC_REDIR");
+    ASSERT_EQ(FIRC_OK, switch_dscp(&r, 2, false));
+    tables_t off = tables_of(&r);
+    ASSERTm("a rule switched off adds nothing", tables_same(&before, &off));
+
+    ASSERT_EQ(FIRC_OK, switch_dscp(&r, 2, true));
+    firc_fake_ipt_t *const fakes[] = {r.fake, r.fake6};
+    for (size_t i = 0; i < 2; i++) {
+        firc_ipt_rule_t *const *rules = NULL;
+        size_t n = 0;
+        ASSERT(firc_fake_ipt_get_rules(fakes[i], "mangle", "FIRC_GROUPS", &rules, &n));
+        ASSERT_EQ_FMTm("the jump, the return, two groups", (size_t)4, n, "%zu");
+        ASSERT_STR_EQ("FIRC_DSCP", rules[0]->parts[1]);
+        ASSERT_EQ_FMT((size_t)2, rules_with(fakes[i], "FIRC_DSCP", "0x2e"), "%zu");
+        char *guard = firc_fake_ipt_print(fakes[i], "raw_out"), held[96], own[96];
+        snprintf(own, sizeof(own), "-A FIRC_02020202G -m connmark --mark 0x%x/0x40ff0000 -j DROP",
+                 FIRC_MARK_HANDLED | firc_ruleset_mark_field(firc_app_find_group_by_id(r.app, tag_id(2))));
+        snprintf(held, sizeof(held), "-A FIRC_02020202G -m dscp --dscp 0x2e -j DROP");
+        ASSERT(guard != NULL);
+        ASSERTm("the guard holds the group's connections", strstr(guard, own) != NULL);
+        ASSERTm("and its new ones", strstr(guard, held) != NULL);
+        free(guard);
+    }
+    ASSERT_EQ_FMTm("two chunks and the pool", redirects + 3, rule_count(r.fake, "nat", "FIRC_REDIR"), "%zu");
+
+    ASSERT_EQ(FIRC_OK, switch_dscp(&r, 2, false));
+    off = tables_of(&r);
+    ASSERTm("nothing is left of it", tables_same(&before, &off));
+    tables_free(&before);
+    tun_rig_down(&r);
+    PASS();
+}
+
+TEST a_kernel_without_dscp_writes_the_rest_and_says_so_once(void) {
+    tun_rig_t r;
+    firc_event_reset_for_test();
+    ASSERT(dscp_rig_up(&r, "dscp"));
+    ASSERT(two_groups_on_one_tunnel(&r));
+    tables_t before = tables_of(&r);
+    uint64_t mark = said_mark();
+    ASSERT_EQ(FIRC_OK, switch_dscp(&r, 2, true));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter(r.app, NULL));
+    tables_t after = tables_of(&r);
+    ASSERT(tables_same(&before, &after));
+    ASSERT_EQ_FMT((size_t)1, said_since(mark, "the kernel has no dscp match"), "%zu");
+    tables_free(&before);
+    tun_rig_down(&r);
+    PASS();
+}
+
 static size_t warned(const char *needle) {
     static firc_event_t ev[256];
     uint64_t next = 0, dropped = 0;
@@ -3123,6 +3242,8 @@ int main(int argc, char **argv) {
     RUN_TEST(a_network_of_the_router_is_one_the_firmware_calls_its_own);
     RUN_TEST(an_interface_without_carrier_stays_a_network_of_the_router);
     RUN_TEST(a_kernel_without_addrtype_still_writes_the_subnet_rules);
+    RUN_TEST(a_dscp_rule_adds_its_lines_and_leaves_none_behind);
+    RUN_TEST(a_kernel_without_dscp_writes_the_rest_and_says_so_once);
     RUN_TEST(a_router_past_the_cap_of_networks_is_said_once);
     RUN_TEST(a_pass_that_writes_the_marks_ends_the_flows_that_went_past_them);
     RUN_TEST(a_network_coming_back_ends_the_flows_its_group_took_meanwhile);

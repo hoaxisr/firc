@@ -10,15 +10,20 @@ static bool chain_of(const firc_ipt_t *ipt, const char *suffix, char out[CHAIN_M
     return snprintf(out, CHAIN_MAX, "%s%s", firc_ipt_prefix(ipt), suffix) < CHAIN_MAX;
 }
 
+firc_err_t firc_keepmark_open_groups(firc_ipt_t *ipt) {
+    char groups[CHAIN_MAX];
+    if (ipt == NULL || !chain_of(ipt, FIRC_KEEPMARK_GROUPS_SUFFIX, groups)) { return FIRC_ERR_INVAL; }
+    if (firc_ipt_staged(ipt, "mangle", groups)) { return FIRC_OK; }
+    firc_err_t err = firc_ipt_register_chain_override(ipt, "mangle", groups);
+    const char *jump[] = {"-j", groups};
+    return err == FIRC_OK ? firc_ipt_append(ipt, "mangle", "PREROUTING", jump, 2) : err;
+}
+
 firc_err_t firc_keepmark_add_group(firc_ipt_t *ipt, const char *group_chain) {
     char groups[CHAIN_MAX];
     if (ipt == NULL || group_chain == NULL || !chain_of(ipt, FIRC_KEEPMARK_GROUPS_SUFFIX, groups)) { return FIRC_ERR_INVAL; }
-    if (!firc_ipt_staged(ipt, "mangle", groups)) {
-        firc_err_t err = firc_ipt_register_chain_override(ipt, "mangle", groups);
-        const char *jump[] = {"-j", groups};
-        if (err == FIRC_OK) { err = firc_ipt_append(ipt, "mangle", "PREROUTING", jump, 2); }
-        if (err != FIRC_OK) { return err; }
-    }
+    firc_err_t err = firc_keepmark_open_groups(ipt);
+    if (err != FIRC_OK) { return err; }
     const char *jump[] = {"-j", group_chain};
     return firc_ipt_append(ipt, "mangle", groups, jump, 2);
 }

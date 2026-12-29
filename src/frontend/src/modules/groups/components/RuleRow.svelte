@@ -37,6 +37,7 @@
     RULE_SEARCH_MATCH_PATTERN,
     type GroupsStore,
   } from "../groups.svelte";
+  import DscpHelp from "./DscpHelp.svelte";
   import RuleComment from "./RuleComment.svelte";
   import RulePorts from "./RulePorts.svelte";
   import RuleStrategy from "./RuleStrategy.svelte";
@@ -45,17 +46,19 @@
   import { Delete, Grip, TriangleAlert } from "../../../components/ui/icons";
   import { answerMode, isSink } from "../../../data/iface-choices";
   import { draggable, droppable, type Chip, type Edge } from "../../../lib/dnd";
-  import { RULE_TYPES, ruleTakesPorts, type Rule } from "../../../types";
+  import { ruleIsName, ruleTakesPorts, ruleTypeLabel, type Rule } from "../../../types";
   import { autolistTip } from "../../../utils/autolist-tip";
   import {
     isSinkAnswer,
     isValidAnswer,
+    isValidDscp,
     isValidPorts,
     siteUrl,
     VALIDATOP_MAP,
   } from "../../../utils/rule-validators";
   import { deviceNames, namedHosts } from "../../logs/journal";
   import { pinText } from "../../tunnels/strategies";
+  import { ruleTypesFor, takesDscp } from "../groups-data";
   import { ifaceList } from "../iface-list";
 
   type Props = {
@@ -112,12 +115,17 @@
   );
   const mode = $derived(store.data[group_index] ? answerMode(store.data[group_index]) : "none");
   const hostsRule = $derived(mode === "hosts");
-  const showsAnswer = $derived(mode !== "none" && !ruleTakesPorts(rule.type));
+  const showsAnswer = $derived(mode !== "none" && ruleIsName(rule.type));
   const typeOptions = $derived(
-    hostsRule
-      ? RULE_TYPES.filter((o) => !ruleTakesPorts(o.value) || o.value === rule.type)
-      : RULE_TYPES,
+    ruleTypesFor(store.data[group_index] ?? { interface: "" }, t, rule.type),
   );
+  const dscpRule = $derived(rule.type === "dscp");
+  const dscpError = $derived.by(() => {
+    if (!dscpRule) return "";
+    const group = store.data[group_index];
+    if (group && !takesDscp(group)) return t("not for a group with this interface");
+    return isValidDscp(rule.rule) ? "" : t("a number from 1 to 63");
+  });
   const answerInvalid = $derived(
     hostsRule
       ? !isValidAnswer(rule.answer ?? "")
@@ -136,7 +144,7 @@
   );
   let answerFocused = $state(false);
 
-  const namesRule = $derived(["domain", "namespace", "wildcard", "regex"].includes(rule.type));
+  const namesRule = $derived(ruleIsName(rule.type));
   const onDesync = $derived.by(() => {
     const group = store.data[group_index];
     if (!group) return false;
@@ -172,10 +180,10 @@
 
   function applyPatternClass() {
     if (!input) return;
-    /* !! matters: classList.toggle(name, undefined) toggles instead of setting. */
     const bad =
       rule.rule.length === 0 ||
-      (hostsRule && ruleTakesPorts(rule.type)) ||
+      dscpError !== "" ||
+      (hostsRule && !ruleIsName(rule.type)) ||
       (!!VALIDATOP_MAP[rule.type] && patternIsInvalid(rule, store.acceptedRegex));
     input.classList.toggle("invalid", bad);
   }
@@ -185,6 +193,7 @@
     void rule.type;
     void portsInvalid;
     void hostsRule;
+    void dscpError;
     applyPatternClass();
   });
 
@@ -275,8 +284,10 @@
   }
 
   function ruleChip(): Chip {
-    const type = RULE_TYPES.find((item) => item.value === rule.type)?.label ?? rule.type;
-    return { grip: true, parts: [{ text: type, muted: true }, rule.rule || "…"] };
+    return {
+      grip: true,
+      parts: [{ text: ruleTypeLabel(rule.type, t), muted: true }, rule.rule || "…"],
+    };
   }
 </script>
 
@@ -342,12 +353,15 @@
         class:with-ports={showsPorts}
         class:with-badge={autoRule}
         class:with-answer={showsAnswer}
+        class:with-dscp={dscpRule}
       >
         <div class="search-highlight-field">
           <div class="pattern-text">
             <input
               type="text"
-              placeholder={t("rule pattern...")}
+              placeholder={dscpRule ? "1–63" : t("rule pattern...")}
+              inputmode={dscpRule ? "numeric" : undefined}
+              aria-describedby={dscpError ? `dscp-error-${rule_id}` : undefined}
               title={rule.rule}
               class="table-input pattern-input"
               class:search-text-hidden={hasPatternSearchHighlight}
@@ -370,6 +384,11 @@
           </div>
           {#if site}<SiteLink href={site} />{/if}
         </div>
+        {#if dscpError}
+          <span class="dscp-error" id={`dscp-error-${rule_id}`} role="alert">{dscpError}</span>
+        {:else if dscpRule}
+          <DscpHelp value={Number(rule.rule)} />
+        {/if}
         {#if showsAnswer}
           <span class="answer-arrow" aria-hidden="true">→</span>
           <span class="answer-field">
@@ -564,6 +583,16 @@
 
   .pattern-fields.with-answer > .search-highlight-field {
     flex: 0 1 19rem;
+  }
+
+  .pattern-fields.with-dscp > .search-highlight-field {
+    flex: 0 0 5rem;
+  }
+
+  .dscp-error {
+    font-size: 0.85rem;
+    line-height: 1.2;
+    color: var(--red);
   }
 
   .strategy-chip {

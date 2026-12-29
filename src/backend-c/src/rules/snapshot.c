@@ -101,7 +101,7 @@ static answers_mode_t answers_mode(const firc_group_t *g)
 static bool pin_rule_name(const firc_rule_t *r)
 {
     return r->enable && r->type != NULL && strcmp(r->type, FIRC_RULE_SUBNET) != 0 &&
-           strcmp(r->type, FIRC_RULE_SUBNET6) != 0;
+           strcmp(r->type, FIRC_RULE_SUBNET6) != 0 && strcmp(r->type, FIRC_RULE_DSCP) != 0;
 }
 
 static bool rule_pinned(const firc_rule_t *r)

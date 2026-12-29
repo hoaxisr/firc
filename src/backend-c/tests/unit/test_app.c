@@ -12480,6 +12480,106 @@ TEST a_lost_subnet_prefix_is_closed(void) {
     PASS();
 }
 
+static const uint8_t k_anywhere[4] = {203, 0, 113, 9}, k_datagrams[4] = {203, 0, 113, 10}, k_neighbour[4] = {203, 0, 113, 11};
+static const uint8_t k_v6_src[16] = {0xfd, 0x10, [15] = 2}, k_v6_anywhere[16] = {0x20, 0x01, 0x0d, 0xb8, [15] = 9};
+
+static firc_group_t *dscp_group(const char *const *values, size_t n) {
+    firc_group_t *g = tunnel_group(1, "a.example", "tunvless3");
+    for (size_t i = 0; i < n; i++) { firc_group_add_rule(g, edit_rule(FIRC_RULE_DSCP, values[i])); }
+    return g;
+}
+
+static bool dscp_up(locked_app_t *l, close_rec_t *rec, const char *const *values, size_t n) {
+    if (!closing_up(l, rec, "tunvless3", NULL, 0)) { return false; }
+    uint64_t started = firc_app_nf_passes_for_test(l->app);
+    if (firc_app_update_group(l->app, tag_id(1), dscp_group(values, n)) != FIRC_OK || !wait_written_after(l, started)) {
+        return false;
+    }
+    plant_flow(l, 1, k_anywhere, k_anywhere);
+    fake_ct_last_goes_to(l->ctk, IPPROTO_TCP, 443);
+    fake_ct_last_state(l->ctk, 0xe, 3);
+    fake_ct_add(l->ctk, AF_INET6, k_v6_src, k_v6_anywhere, k_v6_anywhere, field_of(l, 1) | FIRC_MARK_HANDLED);
+    fake_ct_last_goes_to(l->ctk, IPPROTO_TCP, 443);
+    fake_ct_last_state(l->ctk, 0xe, 3);
+    plant_flow(l, 1, k_datagrams, k_datagrams);
+    fake_ct_last_goes_to(l->ctk, IPPROTO_UDP, 443);
+    fake_ct_last_state(l->ctk, 0xe, 0);
+    fake_ct_add(l->ctk, AF_INET, k_flow_src, k_neighbour, k_neighbour, firc_mark_group_value(200) | FIRC_MARK_HANDLED);
+    fake_ct_last_goes_to(l->ctk, IPPROTO_TCP, 443);
+    fake_ct_last_state(l->ctk, 0xe, 3);
+    return true;
+}
+
+static bool closed_its_own(locked_app_t *l, const close_rec_t *rec) {
+    close_rec_t r = close_seen(l, rec);
+    return r.calls == 1 && r.dev == 3 && r.n == 2 && closed(&r, 203, 0, 113, 9, 32) && closed6(&r, "2001:db8::9", 128);
+}
+
+TEST a_dscp_rule_gone_or_changed_ends_every_connection_of_its_group(void) {
+    static const char *const both[] = {"8", "46"}, *const one[] = {"46"}, *const other[] = {"46", "10"};
+    for (int how = 0; how < 5; how++) {
+        locked_app_t l;
+        close_rec_t rec;
+        ASSERT(dscp_up(&l, &rec, both, 2));
+        uint64_t started = firc_app_nf_passes_for_test(l.app);
+        if (how == 0) {
+            ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, tag_id(1), dscp_group(one, 1)));
+        } else if (how == 1) {
+            ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, tag_id(1), dscp_group(other, 2)));
+        } else if (how == 2) {
+            firc_app_nf_enter(l.app);
+            firc_ruleset_t *rs = firc_app_find_group_by_id(l.app, tag_id(1));
+            firc_group_t *g = firc_ruleset_group_mut(rs);
+            for (size_t i = 1; i < g->n_rules; i++) { g->rules[i]->enable = false; }
+            ASSERT_EQ(FIRC_OK, firc_app_sync_group(l.app, rs));
+            firc_app_nf_leave(l.app);
+        } else if (how == 3) {
+            firc_group_t **all = malloc(sizeof(*all));
+            all[0] = dscp_group(one, 1);
+            ASSERT_EQ(FIRC_OK, firc_app_replace_groups(l.app, all, 1));
+        } else {
+            ASSERT(firc_app_remove_group_by_id(l.app, tag_id(1)));
+        }
+        ASSERT(wait_written_after(&l, started));
+        ASSERT(fake_ct_deleted(l.ctk, k_anywhere, 4));
+        ASSERT(closed_its_own(&l, &rec));
+        locked_app_down(&l);
+    }
+    PASS();
+}
+
+TEST a_dscp_group_whose_connections_cannot_be_read_closes_the_whole_tunnel(void) {
+    static const char *const one[] = {"46"};
+    locked_app_t l;
+    close_rec_t rec;
+    ASSERT(dscp_up(&l, &rec, one, 1));
+    fake_ct_fail_dump_of(l.ctk, AF_INET6, EPERM);
+    uint64_t started = firc_app_nf_passes_for_test(l.app);
+    ASSERT(firc_app_remove_group_by_id(l.app, tag_id(1)));
+    ASSERT(wait_written_after(&l, started));
+    close_rec_t r = close_seen(&l, &rec);
+    ASSERT_EQ_FMT(1, r.calls, "%d");
+    ASSERT_EQ_FMT((size_t)2, r.n, "%zu");
+    ASSERT(closed(&r, 0, 0, 0, 0, 0));
+    ASSERT(closed6(&r, "::", 0));
+    locked_app_down(&l);
+    PASS();
+}
+
+TEST a_new_dscp_rule_ends_nothing(void) {
+    static const char *const one[] = {"46"}, *const both[] = {"8", "46"};
+    locked_app_t l;
+    close_rec_t rec;
+    ASSERT(dscp_up(&l, &rec, one, 1));
+    uint64_t started = firc_app_nf_passes_for_test(l.app);
+    ASSERT_EQ(FIRC_OK, firc_app_update_group(l.app, tag_id(1), dscp_group(both, 2)));
+    ASSERT(wait_written_after(&l, started));
+    ASSERT_FALSE(fake_ct_deleted(l.ctk, k_anywhere, 4));
+    ASSERT_EQ_FMT(0, close_seen(&l, &rec).calls, "%d");
+    locked_app_down(&l);
+    PASS();
+}
+
 /* Catches: a close sent for a group removed and put back, or saved unchanged, before the pass. */
 TEST a_group_routed_again_the_same_way_closes_nothing(void) {
     locked_app_t l;
@@ -16459,6 +16559,9 @@ int main(int argc, char **argv) {
     RUN_TEST(a_narrowed_selector_closes_chunks_and_subnets);
     RUN_TEST(a_narrowing_edit_closes_each_prefix_once);
     RUN_TEST(a_lost_subnet_prefix_is_closed);
+    RUN_TEST(a_dscp_rule_gone_or_changed_ends_every_connection_of_its_group);
+    RUN_TEST(a_dscp_group_whose_connections_cannot_be_read_closes_the_whole_tunnel);
+    RUN_TEST(a_new_dscp_rule_ends_nothing);
     RUN_TEST(a_group_routed_again_the_same_way_closes_nothing);
     RUN_TEST(the_stop_closes_nothing);
     RUN_TEST(a_non_tunnel_group_sends_no_close);

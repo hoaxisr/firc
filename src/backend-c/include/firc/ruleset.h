@@ -118,6 +118,7 @@ firc_err_t firc_ruleset_devices_would_move(const firc_ruleset_t *rs, bool *moved
 bool firc_ruleset_devices_narrowed(const firc_ruleset_t *rs);
 /* NULL while not routed; loop thread only. */
 const firc_nf_devices_t *firc_ruleset_devices(const firc_ruleset_t *rs);
+uint64_t firc_ruleset_dscp(const firc_ruleset_t *rs);
 /* The prefixes the link holds, empty while not routed; out is overwritten. */
 firc_err_t firc_ruleset_prefixes(const firc_ruleset_t *rs, firc_nf_prefixes_t *out);
 

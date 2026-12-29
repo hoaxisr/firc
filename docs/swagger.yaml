@@ -1886,10 +1886,10 @@ definitions:
         type: string
     type: object
   types.RuleReq:
-    description: 'A rule the daemon can actually route with. `type` is one of domain, namespace, wildcard, regex, subnet, subnet6; `rule` must be usable for that type -- a prefix for subnet/subnet6, a regex that compiles, never empty. Anything else is 400: a rule that matches nothing would otherwise be stored, listed and shown enabled while doing nothing.'
+    description: 'A rule the daemon can actually route with. `type` is one of domain, namespace, wildcard, regex, subnet, subnet6, dscp; `rule` must be usable for that type -- a prefix for subnet/subnet6, a regex that compiles, a number from 1 to 63 without leading zeros for dscp (a string, like `"46"`), never empty. A dscp rule takes the connections whose first packet carries that DSCP value, ahead of the domain and subnet rules of every group; it has no proto, ports, answer or strategy, and a group whose interface is block, dns or hosts cannot hold one, on or off (field `rules[N].type`). Anything else is 400: a rule that matches nothing would otherwise be stored, listed and shown enabled while doing nothing.'
     properties:
       answer:
-        description: 'What the proxy answers for the rule''s names in a group whose interface is hosts: an IPv4 address, an IPv6 address, or a name (a CNAME target, folded like a domain rule, a trailing dot dropped). No spaces. Required on every rule of a hosts group. In a routing group (an interface or an interface list) it is optional and carries the same values, but never a sink address (0.0.0.0, ::, 127.0.0.0/8, ::1, their v4-mapped forms), never on a subnet rule (field `rules[N].type`) and never in a group whose interface is block, dns or blackhole: a 400 with field `rules[N].answer`, N the rule''s index in the group. Absent or empty means none; anything but a string is a 400.'
+        description: 'What the proxy answers for the rule''s names in a group whose interface is hosts: an IPv4 address, an IPv6 address, or a name (a CNAME target, folded like a domain rule, a trailing dot dropped). No spaces. Required on every rule of a hosts group. In a routing group (an interface or an interface list) it is optional and carries the same values, but never a sink address (0.0.0.0, ::, 127.0.0.0/8, ::1, their v4-mapped forms), never on a subnet or dscp rule (field `rules[N].type`) and never in a group whose interface is block, dns or blackhole: a 400 with field `rules[N].answer`, N the rule''s index in the group. Absent or empty means none; anything but a string is a 400.'
         example: 192.168.1.10
         type: string
       autolist:
@@ -1928,7 +1928,7 @@ definitions:
         type: string
     type: object
   types.RuleStrategy:
-    description: 'The desync strategy a name rule pins, per protocol; a protocol left out stays Auto. `tcp` is `none`, `golden:1`..`golden:45`, `silver:1`..`silver:20` or `user:<name>`; `quic` is `none`, `quic:1`..`quic:25` or `user:<name>`. An object naming neither (or only empty strings) is 400 `a strategy names tcp, quic or both`, field `rules[N].strategy`; anything but an object of strings is 400 with the same field; a malformed id is 400 `not a tcp strategy id` / `not a quic strategy id`, field `rules[N].strategy.tcp` / `.quic`. Refused on a subnet rule (field `rules[N].type`) and in a group whose interface is block, dns, hosts or blackhole. A pin that is new or changed against the stored rule with the same id is also refused when no entry of the group''s interface list is a desync tunnel (`a strategy needs a desync tunnel in the group''s interfaces`) or when an id names no strategy that exists now (`strategy <id> does not exist`) or a user strategy of the other protocol (`strategy <id> is not for quic` / `is not for tcp`), both field `rules[N].strategy`; an unchanged pin is saved as it is. A list rule has none: an edit carrying one is 400 `a list rule has no strategy`.'
+    description: 'The desync strategy a name rule pins, per protocol; a protocol left out stays Auto. `tcp` is `none`, `golden:1`..`golden:45`, `silver:1`..`silver:20` or `user:<name>`; `quic` is `none`, `quic:1`..`quic:25` or `user:<name>`. An object naming neither (or only empty strings) is 400 `a strategy names tcp, quic or both`, field `rules[N].strategy`; anything but an object of strings is 400 with the same field; a malformed id is 400 `not a tcp strategy id` / `not a quic strategy id`, field `rules[N].strategy.tcp` / `.quic`. Refused on a subnet or dscp rule (field `rules[N].type`) and in a group whose interface is block, dns, hosts or blackhole. A pin that is new or changed against the stored rule with the same id is also refused when no entry of the group''s interface list is a desync tunnel (`a strategy needs a desync tunnel in the group''s interfaces`) or when an id names no strategy that exists now (`strategy <id> does not exist`) or a user strategy of the other protocol (`strategy <id> is not for quic` / `is not for tcp`), both field `rules[N].strategy`; an unchanged pin is saved as it is. A list rule has none: an edit carrying one is 400 `a list rule has no strategy`.'
     properties:
       quic:
         example: quic:2
@@ -1990,7 +1990,7 @@ definitions:
         type: array
     type: object
   types.SubRuleReq:
-    description: 'Edits one rule of a group''s list. Only `type` and `enable` can change: the pattern itself comes from the list, and the next sync would overwrite an edit, so a request with `rule`, `proto`, `ports`, `answer` or `strategy` is 400 rather than a silent no-op. `type` is checked as everywhere else: a type the daemon cannot use for this pattern is 400 with the rule''s name.'
+    description: 'Edits one rule of a group''s list. Only `type` and `enable` can change: the pattern itself comes from the list, and the next sync would overwrite an edit, so a request with `rule`, `proto`, `ports`, `answer` or `strategy` is 400 rather than a silent no-op. `type` is checked as everywhere else: a type the daemon cannot use for this pattern, and `dscp` for any, is 400 with the rule''s name.'
     properties:
       enable:
         example: false

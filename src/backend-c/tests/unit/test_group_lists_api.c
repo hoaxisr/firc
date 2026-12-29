@@ -3243,6 +3243,23 @@ TEST patching_a_singbox_rule_with_a_spec_to_an_unusable_type_is_400(void) {
     PASS();
 }
 
+TEST a_list_rule_cannot_become_a_dscp_rule(void) {
+    harness_t *h = harness_start_with_worker();
+    ASSERT(h != NULL);
+    ASSERT(add_singbox_group(h));
+    char id[16];
+    ASSERT(nth_rule_id(SINGBOX_GROUP, 0, id, sizeof(id)));
+    char patch[160];
+    snprintf(patch, sizeof(patch), "{\"rules\":[{\"id\":\"%s\",\"type\":\"dscp\"}]}", id);
+    cJSON *out = NULL;
+    ASSERT_EQ(400, do_request("PATCH", SINGBOX_RULES, patch, &out));
+    const char *msg = jstr(out, "error");
+    ASSERT(msg != NULL && strstr(msg, "a list cannot hold a dscp rule") != NULL);
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
 /* Catches: a PATCH accepting a `proto` or `ports` edit, which only the list may set. */
 TEST a_rule_edit_naming_proto_or_ports_is_refused(void) {
     harness_t *h = harness_start_with_worker();
@@ -4962,6 +4979,7 @@ int main(int argc, char **argv) {
     RUN_TEST(agreeing_with_the_guess_leaves_the_rule_alone);
     RUN_TEST(patching_a_singbox_rule_measures_against_the_lists_type);
     RUN_TEST(patching_a_singbox_rule_with_a_spec_to_an_unusable_type_is_400);
+    RUN_TEST(a_list_rule_cannot_become_a_dscp_rule);
     RUN_TEST(a_rule_edit_naming_proto_or_ports_is_refused);
     RUN_TEST(a_rule_edit_naming_a_comment_is_refused);
     RUN_TEST(a_line_list_override_carries_no_list_type);

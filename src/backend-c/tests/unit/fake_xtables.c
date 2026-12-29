@@ -213,6 +213,7 @@ static const kext_t k_exts[] = {
     {"string", false, 1, 0, 0, sizeof(xt_string_info_t), ALL_HOOKS, NULL},
     {"addrtype", false, 0, 4, 0, 12u, ALL_HOOKS, NULL},
     {"addrtype", false, 1, 0, 0, sizeof(xt_addrtype_info_v1_t), ALL_HOOKS, NULL},
+    {"dscp", false, 0, 0, 0, sizeof(xt_dscp_info_t), ALL_HOOKS, NULL},
     {"set", false, 1, 0, 0, sizeof(xt_set_info_t), ALL_HOOKS, NULL},
     {"set", false, 3, 0, 0, sizeof(xt_set_info_match_v3_t), ALL_HOOKS, NULL},
     {"set", false, 4, 0, 0, 48u, ALL_HOOKS, NULL},

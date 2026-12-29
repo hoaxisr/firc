@@ -516,6 +516,35 @@ TEST proto_and_ports_belong_to_subnet_rules(void) {
     PASS();
 }
 
+TEST a_dscp_rule_is_a_number_from_1_to_63(void) {
+    static const char *const bad[] = {"0", "64", "EF", " 46", "46 ", "046", "0x2e", "+1", "-1", "1,2", "300", "4294967342"};
+    const char *why = NULL;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        ASSERT_FALSEm(bad[i], firc_rule_is_usable("dscp", bad[i], &why));
+        ASSERT_STR_EQm(bad[i], "a dscp value is a number from 1 to 63", why);
+    }
+    ASSERT_FALSE(firc_rule_is_usable("dscp", "", &why));
+    static const struct { const char *text; unsigned value; } ok[] = {{"1", 1}, {"9", 9}, {"46", 46}, {"63", 63}};
+    for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) {
+        uint8_t v = 0;
+        ASSERTm(ok[i].text, firc_rule_is_usable("dscp", ok[i].text, &why));
+        ASSERTm(ok[i].text, firc_rule_parse_dscp(ok[i].text, &v));
+        ASSERT_EQ_FMTm(ok[i].text, ok[i].value, (unsigned)v, "%u");
+    }
+    ASSERT_FALSE(firc_rule_spec_is_usable("dscp", "46", "udp", "", &why));
+    ASSERT_STR_EQ("proto and ports apply to subnet and subnet6 rules only", why);
+    ASSERT_FALSE(firc_rule_spec_is_usable("dscp", "46", "", "53", &why));
+    PASS();
+}
+
+TEST a_dscp_rule_matches_no_name(void) {
+    firc_rule_matcher_t *m = firc_rule_matcher_new("dscp", "46");
+    ASSERT(m != NULL);
+    ASSERT_FALSE(firc_rule_matcher_match(m, "46"));
+    firc_rule_matcher_free(m);
+    PASS();
+}
+
 TEST a_group_regex_with_a_backreference_still_matches(void)
 {
     firc_matcher_t *m = firc_matcher_new();
@@ -746,6 +775,8 @@ int main(int argc, char **argv)
     RUN_TEST(subnet_types_never_match);
     RUN_TEST(a_port_list_is_normalised_or_refused);
     RUN_TEST(proto_and_ports_belong_to_subnet_rules);
+    RUN_TEST(a_dscp_rule_is_a_number_from_1_to_63);
+    RUN_TEST(a_dscp_rule_matches_no_name);
     RUN_TEST(a_rule_is_folded_the_same_way_the_query_is);
     RUN_TEST(a_regex_is_left_exactly_as_written);
     RUN_TEST(a_pattern_no_query_can_equal_is_refused);

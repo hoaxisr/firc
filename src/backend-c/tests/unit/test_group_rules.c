@@ -657,8 +657,8 @@ static bool build_g1_list(built_t *b, firc_ipt_proto_t proto, const char *const 
            firc_ipset_to_link_build_rules_list(b->ipt, "FIRC_g1", ifaces, n_ifaces, mark, 5, b->snap, "g1", dev) == FIRC_OK &&
            firc_ipset_to_link_build_subnet_rules_dev(b->ipt, "FIRC_g1", mark, v4, n4, v6, n6, dev, wans, nets) ==
                FIRC_OK &&
-           firc_ipset_to_link_build_guard(b->ipt, "FIRC_g1", b->snap, "g1", v4, n4, v6, n6, nets) == FIRC_OK &&
-           firc_ipset_to_link_build_guard(b->ipt, "FIRC_g2", b->snap, "none", NULL, 0, NULL, 0, nets) == FIRC_OK &&
+           firc_ipset_to_link_build_guard(b->ipt, "FIRC_g1", b->snap, "g1", v4, n4, v6, n6, nets, 0, 0) == FIRC_OK &&
+           firc_ipset_to_link_build_guard(b->ipt, "FIRC_g2", b->snap, "none", NULL, 0, NULL, 0, nets, 0, 0) == FIRC_OK &&
            firc_ipt_commit(b->ipt) == FIRC_OK;
 }
 
@@ -1937,7 +1937,7 @@ TEST a_kernel_that_cannot_seal_gets_no_guard(void)
     static const firc_ipv4_subnet_t v4[] = {{.addr = {10, 1, 0, 0}, .cidr = 16, .proto = IPPROTO_TCP}};
     ASSERT_EQ(FIRC_OK, firc_netfilter_register_base_chains(ipt, NULL));
     ASSERT_EQ(FIRC_OK, firc_seal_build_rules(ipt));
-    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_build_guard(ipt, "FIRC_g1", NULL, "g1", v4, 1, NULL, 0, NULL));
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_build_guard(ipt, "FIRC_g1", NULL, "g1", v4, 1, NULL, 0, NULL, 0, 0));
     ASSERT_EQ(FIRC_OK, firc_ipt_commit(ipt));
     static const char *const tables[] = {"mangle", "raw", "raw_out"};
     for (size_t i = 0; i < 3; i++) {

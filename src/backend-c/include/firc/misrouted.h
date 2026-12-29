@@ -18,6 +18,7 @@ typedef struct {
     const firc_devsel_t *devices;
     const firc_nf_devices_t *rendered;
     bool unsure;
+    bool by_dscp;
     const firc_ipv4_subnet_t *v4;
     size_t n4;
     const firc_ipv6_subnet_t *v6;

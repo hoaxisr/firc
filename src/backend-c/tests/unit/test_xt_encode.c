@@ -295,6 +295,34 @@ TEST addrtype_takes_only_the_local_destination(void) {
     PASS();
 }
 
+TEST dscp_takes_one_value(void) {
+    static const char *const bad[] = {
+        "-m dscp --dscp 64 -j RETURN",        "-m dscp --dscp 256 -j RETURN",
+        "-m dscp --dscp EF -j RETURN",        "-m dscp -j RETURN",
+        "-m dscp --dscp 1 --dscp 2 -j RETURN", "-m dscp ! --dscp 1 -j RETURN",
+        "-m mark --dscp 1 -j RETURN",         "-m dscp --dscp-class EF -j RETURN",
+    };
+    static const struct { const char *line; uint8_t value; } ok[] = {
+        {"-m dscp --dscp 0x2e -j RETURN", 46}, {"-m dscp --dscp 0x01 -j RETURN", 1}, {"-m dscp --dscp 63 -j RETURN", 63}};
+    for (size_t f = 0; f < 2; f++) {
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) { CHECK_CALL(refused(k_fams[f], bad[i])); }
+        for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) {
+            firc_xt_entry_t e;
+            uint32_t exts = 0;
+            ASSERT_EQ_FMTm(ok[i].line, FIRC_OK, enc(k_fams[f], ok[i].line, &e, &exts), "%d");
+            const uint8_t *m = match_named(k_fams[f], &e, "dscp");
+            ASSERTm(ok[i].line, m != NULL);
+            ASSERT_EQ_FMTm(ok[i].line, 40u, (unsigned)firc_xt_rd16(m - XT_MATCH_HDR_LEN), "%u");
+            ASSERT_EQ_FMTm(ok[i].line, 0u, (unsigned)m[-1], "%u");
+            const uint8_t want[8] = {ok[i].value};
+            ASSERT_MEM_EQm(ok[i].line, want, m, 8);
+            ASSERT_EQ_FMTm(ok[i].line, (uint32_t)FIRC_XT_EXT_DSCP, exts, "%u");
+            firc_xt_entry_clear(&e);
+        }
+    }
+    PASS();
+}
+
 /* Catches: the outiface mask one byte short or long at the 15-character limit. */
 TEST an_interface_at_the_length_limit_gets_a_full_mask(void) {
     static const unsigned at_name[] = {32, 80}, at_mask[] = {64, 112};
@@ -435,6 +463,7 @@ TEST the_probe_list_names_what_the_encoder_writes(void) {
          "-p tcp --tcp-flags SYN SYN -j TCPMSS --clamp-mss-to-pmtu"},
         {FIRC_XT_EXT_NDMMARK, "-m ndmmark --mark 0x1/0x1 -j RETURN", "-m ndmmark --mark 0x1/0x1 -j RETURN"},
         {FIRC_XT_EXT_NDMMARK_TARGET, "-j NDMMARK --set-xmark 0x1/0x1", "-j NDMMARK --set-xmark 0x1/0x1"},
+        {FIRC_XT_EXT_DSCP, "-m dscp --dscp 1 -j RETURN", "-m dscp --dscp 1 -j RETURN"},
     };
     const uint32_t seal = FIRC_XT_EXT_NDMMARK | FIRC_XT_EXT_NDMMARK_TARGET;
     const uint32_t capture = FIRC_XT_EXT_LIMIT | FIRC_XT_EXT_LENGTH | FIRC_XT_EXT_CONNBYTES | FIRC_XT_EXT_STRING |
@@ -443,7 +472,10 @@ TEST the_probe_list_names_what_the_encoder_writes(void) {
     ASSERT_EQ_FMT(n_uses, firc_xt_n_exts, "%zu");
     for (size_t d = 0; d < firc_xt_n_exts; d++) {
         const firc_xt_ext_desc_t *x = &firc_xt_exts[d];
-        ASSERT_EQ(x->ask, (x->bit & capture) ? FIRC_XT_ASK_CAPTURE : (x->bit & seal) ? FIRC_XT_ASK_SEAL : FIRC_XT_ASK_START);
+        ASSERT_EQ(x->ask, (x->bit & capture)            ? FIRC_XT_ASK_CAPTURE
+                          : (x->bit & seal)             ? FIRC_XT_ASK_SEAL
+                          : x->bit == FIRC_XT_EXT_DSCP ? FIRC_XT_ASK_DSCP
+                                                        : FIRC_XT_ASK_START);
         size_t u = 0;
         while (u < n_uses && uses[u].bit != x->bit) { u++; }
         ASSERT(u < n_uses);
@@ -899,6 +931,15 @@ TEST the_filter_and_mangle_values(void) {
     ASSERT_EQ_FMT(0x1000u, (unsigned)ct.match_flags, "%x");
     ASSERT_EQ_FMT(0x1000u, (unsigned)ct.invert_flags, "%x");
     firc_xt_entry_clear(&e);
+    ASSERT_EQ_FMT(FIRC_OK, enc(FIRC_IPT_PROTO_IPV4, "-m conntrack --ctstatus CONFIRMED -j RETURN", &e, &exts), "%d");
+    memcpy(&ct, match_named(FIRC_IPT_PROTO_IPV4, &e, "conntrack"), sizeof(ct));
+    ASSERT_EQ_FMT(0x0040u, (unsigned)ct.match_flags, "%x");
+    ASSERT_EQ_FMT(0u, (unsigned)ct.invert_flags, "%x");
+    ASSERT_EQ_FMT(0u, (unsigned)ct.state_mask, "%x");
+    ASSERT_EQ_FMT(0x0008u, (unsigned)ct.status_mask, "%x");
+    firc_xt_entry_clear(&e);
+    CHECK_CALL(refused(FIRC_IPT_PROTO_IPV4, "-m conntrack --ctstatus ASSURED -j RETURN"));
+    CHECK_CALL(refused(FIRC_IPT_PROTO_IPV4, "-m conntrack --ctstatus CONFIRMED --ctstatus CONFIRMED -j RETURN"));
     xt_tcp_t tcp;
     ASSERT_EQ_FMT(FIRC_OK, enc(FIRC_IPT_PROTO_IPV4, "-p tcp --tcp-flags ALL FIN,RST,URG -j RETURN", &e, &exts), "%d");
     memcpy(&tcp, match_named(FIRC_IPT_PROTO_IPV4, &e, "tcp"), sizeof(tcp));
@@ -1189,6 +1230,7 @@ int main(int argc, char **argv) {
     RUN_TEST(the_mss_clamp_needs_a_syn_match);
     RUN_TEST(redirect_needs_a_protocol_and_a_valid_range);
     RUN_TEST(addrtype_takes_only_the_local_destination);
+    RUN_TEST(dscp_takes_one_value);
     RUN_TEST(an_interface_at_the_length_limit_gets_a_full_mask);
     RUN_TEST(an_inverted_interface_sets_its_own_bit);
     RUN_TEST(a_mark_without_a_mask_matches_every_bit);

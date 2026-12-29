@@ -17,6 +17,7 @@
 #define FIRC_RULE_REGEX     "regex"
 #define FIRC_RULE_SUBNET    "subnet"
 #define FIRC_RULE_SUBNET6   "subnet6"
+#define FIRC_RULE_DSCP      "dscp"
 
 typedef struct firc_rule {
     firc_id_t id;
@@ -104,6 +105,7 @@ bool firc_group_has_resolver(const firc_group_t *g);
 bool firc_group_no_fallback(const firc_group_t *g);
 bool firc_group_without_pool(const firc_group_t *g);
 const char *firc_group_dns_check(const firc_group_t *g, const char **field);
+const char *firc_group_dscp_check(const firc_group_t *g, const char **field, size_t *rule_idx);
 const char *firc_group_hosts_check(const firc_group_t *g, const char **field, size_t *rule_idx);
 bool firc_strategy_named(const char *id);
 bool firc_rule_has_strategy(const firc_rule_t *r);
@@ -130,7 +132,6 @@ firc_err_t firc_devsel_spec_check_canon(firc_devsel_spec_t *ds, bool *in_allow, 
 /* True if now takes a device away from was (an entry joined deny, left allow, or allow went non-empty). */
 bool firc_devsel_spec_narrows(const firc_devsel_spec_t *was, const firc_devsel_spec_t *now);
 
-/* One of a list's rules; text lives in the arena below at off. type/list_type index six interned names. */
 #define FIRC_SUB_RULE_HAS_SPEC 0x01u
 #define FIRC_SUB_RULE_HAS_ANSWER 0x02u
 typedef struct firc_sub_rule_ref {
@@ -343,7 +344,6 @@ firc_err_t firc_group_check_rule_ids(const firc_group_t *g);
 
 /* The one interned copy of a rule type's name; pointers compare equal with ==. NULL folds to "". */
 const char *firc_rule_type_intern(const char *type);
-/* The same names by index: 0 is "", 1..6 the six types. */
 uint8_t firc_rule_type_index(const char *type);
 const char *firc_rule_type_name(uint8_t index);
 firc_err_t firc_rule_set_type(firc_rule_t *r, const char *type);

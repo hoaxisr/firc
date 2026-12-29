@@ -10,7 +10,7 @@
   import { GROUPS_STORE_CONTEXT, groupTitle, type GroupsStore } from "../groups.svelte";
 
   import { Search } from "../../../components/ui/icons";
-  import { RULE_TYPES } from "../../../types";
+  import { ruleTypeLabel } from "../../../types";
   import { toast } from "../../../utils/events";
   import { cutToBytes } from "../../../utils/rule-comment";
 
@@ -60,8 +60,6 @@
       g.id === groupId ? [] : [{ value: g.id, label: groupTitle(g), tag: `#${i + 1}` }],
     ),
   );
-
-  const typeLabel = (type: string) => RULE_TYPES.find((o) => o.value === type)?.label ?? type;
 
   function choose(ids: string[], on: boolean) {
     const next = new Set(chosen);
@@ -175,7 +173,7 @@
             on:change={(e) => choose([rule.id], e.detail.checked)}
           />
           <span class="pattern" title={rule.rule}>{rule.rule || "…"}</span>
-          <span class="type">{typeLabel(rule.type)}</span>
+          <span class="type">{ruleTypeLabel(rule.type, t)}</span>
           {#if rule.comment}<span class="comment" title={rule.comment}>{rule.comment}</span>{/if}
         </label>
       {:else}

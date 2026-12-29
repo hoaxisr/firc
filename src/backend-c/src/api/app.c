@@ -32,6 +32,7 @@
 #include "firc/match.h"
 #include "firc/misrouted.h"
 #include "firc/dnat.h"
+#include "firc/dscp.h"
 #include "firc/mss.h"
 #include "firc/keepmark.h"
 #include "firc/localmark.h"
@@ -252,7 +253,7 @@ struct firc_app {
     uint32_t start_idx;
     firc_nf_wans_t wans;
     firc_nf_nets_t nets;
-    bool nets_full, no_addrtype_said;
+    bool nets_full, no_addrtype_said, no_dscp_said;
     firc_kn_aliases_t levels;
     bool levels_known;
     firc_logrep_t wans_unread;
@@ -572,6 +573,14 @@ static bool flush_queued_for(const firc_app_t *app, firc_id_t owner) {
     return false;
 }
 
+static bool lacks_match(const firc_app_t *app, const char *name) {
+    return (app->ipt4 != NULL && !firc_ipt_has(app->ipt4, name)) || (app->ipt6 != NULL && !firc_ipt_has(app->ipt6, name));
+}
+
+static uint64_t group_dscp(const firc_app_t *app, const firc_ruleset_t *rs) {
+    return lacks_match(app, "dscp") ? 0 : firc_ruleset_dscp(rs);
+}
+
 bool firc_app_stale_groups(const firc_app_t *app, firc_app_field_kept_fn kept, void *ud, uint32_t only_field,
                            firc_app_stale_groups_t *out) {
     memset(out, 0, sizeof(*out));
@@ -593,6 +602,7 @@ bool firc_app_stale_groups(const firc_app_t *app, firc_app_field_kept_fn kept, v
         e->field = firc_ruleset_mark_field(rs);
         e->inexact = firc_ruleset_has_devices(rs);
         e->field_kept = kept(ud, g, e->id, e->field);
+        e->everything = group_dscp(app, rs) != 0;
         firc_ct_chunk_t *subnets = NULL;
         bool wanted = only_field == 0 || e->field == only_field;
         if (wanted && !firc_stale_group_subnets(g, e->field, e->field_kept, &subnets, &e->n_subnets)) {
@@ -683,6 +693,15 @@ static bool group_on_desync(const firc_app_t *app, const firc_ruleset_t *rs) {
     return dev >= 0 && app->desync[dev];
 }
 
+static void say_close_short(const char *id) {
+    FIRC_WARN("group %s: no memory to name every redirected flow to close; the rest end on their own", id);
+}
+
+static void close_everything(const char *id, firc_nf_prefixes_t *out) {
+    static const firc_nf_prefix_t all[] = {{.family = 4}, {.family = 6}};
+    if (firc_nf_prefixes_join(out, all, 2) != FIRC_OK) { say_close_short(id); }
+}
+
 static void close_capture(const firc_app_t *app, const firc_ruleset_t *rs, firc_nf_prefixes_t *out) {
     out->v = NULL;
     out->n = 0;
@@ -690,6 +709,10 @@ static void close_capture(const firc_app_t *app, const firc_ruleset_t *rs, firc_
     if (group_tunnel(app, rs) < 0) { return; }
     char id[FIRC_ID_STR_LEN];
     firc_id_format(g->id, id);
+    if (group_dscp(app, rs) != 0) {
+        close_everything(id, out);
+        return;
+    }
     chunk_walk_t w = {NULL, 0, 0, true};
     firc_fakeip_walk_chunks(app->pool, id, chunk_prefix, &w);
     firc_nf_prefixes_t subs = {NULL, 0};
@@ -697,7 +720,7 @@ static void close_capture(const firc_app_t *app, const firc_ruleset_t *rs, firc_
               firc_nf_prefixes_join(out, subs.v, subs.n) == FIRC_OK;
     free(w.v);
     firc_nf_prefixes_clear(&subs);
-    if (!ok) { FIRC_WARN("group %s: no memory to name every redirected flow to close; the rest end on their own", id); }
+    if (!ok) { say_close_short(id); }
 }
 
 static void lost_capture(const firc_app_t *app, const firc_ruleset_t *rs, const firc_nf_prefixes_t *was,
@@ -716,9 +739,41 @@ static void lost_capture(const firc_app_t *app, const firc_ruleset_t *rs, const 
     firc_nf_prefixes_clear(&lost);
 }
 
-static int send_close(firc_app_t *app, int dev, const firc_nf_prefixes_t *p) {
+static bool own_connections(const firc_app_t *app, uint32_t value, const firc_nf_prefixes_t *p, firc_nf_prefixes_t *own) {
+    bool every[2] = {false, false}, partial = false;
+    for (size_t i = 0; i < p->n; i++) {
+        if (p->v[i].cidr == 0) { every[p->v[i].family == 6] = true; }
+    }
+    if (!every[0] && !every[1]) { return false; }
+    firc_ct_conn_t *c = NULL;
+    size_t n = 0, k = 0;
+    int code = 0;
+    if (firc_ct_list_open(app->ct, &c, &n, &code, &partial) != FIRC_OK) { return false; }
+    firc_nf_prefix_t *v = partial ? NULL : calloc(p->n + n, sizeof(*v));
+    for (size_t i = 0; v != NULL && i < p->n; i++) {
+        if (p->v[i].cidr != 0) { v[k++] = p->v[i]; }
+    }
+    for (size_t i = 0; v != NULL && i < n; i++) {
+        bool v6 = c[i].family == AF_INET6;
+        if (!every[v6] || c[i].proto != IPPROTO_TCP ||
+            (c[i].mark & (FIRC_MARK_GROUP_MASK | FIRC_MARK_HANDLED)) != (value | FIRC_MARK_HANDLED)) {
+            continue;
+        }
+        v[k] = (firc_nf_prefix_t){.family = v6 ? 6 : 4, .cidr = v6 ? 128 : 32};
+        memcpy(v[k++].addr, c[i].dst, v6 ? 16 : 4);
+    }
+    bool ok = v != NULL && firc_nf_prefixes_join(own, v, k) == FIRC_OK;
+    free(v);
+    free(c);
+    return ok;
+}
+
+static int send_close(firc_app_t *app, int dev, uint32_t value, const firc_nf_prefixes_t *p) {
     if (dev < 0 || p->n == 0 || app->ktcp_sink.close == NULL) { return 0; }
-    int sent = app->ktcp_sink.close((uint8_t)dev, p->v, p->n, app->ktcp_sink.ud);
+    firc_nf_prefixes_t own = {NULL, 0};
+    if (own_connections(app, value, p, &own)) { p = &own; }
+    int sent = p->n > 0 ? app->ktcp_sink.close((uint8_t)dev, p->v, p->n, app->ktcp_sink.ud) : 0;
+    firc_nf_prefixes_clear(&own);
     return sent > 0 ? sent : 0;
 }
 
@@ -830,7 +885,7 @@ static bool wait_add(firc_app_t *app, const char *iface, int dev, int acks, uint
 static void withdraw(firc_app_t *app, const char *iface, int dev, uint32_t value, firc_id_t owner, const char *who,
                      withdraw_kind_t kind, bool sweep_lost, bool forget, const firc_nf_prefixes_t *a,
                      const firc_nf_prefixes_t *b) {
-    int sent = send_close(app, dev, a) + (b != NULL ? send_close(app, dev, b) : 0);
+    int sent = send_close(app, dev, value, a) + (b != NULL ? send_close(app, dev, value, b) : 0);
     if (sent == 0 || !wait_add(app, iface, dev, sent, value, owner, who, kind, sweep_lost, forget)) {
         if (sent > 0) { owe(app, dev, sent, app->child_gen[dev]); }
         bool handed = forget && wait_takes_forget(app, owner);
@@ -1099,32 +1154,38 @@ static void hold_if_newly_routed(firc_app_t *app, firc_ruleset_t *rs, bool was_r
     if (firc_ruleset_group(rs)->cloudflare) { cf_check_soon(app, id); }
 }
 
-/* the flush waits for the pass that writes the narrower chain, or the old one would mark the next packet again */
-static void note_narrowed(firc_app_t *app, firc_ruleset_t *rs) {
+static void note_narrowed_closing(firc_app_t *app, firc_ruleset_t *rs, bool everything) {
     uint32_t value = firc_ruleset_mark_field(rs);
     if (value == 0 || !firc_ruleset_routed(rs)) { return; }
     const firc_group_t *g = firc_ruleset_group(rs);
-    firc_nf_prefixes_t close;
-    close_capture(app, rs, &close);
+    char who[FIRC_ID_STR_LEN];
+    firc_id_format(g->id, who);
+    firc_nf_prefixes_t close = {NULL, 0};
+    if (everything) {
+        close_everything(who, &close);
+    } else {
+        close_capture(app, rs, &close);
+    }
     if (app->committer != NULL) {
         flush_queue_add(app, value, g, firc_ruleset_active_iface(rs), FLUSH_NARROWED, &close);
     } else {
-        char who[FIRC_ID_STR_LEN];
-        firc_id_format(g->id, who);
         withdraw(app, firc_ruleset_active_iface(rs), group_tunnel(app, rs), value, g->id, who, WD_UNCOND, false, false,
                  &close, NULL);
     }
     firc_nf_prefixes_clear(&close);
 }
 
+static void note_narrowed(firc_app_t *app, firc_ruleset_t *rs) { note_narrowed_closing(app, rs, false); }
+
 typedef struct {
     firc_nf_prefixes_t p;
+    uint64_t dscp;
     bool routed;
     bool ok;
 } subnets_before_t;
 
-static subnets_before_t subnets_before(const firc_ruleset_t *rs) {
-    subnets_before_t b = {{NULL, 0}, firc_ruleset_routed(rs), true};
+static subnets_before_t subnets_before(const firc_app_t *app, const firc_ruleset_t *rs) {
+    subnets_before_t b = {.dscp = group_dscp(app, rs), .routed = firc_ruleset_routed(rs), .ok = true};
     if (b.routed) { b.ok = firc_ruleset_prefixes(rs, &b.p) == FIRC_OK; }
     return b;
 }
@@ -1147,6 +1208,7 @@ static bool queue_field_sweep(firc_app_t *app, firc_ruleset_t *rs, const firc_nf
 static void note_subnets_shrunk(firc_app_t *app, firc_ruleset_t *rs, subnets_before_t *b) {
     firc_nf_prefixes_t now = {NULL, 0}, lost = {NULL, 0};
     bool both = b->routed && firc_ruleset_routed(rs);
+    if (both && (b->dscp & ~group_dscp(app, rs)) != 0) { note_narrowed_closing(app, rs, true); }
     bool got = both && b->ok && firc_ruleset_prefixes(rs, &now) == FIRC_OK;
     bool shrunk = both && (!got || firc_nf_prefixes_narrow(&b->p, &now));
     if (shrunk && got) { lost_capture(app, rs, &b->p, &now, &lost); }
@@ -2365,7 +2427,7 @@ void firc_app_netfilter_health(const firc_app_t *app, firc_nfcommit_health_t *ou
 /* without the lock: firc_app_sync_group is this plus the lock, for a caller not already inside it */
 static firc_err_t sync_group_ruleset_locked(firc_app_t *app, firc_ruleset_t *rs) {
     bool chain_changed = false;
-    subnets_before_t before = subnets_before(rs);
+    subnets_before_t before = subnets_before(app, rs);
     firc_err_t r = firc_ruleset_sync(rs, &chain_changed);
     /* asked for even on error: a failed devices render already handed the link new prefixes the next sync would miss */
     if (chain_changed) { app_request_more_locked(app); }
@@ -2442,6 +2504,7 @@ static bool hand_rules_refused(const firc_group_t *g, const firc_group_t *next) 
     const char *field = NULL;
     size_t idx = SIZE_MAX;
     return (firc_group_is_dns(g) && firc_group_dns_check(&probe, &field) != NULL) ||
+           firc_group_dscp_check(&probe, &field, &idx) != NULL ||
            firc_group_hosts_check(&probe, &field, &idx) != NULL ||
            firc_group_strategy_check(&probe, &field, &idx) != NULL;
 }
@@ -2628,7 +2691,7 @@ firc_err_t firc_app_replace_groups(firc_app_t *app, firc_group_t **groups, size_
     for (size_t w = 0; w < n_was; w++) {
         firc_ruleset_t *old = firc_app_find_group_by_id(app, was[w]);
         was_dev[w] = devices_before(old);
-        was_sub[w] = subnets_before(old);
+        was_sub[w] = subnets_before(app, old);
     }
     release_dns_snapshot(app);
     for (size_t i = 0; i < n; i++) {
@@ -2731,7 +2794,7 @@ firc_err_t firc_app_update_group(firc_app_t *app, firc_id_t id, firc_group_t *bu
     bool to_poolless = !firc_group_without_pool(live) && firc_group_without_pool(built);
     bool narrowed = was_routed && firc_devsel_spec_narrows(&live->devices, &built->devices);
     devices_before_t before = devices_before(rs);
-    subnets_before_t sub_before = subnets_before(rs);
+    subnets_before_t sub_before = subnets_before(app, rs);
     if (firc_ruleset_runtime_enabled(rs)) {
         (void)app_group_down(app, rs);
     }
@@ -2823,7 +2886,7 @@ firc_err_t firc_app_patch_list_rules(firc_app_t *app, firc_id_t id, firc_id_t li
         const char *proto = firc_sub_rules_proto(&l->rules, at[i]),
                    *ports = firc_sub_rules_ports(&l->rules, at[i]);
         const char *why = NULL;
-        if (!firc_rule_spec_is_usable(edits[i].type, text, proto, ports, &why)) {
+        if (!firc_list_rule_is_usable(edits[i].type, text, proto, ports, &why)) {
             snprintf(msg, msg_len, "rule \"%.*s\" (type \"%.*s\"): %.90s",
                      firc_utf8_clamp(text, 120), text, firc_utf8_clamp(edits[i].type, 20),
                      edits[i].type, why != NULL ? why : "unusable");
@@ -4574,7 +4637,8 @@ static firc_err_t stage_redir_family(firc_app_t *app, size_t f, const char *pref
     firc_err_t err = redir_gate(r, ipt, k_redir_word[f], &off);
     if (f == 0) { app->pass_redir.off = off; }
     if (err != FIRC_OK || off != FIRC_KTCP_OFF_NONE) { return err; }
-    err = firc_redir_build_rules(ipt, prefix, groups, n, (const char (*)[16])r->acl.iface, r->acl.n);
+    err = firc_redir_build_rules(ipt, prefix, groups, n, (const char (*)[16])r->acl.iface, r->acl.n,
+                                 app->pass_snap);
     if (err == FIRC_OK && f == 1) { err = firc_redir_build_input(ipt, prefix); }
     if (err != FIRC_OK) { return err; }
     r->staged = true;
@@ -4621,6 +4685,8 @@ static firc_err_t stage_redir(firc_app_t *app, const firc_ruleset_t *skip, const
         groups[n].mark = FIRC_MARK_HANDLED | firc_ruleset_mark_field(rs);
         groups[n].port = app->ktcp_ports[dev];
         firc_id_format(firc_ruleset_group(rs)->id, ids[n].id);
+        groups[n].id = ids[n].id;
+        groups[n].foreign_fakes = group_dscp(app, rs) != 0;
         ids[n].dev = (uint8_t)dev;
         ids[n].v6 = app->ktcp_v6[dev];
         if (ids[n].v6) { groups6[n6++] = groups[n]; }
@@ -5030,6 +5096,32 @@ static firc_err_t stage_seal(firc_app_t *app, const firc_ruleset_t *skip) {
     return FIRC_OK;
 }
 
+static firc_err_t stage_dscp(firc_app_t *app, const firc_ruleset_t *skip) {
+    firc_dscp_group_t *groups = app->n_rulesets != 0 ? calloc(app->n_rulesets, sizeof(*groups)) : NULL;
+    if (groups == NULL) { return app->n_rulesets != 0 ? FIRC_ERR_NOMEM : FIRC_OK; }
+    size_t n = 0;
+    for (size_t i = 0; i < app->n_rulesets; i++) {
+        const firc_ruleset_t *rs = app->rulesets[i];
+        if (!staged_in_pass(rs, skip) || firc_ruleset_dscp(rs) == 0) { continue; }
+        groups[n++] = (firc_dscp_group_t){.chain = firc_ipset_to_link_chain(firc_ruleset_link(rs)),
+                                          .mark = FIRC_MARK_HANDLED | firc_ruleset_mark_field(rs),
+                                          .with_devices = firc_ruleset_devices(rs)->active,
+                                          .values = firc_ruleset_dscp(rs)};
+    }
+    firc_err_t err = FIRC_OK;
+    if (n > 0 && lacks_match(app, "dscp")) {
+        if (!app->no_dscp_said) { FIRC_WARN("the kernel has no dscp match: rules of type dscp take no traffic"); }
+        app->no_dscp_said = true;
+        n = 0;
+    }
+    firc_ipt_t *const ipts[] = {app->ipt4, app->ipt6};
+    for (size_t f = 0; f < 2 && err == FIRC_OK; f++) {
+        if (ipts[f] != NULL) { err = firc_dscp_build_rules(ipts[f], groups, n, &app->wans, &app->nets); }
+    }
+    free(groups);
+    return err;
+}
+
 static firc_err_t rebuild_netfilter_locked(firc_app_t *app, firc_cancel_t *cancel, bool full,
                                            const firc_ruleset_t *skip, int *refusal) {
     *refusal = 0;
@@ -5054,8 +5146,13 @@ static firc_err_t rebuild_netfilter_locked(firc_app_t *app, firc_cancel_t *cance
         if (set_missing(app, rs)) {
             err = leave_out_for_set(app, rs);
             if (err != FIRC_OK) { return err; }
-            continue;
         }
+    }
+    err = stage_dscp(app, skip);
+    if (err != FIRC_OK) { return err; }
+    for (size_t i = 0; i < app->n_rulesets; i++) {
+        firc_ruleset_t *rs = app->rulesets[i];
+        if (!staged_in_pass(rs, skip)) { continue; }
         err = firc_ruleset_prepare_iptables(rs);
         if (err != FIRC_OK) { return err; }
     }
@@ -6831,6 +6928,7 @@ static void nets_moved(firc_app_t *app, const firc_nf_nets_t *nets, bool fit) {
     app->nets = *nets;
     for (size_t i = 0; i < app->n_rulesets; i++) {
         firc_ruleset_nets_moved(app->rulesets[i]);
+        wide = wide || group_dscp(app, app->rulesets[i]) != 0;
     }
     if (wide && app->committer != NULL) { app_request_more_locked(app); }
     if (!fit && !app->nets_full) {
@@ -6847,9 +6945,7 @@ bool firc_app_refresh_wans(firc_app_t *app) {
     bool fit = true;
     firc_err_t err = wans_read(app, &next);
     if (err == FIRC_OK) { err = nets_read(app, &next, &nets, &fit); }
-    bool lacks = (app->ipt4 != NULL && !firc_ipt_has(app->ipt4, "addrtype")) ||
-                 (app->ipt6 != NULL && !firc_ipt_has(app->ipt6, "addrtype"));
-    if (lacks && !app->no_addrtype_said) {
+    if (lacks_match(app, "addrtype") && !app->no_addrtype_said) {
         app->no_addrtype_said = true;
         FIRC_WARN("the kernel has no addrtype match: a wide subnet rule still takes port forwards on the router's own "
                   "address");
@@ -7257,6 +7353,7 @@ static const firc_group_snapshot_t *snapshot_group(const firc_ruleset_snapshot_t
 static size_t misrouted_groups(const firc_app_t *app, firc_misrouted_group_t *out) {
     const firc_ruleset_snapshot_t *snap = app->pipeline != NULL ? firc_dns_pipeline_snapshot(app->pipeline) : NULL;
     size_t n = 0;
+    bool any = false;
     for (size_t i = 0; i < app->n_rulesets; i++) {
         const firc_ruleset_t *rs = app->rulesets[i];
         const firc_ipset_to_link_t *link = firc_ruleset_link(rs);
@@ -7268,11 +7365,13 @@ static size_t misrouted_groups(const firc_app_t *app, firc_misrouted_group_t *ou
                                       .devices = gs != NULL ? gs->devices : NULL,
                                       .rendered = firc_ruleset_devices(rs),
                                       .unsure = firc_ruleset_sets_stale(rs) ||
-                                                (gs == NULL && firc_ruleset_has_devices(rs))};
+                                                (gs == NULL && firc_ruleset_has_devices(rs)),
+                                      .by_dscp = group_dscp(app, rs) != 0};
         firc_ipset_to_link_subnets(link, &g->v4, &g->n4, &g->v6, &g->n6);
-        n += g->n4 + g->n6 > 0;
+        any = any || g->n4 + g->n6 > 0;
+        n += g->n4 + g->n6 > 0 || g->by_dscp;
     }
-    return n;
+    return any ? n : 0;
 }
 
 static void on_misrouted_retry(firc_loop_t *loop, void *ud);
@@ -7358,7 +7457,7 @@ static void close_ipv6(firc_app_t *app) {
         size_t v4 = 0;
         while (v4 < all.n && all.v[v4].family == 4) { v4++; }
         const firc_nf_prefixes_t v6 = {all.v + v4, all.n - v4};
-        owe(app, dev, send_close(app, dev, &v6), app->child_gen[dev]);
+        owe(app, dev, send_close(app, dev, firc_ruleset_mark_field(rs), &v6), app->child_gen[dev]);
         firc_nf_prefixes_clear(&all);
     }
 }

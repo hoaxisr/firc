@@ -170,6 +170,8 @@ firc_err_t firc_nf_devices_copy(firc_nf_devices_t *dst, const firc_nf_devices_t 
 firc_err_t firc_ipset_to_link_set_devices(firc_ipset_to_link_t *l, const firc_nf_devices_t *d, bool *changed);
 /* The copy set_devices last took; the loop thread may read it without the lock. */
 const firc_nf_devices_t *firc_ipset_to_link_devices(const firc_ipset_to_link_t *l);
+bool firc_ipset_to_link_set_dscp(firc_ipset_to_link_t *l, uint64_t values);
+uint64_t firc_ipset_to_link_dscp(const firc_ipset_to_link_t *l);
 
 /* Test seam: stages the rules as a rebuild would, without enable. */
 firc_err_t firc_ipset_to_link_stage_for_test(firc_ipset_to_link_t *l);
@@ -188,7 +190,8 @@ firc_err_t firc_ipset_to_link_build_subnet_rules_dev(firc_ipt_t *ipt, const char
 
 firc_err_t firc_ipset_to_link_build_guard(firc_ipt_t *ipt, const char *chain_name, const firc_fakeip_snapshot_t *snap,
                                           const char *group_id, const firc_ipv4_subnet_t *v4, size_t n4,
-                                          const firc_ipv6_subnet_t *v6, size_t n6, const firc_nf_nets_t *nets);
+                                          const firc_ipv6_subnet_t *v6, size_t n6, const firc_nf_nets_t *nets,
+                                          uint32_t mark, uint64_t dscp);
 
 /* Routes and ip rules only; the chains are the next pass's. On failure *step (nullable) names what failed and everything put in is taken back. */
 firc_err_t firc_ipset_to_link_enable(firc_ipset_to_link_t *l, const char **step);

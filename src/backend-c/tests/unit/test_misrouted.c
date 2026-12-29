@@ -342,6 +342,33 @@ TEST a_group_that_goes_by_the_wan_itself_owns_its_flows(void) {
     PASS();
 }
 
+TEST a_connection_a_dscp_rule_took_is_not_another_group_s(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    f.m.n_groups = 2;
+    f.group[1] = (firc_misrouted_group_t){.iface = "ppp0", .mark = 0x20000, .by_dscp = true};
+    static const uint8_t plain[4] = {93, 184, 216, 35};
+    flow4(&f, k_pc, k_covered, k_wan, 0x40020000);
+    flow4(&f, k_pc, plain, k_wan, 0);
+    ASSERT_EQ_FMT((size_t)1, swept(&f), "%zu");
+    ASSERT(fake_ct_deleted(f.kernel, plain, 4));
+    f.group[1].by_dscp = false;
+    ASSERT_EQ_FMTm("a group without the rule loses it", (size_t)1, swept(&f), "%zu");
+    down(&f);
+    PASS();
+}
+
+TEST a_group_with_a_dscp_rule_still_loses_what_left_past_its_subnets(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    f.group[0].mark = 0x10000;
+    f.group[0].by_dscp = true;
+    flow4(&f, k_pc, k_covered, k_wan, 0x40010000);
+    ASSERT_EQ_FMT((size_t)1, swept(&f), "%zu");
+    down(&f);
+    PASS();
+}
+
 static const firc_mac_t k_mac = {{2, 0, 0, 0, 0, 0x10}};
 
 static size_t table_device(const firc_ip_t *client, firc_ip_t *out, size_t cap, firc_mac_t *mac, void *ud) {
@@ -537,6 +564,8 @@ int main(int argc, char **argv) {
     RUN_TEST(a_fake_address_is_not_a_subnet_rules_business);
     RUN_TEST(a_device_the_selector_leaves_out_keeps_its_flows);
     RUN_TEST(a_group_that_goes_by_the_wan_itself_owns_its_flows);
+    RUN_TEST(a_connection_a_dscp_rule_took_is_not_another_group_s);
+    RUN_TEST(a_group_with_a_dscp_rule_still_loses_what_left_past_its_subnets);
     RUN_TEST(the_chain_as_written_decides_which_devices_are_steered);
     RUN_TEST(a_policy_in_the_selector_is_asked_of_the_table);
     RUN_TEST(a_device_the_first_group_does_not_take_belongs_to_the_next);

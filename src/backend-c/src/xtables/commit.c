@@ -145,7 +145,7 @@ static firc_err_t probe_set(firc_xt_t *xt, firc_xt_ask_t ask_now) {
         }
         xt->missing |= x->bit;
         if (e == 0) { continue; }
-        if (ask_now == FIRC_XT_ASK_SEAL) {
+        if (ask_now == FIRC_XT_ASK_SEAL || ask_now == FIRC_XT_ASK_DSCP) {
             worst = FIRC_ERR_NOSYS;
             continue;
         }
@@ -166,6 +166,7 @@ static firc_err_t probe_set(firc_xt_t *xt, firc_xt_ask_t ask_now) {
 
 firc_err_t firc_xt_probe(firc_xt_t *xt) {
     xt->mac_rev = 0;
+    (void)probe_set(xt, FIRC_XT_ASK_DSCP);
     return probe_set(xt, FIRC_XT_ASK_START);
 }
 

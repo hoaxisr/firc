@@ -177,6 +177,7 @@ static bool host_payload(firc_ipt_proto_t fam, const char *name, uint8_t rev, ui
         host32(p + 4);
         return true;
     }
+    if (!target && strcmp(name, "dscp") == 0 && rev == 0) { return room >= sizeof(xt_dscp_info_t); }
     if (!target && strcmp(name, "length") == 0 && rev == 0) {
         if (room < sizeof(xt_length_info_t)) { return false; }
         host16(p);
@@ -382,7 +383,7 @@ static void say_tcp_flags(out_t *o, uint8_t flags) {
 static bool say_conntrack(out_t *o, bool v6, const uint8_t *p) {
     xt_conntrack_mtinfo3_t c;
     memcpy(&c, p, sizeof(c));
-    if ((c.match_flags & ~(XT_CT_STATE | XT_CT_ORIGDST | XT_CT_DIRECTION)) != 0) { return false; }
+    if ((c.match_flags & ~(XT_CT_STATE | XT_CT_ORIGDST | XT_CT_DIRECTION | XT_CT_STATUS)) != 0) { return false; }
     say(o, " -m conntrack");
     if (c.match_flags & XT_CT_STATE) {
         static const struct { uint16_t bit; const char *name; } states[] = {
@@ -401,6 +402,10 @@ static bool say_conntrack(out_t *o, bool v6, const uint8_t *p) {
             say(o, "%s%s", sep, states[i].name);
             sep = ",";
         }
+    }
+    if (c.match_flags & XT_CT_STATUS) {
+        if (c.status_mask != XT_CT_STATUS_CONFIRMED || (c.invert_flags & XT_CT_STATUS)) { return false; }
+        say(o, " --ctstatus CONFIRMED");
     }
     if (c.match_flags & XT_CT_ORIGDST) {
         if (c.invert_flags & XT_CT_ORIGDST) { say(o, " !"); }
@@ -534,6 +539,9 @@ static bool say_match(out_t *o, const view_t *v, bool v6, const char *name, uint
             (unsigned long long)cb.to, modes[cb.what], dirs[cb.direction]);
     } else if (strcmp(name, "string") == 0 && rev == 1) {
         return say_string(o, p);
+    } else if (strcmp(name, "dscp") == 0 && rev == 0) {
+        if (p[0] > 63 || p[1] != 0) { return false; }
+        say(o, " -m dscp --dscp 0x%02x", p[0]);
     } else if (strcmp(name, "addrtype") == 0 && rev == 1) {
         xt_addrtype_info_v1_t at;
         memcpy(&at, p, sizeof(at));

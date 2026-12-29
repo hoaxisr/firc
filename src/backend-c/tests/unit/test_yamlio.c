@@ -1366,6 +1366,24 @@ TEST an_override_type_unusable_with_its_own_proto_is_dropped(void)
     PASS();
 }
 
+TEST an_override_to_dscp_is_dropped(void)
+{
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    ASSERT_EQ(FIRC_OK, load_str(&cfg, LIST_GROUP_DOC
+                                "        overrides:\n"
+                                "          - rule: '46'\n"
+                                "            type: dscp\n"
+                                "            enable: false\n"));
+    const firc_sub_override_t *o =
+        firc_group_list_find_override(cfg.groups[0]->lists[0], &(firc_sub_rule_key_t){.text = "46"});
+    ASSERT(o != NULL);
+    ASSERT_EQ(NULL, o->type);
+    ASSERT(o->has_enable);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
 /* Catches: a hand rule whose proto or ports cannot be used loaded without a word, left for every rebuild to say. */
 TEST a_hand_rule_unusable_for_its_ports_is_said_at_load(void)
 {
@@ -3476,6 +3494,34 @@ TEST a_bad_strategy_fails_the_load_naming_the_rule(void)
     PASS();
 }
 
+TEST a_dscp_rule_loads_only_into_a_group_that_routes(void)
+{
+    static const char *const ifaces[] = {"nwg0", "block", "hosts", "dns"};
+    for (size_t i = 0; i < sizeof(ifaces) / sizeof(ifaces[0]); i++) {
+        char doc[400], log[1024];
+        snprintf(doc, sizeof(doc),
+                 "groups:\n  - id: 0000d002\n    name: S\n    interface: %s\n    resolve:\n      server: 9.9.9.9\n"
+                 "    rules:\n      - id: 0000d104\n        rule: \"46\"\n        type: dscp\n        enable: false\n",
+                 ifaces[i]);
+        firc_config_t cfg;
+        ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+        ASSERT_EQm(ifaces[i], i == 0 ? FIRC_OK : FIRC_ERR_INVAL, load_str_logged(&cfg, doc, log, sizeof(log)));
+        if (i == 0) {
+            ASSERT_STR_EQ("dscp", cfg.groups[0]->rules[0]->type);
+            char *out = NULL;
+            size_t len = 0;
+            ASSERT_EQ(FIRC_OK, firc_config_save_buffer_part(&cfg, FIRC_CFG_GROUPS, &out, &len));
+            ASSERTm(out, strstr(out, "type: dscp") != NULL && strstr(out, "rule: \"46\"") != NULL);
+            free(out);
+        } else {
+            ASSERTm(log, strstr(log, "rule 1: type: a group whose interface is block, dns or hosts cannot hold dscp rules") !=
+                             NULL);
+        }
+        firc_config_clear(&cfg);
+    }
+    PASS();
+}
+
 TEST a_strategy_load_checks_the_shape_only(void)
 {
     static const char *const good[] = {"{tcp: silver:20}", "{tcp: user:gone}", "{tcp: none, quic: none}",
@@ -3734,6 +3780,7 @@ int main(int argc, char **argv)
     RUN_TEST(a_strategy_round_trips_through_yaml);
     RUN_TEST(a_bad_strategy_fails_the_load_naming_the_rule);
     RUN_TEST(a_strategy_load_checks_the_shape_only);
+    RUN_TEST(a_dscp_rule_loads_only_into_a_group_that_routes);
     RUN_TEST(the_strategy_check_names_the_rule_and_field);
     RUN_TEST(overrides_round_trip);
     RUN_TEST(an_override_with_a_full_key_round_trips);
@@ -3742,6 +3789,7 @@ int main(int argc, char **argv)
     RUN_TEST(a_list_typed_regex_override_key_is_not_folded_without_a_metacharacter);
     RUN_TEST(an_unusable_override_type_does_not_take_the_enable_with_it);
     RUN_TEST(an_override_type_unusable_with_its_own_proto_is_dropped);
+    RUN_TEST(an_override_to_dscp_is_dropped);
     RUN_TEST(a_hand_rule_unusable_for_its_ports_is_said_at_load);
     RUN_TEST(a_rules_comment_round_trips_through_yaml);
     RUN_TEST(a_groups_icon_round_trips_and_none_is_not_written);

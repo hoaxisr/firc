@@ -851,7 +851,8 @@ static firc_err_t check_group_rules(const firc_group_t *g)
 {
     const char *field = NULL;
     size_t idx = SIZE_MAX;
-    const char *why = firc_group_hosts_check(g, &field, &idx);
+    const char *why = firc_group_dscp_check(g, &field, &idx);
+    if (why == NULL) { why = firc_group_hosts_check(g, &field, &idx); }
     if (why == NULL) { why = firc_group_strategy_check(g, &field, &idx); }
     if (why == NULL) { return FIRC_OK; }
     const char *name = g->name != NULL ? g->name : "";
@@ -951,7 +952,7 @@ static firc_err_t load_group_list(yaml_document_t *doc, node_t *n, firc_group_li
             }
             if (type != NULL && type[0] != '\0') {
                 const char *why = NULL;
-                if (!firc_rule_spec_is_usable(type, text != NULL ? text : "", proto, ports, &why)) {
+                if (!firc_list_rule_is_usable(type, text != NULL ? text : "", proto, ports, &why)) {
                     if (why == firc_rule_why_nomem) {
                         free(text);
                         free(type);

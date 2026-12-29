@@ -261,7 +261,7 @@ TEST a_missing_revision_is_named_and_fails_only_its_rules(void) {
     firc_xt_t *xt = firc_fake_xt_handle(f);
     log_start(FIRC_LOG_INFO);
     ASSERT_EQ_FMT(FIRC_ERR_NOSYS, firc_xt_probe(xt), "%d");
-    ASSERT_EQ_FMT((size_t)15, firc_fake_xt_revision_asks(f), "%zu");
+    ASSERT_EQ_FMT((size_t)16, firc_fake_xt_revision_asks(f), "%zu");
     firc_test_stage_t *s = firc_test_stage_new();
     firc_test_stage_fixture(s, "firmware-firc", FIRC_IPT_PROTO_IPV4);
     ASSERT_EQ_FMT(FIRC_ERR_IO, firc_xt_commit(xt, "nat", &s->stage, NULL), "%d");
@@ -322,6 +322,25 @@ TEST a_missing_addrtype_is_reported_by_has(void) {
     PASS();
 }
 
+TEST a_missing_dscp_match_is_reported_by_has_alone(void) {
+    static const firc_ipt_proto_t fams[] = {FIRC_IPT_PROTO_IPV4, FIRC_IPT_PROTO_IPV6};
+    for (size_t i = 0; i < 2; i++) {
+        firc_fake_xt_t *f = fake_with("firmware", fams[i]);
+        firc_fake_xt_lack(f, false, "dscp", 0);
+        firc_xt_t *xt = firc_fake_xt_handle(f);
+        log_start(FIRC_LOG_INFO);
+        ASSERT_EQ_FMT(FIRC_OK, firc_xt_probe(xt), "%d");
+        char *text = log_stop();
+        ASSERT_STR_EQ("", text);
+        free(text);
+        ASSERT_FALSE(firc_xt_has(xt, "dscp"));
+        ASSERT(firc_xt_has(xt, "conntrack"));
+        firc_xt_free(xt);
+        firc_fake_xt_free(f);
+    }
+    PASS();
+}
+
 TEST has_tells_a_target_from_its_match_by_case(void) {
     CHECK_CALL(has_after_lacking(FIRC_IPT_PROTO_IPV4, true, "MARK", 2));
     CHECK_CALL(has_after_lacking(FIRC_IPT_PROTO_IPV4, false, "mark", 1));
@@ -336,6 +355,7 @@ TEST has_says_yes_for_the_v6_redirect_and_addrtype_the_probe_found(void) {
     ASSERT(firc_xt_has(xt, "addrtype"));
     ASSERT(firc_xt_has(xt, "DNAT"));
     ASSERT(firc_xt_has(xt, "mark"));
+    ASSERT(firc_xt_has(xt, "dscp"));
     firc_xt_free(xt);
     firc_fake_xt_free(f);
     PASS();
@@ -484,7 +504,7 @@ TEST a_probe_that_cannot_ask_names_every_extension(void) {
     log_start(FIRC_LOG_INFO);
     ASSERT_EQ_FMT(FIRC_ERR_IO, firc_xt_probe(xt), "%d");
     char *text = log_stop();
-    ASSERT_EQ_FMT(set_size(FIRC_XT_ASK_START), firc_fake_xt_revision_asks(f), "%zu");
+    ASSERT_EQ_FMT(set_size(FIRC_XT_ASK_START) + set_size(FIRC_XT_ASK_DSCP), firc_fake_xt_revision_asks(f), "%zu");
     ASSERT_EQ_FMTm(text, (size_t)1, count(text, "x_tables: cannot probe ipv4 target DNAT revision 0 (EPERM)"), "%zu");
     ASSERT_EQ_FMTm(text, set_size(FIRC_XT_ASK_START), count(text, "x_tables: cannot probe ipv4 "), "%zu");
     ASSERT_EQ_FMTm(text, (size_t)0, count(text, "x_tables: no "), "%zu");
@@ -503,7 +523,7 @@ TEST the_probe_asks_every_extension_after_an_unknown_errno(void) {
     log_start(FIRC_LOG_INFO);
     ASSERT_EQ_FMT(FIRC_ERR_IO, firc_xt_probe(xt), "%d");
     char *text = log_stop();
-    ASSERT_EQ_FMT(set_size(FIRC_XT_ASK_START), firc_fake_xt_revision_asks(f), "%zu");
+    ASSERT_EQ_FMT(set_size(FIRC_XT_ASK_START) + set_size(FIRC_XT_ASK_DSCP), firc_fake_xt_revision_asks(f), "%zu");
     ASSERT_EQ_FMTm(text, (size_t)1, count(text, "x_tables: cannot probe ipv4 match mark revision 1 (EPERM)"), "%zu");
     ASSERT_EQ_FMTm(text, (size_t)1, count(text, "x_tables: no ipv4 target CONNMARK revision 1 (ENOENT): CONNMARK rules cannot be written"), "%zu");
     free(text);
@@ -522,10 +542,11 @@ TEST the_capture_set_is_asked_only_by_the_capture_probe(void) {
     firc_fake_xt_t *f = firc_fake_xt_new(FIRC_IPT_PROTO_IPV6);
     firc_xt_t *xt = firc_fake_xt_handle(f);
     ASSERT_EQ_FMT(FIRC_OK, firc_xt_probe(xt), "%d");
-    ASSERT_EQ_FMT(set_size(FIRC_XT_ASK_START), firc_fake_xt_revision_asks(f), "%zu");
+    ASSERT_EQ_FMT(set_size(FIRC_XT_ASK_START) + set_size(FIRC_XT_ASK_DSCP), firc_fake_xt_revision_asks(f), "%zu");
     firc_fake_xt_lack(f, false, "string", 1);
     ASSERT_EQ_FMT(FIRC_ERR_NOSYS, firc_xt_probe_capture(xt), "%d");
-    ASSERT_EQ_FMT(set_size(FIRC_XT_ASK_START) + set_size(FIRC_XT_ASK_CAPTURE), firc_fake_xt_revision_asks(f), "%zu");
+    ASSERT_EQ_FMT(set_size(FIRC_XT_ASK_START) + set_size(FIRC_XT_ASK_DSCP) + set_size(FIRC_XT_ASK_CAPTURE),
+                  firc_fake_xt_revision_asks(f), "%zu");
     firc_xt_free(xt);
     firc_fake_xt_free(f);
     PASS();
@@ -1496,6 +1517,7 @@ int main(int argc, char **argv) {
     RUN_TEST(the_barrier_needs_connmark_revision_one);
     RUN_TEST(a_missing_redirect_is_reported_by_has);
     RUN_TEST(a_missing_addrtype_is_reported_by_has);
+    RUN_TEST(a_missing_dscp_match_is_reported_by_has_alone);
     RUN_TEST(has_tells_a_target_from_its_match_by_case);
     RUN_TEST(has_says_yes_for_the_v6_redirect_and_addrtype_the_probe_found);
     RUN_TEST(a_cancel_stops_the_write);

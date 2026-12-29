@@ -1,4 +1,5 @@
 import type { AnswerMode } from "../data/iface-choices";
+import { ruleIsName } from "../types";
 import { deriveRule } from "./detect-rule-type";
 import { parseV4, parseV6 } from "./device-validators";
 import { isSinkAnswer, VALIDATOP_MAP } from "./rule-validators";
@@ -44,7 +45,7 @@ export function hostsLine(line: string): { answer: string; names: string[] } | n
 
 function lineAnswer(answer: string, type: string, mode: AnswerMode): string | undefined {
   if (mode === "hosts") return answer;
-  if (mode === "none" || type === "subnet" || type === "subnet6" || isSinkAnswer(answer)) {
+  if (mode === "none" || !ruleIsName(type) || isSinkAnswer(answer)) {
     return undefined;
   }
   return answer;

@@ -1854,5 +1854,16 @@
   "{n} rules and lists": "{n} правил и списков",
   "{n} strategy": "{n} стратегия",
   "{n} strategies (2-4)": "{n} стратегии",
-  "{n} strategies": "{n} стратегий"
+  "{n} strategies": "{n} стратегий",
+  "DSCP mark": "Метка DSCP",
+  "a number from 1 to 63": "число от 1 до 63",
+  "not for a group with this interface": "не для группы с таким интерфейсом",
+  "How to mark a program": "Как пометить программу",
+  "Windows, in PowerShell run as administrator (app.exe is the program's file name):": "Windows, в PowerShell от имени администратора (app.exe — имя файла программы):",
+  "On a home computer, one more command and a restart:": "На домашнем компьютере нужны ещё одна команда и перезагрузка:",
+  "Linux and macOS: a torrent client can set the mark itself, enter {n} in its settings (ToS): that is the mark times 4.": "Linux и macOS: торрент-клиент может ставить метку сам, в его настройках (ToS) укажите {n} — это метка, умноженная на\u00a04.",
+  "Connections already open go as before: restart the program.": "Уже открытые соединения идут как раньше: перезапустите программу.",
+  "Wi-Fi may rewrite the mark: if it does not work, check over a cable.": "Wi-Fi может переписать метку: если не работает, проверьте по кабелю.",
+  "Copy the command": "Скопировать команду",
+  "Copied": "Скопировано"
 }

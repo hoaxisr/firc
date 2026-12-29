@@ -350,14 +350,14 @@ firc_err_t firc_group_check_rule_ids(const firc_group_t *g)
     return err;
 }
 
-/* pointer equality across TUs isn't guaranteed; callers compare against these or use strcmp */
 static const char *const rule_type_names[] = {"",
                                               FIRC_RULE_DOMAIN,
                                               FIRC_RULE_NAMESPACE,
                                               FIRC_RULE_WILDCARD,
                                               FIRC_RULE_REGEX,
                                               FIRC_RULE_SUBNET,
-                                              FIRC_RULE_SUBNET6};
+                                              FIRC_RULE_SUBNET6,
+                                              FIRC_RULE_DSCP};
 #define RULE_TYPE_COUNT (sizeof(rule_type_names) / sizeof(rule_type_names[0]))
 
 uint8_t firc_rule_type_index(const char *type)
@@ -1059,6 +1059,29 @@ bool firc_group_without_pool(const firc_group_t *g)
 static bool rule_is_subnet(const firc_rule_t *r)
 {
     return r->type != NULL && (strcmp(r->type, FIRC_RULE_SUBNET) == 0 || strcmp(r->type, FIRC_RULE_SUBNET6) == 0);
+}
+
+static bool rule_is_dscp(const firc_rule_t *r)
+{
+    return r->type != NULL && strcmp(r->type, FIRC_RULE_DSCP) == 0;
+}
+
+const char *firc_group_dscp_check(const firc_group_t *g, const char **field, size_t *rule_idx)
+{
+    for (size_t i = 0; i < g->n_rules; i++) {
+        const firc_rule_t *r = g->rules[i];
+        if (!rule_is_dscp(r)) { continue; }
+        *field = "type";
+        *rule_idx = i;
+        if (firc_group_without_pool(g)) {
+            return "a group whose interface is block, dns or hosts cannot hold dscp rules";
+        }
+        if (r->answer != NULL && r->answer[0] != '\0') { return "a dscp rule has no answer"; }
+        if (firc_rule_has_strategy(r)) { return "a dscp rule has no strategy"; }
+    }
+    *field = NULL;
+    *rule_idx = SIZE_MAX;
+    return NULL;
 }
 
 const char *firc_group_hosts_check(const firc_group_t *g, const char **field, size_t *rule_idx)

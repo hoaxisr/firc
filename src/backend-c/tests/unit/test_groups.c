@@ -2836,6 +2836,75 @@ TEST a_new_pin_needs_a_desync_tunnel_and_a_strategy_that_exists(void) {
     PASS();
 }
 
+TEST a_dscp_rule_is_kept_as_written(void) {
+    harness_t *h = harness_start();
+    ASSERT(h != NULL);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+                              "{\"id\":\"0a1b2c3d\",\"name\":\"d\",\"interface\":\"nwg0\",\"rules\":["
+                              "{\"rule\":\"46\",\"type\":\"dscp\",\"enable\":true}]}", &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/0a1b2c3d/rules", NULL, &out));
+    ASSERT_STR_EQ("dscp", or_none(jstr(rule_at(out, 0), "type")));
+    ASSERT_STR_EQ("46", or_none(jstr(rule_at(out, 0), "rule")));
+    cJSON_Delete(out);
+    static const char *const refused[] = {"block", "dns", "hosts"};
+    for (size_t i = 0; i < 3; i++) {
+        char body[160];
+        snprintf(body, sizeof(body), "{\"interface\":\"%s\",\"resolve\":{\"server\":\"9.9.9.9\"}}", refused[i]);
+        ASSERT_EQm(refused[i], 400, do_request("PUT", "/api/v1/groups/0a1b2c3d", body, &out));
+        ASSERT_STR_EQm(refused[i], "a group whose interface is block, dns or hosts cannot hold dscp rules",
+                       or_none(jstr(out, "error")));
+        ASSERT_STR_EQm(refused[i], "rules[0].type", or_none(jstr(out, "field")));
+        cJSON_Delete(out);
+    }
+    harness_stop(h);
+    PASS();
+}
+
+TEST a_dscp_rule_is_refused_where_it_means_nothing(void) {
+    harness_t *h = harness_start_desync();
+    ASSERT(h != NULL);
+    static const struct {
+        const char *iface, *extra, *error, *field;
+    } bad[] = {
+        {"block", "", "a group whose interface is block, dns or hosts cannot hold dscp rules", "rules[0].type"},
+        {"hosts", ",\"answer\":\"10.0.0.1\"", "a group whose interface is block, dns or hosts cannot hold dscp rules",
+         "rules[0].type"},
+        {"nwg0", ",\"answer\":\"10.0.0.1\"", "a dscp rule has no answer", "rules[0].type"},
+        {"tunvless1", ",\"strategy\":{\"tcp\":\"golden:3\"}", "a dscp rule has no strategy", "rules[0].type"},
+        {"nwg0", ",\"proto\":\"tcp\"", NULL, NULL},
+        {"nwg0", ",\"proto\":\"tcp\",\"ports\":\"53\"", NULL, NULL},
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        for (int on = 0; on < 2; on++) {
+            char body[320];
+            snprintf(body, sizeof(body),
+                     "{\"name\":\"d\",\"interface\":\"%s\",\"rules\":[{\"rule\":\"46\",\"type\":\"dscp\",\"enable\":%s%s}]}",
+                     bad[i].iface, on ? "true" : "false", bad[i].extra);
+            cJSON *out = NULL;
+            ASSERT_EQm(body, 400, do_request("POST", "/api/v1/groups", body, &out));
+            if (bad[i].error != NULL) {
+                ASSERT_STR_EQm(body, bad[i].error, or_none(jstr(out, "error")));
+                ASSERT_STR_EQm(body, bad[i].field, or_none(jstr(out, "field")));
+            } else {
+                ASSERTm(body, strstr(or_none(jstr(out, "error")), "proto and ports apply to subnet") != NULL);
+            }
+            cJSON_Delete(out);
+        }
+    }
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"id\":\"0a1b2c3e\",\"name\":\"b\",\"interface\":\"block\"}", &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(400, do_request("POST", "/api/v1/groups/0a1b2c3e/rules",
+                              "{\"rule\":\"46\",\"type\":\"dscp\",\"enable\":false}", &out));
+    ASSERT_STR_EQ("a group whose interface is block, dns or hosts cannot hold dscp rules", or_none(jstr(out, "error")));
+    ASSERT_STR_EQ("rules[0].type", or_none(jstr(out, "field")));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
 TEST a_bad_strategy_shape_names_its_rule_through_the_api(void) {
     harness_t *h = harness_start_desync();
     ASSERT(h != NULL);
@@ -4853,6 +4922,8 @@ int main(int argc, char **argv) {
     RUN_TEST(a_pin_whose_file_cannot_be_read_is_not_a_lost_pin);
     RUN_TEST(each_rule_of_a_pin_clash_names_the_clash);
     RUN_TEST(a_bad_strategy_shape_names_its_rule_through_the_api);
+    RUN_TEST(a_dscp_rule_is_kept_as_written);
+    RUN_TEST(a_dscp_rule_is_refused_where_it_means_nothing);
     RUN_TEST(an_unchanged_pin_is_saved_whatever_it_now_meets);
     RUN_TEST(every_rule_handler_refuses_a_new_pin_without_a_desync_tunnel);
     RUN_TEST(every_rule_handler_takes_a_pin_on_a_desync_group);

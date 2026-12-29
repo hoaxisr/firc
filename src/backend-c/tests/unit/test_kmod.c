@@ -38,15 +38,15 @@ static bool read_log_after_netfilter_load(const char *const *files, size_t n, ch
     return true;
 }
 
-/* Catches: the pass's modular matches (multiport for port lists, addrtype for kernel TCP) never loaded at start, so the probe calls them missing. */
-TEST the_netfilter_loader_tries_multiport_and_addrtype(void) {
-    const char *files[] = {"xt_multiport.ko", "xt_addrtype.ko"};
+TEST the_netfilter_loader_tries_multiport_addrtype_and_dscp(void) {
+    const char *files[] = {"xt_multiport.ko", "xt_addrtype.ko", "xt_dscp.ko"};
     char log[8192];
     size_t loaded = 99;
-    ASSERT(read_log_after_netfilter_load(files, 2, log, sizeof(log), &loaded));
+    ASSERT(read_log_after_netfilter_load(files, 3, log, sizeof(log), &loaded));
     ASSERT_EQ_FMT((size_t)0, loaded, "%zu");
     ASSERTm("multiport attempted", strstr(log, "kernel module xt_multiport would not load") != NULL);
     ASSERTm("addrtype attempted", strstr(log, "kernel module xt_addrtype would not load") != NULL);
+    ASSERTm("dscp attempted", strstr(log, "kernel module xt_dscp would not load") != NULL);
     ASSERTm("said what needs it", strstr(log, "firc's rules may need it") != NULL);
     PASS();
 }
@@ -81,7 +81,7 @@ GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
-    RUN_TEST(the_netfilter_loader_tries_multiport_and_addrtype);
+    RUN_TEST(the_netfilter_loader_tries_multiport_addrtype_and_dscp);
     RUN_TEST(a_module_without_a_file_is_not_mentioned);
     RUN_TEST(the_netfilter_loader_tries_the_set_modules_in_order);
     GREATEST_MAIN_END();

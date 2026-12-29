@@ -663,7 +663,8 @@ static const char *pin_refusal(const firc_groups_ctx_t *ctx, const firc_group_t 
 static const char *model_refusal(const firc_group_t *g, char *field, size_t flen) {
     const char *name = NULL;
     size_t idx = SIZE_MAX;
-    const char *why = firc_group_hosts_check(g, &name, &idx);
+    const char *why = firc_group_dscp_check(g, &name, &idx);
+    if (why == NULL) { why = firc_group_hosts_check(g, &name, &idx); }
     if (why == NULL) { why = firc_group_strategy_check(g, &name, &idx); }
     if (why == NULL) { return NULL; }
     if (idx == SIZE_MAX) {

@@ -167,6 +167,10 @@ export function ruleTakesPorts(type: string): boolean {
   return type === "subnet" || type === "subnet6";
 }
 
+export function ruleIsName(type: string): boolean {
+  return !ruleTakesPorts(type) && type !== "dscp";
+}
+
 export const DeviceSelectorSchema = object({
   allow: fallback(array(string()), []),
   deny: fallback(array(string()), []),
@@ -280,7 +284,13 @@ export const RULE_TYPES = [
   { value: "domain", label: "Domain" },
   { value: "subnet", label: "IPv4 subnet" },
   { value: "subnet6", label: "IPv6 subnet" },
+  { value: "dscp", label: "DSCP mark" },
 ];
+
+export function ruleTypeLabel(type: string, t: (key: string) => string): string {
+  if (type === "dscp") return t("DSCP mark");
+  return RULE_TYPES.find((o) => o.value === type)?.label ?? type;
+}
 
 export type IfaceRole = "tunnel" | "wan" | "lan" | "other";
 

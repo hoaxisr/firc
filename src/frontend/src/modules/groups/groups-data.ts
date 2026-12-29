@@ -2,7 +2,9 @@ import { answerMode, BLOCK, DNS, HOSTS, takesAnswers } from "../../data/iface-ch
 import {
   configFrom,
   DEFAULT_RESOLVE,
-  ruleTakesPorts,
+  RULE_TYPES,
+  ruleIsName,
+  ruleTypeLabel,
   syncIdle,
   type Group,
   type Rule,
@@ -130,6 +132,22 @@ export function fetchesNothingThroughItself(iface: string | string[]) {
   return [BLOCK, DNS, HOSTS].some((name) => onlyIface(iface, name));
 }
 
+export function takesDscp(group: { interface: string | string[] }) {
+  return !fetchesNothingThroughItself(group.interface);
+}
+
+export function ruleTypesFor(
+  group: { interface: string | string[] },
+  t: (key: string) => string,
+  current = "",
+) {
+  const hosts = answerMode(group) === "hosts";
+  return RULE_TYPES.filter(
+    ({ value }) =>
+      value === current || (hosts ? ruleIsName(value) : value !== "dscp" || takesDscp(group)),
+  ).map(({ value }) => ({ value, label: ruleTypeLabel(value, t) }));
+}
+
 export function effectiveFetchVia(iface: string | string[], list: { fetchVia?: string }) {
   const via = list.fetchVia ?? "wan";
   return via === "group" && fetchesNothingThroughItself(iface) ? "wan" : via;
@@ -169,7 +187,7 @@ export function withoutStaleAnswers<
   return {
     ...group,
     rules: group.rules.map((rule) => {
-      if (rule.answer === undefined || (keeps && !ruleTakesPorts(rule.type ?? ""))) return rule;
+      if (rule.answer === undefined || (keeps && ruleIsName(rule.type ?? ""))) return rule;
       const { answer: _answer, ...rest } = rule;
       return rest;
     }),
@@ -189,7 +207,7 @@ export function withoutStaleStrategies<
     rules: group.rules.map((rule) => {
       if (rule.strategy === undefined && rule.strategyError === undefined) return rule;
       const { strategy, strategyError: _error, ...rest } = rule;
-      return strategy !== undefined && keeps && !ruleTakesPorts(rule.type ?? "")
+      return strategy !== undefined && keeps && ruleIsName(rule.type ?? "")
         ? { ...rest, strategy }
         : rest;
     }),

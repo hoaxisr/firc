@@ -108,3 +108,17 @@ firc_err_t firc_group_subnets(const firc_group_t *g, firc_subnets_t *out)
     firc_subnets_sort(out);
     return FIRC_OK;
 }
+
+uint64_t firc_group_dscp(const firc_group_t *g)
+{
+    uint64_t values = 0;
+    for (size_t i = 0; i < g->n_rules; i++) {
+        const firc_rule_t *r = g->rules[i];
+        uint8_t value = 0;
+        if (r->enable && r->type != NULL && strcmp(r->type, FIRC_RULE_DSCP) == 0 && r->rule != NULL &&
+            firc_rule_parse_dscp(r->rule, &value)) {
+            values |= UINT64_C(1) << value;
+        }
+    }
+    return values;
+}

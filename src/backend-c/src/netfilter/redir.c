@@ -1,11 +1,50 @@
 #include "firc/redir.h"
 
+#include <arpa/inet.h>
 #include <stdio.h>
+#include <sys/socket.h>
 
 #include "firc/mark.h"
 
+typedef struct {
+    firc_ipt_t *ipt;
+    const char *chain, *mark, *port;
+    unsigned family;
+    firc_err_t err;
+} fakes_t;
+
+static void fakes_line(fakes_t *f, const firc_ip_t *base, uint8_t prefix, bool ours) {
+    char addr[INET6_ADDRSTRLEN], cidr[64];
+    if (inet_ntop(base->len == 4 ? AF_INET : AF_INET6, base->b, addr, sizeof(addr)) == NULL) {
+        f->err = FIRC_ERR_INVAL;
+        return;
+    }
+    snprintf(cidr, sizeof(cidr), "%s/%u", addr, (unsigned)prefix);
+    const char *rule[] = {"-d", cidr, "-p", "tcp", "-m", "mark", "--mark", f->mark,
+                          "-j", ours ? "REDIRECT" : "RETURN", "--to-ports", f->port};
+    f->err = firc_ipt_append(f->ipt, "nat", f->chain, rule, ours ? 12 : 10);
+}
+
+static void own_chunk(void *ud, const char *group_id, unsigned family, const firc_ip_t *base, uint8_t prefix) {
+    fakes_t *f = ud;
+    (void)group_id;
+    if (family == f->family && f->err == FIRC_OK) { fakes_line(f, base, prefix, true); }
+}
+
+static firc_err_t leave_foreign_fakes(fakes_t *f, const firc_redir_group_t *g, size_t n, uint16_t port,
+                                      const firc_fakeip_snapshot_t *snap) {
+    firc_ip_t base;
+    uint8_t len = 0;
+    if (snap == NULL || !firc_fakeip_snapshot_pool_prefix(snap, f->family, &base, &len)) { return FIRC_OK; }
+    for (size_t i = 0; i < n; i++) {
+        if (g[i].port == port) { firc_fakeip_snapshot_walk_chunks(snap, g[i].id, own_chunk, f); }
+    }
+    if (f->err == FIRC_OK) { fakes_line(f, &base, len, false); }
+    return f->err;
+}
+
 firc_err_t firc_redir_build_rules(firc_ipt_t *ipt, const char *chain_prefix, const firc_redir_group_t *g, size_t n,
-                                  const char (*skip)[16], size_t n_skip) {
+                                  const char (*skip)[16], size_t n_skip, const firc_fakeip_snapshot_t *snap) {
     if (ipt == NULL || chain_prefix == NULL || (n > 0 && g == NULL) ||
         (n_skip > 0 && skip == NULL)) { return FIRC_ERR_INVAL; }
     if (n == 0) { return FIRC_OK; }
@@ -34,6 +73,10 @@ firc_err_t firc_redir_build_rules(firc_ipt_t *ipt, const char *chain_prefix, con
         char mark[32], port[8];
         snprintf(mark, sizeof(mark), "0x%x/0x%x", g[i].mark, FIRC_MARK_WRITE_MASK);
         snprintf(port, sizeof(port), "%u", (unsigned)g[i].port);
+        fakes_t fakes = {.ipt = ipt, .chain = chain, .mark = mark, .port = port, .err = FIRC_OK,
+                         .family = firc_ipt_proto(ipt) == FIRC_IPT_PROTO_IPV6 ? FIRC_FAM_V6 : FIRC_FAM_V4};
+        err = g[i].foreign_fakes ? leave_foreign_fakes(&fakes, g, n, g[i].port, snap) : FIRC_OK;
+        if (err != FIRC_OK) { return err; }
         const char *rule[] = {"-p", "tcp", "-m", "mark", "--mark", mark, "-j", "REDIRECT", "--to-ports", port};
         err = firc_ipt_append(ipt, "nat", chain, rule, 10);
         if (err != FIRC_OK) { return err; }

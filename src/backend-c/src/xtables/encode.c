@@ -29,6 +29,7 @@ const firc_xt_ext_desc_t firc_xt_exts[] = {
     {FIRC_XT_EXT_NFLOG, "NFLOG", true, 0, 0, FIRC_XT_ASK_CAPTURE},
     {FIRC_XT_EXT_NDMMARK, "ndmmark", false, 1, 1, FIRC_XT_ASK_SEAL},
     {FIRC_XT_EXT_NDMMARK_TARGET, "NDMMARK", true, 1, 1, FIRC_XT_ASK_SEAL},
+    {FIRC_XT_EXT_DSCP, "dscp", false, 0, 0, FIRC_XT_ASK_DSCP},
 };
 const size_t firc_xt_n_exts = sizeof(firc_xt_exts) / sizeof(firc_xt_exts[0]);
 
@@ -318,6 +319,7 @@ static bool open_match(want_t *w, const char *name) {
     if (strcmp(name, "addrtype") == 0) {
         return open_ext(w, FIRC_XT_EXT_ADDRTYPE, "addrtype", 1, sizeof(xt_addrtype_info_v1_t)) != NULL;
     }
+    if (strcmp(name, "dscp") == 0) { return open_ext(w, FIRC_XT_EXT_DSCP, "dscp", 0, sizeof(xt_dscp_info_t)) != NULL; }
     if (strcmp(name, "set") == 0) { return open_ext(w, FIRC_XT_EXT_SET, "set", 3, sizeof(xt_set_info_match_v3_t)) != NULL; }
     if (strcmp(name, "length") == 0) { return open_ext(w, FIRC_XT_EXT_LENGTH, "length", 0, sizeof(xt_length_info_t)) != NULL; }
     if (strcmp(name, "connbytes") == 0) {
@@ -485,6 +487,10 @@ static int conntrack_option(const want_t *w, ext_t *x, const char *opt, char *co
     } else if (strcmp(opt, "--ctstate") == 0) {
         if (na < 1 || inv || (c.match_flags & XT_CT_STATE) || !parse_ctstate(a[0], &c.state_mask)) { return BAD; }
         c.match_flags = (uint16_t)(c.match_flags | XT_CT_STATE);
+    } else if (strcmp(opt, "--ctstatus") == 0) {
+        if (na < 1 || inv || (c.match_flags & XT_CT_STATUS) || strcmp(a[0], "CONFIRMED") != 0) { return BAD; }
+        c.status_mask = XT_CT_STATUS_CONFIRMED;
+        c.match_flags = (uint16_t)(c.match_flags | XT_CT_STATUS);
     } else if (strcmp(opt, "--ctorigdst") == 0) {
         if (na < 1 || (c.match_flags & XT_CT_ORIGDST) || !parse_addr(w->v6, true, a[0], c.origdst_addr, c.origdst_mask)) {
             return BAD;
@@ -726,6 +732,15 @@ static int set_option(want_t *w, ext_t *x, const char *opt, char *const *a, size
     return 2;
 }
 
+static int dscp_option(ext_t *x, const char *opt, char *const *a, size_t na, bool inv) {
+    if (strcmp(opt, "--dscp") != 0) { return NOT_MINE; }
+    uint32_t v = 0;
+    if (na < 1 || inv || x->seen != 0 || !parse_u32(a[0], &v) || v > 63) { return BAD; }
+    x->p[0] = (uint8_t)v;
+    x->seen = 1;
+    return 1;
+}
+
 static int match_option(want_t *w, ext_t *x, const char *opt, char *const *a, size_t na, bool inv) {
     if (x == NULL) { return NOT_MINE; }
     switch (x->bit) {
@@ -742,6 +757,7 @@ static int match_option(want_t *w, ext_t *x, const char *opt, char *const *a, si
     case FIRC_XT_EXT_CONNBYTES: return connbytes_option(x, opt, a, na);
     case FIRC_XT_EXT_STRING: return string_option(x, opt, a, na);
     case FIRC_XT_EXT_ADDRTYPE: return addrtype_option(x, opt, a, na, inv);
+    case FIRC_XT_EXT_DSCP: return dscp_option(x, opt, a, na, inv);
     case FIRC_XT_EXT_SET: return set_option(w, x, opt, a, na);
     default: return NOT_MINE;
     }

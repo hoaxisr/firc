@@ -28,7 +28,6 @@
   } from "./groups.svelte";
 
   import { GroupsCollapse, GroupsExpand } from "../../components/ui/icons";
-  import { answerMode } from "../../data/iface-choices";
   import { dnd_state, droppable } from "../../lib/dnd";
   import type { Rule } from "../../types";
   import { toast } from "../../utils/events";
@@ -595,9 +594,9 @@
 <ImportRulesDialog
   open={importRulesModal.open}
   group_index={importRulesModal.groupIndex}
-  mode={importRulesModal.groupIndex !== null && store.data[importRulesModal.groupIndex]
-    ? answerMode(store.data[importRulesModal.groupIndex])
-    : "none"}
+  group={importRulesModal.groupIndex === null
+    ? null
+    : (store.data[importRulesModal.groupIndex] ?? null)}
   on:close={closeImportRulesModal}
   on:import={handleImportRules}
 />

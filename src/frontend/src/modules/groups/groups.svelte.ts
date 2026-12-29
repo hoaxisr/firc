@@ -11,6 +11,7 @@ import { changes } from "../../data/changes";
 import { answerMode, answersItself, DNS, type AnswerMode } from "../../data/iface-choices";
 import {
   DEFAULT_RESOLVE,
+  ruleIsName,
   ruleTakesPorts,
   syncIdle,
   type DeviceSelector,
@@ -40,6 +41,7 @@ import {
   prependRules as prependRulesData,
   restoreGroupRulesOrder as restoreGroupRulesOrderData,
   sortGroupRules as sortGroupRulesData,
+  takesDscp,
   withoutStale,
 } from "./groups-data";
 import { ifaceList, ifaceValue, sharedChain } from "./iface-list";
@@ -101,9 +103,9 @@ export function ruleIsInvalid(
   accepted: ReadonlySet<string> = NONE_ACCEPTED,
   mode: AnswerMode = "none",
 ): boolean {
-  if (mode === "hosts" && (ruleTakesPorts(rule.type) || !isValidAnswer(rule.answer ?? "")))
+  if (mode === "hosts" && (!ruleIsName(rule.type) || !isValidAnswer(rule.answer ?? "")))
     return true;
-  if (mode === "routed" && rule.answer && !ruleTakesPorts(rule.type)) {
+  if (mode === "routed" && rule.answer && ruleIsName(rule.type)) {
     if (!isValidAnswer(rule.answer) || isSinkAnswer(rule.answer)) return true;
   }
   if (rule.proto || rule.ports) {
@@ -131,7 +133,11 @@ export function invalidRulesByGroup(
   for (const group of groups) {
     const mode = answerMode(group);
     const ids = (group.rules ?? [])
-      .filter((rule) => !ruleIsBlank(rule) && ruleIsInvalid(rule, accepted, mode))
+      .filter(
+        (rule) =>
+          !ruleIsBlank(rule) &&
+          (ruleIsInvalid(rule, accepted, mode) || (rule.type === "dscp" && !takesDscp(group))),
+      )
       .map((rule) => rule.id);
     if (ids.length > 0) byGroup.set(group.id, ids);
   }

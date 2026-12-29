@@ -2,6 +2,7 @@
 #include "firc/models.h"
 #include "firc/log.h"
 #include "firc/logrep.h"
+#include "firc/dscp.h"
 #include "firc/keepmark.h"
 #include "firc/mark.h"
 #include "firc/runsort.h"
@@ -45,6 +46,7 @@ struct firc_ipset_to_link {
     firc_subnets_t subs;
     firc_nf_print_t bare_print[2];
     firc_nf_devices_t dev;
+    uint64_t dscp;
     bool pool_rejected;
     uint32_t start_idx;
 
@@ -393,8 +395,9 @@ static firc_err_t build_iptables_rules(firc_ipset_to_link_t *l, firc_ipt_t *ipt)
     err = firc_ipset_to_link_build_subnet_rules_dev(ipt, l->chain_name, l->mark, l->subs.v4, l->subs.n4,
                                                     l->subs.v6, l->subs.n6, &l->dev, l->wans, l->nets);
     if (err != FIRC_OK) { return err; }
+    bool dscp = (l->ipt4 == NULL || firc_ipt_has(l->ipt4, "dscp")) && (l->ipt6 == NULL || firc_ipt_has(l->ipt6, "dscp"));
     return firc_ipset_to_link_build_guard(ipt, l->chain_name, snap, l->group_id, l->subs.v4, l->subs.n4, l->subs.v6,
-                                          l->subs.n6, l->nets);
+                                          l->subs.n6, l->nets, l->mark, dscp ? l->dscp : 0);
 }
 
 static firc_nf_print_t print_bare(const firc_subnets_t *s, uint8_t family, const firc_nf_nets_t *nets);
@@ -855,6 +858,14 @@ firc_err_t firc_ipset_to_link_set_devices(firc_ipset_to_link_t *l, const firc_nf
 
 const firc_nf_devices_t *firc_ipset_to_link_devices(const firc_ipset_to_link_t *l) { return &l->dev; }
 
+bool firc_ipset_to_link_set_dscp(firc_ipset_to_link_t *l, uint64_t values) {
+    bool changed = l->dscp != values;
+    l->dscp = values;
+    return changed;
+}
+
+uint64_t firc_ipset_to_link_dscp(const firc_ipset_to_link_t *l) { return l->dscp; }
+
 static const char *proto_name(uint8_t proto) {
     return proto == IPPROTO_TCP ? "tcp" : proto == IPPROTO_UDP ? "udp" : NULL;
 }
@@ -964,10 +975,7 @@ static firc_err_t build_subnets(const spot_t *at, const char *chain_name, const 
         if (err != FIRC_OK) { return err; }
     }
     firc_err_t err = FIRC_OK;
-    if (at->mark_str == NULL) {
-        const char *other[] = {"-m", "conntrack", "--ctstate", "DNAT", "-j", "RETURN"};
-        err = put(at, other, 6);
-    } else if (firc_ipt_has(at->ipt, "addrtype")) {
+    if (at->mark_str != NULL && firc_ipt_has(at->ipt, "addrtype")) {
         const char *local[] = {"-m", "addrtype", "--dst-type", "LOCAL", "-j", "RETURN"};
         err = put(at, local, 6);
     }
@@ -1014,7 +1022,8 @@ static void count_chunk(void *ud, const char *group_id, unsigned family, const f
 
 firc_err_t firc_ipset_to_link_build_guard(firc_ipt_t *ipt, const char *chain_name, const firc_fakeip_snapshot_t *snap,
                                           const char *group_id, const firc_ipv4_subnet_t *v4, size_t n4,
-                                          const firc_ipv6_subnet_t *v6, size_t n6, const firc_nf_nets_t *nets) {
+                                          const firc_ipv6_subnet_t *v6, size_t n6, const firc_nf_nets_t *nets,
+                                          uint32_t mark, uint64_t dscp) {
     if (!ipt) { return FIRC_OK; }
     char guard[128], gchain[128];
     int g = snprintf(guard, sizeof(guard), "%s%s", firc_ipt_prefix(ipt), FIRC_SEAL_GUARD_SUFFIX);
@@ -1024,7 +1033,8 @@ firc_err_t firc_ipset_to_link_build_guard(firc_ipt_t *ipt, const char *chain_nam
     bool named = snap != NULL && group_id != NULL;
     size_t chunks[2] = {0, 0};
     if (named) { firc_fakeip_snapshot_walk_chunks(snap, group_id, count_chunk, chunks); }
-    if (!firc_ipt_staged(ipt, "raw_out", guard) || (chunks[is6] == 0 && (is6 ? n6 : n4) == 0)) { return FIRC_OK; }
+    bool routes_real = (is6 ? n6 : n4) > 0 || dscp != 0;
+    if (!firc_ipt_staged(ipt, "raw_out", guard) || (chunks[is6] == 0 && !routes_real)) { return FIRC_OK; }
     firc_err_t err = firc_ipt_register_chain_override(ipt, "raw_out", gchain);
     const char *jump[] = {"-j", gchain};
     if (err == FIRC_OK) { err = firc_ipt_append(ipt, "raw_out", guard, jump, 2); }
@@ -1035,7 +1045,17 @@ firc_err_t firc_ipset_to_link_build_guard(firc_ipt_t *ipt, const char *chain_nam
         .err = FIRC_OK,
     };
     if (named) { firc_fakeip_snapshot_walk_chunks(snap, group_id, emit_chunk_rule, &e); }
-    return e.err != FIRC_OK ? e.err : build_subnets(&e.at, chain_name, v4, n4, v6, n6, NULL, nets);
+    if (e.err != FIRC_OK || !routes_real) { return e.err; }
+    const char *other[] = {"-m", "conntrack", "--ctstate", "DNAT", "-j", "RETURN"};
+    err = put(&e.at, other, 6);
+    if (err == FIRC_OK && dscp != 0) {
+        char mark_str[32];
+        snprintf(mark_str, sizeof(mark_str), "0x%x/0x%x", mark, FIRC_MARK_WRITE_MASK);
+        const char *running[] = {"-m", "connmark", "--mark", mark_str, "-j", "DROP"};
+        err = put(&e.at, running, 6);
+    }
+    if (err == FIRC_OK) { err = build_subnets(&e.at, chain_name, v4, n4, v6, n6, NULL, nets); }
+    return err == FIRC_OK && dscp != 0 ? firc_dscp_build_guard(ipt, gchain, dscp, nets) : err;
 }
 
 firc_err_t firc_ipset_to_link_build_subnet_rules(firc_ipt_t *ipt, const char *chain_name,

@@ -720,12 +720,13 @@ def q(server, port, name, rc="", qt="1"):
     print(" ".join(["rcode%d" % (r[3] & 15)] + out) if rc else "\n".join(out))
 
 
-def conn(host, port, wait, sport="0", started=""):
+def conn(host, port, wait, sport="0", started="", dscp="0"):
     t0 = time.monotonic()
     got, kind = b"", "data"
     v6 = ":" in host
     s = socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(float(wait))
+    s.setsockopt(socket.IPPROTO_IPV6 if v6 else socket.IPPROTO_IP, socket.IPV6_TCLASS if v6 else socket.IP_TOS, int(dscp) * 4)
     try:
         if int(sport):
             s.bind(("::" if v6 else "0.0.0.0", int(sport)))
@@ -1276,6 +1277,59 @@ r=$(LX python3 "$KT" conn "$F6" 80 10 | cut -d' ' -f1,2)
 # catches: the v4 fake mapped to no real, to the fake itself, or the v6 real dialled as IPv4 instead of address type 3
 check "TCP to the v4 fake reaches the node as the v6 real" "data 1048576 1 0" \
     "$r $(seen "$W/req" "ipv6 $REAL6:80") $(grep -c '^ipv4 198\.18\.' "$W/req")"
+
+marked_groups() {
+    groups with0
+    cat >> /etc/firc/groups.yaml <<EOF
+  - id: 0000aa03
+    name: G2
+    interface: tunvless0
+    enable: true
+    rules:
+      - { id: 0000ab21, type: dscp, rule: "46", enable: true }
+  - id: 0000aa04
+    name: G3
+    interface: tunvless1
+    enable: true
+    rules:
+      - { id: 0000ab31, type: dscp, rule: "10", enable: $1 }
+EOF
+    kill -HUP "$FP"
+    i=0
+    while [ $i -lt 50 ] && [ "$(iptables-legacy-save -t mangle | grep -c -- '--dscp 0x0a .*-j MARK')" != "$2" ]; do
+        sleep 0.2
+        i=$((i + 1))
+    done
+}
+wait_state tunvless1 15 "up 3601"
+marked_groups true 1
+M3=$(iptables-legacy-save -t mangle | sed -n 's|^.*--dscp 0x0a .*-j MARK --set-xmark \(0x40[0-9a-f]*\)/0x40ff0000$|\1|p')
+wait_nat "-A FIRC_REDIR -d 198.18.0.0/15 -p tcp -m mark --mark $M3/0x40ff0000 -j RETURN" 1
+check "a marked group on a tunnel leaves fakes of other tunnels to the DNAT" 0 "$?"
+F=$(LX python3 "$KT" q $LAN $DNSP dl.test)
+: > "$W/req"
+r=$(LX python3 "$KT" conn "$F" 80 10 40011 "" 46 | cut -d' ' -f1,2)
+check "a marked connection to a fake of its own tunnel is redirected there" "data 1048576 1 1" \
+    "$r $(seen "$W/req" "ipv4 $REAL:80") $(python3 "$KT" ct | grep -c "^$CL:40011>$F:80 reply $LAN:3600>$CL:40011\$")"
+RX1=$(rx tunvless1)
+r=$(LX python3 "$KT" conn "$F" 80 10 40012 "" 10 | cut -d' ' -f1,2)
+check "a marked connection to a fake of another tunnel goes by its own over the TUN" "data 1048576 2 1 yes" \
+    "$r $(seen "$W/req" "ipv4 $REAL:80") $(python3 "$KT" ct | grep -c "^$CL:40012>$F:80 reply $REAL:80>") \
+$([ $(($(rx tunvless1) - RX1)) -ge 1048576 ] && echo yes || echo no)"
+r=$(LX python3 "$KT" conn 10.86.0.9 80 10 40013 "" 10 | cut -d' ' -f1,2)
+check "a marked connection to a real address is redirected to its tunnel" "data 1048576 1 1" \
+    "$r $(seen "$W/req" "ipv4 10.86.0.9:80") $(python3 "$KT" ct | grep -c "^$CL:40013>10.86.0.9:80 reply $LAN:3601>")"
+r=$(LX python3 "$KT" conn 10.82.0.7 80 10 40014 "" 46 | cut -d' ' -f1,2)
+check "and past a subnet rule of a group on another tunnel" "data 1048576 1" \
+    "$r $(python3 "$KT" ct | grep -c "^$CL:40014>10.82.0.7:80 reply $LAN:3600>")"
+rm -f "$W/idle"
+LX python3 "$KT" conn 10.86.0.9 9 10 40015 "" 10 > "$W/idle" &
+i=0
+while [ $i -lt 50 ] && [ "$(seen "$W/req" "ipv4 10.86.0.9:9")" = 0 ]; do sleep 0.1; i=$((i + 1)); done
+marked_groups false 0
+wait_file "$W/idle" 5
+check "a rule switched off resets the connection it took" "1 reset" \
+    "$(seen "$W/req" "ipv4 10.86.0.9:9") $(cut -d' ' -f1 "$W/idle")"
 
 node_a --no-v6
 wait_v6 tunvless0 30 "active v4"

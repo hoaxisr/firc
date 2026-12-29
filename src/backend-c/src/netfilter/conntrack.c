@@ -67,6 +67,7 @@ typedef struct {
     ct_key_t *v;
     uint32_t start[2][2][129];
     uint32_t count[2][2][129];
+    bool everything[FIRC_MARK_MAX_GROUPS + 1];
 } ct_index_t;
 
 typedef struct {
@@ -289,6 +290,10 @@ static firc_err_t index_build(ct_index_t *x, const firc_ct_chunk_t *chunks, size
     size_t k = 0;
     for (size_t i = 0; i < n; i++) {
         const firc_ct_chunk_t *c = &chunks[i];
+        if (c->everything) {
+            x->everything[(c->field & FIRC_MARK_GROUP_MASK) >> FIRC_MARK_GROUP_SHIFT] = true;
+            continue;
+        }
         if (c->family != AF_INET && c->family != AF_INET6) { continue; }
         unsigned fam = c->family == AF_INET6, max = fam ? 128u : 32u;
         if (c->prefix > max) { continue; }
@@ -317,6 +322,7 @@ static bool mark_is_left_over(const scan_t *s, int family, const uint8_t *dst, u
                               const char **why) {
     const char *ignored = NULL;
     if (why == NULL) { why = &ignored; }
+    if (s->index->everything[(field & FIRC_MARK_GROUP_MASK) >> FIRC_MARK_GROUP_SHIFT]) { return false; }
     if (in_pool(s, family, dst)) {
         if (s->pool_untrusted) {
             *why = "no group of this run holds its field, and the pool cannot say whose chunk it is";

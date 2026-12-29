@@ -17,6 +17,7 @@ typedef struct {
     size_t n_subnets;
     bool inexact;
     bool field_kept;
+    bool everything;
 } firc_stale_group_t;
 
 /* False only on allocation failure, and then the caller must not sweep. Caller frees *out.

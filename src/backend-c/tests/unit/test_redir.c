@@ -1,5 +1,7 @@
 #include "greatest.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "fake_iptables.h"
@@ -14,7 +16,7 @@ typedef struct {
 static const char *const k_foreign[] = {"-i", "eth0", "-j", "ACCEPT"};
 static const char *const k_jump[] = {"-p", "tcp", "-m", "mark", "--mark", "0x40000000/0x40000000", "-m", "addrtype",
                                      "!", "--dst-type", "LOCAL", "-j", "FIRC_REDIR"};
-static const firc_redir_group_t k_two[] = {{0x40050000u, 3603}, {0x40060000u, 3600}};
+static const firc_redir_group_t k_two[] = {{.mark = 0x40050000u, .port = 3603}, {.mark = 0x40060000u, .port = 3600}};
 
 static const char *const k_acl_jump[] = {"-j", "_NDM_ACL_IN"};
 static const char *const k_acl_rule[] = {"-i", "br0", "-j", "ACCEPT"};
@@ -45,7 +47,7 @@ static void rig_down(rig_t *r) {
 
 static firc_err_t write_groups(rig_t *r, const firc_redir_group_t *g, size_t n) {
     firc_err_t err = firc_netfilter_register_base_chains(r->ipt, NULL);
-    if (err == FIRC_OK) { err = firc_redir_build_rules(r->ipt, "FIRC_", g, n, NULL, 0); }
+    if (err == FIRC_OK) { err = firc_redir_build_rules(r->ipt, "FIRC_", g, n, NULL, 0, NULL); }
     if (err != FIRC_OK) {
         firc_ipt_discard(r->ipt);
         return err;
@@ -153,7 +155,7 @@ TEST the_jump_excludes_local_destinations(void) {
 
 static firc_err_t write_skipping(rig_t *r, const firc_redir_group_t *g, size_t n, const char (*skip)[16], size_t ns) {
     firc_err_t err = firc_netfilter_register_base_chains(r->ipt, NULL);
-    if (err == FIRC_OK) { err = firc_redir_build_rules(r->ipt, "FIRC_", g, n, skip, ns); }
+    if (err == FIRC_OK) { err = firc_redir_build_rules(r->ipt, "FIRC_", g, n, skip, ns, NULL); }
     if (err != FIRC_OK) {
         firc_ipt_discard(r->ipt);
         return err;
@@ -197,7 +199,7 @@ TEST skips_without_a_group_stage_nothing(void) {
 
 static firc_err_t write_input(rig_t *r, bool with_groups, bool with_input, bool full) {
     firc_err_t err = firc_netfilter_register_base_chains(r->ipt, NULL);
-    if (err == FIRC_OK && with_groups) { err = firc_redir_build_rules(r->ipt, "FIRC_", k_two, 2, NULL, 0); }
+    if (err == FIRC_OK && with_groups) { err = firc_redir_build_rules(r->ipt, "FIRC_", k_two, 2, NULL, 0, NULL); }
     if (err == FIRC_OK && with_input) { err = firc_redir_build_input(r->ipt, "FIRC_"); }
     if (err != FIRC_OK) {
         firc_ipt_discard(r->ipt);
@@ -312,6 +314,70 @@ TEST the_input_accept_refuses_missing_arguments(void) {
     PASS();
 }
 
+static firc_fakeip_snapshot_t *chunks_of(const char *const *ids, size_t n, firc_fakeip_t **pool) {
+    firc_fakeip_cfg_t c = {.max_names = 64, .idle_secs = 86400, .clamp_secs = 300};
+    c.v4.base = (firc_ip_t){.len = 4, .b = {198, 18}};
+    c.v4.pool_cidr = 15;
+    c.v4.chunk_cidr = 24;
+    c.v6.base = (firc_ip_t){.len = 16, .b = {0xfd, 0x37}};
+    c.v6.pool_cidr = 48;
+    c.v6.chunk_cidr = 64;
+    if (firc_fakeip_new(&c, pool) != FIRC_OK) { return NULL; }
+    for (size_t i = 0; i < n; i++) {
+        firc_ip_t v4, v6;
+        if (firc_fakeip_get(*pool, "a.example.com", ids[i], 1000, &v4, &v6) != FIRC_OK) { return NULL; }
+    }
+    return firc_fakeip_snapshot_take(*pool);
+}
+
+static bool line_is(const firc_ipt_rule_t *rule, const char *want) {
+    char *text = firc_ipt_rule_string(rule);
+    bool same = text != NULL && strcmp(text, want) == 0;
+    if (!same) { fprintf(stderr, "%s\n", text != NULL ? text : "-"); }
+    free(text);
+    return same;
+}
+
+#define TO_3603 " -p tcp -m mark --mark 0x40050000/0x40ff0000 -j REDIRECT --to-ports 3603"
+
+TEST a_group_that_takes_any_address_leaves_fakes_of_other_tunnels(void) {
+    static const char *const ids[] = {"far", "own", "peer"};
+    static const firc_redir_group_t g[] = {
+        {.mark = 0x40050000u, .port = 3603, .id = "own", .foreign_fakes = true},
+        {.mark = 0x40060000u, .port = 3603, .id = "peer"},
+        {.mark = 0x40070000u, .port = 3600, .id = "far"},
+    };
+    static const char *const want[2][4] = {
+        {"-d 198.18.1.0/24" TO_3603, "-d 198.18.2.0/24" TO_3603,
+         "-d 198.18.0.0/15 -p tcp -m mark --mark 0x40050000/0x40ff0000 -j RETURN",
+         "-p tcp -m mark --mark 0x40050000/0x40ff0000 -j REDIRECT --to-ports 3603"},
+        {"-d fd37:0:0:1::/64" TO_3603, "-d fd37:0:0:2::/64" TO_3603,
+         "-d fd37::/48 -p tcp -m mark --mark 0x40050000/0x40ff0000 -j RETURN",
+         "-p tcp -m mark --mark 0x40050000/0x40ff0000 -j REDIRECT --to-ports 3603"},
+    };
+    firc_fakeip_t *pool = NULL;
+    firc_fakeip_snapshot_t *snap = chunks_of(ids, 3, &pool);
+    ASSERT(snap != NULL);
+    for (size_t f = 0; f < 2; f++) {
+        rig_t r;
+        ASSERT(rig_up_fam(&r, f == 0 ? FIRC_IPT_PROTO_IPV4 : FIRC_IPT_PROTO_IPV6));
+        ASSERT_EQ(FIRC_OK, firc_netfilter_register_base_chains(r.ipt, NULL));
+        ASSERT_EQ(FIRC_OK, firc_redir_build_rules(r.ipt, "FIRC_", g, 3, NULL, 0, snap));
+        ASSERT_EQ(FIRC_OK, firc_ipt_commit(r.ipt));
+        firc_ipt_rule_t *const *rules = NULL;
+        size_t n = 0;
+        ASSERT(firc_fake_ipt_get_rules(r.fake, "nat", "FIRC_REDIR", &rules, &n));
+        ASSERT_EQ_FMT((size_t)8, n, "%zu");
+        for (size_t i = 0; i < 4; i++) { ASSERT(line_is(rules[2 + i], want[f][i])); }
+        ASSERT(line_is(rules[6], "-p tcp -m mark --mark 0x40060000/0x40ff0000 -j REDIRECT --to-ports 3603"));
+        ASSERT(line_is(rules[7], "-p tcp -m mark --mark 0x40070000/0x40ff0000 -j REDIRECT --to-ports 3600"));
+        rig_down(&r);
+    }
+    firc_fakeip_snapshot_free(snap);
+    firc_fakeip_free(pool);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -329,5 +395,6 @@ int main(int argc, char **argv) {
     RUN_TEST(the_input_accept_refuses_missing_arguments);
     RUN_TEST(skipped_interfaces_return_ahead_of_every_redirect);
     RUN_TEST(skips_without_a_group_stage_nothing);
+    RUN_TEST(a_group_that_takes_any_address_leaves_fakes_of_other_tunnels);
     GREATEST_MAIN_END();
 }

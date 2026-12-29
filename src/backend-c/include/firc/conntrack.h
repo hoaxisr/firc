@@ -65,6 +65,7 @@ typedef struct {
     bool is_subnet;
     uint32_t field; /* shifted: firc_mark_group_value(n) */
     bool inexact;
+    bool everything;
 } firc_ct_chunk_t;
 
 /* Deletes entries whose group field is left over from a previous run; call at startup after groups are enabled. */

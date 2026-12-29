@@ -119,6 +119,22 @@ TEST the_finder_names_the_first_enabled_name_rule_that_takes_a_name(void)
     PASS();
 }
 
+TEST a_dscp_rule_is_no_name_for_a_pin_to_judge(void)
+{
+    firc_config_t cfg = make_cfg();
+    firc_group_t *g = make_group((firc_id_t){{1, 0, 0, 0}}, "g", true);
+    firc_group_add_rule(g, pin_rule(1, "dscp", "46", NULL, NULL, true));
+    firc_group_add_rule(g, pin_rule(2, "domain", "x.test", "golden:3", NULL, true));
+    firc_ruleset_snapshot_t *snap = NULL;
+    const firc_group_snapshot_t *gs = only_group(&cfg, g, &snap);
+    ASSERT(gs != NULL);
+    ASSERT_EQ_FMT((size_t)1, gs->n_pins, "%zu");
+    ASSERT_STR_EQ("x.test", gs->pins[0].text);
+    firc_ruleset_snapshot_free(snap);
+    firc_config_clear(&cfg);
+    PASS();
+}
+
 TEST the_finder_reads_a_pinned_group_from_its_snapshot(void)
 {
     firc_config_t cfg = make_cfg();
@@ -1396,6 +1412,7 @@ int main(int argc, char **argv)
     RUN_TEST(a_block_hosts_or_blackhole_group_is_never_no_fallback);
     RUN_TEST(an_unpinned_rule_above_a_pinned_one_exempts_its_names);
     RUN_TEST(the_finder_names_the_first_enabled_name_rule_that_takes_a_name);
+    RUN_TEST(a_dscp_rule_is_no_name_for_a_pin_to_judge);
     RUN_TEST(the_finder_reads_a_pinned_group_from_its_snapshot);
     RUN_TEST(a_pinned_rule_above_an_unpinned_one_takes_every_name);
     RUN_TEST(a_list_rule_neither_decides_nor_exempts);

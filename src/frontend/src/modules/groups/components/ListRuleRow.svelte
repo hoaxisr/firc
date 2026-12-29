@@ -10,7 +10,7 @@
 
   import { TriangleAlert } from "../../../components/ui/icons";
   import { answerMode, isSink } from "../../../data/iface-choices";
-  import { RULE_TYPES, ruleTakesPorts, type ListRule } from "../../../types";
+  import { RULE_TYPES, ruleIsName, type ListRule } from "../../../types";
   import { isSinkAnswer, siteUrl, VALIDATOP_MAP } from "../../../utils/rule-validators";
   import { ifaceList } from "../iface-list";
 
@@ -42,9 +42,9 @@
   );
   let hostsGroup = $derived(mode === "hosts");
   let typeOptions = $derived(
-    hostsGroup
-      ? RULE_TYPES.filter((o) => !ruleTakesPorts(o.value) || o.value === rule.type)
-      : RULE_TYPES,
+    RULE_TYPES.filter((o) =>
+      hostsGroup ? ruleIsName(o.value) || o.value === rule.type : o.value !== "dscp",
+    ),
   );
   let isHighlighted = $derived(store.isRuleHighlighted(rule.id));
 

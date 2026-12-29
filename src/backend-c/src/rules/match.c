@@ -25,7 +25,7 @@ typedef enum rule_kind {
     RK_NAMESPACE,
     RK_WILDCARD,
     RK_REGEX,
-    RK_NEVER, /* subnet/subnet6/unknown: never matches */
+    RK_NEVER,
 } rule_kind_t;
 
 typedef enum wc_shape {
@@ -547,7 +547,7 @@ static firc_err_t matcher_add(firc_matcher_t *m, const char *type, const char *r
         break;
     }
     case RK_NEVER:
-        add_err = FIRC_OK; /* subnet/subnet6/unknown never match names */
+        add_err = FIRC_OK;
         break;
     }
     return add_err;
@@ -815,6 +815,25 @@ bool firc_rule_spec_is_usable(const char *type, const char *rule, const char *pr
     return true;
 }
 
+bool firc_list_rule_is_usable(const char *type, const char *rule, const char *proto,
+                              const char *ports, const char **why) {
+    if (type != NULL && strcmp(type, FIRC_RULE_DSCP) == 0) {
+        *why = "a list cannot hold a dscp rule";
+        return false;
+    }
+    return firc_rule_spec_is_usable(type, rule, proto, ports, why);
+}
+
+bool firc_rule_parse_dscp(const char *text, uint8_t *out) {
+    size_t n = strspn(text, "0123456789");
+    if (n < 1 || n > 2 || text[n] != '\0' || text[0] == '0') { return false; }
+    unsigned v = (unsigned)(text[0] - '0');
+    if (n == 2) { v = v * 10 + (unsigned)(text[1] - '0'); }
+    if (v > 63) { return false; }
+    *out = (uint8_t)v;
+    return true;
+}
+
 bool firc_rule_is_usable(const char *type, const char *rule, const char **why) {
     const char *ignored = NULL;
     if (why == NULL) { why = &ignored; }
@@ -862,6 +881,12 @@ bool firc_rule_is_usable(const char *type, const char *rule, const char **why) {
         strcmp(type, FIRC_RULE_WILDCARD) == 0) {
         return firc_rule_name_pattern_is_usable(rule, strcmp(type, FIRC_RULE_WILDCARD) == 0, why);
     }
-    *why = "unknown type (domain, namespace, wildcard, regex, subnet, subnet6)";
+    if (strcmp(type, FIRC_RULE_DSCP) == 0) {
+        uint8_t value = 0;
+        if (firc_rule_parse_dscp(rule, &value)) { return true; }
+        *why = "a dscp value is a number from 1 to 63";
+        return false;
+    }
+    *why = "unknown type (domain, namespace, wildcard, regex, subnet, subnet6, dscp)";
     return false;
 }

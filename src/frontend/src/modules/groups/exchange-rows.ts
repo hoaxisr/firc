@@ -1,4 +1,4 @@
-import { RULE_TYPES, type Group, type Rule } from "../../types";
+import { ruleTypeLabel, type Group, type Rule } from "../../types";
 import { counted } from "../../utils/plural";
 import { strategyLabel } from "../tunnels/desync";
 import { counted as inPicks, type Picks } from "./exchange";
@@ -8,14 +8,12 @@ type T = (key: string) => string;
 const joined = (parts: (string | false)[]) =>
   parts.filter(Boolean).join(", ").replace(/(\d) /g, "$1\u00a0");
 
-const typeLabel = (type: string) => RULE_TYPES.find((o) => o.value === type)?.label ?? type;
-
 export function ruleNote(rule: Rule, t: T): string {
   const pins = [rule.strategy?.tcp, rule.strategy?.quic]
     .filter((id) => id !== undefined)
     .map((id) => t("strategy {name}").replace("{name}", () => strategyLabel(id, t)));
   return [
-    typeLabel(rule.type),
+    ruleTypeLabel(rule.type, t),
     rule.ports ? `${rule.proto} ${rule.ports}` : rule.proto,
     rule.answer && `→ ${rule.answer}`,
     ...new Set(pins),

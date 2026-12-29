@@ -173,7 +173,9 @@ typedef struct firc_xt_nat_range {
 #define XT_CONNMARK_MODE_RESTORE 2u
 #define XT_CT_STATE 0x0001u
 #define XT_CT_ORIGDST 0x0008u
+#define XT_CT_STATUS 0x0040u
 #define XT_CT_DIRECTION 0x1000u
+#define XT_CT_STATUS_CONFIRMED 0x08u
 #define XT_CT_STATE_INVALID 0x01u
 #define XT_CT_STATE_ESTABLISHED 0x02u
 #define XT_CT_STATE_RELATED 0x04u
@@ -238,6 +240,10 @@ typedef struct firc_xt_addrtype_info_v1 {
     uint16_t source, dest;
     uint32_t flags;
 } xt_addrtype_info_v1_t;
+
+typedef struct firc_xt_dscp_info {
+    uint8_t dscp, invert;
+} xt_dscp_info_t;
 
 typedef struct firc_xt_reject_info {
     uint32_t with;
@@ -366,6 +372,7 @@ _Static_assert(offsetof(xt_connmark_mtinfo1_t, invert) == 8, "connmark match inv
 _Static_assert(sizeof(xt_conntrack_mtinfo3_t) == 164, "xt_conntrack_mtinfo3 is 164 bytes");
 _Static_assert(offsetof(xt_conntrack_mtinfo3_t, match_flags) == 146, "conntrack match_flags at 146");
 _Static_assert(offsetof(xt_conntrack_mtinfo3_t, state_mask) == 150, "conntrack state_mask at 150");
+_Static_assert(offsetof(xt_conntrack_mtinfo3_t, status_mask) == 152, "conntrack status_mask at 152");
 _Static_assert(sizeof(xt_multiport_v1_t) == 48, "xt_multiport_v1 is 48 bytes");
 _Static_assert(offsetof(xt_multiport_v1_t, pflags) == 32, "multiport pflags at 32");
 _Static_assert(sizeof(xt_mac_info_t) == 12, "xt_mac_info is 12 bytes");
@@ -379,6 +386,7 @@ _Static_assert(offsetof(xt_string_info_t, patlen) == 148, "string patlen at 148"
 _Static_assert(offsetof(xt_string_info_t, config) == XT_STRING_USERSPACE, "string's userspace part is 152 bytes");
 _Static_assert(sizeof(xt_nflog_info_t) == 76, "xt_nflog_info is 76 bytes");
 _Static_assert(sizeof(xt_addrtype_info_v1_t) == 8, "xt_addrtype_info_v1 is 8 bytes");
+_Static_assert(sizeof(xt_dscp_info_t) == 2, "xt_dscp_info is 2 bytes");
 _Static_assert(sizeof(xt_set_info_t) == 4, "xt_set_info is 4 bytes");
 _Static_assert(sizeof(xt_set_counter_match0_t) == 16, "ip_set_counter_match0 is 16 bytes");
 _Static_assert(offsetof(xt_set_counter_match0_t, value) == 8, "ip_set_counter_match0 value at 8");

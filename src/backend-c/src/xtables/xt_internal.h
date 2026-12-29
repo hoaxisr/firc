@@ -107,12 +107,14 @@ typedef enum firc_xt_ext {
     FIRC_XT_EXT_TCPMSS = 1u << 20,
     FIRC_XT_EXT_NDMMARK = 1u << 21,
     FIRC_XT_EXT_NDMMARK_TARGET = 1u << 22,
+    FIRC_XT_EXT_DSCP = 1u << 23,
 } firc_xt_ext_t;
 
 typedef enum firc_xt_ask {
     FIRC_XT_ASK_START,
     FIRC_XT_ASK_CAPTURE,
     FIRC_XT_ASK_SEAL,
+    FIRC_XT_ASK_DSCP,
 } firc_xt_ask_t;
 
 typedef struct firc_xt_ext_desc {

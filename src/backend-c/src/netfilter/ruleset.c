@@ -175,6 +175,7 @@ static firc_err_t ruleset_enable_locked(firc_ruleset_t *rs, const char **step) {
     rs->ipset_to_link = link;
     firc_err_t err = subnets_apply(rs, NULL);
     if (err == FIRC_OK) { err = devices_apply(rs, NULL); }
+    firc_ipset_to_link_set_dscp(link, firc_group_dscp(rs->group));
     rs->dev_narrowed = false;
     rs->ipset_to_link = NULL;
     if (err != FIRC_OK) {
@@ -483,6 +484,10 @@ const firc_nf_devices_t *firc_ruleset_devices(const firc_ruleset_t *rs) {
     return firc_ruleset_routed(rs) ? firc_ipset_to_link_devices(rs->ipset_to_link) : NULL;
 }
 
+uint64_t firc_ruleset_dscp(const firc_ruleset_t *rs) {
+    return firc_ruleset_routed(rs) ? firc_ipset_to_link_dscp(rs->ipset_to_link) : 0;
+}
+
 firc_err_t firc_ruleset_prefixes(const firc_ruleset_t *rs, firc_nf_prefixes_t *out) {
     if (!firc_ruleset_routed(rs)) {
         out->v = NULL;
@@ -572,7 +577,8 @@ firc_err_t firc_ruleset_sync(firc_ruleset_t *rs, bool *chain_changed) {
     firc_err_t err = subnets_apply(rs, &sub);
     /* On a devices failure the subnets' change is still reported: the link already holds it. */
     if (err == FIRC_OK) { err = devices_apply(rs, &dev); }
-    if (sub || dev) { staging_moved(rs); }
-    if (chain_changed) { *chain_changed = sub || dev; }
+    bool dscp = firc_ipset_to_link_set_dscp(rs->ipset_to_link, firc_group_dscp(rs->group));
+    if (sub || dev || dscp) { staging_moved(rs); }
+    if (chain_changed) { *chain_changed = sub || dev || dscp; }
     return err;
 }

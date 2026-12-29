@@ -237,6 +237,37 @@ TEST a_holder_that_routes_everything_makes_nothing_stale(void) {
     PASS();
 }
 
+TEST a_holder_that_takes_marked_traffic_makes_nothing_stale(void) {
+    static const bool trusted[] = {true, false};
+    for (size_t i = 0; i < 2; i++) {
+        fx_t f;
+        ASSERT(up(&f));
+        firc_ip_t foreign = {{0}, 0};
+        ASSERT(issue(&f, "g2", "a.example.com", &foreign));
+        const uint8_t src[4] = {192, 168, 1, 10}, real[4] = {8, 8, 8, 8}, no_chunk[4] = {198, 19, 200, 1};
+        const uint8_t src6[16] = {0xfd, 1}, real6[16] = {0x20, 0x01, 0x0d, 0xb8};
+        uint32_t f1 = firc_mark_group_value(1), f2 = firc_mark_group_value(2), f3 = firc_mark_group_value(3);
+        fake_ct_add(f.kernel, AF_INET, src, real, real, f1 | FIRC_MARK_HANDLED);
+        fake_ct_add(f.kernel, AF_INET, src, foreign.b, real, f1 | FIRC_MARK_HANDLED);
+        fake_ct_add(f.kernel, AF_INET, src, no_chunk, real, f1 | FIRC_MARK_HANDLED);
+        fake_ct_add(f.kernel, AF_INET6, src6, real6, real6, f1 | FIRC_MARK_HANDLED);
+        fake_ct_add(f.kernel, AF_INET, src, real, real, f3 | FIRC_MARK_HANDLED);
+
+        firc_stale_group_t groups[2] = {{.id = "g1", .field = f1, .everything = true}, {.id = "g2", .field = f2}};
+        size_t dropped = 0;
+        ASSERT_EQ(FIRC_OK, firc_stale_marks_sweep(f.ct, f.pool, trusted[i], true, groups, 2, FIRC_MARK_GROUP_MASK, &dropped));
+        ASSERT_EQ_FMTm("only the field nobody holds goes", (size_t)1, dropped, "%zu");
+        ASSERT_EQ_FMT((size_t)4, fake_ct_remaining(f.kernel), "%zu");
+        ASSERT_EQ(FIRC_OK, firc_stale_field_sweep(f.ct, f.pool, groups, 2, FIRC_MARK_GROUP_MASK, f1, &dropped));
+        ASSERT_EQ_FMT((size_t)0, dropped, "%zu");
+        groups[0].everything = false;
+        ASSERT_EQ(FIRC_OK, firc_stale_field_sweep(f.ct, f.pool, groups, 2, FIRC_MARK_GROUP_MASK, f1, &dropped));
+        ASSERT_EQ_FMTm("without the rule all four are stale", (size_t)4, dropped, "%zu");
+        down(&f);
+    }
+    PASS();
+}
+
 /* Catches: a flow to a fake address no live chunk covers kept. */
 TEST a_fake_address_no_live_chunk_covers_goes(void) {
     fx_t f;
@@ -653,6 +684,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_flow_to_a_subnet_its_field_holder_cannot_reach_goes);
     RUN_TEST(a_flow_inside_its_field_holder_s_subnet_stays);
     RUN_TEST(a_holder_that_routes_everything_makes_nothing_stale);
+    RUN_TEST(a_holder_that_takes_marked_traffic_makes_nothing_stale);
     RUN_TEST(a_fake_address_no_live_chunk_covers_goes);
     RUN_TEST(a_chunk_names_its_owner_even_under_a_holder_that_routes_everything);
     RUN_TEST(a_tunnel_uplink_s_flow_survives_every_sweep);

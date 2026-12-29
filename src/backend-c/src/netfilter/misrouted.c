@@ -221,12 +221,17 @@ static bool misrouted(void *ud, const firc_ct_flow_t *f) {
     }
     if (s->pool_len[six] > 0 && in_prefix(f->dst, s->pool[six].b, s->pool_len[six])) { return false; }
 
+    uint32_t field = (f->mark & FIRC_MARK_HANDLED) != 0 ? f->mark & FIRC_MARK_GROUP_MASK : 0;
+    bool by_dscp = false;
+    for (size_t i = 0; i < m->n_groups && field != 0; i++) {
+        by_dscp = by_dscp || (m->groups[i].by_dscp && m->groups[i].mark == field);
+    }
     client_t c = {.addr = {.len = six ? 16 : 4}};
     bool asked = false;
     memcpy(c.addr.b, f->src, c.addr.len);
     for (size_t i = 0; i < m->n_groups; i++) {
         const firc_misrouted_group_t *g = &m->groups[i];
-        if (!covers(&s->index[i], f)) { continue; }
+        if ((by_dscp && g->mark != field) || !covers(&s->index[i], f)) { continue; }
         if (!asked && m->device != NULL && g->rendered != NULL && g->rendered->active) {
             static const firc_mac_t none;
             firc_ip_t others[FIRC_DEVSEL_MAX_DEVICE_ADDRS];

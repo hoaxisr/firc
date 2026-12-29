@@ -214,6 +214,44 @@ describe("GroupsStore mutations and validation", () => {
     );
   });
 
+  it("a DSCP rule is invalid in a block, dns or hosts group, on or off", () => {
+    const marked = (iface: string | string[]) => ({
+      ...makeGroup(String(iface), [
+        { ...makeRule("on", "46"), type: "dscp" },
+        { ...makeRule("off", "46"), type: "dscp", enable: false },
+      ]),
+      interface: iface as string,
+    });
+    const groups = ["block", "dns", "hosts", "blackhole", "ppp0", ["nwg0", "ppp0"]].map(marked);
+    assert.deepStrictEqual(
+      [...invalidRulesByGroup(groups).entries()],
+      [
+        ["block", ["on", "off"]],
+        ["dns", ["on", "off"]],
+        ["hosts", ["on", "off"]],
+      ],
+    );
+  });
+
+  it("a DSCP rule takes a number from 1 to 63 and no protocol", () => {
+    const marked = (id: string, value: string, extra = {}) => ({
+      ...makeRule(id, value),
+      type: "dscp",
+      ...extra,
+    });
+    const rules = [
+      marked("last", "63"),
+      marked("zero", "0"),
+      marked("over", "64"),
+      marked("proto", "46", { proto: "udp" }),
+      marked("stale", "46", { answer: "not an answer" }),
+    ];
+    assert.deepStrictEqual(
+      [...invalidRulesByGroup([{ ...makeGroup("g1", rules), interface: "nwg0" }]).entries()],
+      [["g1", ["zero", "over", "proto"]]],
+    );
+  });
+
   it("a regex the daemon accepted stays valid until its text changes", () => {
     const pcre = (id: string, pattern: string): Rule => ({
       ...makeRule(id, pattern),

@@ -3,6 +3,7 @@ import type { Rule } from "../types";
 export type SortDirection = "asc" | "desc";
 
 const TYPE_PRIORITY: Record<string, number> = {
+  dscp: 1,
   subnet: 10,
   subnet6: 11,
   wildcard: 20,
@@ -97,6 +98,8 @@ export function sortRules(rules: Rule[], direction: SortDirection = "asc"): Rule
         return priorityA - priorityB;
       }
     }
+
+    if (a.type === "dscp") return Number(a.rule) - Number(b.rule);
 
     if (a.type === "subnet") {
       const cidrA = parseCidr(a.rule);

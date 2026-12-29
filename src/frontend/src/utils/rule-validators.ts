@@ -82,6 +82,10 @@ export function isValidRegex(pattern: string): boolean {
   }
 }
 
+export function isValidDscp(value: string): boolean {
+  return /^([1-9]|[1-5][0-9]|6[0-3])$/.test(value);
+}
+
 export const PORTS_MAX_SLOTS = 15;
 
 export type PortProblem = "syntax" | "range" | "order";
@@ -130,4 +134,5 @@ export const VALIDATOP_MAP: Record<string, (pattern: string) => boolean> = {
   namespace: isValidNamespace,
   subnet: isValidSubnet,
   subnet6: isValidSubnet6,
+  dscp: isValidDscp,
 };

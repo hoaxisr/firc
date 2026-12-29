@@ -95,6 +95,8 @@ static bool collect_table(table_t *t, const firc_fakeip_t *pool, const firc_stal
     for (size_t i = 0; i < n_groups; i++) {
         t->field = groups[i].field & mask;
         t->inexact = groups[i].inexact;
+        firc_ct_chunk_t *all = groups[i].everything ? reserve(t) : NULL;
+        if (all != NULL) { *all = (firc_ct_chunk_t){.everything = true, .field = t->field}; }
         if (groups[i].id != NULL) { firc_fakeip_walk_chunks(pool, groups[i].id, collect_chunk, t); }
         for (size_t k = 0; k < groups[i].n_subnets && !t->oom; k++) {
             firc_ct_chunk_t sub = groups[i].subnets[k];

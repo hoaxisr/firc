@@ -9,17 +9,19 @@
   import Tooltip from "../../../components/ui/Tooltip.svelte";
   import { t } from "../../../data/locale.svelte";
 
-  import type { AnswerMode } from "../../../data/iface-choices";
-  import { RULE_TYPES, ruleTakesPorts, type Rule } from "../../../types";
+  import { answerMode } from "../../../data/iface-choices";
+  import type { Group, Rule } from "../../../types";
   import { defaultRule } from "../../../utils/defaults";
   import { parseImportLine, reasonLabel, type ParsedLine } from "../../../utils/import-lines";
   import { MOD } from "../../../utils/keys";
+  import { ruleTypesFor } from "../groups-data";
 
   let {
     open = $bindable(false),
     group_index = null,
-    mode = "none",
-  }: { open?: boolean; group_index?: number | null; mode?: AnswerMode } = $props();
+    group = null,
+  }: { open?: boolean; group_index?: number | null; group?: Group | null } = $props();
+  const mode = $derived(group ? answerMode(group) : "none");
   const hosts = $derived(mode === "hosts");
 
   const dispatch = createEventDispatcher();
@@ -93,7 +95,7 @@
 
   const RULE_TYPE_SELECT = $derived([
     { value: "auto", label: t("Auto") },
-    ...(hosts ? RULE_TYPES.filter((o) => !ruleTakesPorts(o.value)) : RULE_TYPES),
+    ...(group ? ruleTypesFor(group, t) : []),
   ]);
   type RuleTypeValue = (typeof RULE_TYPE_SELECT)[number]["value"];
   let selectedRuleType = $state<RuleTypeValue>("auto");
@@ -119,6 +121,7 @@
     domain: "#805ad5",
     subnet: "#38a169",
     subnet6: "#088484",
+    dscp: "#c05621",
     INVALID: "#e53e3e",
   };
 
@@ -129,6 +132,7 @@
     domain: "domain",
     subnet: "IPv4",
     subnet6: "IPv6",
+    dscp: "DSCP",
     INVALID: "INVALID",
   };
 

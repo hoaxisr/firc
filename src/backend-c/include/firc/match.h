@@ -33,9 +33,11 @@ bool firc_rule_parse_subnet6(const char *rule, firc_ipv6_subnet_t *out);
 bool firc_rule_parse_proto(const char *proto, uint8_t *out);
 bool firc_rule_parse_ports(const char *ports, char *out, size_t cap);
 
-/* firc_rule_is_usable plus the proto/ports check (subnet/subnet6 only; ports need a proto). */
 bool firc_rule_spec_is_usable(const char *type, const char *rule, const char *proto,
                               const char *ports, const char **why);
+bool firc_list_rule_is_usable(const char *type, const char *rule, const char *proto,
+                              const char *ports, const char **why);
+bool firc_rule_parse_dscp(const char *text, uint8_t *out);
 
 /* Folds a name pattern in place (ASCII lower, no surrounding blanks, no trailing dot); not for regexes. */
 size_t firc_rule_fold_name(char *p);
