@@ -13,6 +13,8 @@
 #define FIRC_NFCOMMIT_GAP_MS 150u
 #define FIRC_NFCOMMIT_LEAD_MS 25u
 #define FIRC_NFCOMMIT_OWED_WATCHES 5u
+#define FIRC_NFCOMMIT_ALERT_MS 20u
+#define FIRC_NFCOMMIT_ALERT_FOR_MS 3000u
 /* Hard refusals in a row before a WARN; a lost COMMIT race is one and its retry usually fixes it. */
 #define FIRC_NFCOMMIT_WARN_AFTER 3u
 #define FIRC_NFCOMMIT_ERROR_AFTER_MS 60000u
@@ -36,6 +38,7 @@ struct firc_nfcommit {
     bool chain_owed;
     bool look;
     uint64_t owed_ms;
+    uint64_t noise_ms;
     size_t n_requests;
     bool running;
     uint64_t passes;
@@ -279,7 +282,17 @@ void firc_nfcommit_look(firc_nfcommit_t *c) {
 
     pthread_mutex_lock(&c->mu);
     c->look = true;
+    c->noise_ms = mono_ms();
     if (c->owed_ms == 0) { c->owed_ms = mono_ms(); }
+    pthread_cond_signal(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+}
+
+void firc_nfcommit_alert(firc_nfcommit_t *c) {
+    if (!c) { return; }
+
+    pthread_mutex_lock(&c->mu);
+    c->noise_ms = mono_ms();
     pthread_cond_signal(&c->cv);
     pthread_mutex_unlock(&c->mu);
 }
@@ -337,27 +350,40 @@ static bool take_owed(firc_nfcommit_t *c, bool quiet) {
     return true;
 }
 
+static bool noisy(const firc_nfcommit_t *c, unsigned ms) { return c->noise_ms != 0 && mono_ms() - c->noise_ms < ms; }
+
+static struct timespec next_look(const firc_nfcommit_t *c) {
+    bool often = c->watch_ms > FIRC_NFCOMMIT_ALERT_MS && noisy(c, FIRC_NFCOMMIT_ALERT_FOR_MS);
+    return deadline_after(often ? FIRC_NFCOMMIT_ALERT_MS : c->watch_ms);
+}
+
 static void wait_for_work(firc_nfcommit_t *c) {
-    struct timespec deadline = deadline_after(c->watch_ms);
+    struct timespec deadline = next_look(c);
+    uint64_t noise = c->noise_ms;
     while (!c->pending && !c->stopping) {
+        if (c->noise_ms != noise) {
+            noise = c->noise_ms;
+            deadline = next_look(c);
+        }
         if (c->watch == NULL) {
             pthread_cond_wait(&c->cv, &c->mu);
             continue;
         }
-        bool quiet = !c->look;
-        if (quiet && pthread_cond_timedwait(&c->cv, &c->mu, &deadline) != ETIMEDOUT) { continue; }
+        bool asked = c->look;
+        if (!asked && pthread_cond_timedwait(&c->cv, &c->mu, &deadline) != ETIMEDOUT) { continue; }
         c->look = false;
         pthread_mutex_unlock(&c->mu);
         bool moved = c->watch(c->ud);
         pthread_mutex_lock(&c->mu);
         if (moved) {
             FIRC_DEBUG("a netfilter table changed, writing it again");
+            c->noise_ms = mono_ms();
             c->pending = true;
             c->chain_owed = true;
         } else if (!c->pending) {
-            c->pending = take_owed(c, quiet && !c->look);
+            c->pending = take_owed(c, !asked && !c->look && !noisy(c, c->watch_ms));
         }
-        deadline = deadline_after(c->watch_ms);
+        deadline = next_look(c);
     }
     (void)take_owed(c, false);
 }

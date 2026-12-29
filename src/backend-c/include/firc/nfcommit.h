@@ -36,6 +36,8 @@ void firc_nfcommit_owe_full(firc_nfcommit_t *c);
 
 void firc_nfcommit_look(firc_nfcommit_t *c);
 
+void firc_nfcommit_alert(firc_nfcommit_t *c);
+
 typedef bool (*firc_nfcommit_watch_fn)(void *ud);
 
 void firc_nfcommit_set_watch(firc_nfcommit_t *c, firc_nfcommit_watch_fn fn, unsigned interval_ms);

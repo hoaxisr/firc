@@ -8050,6 +8050,8 @@ void firc_app_stop_netfilter_committer(firc_app_t *app) {
 
 void firc_app_tables_rewritten(firc_app_t *app) { firc_nfcommit_look(app->committer); }
 
+void firc_app_net_event(firc_app_t *app) { firc_nfcommit_alert(app->committer); }
+
 firc_err_t firc_app_force_commit_iptables(firc_app_t *app) {
     if (app->committer) { /* nothing to wait for or report: the committer aborts whatever it is writing and rebuilds from scratch */
         firc_nfcommit_request(app->committer);

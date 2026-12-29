@@ -1173,6 +1173,31 @@ TEST a_hook_after_a_rewrite_does_not_wait_for_the_watch(void) {
     PASS();
 }
 
+static enum greatest_test_res a_rewrite_after_the_event_is_found_at_once(void (*event)(firc_nfcommit_t *)) {
+    static probe_t p;
+    static watch_probe_t w;
+    firc_nfcommit_t *c = start_watched(&p, &w, 60000);
+    AWAIT(&p, p.finished >= 1);
+    event(c);
+    await_polls(&w, 3);
+    atomic_store(&w.moved_left, 1);
+    AWAIT(&p, p.finished >= 2);
+    int polls = atomic_load(&w.polls);
+    await_polls(&w, polls + 3);
+    ASSERT_EQ_FMTm("no quiet watch interval has passed", 1, full_passes(&p), "%d");
+    tracked_free(c);
+    probe_destroy(&p);
+    PASS();
+}
+
+TEST a_rewrite_some_time_after_a_hook_does_not_wait_for_the_watch(void) {
+    return a_rewrite_after_the_event_is_found_at_once(firc_nfcommit_look);
+}
+
+TEST a_rewrite_after_an_interface_event_does_not_wait_for_the_watch(void) {
+    return a_rewrite_after_the_event_is_found_at_once(firc_nfcommit_alert);
+}
+
 TEST the_watch_keeps_looking_after_a_pass(void) {
     static probe_t p;
     static watch_probe_t w;
@@ -1549,6 +1574,8 @@ int main(int argc, char **argv) {
     RUN_TEST(passes_that_keep_owing_a_full_one_do_not_put_it_off_for_ever);
     RUN_TEST(a_name_that_comes_during_the_watch_gets_its_pass);
     RUN_TEST(a_hook_after_a_rewrite_does_not_wait_for_the_watch);
+    RUN_TEST(a_rewrite_some_time_after_a_hook_does_not_wait_for_the_watch);
+    RUN_TEST(a_rewrite_after_an_interface_event_does_not_wait_for_the_watch);
     RUN_TEST(the_watch_keeps_looking_after_a_pass);
     RUN_TEST(the_watch_does_not_look_during_a_pass);
     RUN_TEST(a_request_is_served_without_a_look);

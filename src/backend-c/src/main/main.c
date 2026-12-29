@@ -1226,6 +1226,7 @@ static void on_addr_change(const char *iface_name, void *ud)
     struct daemon *d = ud;
     if (firc_speedtest_dev(iface_name)) { return; }
     FIRC_DEBUG("interface addressing changed: %s", iface_name);
+    firc_app_net_event(d->app);
     firc_tunrun_net_event(d->tunrun, iface_name);
     schedule_refresh(d, iface_name);
 }

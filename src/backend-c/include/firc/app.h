@@ -100,6 +100,8 @@ void firc_app_pool_grew(firc_app_t *app);
 
 void firc_app_tables_rewritten(firc_app_t *app);
 
+void firc_app_net_event(firc_app_t *app);
+
 /* a pass that wrote snapshot generation gen completed: tells the pool, releases every held answer now in the kernel */
 void firc_app_pass_committed(firc_app_t *app, uint64_t gen);
 
