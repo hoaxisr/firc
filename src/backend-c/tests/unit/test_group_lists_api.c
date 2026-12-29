@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <poll.h>
 #include <pthread.h>
 #include <semaphore.h>
@@ -23,7 +24,6 @@
 
 #include "firc/app.h"
 #include "firc/groups.h"
-#include "firc/hash.h"
 #include "firc/list_catalog.h"
 #include "firc/listcache.h"
 #include "firc/log.h"
@@ -3826,15 +3826,21 @@ TEST a_put_without_lists_keeps_the_saved_url(void) {
 }
 
 static bool cache_file_of(const harness_t *h, const char *url, char *out, size_t cap) {
-    static const char body[] = "kept.example\n";
-    uint8_t hash[FIRC_SHA256_DIGEST_LEN];
-    firc_sha256((const uint8_t *)body, sizeof(body) - 1, hash);
     char key[17];
     firc_listcache_key(url, key);
-    if (firc_listcache_write(h->lists_dir, key, (const uint8_t *)body, sizeof(body) - 1, hash) != FIRC_OK) { return false; }
-    int n = snprintf(out, cap, "%s/%s-", h->lists_dir, key);
-    for (int i = 0; i < 8 && n > 0 && (size_t)n < cap; i++) { n += snprintf(out + n, cap - (size_t)n, "%02x", hash[i]); }
-    return access(out, F_OK) == 0;
+    char pattern[160];
+    snprintf(pattern, sizeof(pattern), "%s/%s-????????????????", h->lists_dir, key);
+    for (int waited = 0; waited <= 5000; waited += 10) {
+        glob_t g;
+        if (glob(pattern, 0, NULL, &g) == 0) {
+            snprintf(out, cap, "%s", g.gl_pathv[0]);
+            globfree(&g);
+            return true;
+        }
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 10 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+    return false;
 }
 
 TEST a_saved_delete_of_a_list_removes_its_cached_body(void) {
