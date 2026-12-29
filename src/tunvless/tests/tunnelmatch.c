@@ -705,6 +705,29 @@ static void t_room_window(void) {
     dev_drain(NULL);
 }
 
+static void t_node_closed_with_no_room_opens_the_window(void) {
+    struct conn *c = open_conn(65535);
+    if (!c) { check(0, "no room at the close: test connection did not open"); return; }
+    unsigned char d[100];
+    memset(d, 'u', sizeof d);
+    struct flow_key last = {0};
+    g_room = 0;
+    cli_send(1001, 1002, TCP_ACK | TCP_PSH, 65535, d, sizeof d);
+    flush_acks(&g_tun);
+    dev_drain(&last);
+    check(last.window == 0, "no room at the close: the client's window is shut before it");
+    c->srv_closed = 1;
+    c->closed_at = g_now_ns;
+    memset(&last, 0, sizeof last);
+    int gone = conn_deadlines(c, &g_tun, g_now_ns);
+    int n = dev_drain(&last);
+    g_room = -1;
+    check(gone == 1 && n == 1 && (last.tcp_flags & TCP_FIN) && last.window == 65535,
+          "no room at the close: the FIN opens the window, so the upload goes on and meets its RST");
+    if (!gone) conn_drop(c);
+    dev_drain(NULL);
+}
+
 static int g_fin_calls, g_fin_rc, g_fin_at;
 static int t_fin_count(const void *ctx, void *sess) {
     (void)ctx;
@@ -23267,6 +23290,7 @@ int main(int argc, char **argv) {
     t_server_first_early_refused();
     t_server_first_srv_closed();
     t_room_window();
+    t_node_closed_with_no_room_opens_the_window();
     t_gather();
     t_client_fin_reaches_the_dialer();
     t_drain_waits_for_the_dialers_fin();

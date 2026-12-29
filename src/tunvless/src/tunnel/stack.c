@@ -381,7 +381,7 @@ static uint16_t rcv_win_field(const struct conn *c) {
     if (cap && w > cap) w = cap;
     if ((g_tun_backlog || oooq_total() > OOO_BUSY) && w > RCV_WND_BACKLOG) w = RCV_WND_BACKLOG;
     long room = conn_room(c);
-    if (room >= 0 && (uint32_t)room < w) {
+    if (room >= 0 && !c->srv_closed && (uint32_t)room < w) {
         w = (uint32_t)room;
         if (!c->ws_on) return (uint16_t)w;
         return (uint16_t)(w >> g_rcv_shift);
