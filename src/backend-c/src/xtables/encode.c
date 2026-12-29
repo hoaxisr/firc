@@ -7,26 +7,28 @@
 #include <sys/socket.h>
 
 const firc_xt_ext_desc_t firc_xt_exts[] = {
-    {FIRC_XT_EXT_DNAT, "DNAT", true, 0, 1, false},
-    {FIRC_XT_EXT_MASQUERADE, "MASQUERADE", true, 0, 0, false},
-    {FIRC_XT_EXT_MARK, "mark", false, 1, 1, false},
-    {FIRC_XT_EXT_TCP, "tcp", false, 0, 0, false},
-    {FIRC_XT_EXT_UDP, "udp", false, 0, 0, false},
-    {FIRC_XT_EXT_REJECT, "REJECT", true, 0, 0, false},
-    {FIRC_XT_EXT_MARK_TARGET, "MARK", true, 2, 2, false},
-    {FIRC_XT_EXT_CONNMARK, "CONNMARK", true, 1, 1, false},
-    {FIRC_XT_EXT_CONNTRACK, "conntrack", false, 3, 3, false},
-    {FIRC_XT_EXT_MULTIPORT, "multiport", false, 1, 1, false},
-    {FIRC_XT_EXT_MAC, "mac", false, 0, 0, false},
-    {FIRC_XT_EXT_CONNMARK_MATCH, "connmark", false, 1, 1, false},
-    {FIRC_XT_EXT_REDIRECT, "REDIRECT", true, 0, 0, false},
-    {FIRC_XT_EXT_ADDRTYPE, "addrtype", false, 1, 1, false},
-    {FIRC_XT_EXT_TCPMSS, "TCPMSS", true, 0, 0, false},
-    {FIRC_XT_EXT_LIMIT, "limit", false, 0, 0, true},
-    {FIRC_XT_EXT_LENGTH, "length", false, 0, 0, true},
-    {FIRC_XT_EXT_CONNBYTES, "connbytes", false, 0, 0, true},
-    {FIRC_XT_EXT_STRING, "string", false, 1, 1, true},
-    {FIRC_XT_EXT_NFLOG, "NFLOG", true, 0, 0, true},
+    {FIRC_XT_EXT_DNAT, "DNAT", true, 0, 1, FIRC_XT_ASK_START},
+    {FIRC_XT_EXT_MASQUERADE, "MASQUERADE", true, 0, 0, FIRC_XT_ASK_START},
+    {FIRC_XT_EXT_MARK, "mark", false, 1, 1, FIRC_XT_ASK_START},
+    {FIRC_XT_EXT_TCP, "tcp", false, 0, 0, FIRC_XT_ASK_START},
+    {FIRC_XT_EXT_UDP, "udp", false, 0, 0, FIRC_XT_ASK_START},
+    {FIRC_XT_EXT_REJECT, "REJECT", true, 0, 0, FIRC_XT_ASK_START},
+    {FIRC_XT_EXT_MARK_TARGET, "MARK", true, 2, 2, FIRC_XT_ASK_START},
+    {FIRC_XT_EXT_CONNMARK, "CONNMARK", true, 1, 1, FIRC_XT_ASK_START},
+    {FIRC_XT_EXT_CONNTRACK, "conntrack", false, 3, 3, FIRC_XT_ASK_START},
+    {FIRC_XT_EXT_MULTIPORT, "multiport", false, 1, 1, FIRC_XT_ASK_START},
+    {FIRC_XT_EXT_MAC, "mac", false, 0, 0, FIRC_XT_ASK_START},
+    {FIRC_XT_EXT_CONNMARK_MATCH, "connmark", false, 1, 1, FIRC_XT_ASK_START},
+    {FIRC_XT_EXT_REDIRECT, "REDIRECT", true, 0, 0, FIRC_XT_ASK_START},
+    {FIRC_XT_EXT_ADDRTYPE, "addrtype", false, 1, 1, FIRC_XT_ASK_START},
+    {FIRC_XT_EXT_TCPMSS, "TCPMSS", true, 0, 0, FIRC_XT_ASK_START},
+    {FIRC_XT_EXT_LIMIT, "limit", false, 0, 0, FIRC_XT_ASK_CAPTURE},
+    {FIRC_XT_EXT_LENGTH, "length", false, 0, 0, FIRC_XT_ASK_CAPTURE},
+    {FIRC_XT_EXT_CONNBYTES, "connbytes", false, 0, 0, FIRC_XT_ASK_CAPTURE},
+    {FIRC_XT_EXT_STRING, "string", false, 1, 1, FIRC_XT_ASK_CAPTURE},
+    {FIRC_XT_EXT_NFLOG, "NFLOG", true, 0, 0, FIRC_XT_ASK_CAPTURE},
+    {FIRC_XT_EXT_NDMMARK, "ndmmark", false, 1, 1, FIRC_XT_ASK_SEAL},
+    {FIRC_XT_EXT_NDMMARK_TARGET, "NDMMARK", true, 1, 1, FIRC_XT_ASK_SEAL},
 };
 const size_t firc_xt_n_exts = sizeof(firc_xt_exts) / sizeof(firc_xt_exts[0]);
 
@@ -288,6 +290,9 @@ static bool open_match(want_t *w, const char *name) {
     if (strcmp(name, "mark") == 0) { return open_ext(w, FIRC_XT_EXT_MARK, "mark", 1, sizeof(xt_mark_mtinfo1_t)) != NULL; }
     if (strcmp(name, "connmark") == 0) {
         return open_ext(w, FIRC_XT_EXT_CONNMARK_MATCH, "connmark", 1, sizeof(xt_connmark_mtinfo1_t)) != NULL;
+    }
+    if (strcmp(name, "ndmmark") == 0) {
+        return open_ext(w, FIRC_XT_EXT_NDMMARK, "ndmmark", 1, sizeof(xt_mark_mtinfo1_t)) != NULL;
     }
     if (strcmp(name, "tcp") == 0) { return w->proto == 6 && open_l4(w, 6) != NULL; }
     if (strcmp(name, "udp") == 0) { return w->proto == 17 && open_l4(w, 17) != NULL; }
@@ -726,6 +731,7 @@ static int match_option(want_t *w, ext_t *x, const char *opt, char *const *a, si
     switch (x->bit) {
     case FIRC_XT_EXT_MARK:
     case FIRC_XT_EXT_CONNMARK_MATCH: return mark_option(x, opt, a, na, inv);
+    case FIRC_XT_EXT_NDMMARK: return inv ? BAD : mark_option(x, opt, a, na, false);
     case FIRC_XT_EXT_TCP:
     case FIRC_XT_EXT_UDP: return l4_option(x, opt, a, na, inv);
     case FIRC_XT_EXT_CONNTRACK: return conntrack_option(w, x, opt, a, na, inv);
@@ -782,6 +788,8 @@ static bool open_target(want_t *w, const char *name) {
         *t = (ext_t){.bit = FIRC_XT_EXT_REJECT, .name = "REJECT", .rev = 0, .size = sizeof(xt_reject_info_t)};
     } else if (strcmp(name, "MARK") == 0) {
         *t = (ext_t){.bit = FIRC_XT_EXT_MARK_TARGET, .name = "MARK", .rev = 2, .size = sizeof(xt_mark_tginfo2_t)};
+    } else if (strcmp(name, "NDMMARK") == 0) {
+        *t = (ext_t){.bit = FIRC_XT_EXT_NDMMARK_TARGET, .name = "NDMMARK", .rev = 1, .size = sizeof(xt_mark_tginfo2_t)};
     } else if (strcmp(name, "CONNMARK") == 0) {
         *t = (ext_t){.bit = FIRC_XT_EXT_CONNMARK, .name = "CONNMARK", .rev = 1, .size = sizeof(xt_connmark_tginfo1_t)};
     } else if (strcmp(name, "NFLOG") == 0) {
@@ -933,7 +941,8 @@ static int target_option(want_t *w, const char *opt, char *const *a, size_t na) 
     if (w->target != T_EXT) { return BAD; }
     switch (w->t.bit) {
     case FIRC_XT_EXT_REJECT: return reject_option(w, &w->t, opt, a, na);
-    case FIRC_XT_EXT_MARK_TARGET: return mark_target_option(&w->t, opt, a, na);
+    case FIRC_XT_EXT_MARK_TARGET:
+    case FIRC_XT_EXT_NDMMARK_TARGET: return mark_target_option(&w->t, opt, a, na);
     case FIRC_XT_EXT_CONNMARK: return connmark_option(&w->t, opt, a, na);
     case FIRC_XT_EXT_NFLOG: return nflog_option(&w->t, opt, a, na);
     case FIRC_XT_EXT_REDIRECT: return redirect_option(w, &w->t, opt, a, na);

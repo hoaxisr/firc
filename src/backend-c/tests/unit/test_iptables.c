@@ -101,7 +101,7 @@ TEST registrations_keep_to_their_kind(void) {
     ASSERT_EQ_FMT(FIRC_ERR_INVAL, firc_ipt_register_chain_override(ipt, "mangle", "_NDM_QOS"), "%d");
     ASSERT_EQ_FMT(FIRC_ERR_INVAL, firc_ipt_register_chain_override(ipt, "mangle", "PREROUTING"), "%d");
     ASSERT_EQ_FMT(FIRC_ERR_INVAL, firc_ipt_register_chain_patch(ipt, "mangle", "FIRC_g"), "%d");
-    ASSERT_EQ_FMT(FIRC_ERR_INVAL, firc_ipt_register_chain_patch(ipt, "raw", "PREROUTING"), "%d");
+    ASSERT_EQ_FMT(FIRC_ERR_INVAL, firc_ipt_register_chain_patch(ipt, "security", "PREROUTING"), "%d");
     ASSERT_EQ_FMT(FIRC_OK, firc_ipt_register_chain_override(ipt, "mangle", "FIRC_g"), "%d");
     ASSERT_EQ_FMT(FIRC_ERR_INVAL, ins1(ipt, "mangle", "FIRC_g", "-j RETURN"), "%d");
     ASSERT_EQ_FMT(FIRC_ERR_STATE, add(ipt, "mangle", "FIRC_other", "-j RETURN"), "%d");

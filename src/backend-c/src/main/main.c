@@ -1372,6 +1372,11 @@ static firc_ipt_t *open_engine(firc_ipt_proto_t fam, bool purge, const char *pre
         (void)firc_kmod_load_netfilter(NULL);
         (void)firc_xt_probe(xt);
     }
+    firc_xt_probe_seal(xt);
+    if (!purge && !firc_xt_seals(xt)) {
+        FIRC_INFO("x_tables %s: no raw_out table or no ndmmark: a group's traffic is not held while the firmware "
+                  "rewrites its tables", name);
+    }
     firc_ipt_t *ipt = firc_ipt_new(xt, prefix);
     if (!ipt) {
         FIRC_ERROR("netfilter helper init fail: out of memory");

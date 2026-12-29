@@ -8,13 +8,15 @@
 #include <string.h>
 #include <time.h>
 
-enum { T_FILTER = 0, T_MANGLE = 1, T_NAT = 2, N_TABLES = 3 };
+enum { T_FILTER = 0, T_MANGLE = 1, T_NAT = 2, T_RAW = 3, T_RAW_OUT = 4, N_TABLES = 5 };
 
-static const char *const k_tables[N_TABLES] = {"filter", "mangle", "nat"};
+static const char *const k_tables[N_TABLES] = {"filter", "mangle", "nat", "raw", "raw_out"};
 static const char *const k_builtin[N_TABLES][6] = {
     {"INPUT", "FORWARD", "OUTPUT", NULL},
     {"PREROUTING", "INPUT", "FORWARD", "OUTPUT", "POSTROUTING", NULL},
     {"PREROUTING", "INPUT", "OUTPUT", "POSTROUTING", NULL},
+    {"PREROUTING", "OUTPUT", NULL},
+    {"POSTROUTING", NULL},
 };
 
 typedef struct reg {
@@ -548,6 +550,13 @@ static firc_err_t order(firc_ipt_t *ipt, bool *add, bool *withdraw, regs_t *part
     return err;
 }
 
+static bool guards(const regs_t *raw_out) {
+    for (size_t i = 0; i < raw_out->n; i++) {
+        if (!raw_out->v[i].patch) { return true; }
+    }
+    return false;
+}
+
 static firc_err_t plan(firc_ipt_t *ipt, const bool *due, step_t *steps, size_t *ns, regs_t *part) {
     *ns = 0;
     bool add = false, withdraw = false;
@@ -566,10 +575,14 @@ static firc_err_t plan(firc_ipt_t *ipt, const bool *due, step_t *steps, size_t *
         firc_err_t err = order(ipt, &add, &withdraw, part);
         if (err != FIRC_OK) { return err; }
     }
+    bool guard = guards(&ipt->staged[T_RAW_OUT]);
+    if (due[T_RAW_OUT] && !guard) { steps[(*ns)++] = (step_t){T_RAW_OUT, false}; }
     if (withdraw) { steps[(*ns)++] = (step_t){T_NAT, add}; }
     if (due[T_FILTER]) { steps[(*ns)++] = (step_t){T_FILTER, false}; }
     if (due[T_MANGLE]) { steps[(*ns)++] = (step_t){T_MANGLE, false}; }
     if (due[T_NAT] && (!withdraw || add)) { steps[(*ns)++] = (step_t){T_NAT, false}; }
+    if (due[T_RAW]) { steps[(*ns)++] = (step_t){T_RAW, false}; }
+    if (due[T_RAW_OUT] && guard) { steps[(*ns)++] = (step_t){T_RAW_OUT, false}; }
     return FIRC_OK;
 }
 
@@ -641,7 +654,7 @@ static firc_err_t commit_kind(firc_ipt_t *ipt, bool full) {
             report_add(ipt, k_tables[t], -1, FIRC_OK);
         }
     }
-    step_t steps[4];
+    step_t steps[N_TABLES + 1];
     size_t ns = 0;
     regs_t part;
     memset(&part, 0, sizeof(part));
@@ -717,6 +730,8 @@ firc_err_t firc_ipt_probe_chain(firc_ipt_t *ipt, const char *table, const char *
     firc_xt_block_free(&b);
     return err;
 }
+
+bool firc_ipt_seals(const firc_ipt_t *ipt) { return ipt != NULL && firc_xt_seals(ipt->xt); }
 
 bool firc_ipt_has(const firc_ipt_t *ipt, const char *name) { return ipt != NULL && firc_xt_has(ipt->xt, name); }
 

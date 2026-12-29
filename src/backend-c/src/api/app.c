@@ -35,6 +35,7 @@
 #include "firc/mss.h"
 #include "firc/keepmark.h"
 #include "firc/localmark.h"
+#include "firc/seal.h"
 #include "firc/redir.h"
 #include "firc/pool_reject.h"
 #include "firc/ifacename.h"
@@ -402,6 +403,7 @@ struct firc_app {
     firc_app_ktcp_sink_t ktcp_sink;
     bool ktcp_cap_said[FIRC_KTCP_DEVICES];
     bool mss_off[2], mss_staged[2], mss_refused_said, refused_v6;
+    bool seal_off[2], seal_staged[2], seal_refused_said;
     bool local_off[2], local_staged[2], local_refused_said, local_wanted;
     atomic_bool local_saved[2];
     const char *refused_table;
@@ -5014,6 +5016,20 @@ static firc_err_t stage_localmark(firc_app_t *app, const firc_ruleset_t *skip, c
     return FIRC_OK;
 }
 
+static firc_err_t stage_seal(firc_app_t *app, const firc_ruleset_t *skip) {
+    app->seal_staged[0] = app->seal_staged[1] = false;
+    bool any = false;
+    for (size_t i = 0; i < app->n_rulesets && !any; i++) { any = staged_in_pass(app->rulesets[i], skip); }
+    firc_ipt_t *const ipts[] = {app->ipt4, app->ipt6};
+    for (size_t f = 0; any && f < 2; f++) {
+        if (!firc_ipt_seals(ipts[f]) || app->seal_off[f]) { continue; }
+        firc_err_t err = firc_seal_build_rules(ipts[f]);
+        if (err != FIRC_OK) { return err; }
+        app->seal_staged[f] = true;
+    }
+    return FIRC_OK;
+}
+
 static firc_err_t rebuild_netfilter_locked(firc_app_t *app, firc_cancel_t *cancel, bool full,
                                            const firc_ruleset_t *skip, int *refusal) {
     *refusal = 0;
@@ -5028,6 +5044,8 @@ static firc_err_t rebuild_netfilter_locked(firc_app_t *app, firc_cancel_t *cance
     err = firc_app_stage_tap(app);
     if (err != FIRC_OK) { return err; }
     err = firc_app_stage_autolist(app);
+    if (err != FIRC_OK) { return err; }
+    err = stage_seal(app, skip);
     if (err != FIRC_OK) { return err; }
 
     for (size_t i = 0; i < app->n_rulesets; i++) {
@@ -5123,11 +5141,12 @@ static firc_err_t rebuild_again(firc_app_t *app, firc_cancel_t *cancel, bool ful
     return rebuild_netfilter_locked(app, cancel, full, skip, refusal);
 }
 
-#define N_PIECES 6
+#define N_PIECES 8
 
 static bool *dropped(firc_app_t *app, size_t i) {
     bool *const offs[N_PIECES] = {&app->local_off[0], &app->local_off[1], &app->mss_off[0],
-                                  &app->mss_off[1],   &app->redir[0].off, &app->redir[1].off};
+                                  &app->mss_off[1],   &app->redir[0].off, &app->redir[1].off,
+                                  &app->seal_off[0],  &app->seal_off[1]};
     return offs[i];
 }
 
@@ -5150,6 +5169,8 @@ static bool drop_piece(firc_app_t *app) {
         app->local_off[f] = true;
     } else if (mangle && app->mss_staged[f] && !app->mss_off[f]) {
         app->mss_off[f] = true;
+    } else if (strncmp(app->refused_table, "raw", 3) == 0 && app->seal_staged[f] && !app->seal_off[f]) {
+        app->seal_off[f] = true;
     } else if ((strcmp(app->refused_table, "nat") == 0 || (f == 1 && strcmp(app->refused_table, "filter") == 0)) &&
                app->redir[f].staged && !app->redir[f].off) {
         app->redir[f].off = true;
@@ -5161,7 +5182,7 @@ static bool drop_piece(firc_app_t *app) {
 
 static firc_err_t restore_dropped(firc_app_t *app, firc_cancel_t *cancel, bool full, const firc_ruleset_t *skip,
                                   int *refusal) {
-    static const int table[N_PIECES] = {0, 1, 0, 1, 2, 3};
+    static const int table[N_PIECES] = {0, 1, 0, 1, 2, 3, 0, 1};
     for (size_t i = 0; i < N_PIECES; i++) {
         bool *off = dropped(app, i);
         bool suspect = skip != NULL;
@@ -5195,6 +5216,11 @@ static void say_dropped(firc_app_t *app) {
     if ((app->mss_off[0] || app->mss_off[1]) && !app->mss_refused_said) {
         app->mss_refused_said = true;
         FIRC_ERROR("the kernel refused the TCP MSS clamp; TCP into tunvless keeps the client's MSS");
+    }
+    if ((app->seal_off[0] || app->seal_off[1]) && !app->seal_refused_said) {
+        app->seal_refused_said = true;
+        FIRC_ERROR("the kernel refused the guard in raw_out; a group's traffic is not held while the firmware rewrites "
+                   "its tables");
     }
     for (size_t f = 0; f < 2; f++) {
         if (!app->redir[f].off || app->redir[f].refused_said) { continue; }

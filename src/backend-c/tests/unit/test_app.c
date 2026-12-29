@@ -252,9 +252,14 @@ static bool g_app_no_pool;
 static bool g_app_no_v6;
 static const char *g_app_lack_target;
 static bool g_app_lack_v6_only;
+static bool g_app_raw;
 
 static firc_xt_t *app_xt(firc_fake_ipt_t *f, bool v6) {
     firc_xt_t *xt = firc_fake_ipt_as_xt(f);
+    if (g_app_raw) {
+        firc_fake_xt_add_raw(firc_fake_ipt_xt(f));
+        firc_xt_probe_seal(xt);
+    }
     if (g_app_lack_target != NULL && xt != NULL && (v6 || !g_app_lack_v6_only)) {
         firc_fake_xt_lack(firc_fake_ipt_xt(f), true, g_app_lack_target, 0);
         (void)firc_xt_probe(xt);
@@ -429,6 +434,8 @@ static bool locked_app_up_ex(locked_app_t *l, firc_loop_t *loop,
                                   l->ipt, NULL);
     if (firc_port_remap_enable(l->remap) != FIRC_OK) { return false; }
     firc_fake_ipt_reset(l->fake);
+    if (g_app_raw) { firc_fake_xt_add_raw(firc_fake_ipt_xt(l->fake)); }
+    g_app_raw = false;
     static const char *pre[] = {"-i", "eth0", "-j", "ACCEPT"};
     const char *const *rules[1] = {pre};
     size_t lens[1] = {4};
@@ -7779,8 +7786,8 @@ TEST a_group_refused_in_nat_is_taken_out_of_mangle_too(void) {
     ASSERT_EQm("one refusal may be a lost race: that pass fails", FIRC_ERR_IO, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
     char *after = firc_fake_xt_write_order(firc_fake_ipt_xt(l.fake));
-    ASSERT_STR_EQm("filter and mangle with the group, nat refused, then filter, mangle and nat without it",
-                   "filter\nmangle\nfilter\nmangle\nnat\n", after + strlen(before));
+    ASSERT_STR_EQm("mangle with the group, nat refused, then filter, mangle and nat without it",
+                   "mangle\nfilter\nmangle\nnat\n", after + strlen(before));
     free(before);
     free(after);
     ASSERT_EQ_FMT(0, group_in_kernel(&l, tag_id(2)), "%d");
@@ -12027,6 +12034,72 @@ TEST a_refused_mss_chain_costs_only_itself(void) {
     PASS();
 }
 
+static bool sealed_as(locked_app_t *l, firc_fake_ipt_t *f, bool want) {
+    static const char *const chains[][2] = {
+        {"raw", "FIRC_UNSEAL"}, {"raw", "FIRC_OWN"}, {"mangle", "FIRC_SEAL"}, {"raw_out", "FIRC_GUARD"}};
+    firc_app_nf_enter(l->app);
+    bool same = true;
+    for (size_t i = 0; i < 4; i++) { same = same && firc_fake_ipt_chain_exists(f, chains[i][0], chains[i][1]) == want; }
+    firc_app_nf_leave(l->app);
+    return same;
+}
+
+TEST the_guard_stands_while_a_group_is_up_and_goes_with_the_last_one(void) {
+    g_app_raw = true;
+    locked_app_t l;
+    ASSERT(mss_up(&l));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT(sealed_as(&l, l.fake, false));
+    ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, tunnel_group(1, "a.example", "tunvless1")));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT(sealed_as(&l, l.fake, true));
+    ASSERT(sealed_as(&l, l.fake6, true));
+    firc_app_remove_group_by_index(l.app, 0);
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
+    ASSERT(sealed_as(&l, l.fake, false));
+    ASSERT(sealed_as(&l, l.fake6, false));
+    mss_down(&l);
+    PASS();
+}
+
+TEST a_refused_guard_costs_only_itself(void) {
+    static const char *const refused[] = {"--set-xmark 0x4/0x10000004", "-j FIRC_GUARD"};
+    for (size_t i = 0; i < 2; i++) {
+        g_app_raw = true;
+        locked_app_t l;
+        ASSERT(mss_up(&l));
+        ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, tunnel_group(1, "a.example", "tunvless1")));
+        firc_fake_ipt_refuse_rules_containing(l.fake, refused[i]);
+        uint64_t mark = journal_mark();
+        ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+        ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+        ASSERT_STR_EQ("live", live_reason(&l, 1));
+        ASSERT(sealed_as(&l, l.fake, false));
+        ASSERT(sealed_as(&l, l.fake6, true));
+        ASSERT(local_keep_is(&l, l.fake, true));
+        ASSERT_EQ_FMT((size_t)1, journal_count_at(mark, FIRC_LOG_ERROR, "the kernel refused the guard in raw_out"), "%zu");
+        ASSERT_FALSE(journal_says(mark, "is left out of netfilter"));
+        mss_down(&l);
+    }
+    PASS();
+}
+
+TEST a_refused_mangle_leaves_the_guard_up(void) {
+    g_app_raw = true;
+    locked_app_t l;
+    firc_ip_t f1 = {{0}, 0}, f2 = {{0}, 0}, f3 = {{0}, 0};
+    ASSERT(refused_group_fixture(&l, &f1, &f2, &f3));
+    ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    ASSERT_EQ(FIRC_OK, firc_fake_ipt_set_initial_rules(l.fake, "mangle", "PREROUTING", NULL, NULL, 0));
+    firc_fake_ipt_refuse_rules_containing(l.fake, "10.66.0.0/16");
+    ASSERT_EQ(FIRC_ERR_IO, firc_app_rebuild_netfilter_kind(l.app, NULL, true));
+    firc_app_nf_enter(l.app);
+    ASSERT(firc_fake_ipt_chain_exists(l.fake, "raw_out", "FIRC_GUARD"));
+    firc_app_nf_leave(l.app);
+    locked_app_down(&l);
+    PASS();
+}
+
 TEST a_refused_local_mark_keep_costs_only_itself(void) {
     static const char *const *const want[] = {k_clamp_tunvless1, k_clamp_tunvless2};
     locked_app_t l;
@@ -13499,7 +13572,7 @@ TEST a_piece_found_refused_is_not_tried_again_with_every_group(void) {
     ASSERT(feed_up(&l, NULL, &feed, &a, &b));
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
     ASSERT(bad_group_added(&l));
-    firc_fake_ipt_refuse_rules_containing(l.fake, "-p tcp -m conntrack --ctdir ORIGINAL");
+    firc_fake_ipt_refuse_rules_containing(l.fake, "10.66.");
     ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, tcp_group(4, "bad-too", "d.example", FIRC_RULE_SUBNET, "10.66.1.0/24")));
     ASSERT_EQ(FIRC_ERR_IO, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
     char *before = firc_fake_xt_write_order(firc_fake_ipt_xt(l.fake));
@@ -16359,6 +16432,9 @@ int main(int argc, char **argv) {
     RUN_TEST(a_rewrite_of_mangle_brings_the_clamp_back);
     RUN_TEST(a_refused_mss_chain_costs_only_itself);
     RUN_TEST(a_refused_local_mark_keep_costs_only_itself);
+    RUN_TEST(the_guard_stands_while_a_group_is_up_and_goes_with_the_last_one);
+    RUN_TEST(a_refused_guard_costs_only_itself);
+    RUN_TEST(a_refused_mangle_leaves_the_guard_up);
     RUN_TEST(a_local_mark_refused_in_both_families_costs_no_retry);
     RUN_TEST(a_retryable_error_putting_a_piece_back_is_not_a_refusal);
     RUN_TEST(a_refused_clamp_without_redir_leaves_no_group_out);

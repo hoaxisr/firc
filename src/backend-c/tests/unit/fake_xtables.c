@@ -26,7 +26,7 @@ typedef struct fake_lack {
 struct firc_fake_xt {
     pthread_mutex_t mu;
     firc_ipt_proto_t fam;
-    fake_table_t tables[4];
+    fake_table_t tables[6];
     size_t n_tables;
     int fail_replace, fail_counters, fail_revisions;
     struct { char name[32]; int err; } fail_tables[4];
@@ -193,6 +193,8 @@ static const kext_t k_exts[] = {
     {"NFLOG", true, 0, 0, 0, sizeof(xt_nflog_info_t), ALL_HOOKS, NULL},
     {"TCPMSS", true, 0, 4, 6, sizeof(xt_tcpmss_info_t), HOOK_FWD | HOOK_OUT | HOOK_POST, NULL},
     {"TCPMSS", true, 0, 6, 6, sizeof(xt_tcpmss_info_t), HOOK_FWD | HOOK_OUT | HOOK_POST, NULL},
+    {"NDMMARK", true, 1, 0, 0, sizeof(xt_mark_tginfo2_t), ALL_HOOKS, NULL},
+    {"ndmmark", false, 1, 0, 0, sizeof(xt_mark_mtinfo1_t), ALL_HOOKS, NULL},
     {"mark", false, 1, 0, 0, sizeof(xt_mark_mtinfo1_t), ALL_HOOKS, NULL},
     {"connmark", false, 1, 0, 0, sizeof(xt_connmark_mtinfo1_t), ALL_HOOKS, NULL},
     {"tcp", false, 0, 4, 6, sizeof(xt_tcp_t), ALL_HOOKS, NULL},
@@ -548,7 +550,7 @@ static const firc_xt_kernel_ops_t k_ops = {op_get_info, op_get_entries, op_repla
 bool firc_fake_xt_load(firc_fake_xt_t *f, const char *table, const firc_xt_info_t *info, const uint8_t *blob) {
     pthread_mutex_lock(&f->mu);
     fake_table_t *t = find(f, table);
-    if (t == NULL && f->n_tables < 4) {
+    if (t == NULL && f->n_tables < 6) {
         t = &f->tables[f->n_tables++];
         memset(t, 0, sizeof(*t));
         strncpy(t->name, table, sizeof(t->name) - 1);
@@ -581,6 +583,35 @@ static void load_empty(firc_fake_xt_t *f) {
         uint8_t *blob = NULL;
         if (!firc_test_xt_read(k[i].golden, f->fam, &info, &blob) || !firc_fake_xt_load(f, k[i].table, &info, blob)) { abort(); }
         free(blob);
+    }
+}
+
+void firc_fake_xt_add_raw(firc_fake_xt_t *f) {
+    static const struct { const char *table; uint32_t hooks; } k[] = {{"raw", HOOK_PRE | HOOK_OUT}, {"raw_out", HOOK_POST}};
+    bool v6 = f->fam == FIRC_IPT_PROTO_IPV6;
+    uint16_t eh = v6 ? 168 : 112, at_t = v6 ? 140 : 88;
+    for (size_t i = 0; i < 2; i++) {
+        uint8_t blob[3 * 256] = {0};
+        firc_xt_info_t info = {.valid_hooks = k[i].hooks};
+        for (unsigned h = 0; h <= 5; h++) {
+            if (h < 5 && !(k[i].hooks & (1u << h))) { continue; }
+            uint8_t *e = blob + info.size;
+            uint16_t t_len = h < 5 ? 40 : 64, len = (uint16_t)(eh + t_len);
+            memcpy(e + at_t, &eh, 2);
+            memcpy(e + at_t + 2, &len, 2);
+            memcpy(e + eh, &t_len, 2);
+            if (h < 5) {
+                int32_t accept = -2;
+                memcpy(e + eh + 32, &accept, 4);
+                info.hook_entry[h] = info.underflow[h] = info.size;
+            } else {
+                memcpy(e + eh + 2, "ERROR", 6);
+                memcpy(e + eh + 32, "ERROR", 6);
+            }
+            info.size += len;
+            info.num_entries++;
+        }
+        if (!firc_fake_xt_load(f, k[i].table, &info, blob)) { abort(); }
     }
 }
 

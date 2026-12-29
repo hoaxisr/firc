@@ -186,10 +186,9 @@ firc_err_t firc_ipset_to_link_build_subnet_rules_dev(firc_ipt_t *ipt, const char
                                                      const firc_nf_devices_t *dev, const firc_nf_wans_t *wans,
                                                      const firc_nf_nets_t *nets);
 
-firc_err_t firc_ipset_to_link_build_gap(firc_ipt_t *ipt, const char *chain_name, const firc_fakeip_snapshot_t *snap,
-                                        const char *group_id, const firc_ipv4_subnet_t *v4, size_t n4,
-                                        const firc_ipv6_subnet_t *v6, size_t n6, const firc_nf_devices_t *dev,
-                                        const firc_nf_wans_t *wans, const firc_nf_nets_t *nets);
+firc_err_t firc_ipset_to_link_build_guard(firc_ipt_t *ipt, const char *chain_name, const firc_fakeip_snapshot_t *snap,
+                                          const char *group_id, const firc_ipv4_subnet_t *v4, size_t n4,
+                                          const firc_ipv6_subnet_t *v6, size_t n6, const firc_nf_nets_t *nets);
 
 /* Routes and ip rules only; the chains are the next pass's. On failure *step (nullable) names what failed and everything put in is taken back. */
 firc_err_t firc_ipset_to_link_enable(firc_ipset_to_link_t *l, const char **step);

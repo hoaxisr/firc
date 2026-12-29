@@ -470,9 +470,9 @@ TEST the_debug_line_splits_the_merge(void) {
     PASS();
 }
 
-static size_t pass_set_size(void) {
+static size_t set_size(firc_xt_ask_t ask) {
     size_t n = 0;
-    for (size_t i = 0; i < firc_xt_n_exts; i++) { n += firc_xt_exts[i].capture ? 0u : 1u; }
+    for (size_t i = 0; i < firc_xt_n_exts; i++) { n += firc_xt_exts[i].ask == ask ? 1u : 0u; }
     return n;
 }
 
@@ -484,9 +484,9 @@ TEST a_probe_that_cannot_ask_names_every_extension(void) {
     log_start(FIRC_LOG_INFO);
     ASSERT_EQ_FMT(FIRC_ERR_IO, firc_xt_probe(xt), "%d");
     char *text = log_stop();
-    ASSERT_EQ_FMT(pass_set_size(), firc_fake_xt_revision_asks(f), "%zu");
+    ASSERT_EQ_FMT(set_size(FIRC_XT_ASK_START), firc_fake_xt_revision_asks(f), "%zu");
     ASSERT_EQ_FMTm(text, (size_t)1, count(text, "x_tables: cannot probe ipv4 target DNAT revision 0 (EPERM)"), "%zu");
-    ASSERT_EQ_FMTm(text, pass_set_size(), count(text, "x_tables: cannot probe ipv4 "), "%zu");
+    ASSERT_EQ_FMTm(text, set_size(FIRC_XT_ASK_START), count(text, "x_tables: cannot probe ipv4 "), "%zu");
     ASSERT_EQ_FMTm(text, (size_t)0, count(text, "x_tables: no "), "%zu");
     free(text);
     firc_xt_free(xt);
@@ -503,7 +503,7 @@ TEST the_probe_asks_every_extension_after_an_unknown_errno(void) {
     log_start(FIRC_LOG_INFO);
     ASSERT_EQ_FMT(FIRC_ERR_IO, firc_xt_probe(xt), "%d");
     char *text = log_stop();
-    ASSERT_EQ_FMT(pass_set_size(), firc_fake_xt_revision_asks(f), "%zu");
+    ASSERT_EQ_FMT(set_size(FIRC_XT_ASK_START), firc_fake_xt_revision_asks(f), "%zu");
     ASSERT_EQ_FMTm(text, (size_t)1, count(text, "x_tables: cannot probe ipv4 match mark revision 1 (EPERM)"), "%zu");
     ASSERT_EQ_FMTm(text, (size_t)1, count(text, "x_tables: no ipv4 target CONNMARK revision 1 (ENOENT): CONNMARK rules cannot be written"), "%zu");
     free(text);
@@ -522,12 +522,37 @@ TEST the_capture_set_is_asked_only_by_the_capture_probe(void) {
     firc_fake_xt_t *f = firc_fake_xt_new(FIRC_IPT_PROTO_IPV6);
     firc_xt_t *xt = firc_fake_xt_handle(f);
     ASSERT_EQ_FMT(FIRC_OK, firc_xt_probe(xt), "%d");
-    ASSERT_EQ_FMT(pass_set_size(), firc_fake_xt_revision_asks(f), "%zu");
+    ASSERT_EQ_FMT(set_size(FIRC_XT_ASK_START), firc_fake_xt_revision_asks(f), "%zu");
     firc_fake_xt_lack(f, false, "string", 1);
     ASSERT_EQ_FMT(FIRC_ERR_NOSYS, firc_xt_probe_capture(xt), "%d");
-    ASSERT_EQ_FMT(firc_xt_n_exts, firc_fake_xt_revision_asks(f), "%zu");
+    ASSERT_EQ_FMT(set_size(FIRC_XT_ASK_START) + set_size(FIRC_XT_ASK_CAPTURE), firc_fake_xt_revision_asks(f), "%zu");
     firc_xt_free(xt);
     firc_fake_xt_free(f);
+    PASS();
+}
+
+TEST a_kernel_seals_only_with_both_raw_tables_and_the_firmwares_mark(void) {
+    static const struct { bool raw, no_match, no_target, no_out, seals; } k[] = {
+        {true, false, false, false, true}, {false, false, false, false, false}, {true, true, false, false, false},
+        {true, false, true, false, false}, {true, false, false, true, false},
+    };
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+        firc_fake_xt_t *f = firc_fake_xt_new(FIRC_IPT_PROTO_IPV6);
+        if (k[i].raw) { firc_fake_xt_add_raw(f); }
+        if (k[i].no_match) { firc_fake_xt_lack(f, false, "ndmmark", 1); }
+        if (k[i].no_target) { firc_fake_xt_lack(f, true, "NDMMARK", 1); }
+        if (k[i].no_out) { firc_fake_xt_drop_table(f, "raw_out"); }
+        firc_xt_t *xt = firc_fake_xt_handle(f);
+        ASSERT_FALSE(firc_xt_seals(xt));
+        log_start(FIRC_LOG_INFO);
+        firc_xt_probe_seal(xt);
+        char *text = log_stop();
+        ASSERT_STR_EQ("", text);
+        free(text);
+        ASSERT_EQ(k[i].seals, firc_xt_seals(xt));
+        firc_xt_free(xt);
+        firc_fake_xt_free(f);
+    }
     PASS();
 }
 
@@ -1484,6 +1509,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_probe_that_cannot_ask_names_every_extension);
     RUN_TEST(the_probe_asks_every_extension_after_an_unknown_errno);
     RUN_TEST(the_capture_set_is_asked_only_by_the_capture_probe);
+    RUN_TEST(a_kernel_seals_only_with_both_raw_tables_and_the_firmwares_mark);
     RUN_TEST(a_failure_in_one_table_does_not_hide_another);
     RUN_TEST(a_revision_the_kernel_does_not_support_is_missing);
     RUN_TEST(the_mac_match_takes_the_revision_the_probe_confirmed);

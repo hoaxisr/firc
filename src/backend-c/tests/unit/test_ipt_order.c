@@ -764,6 +764,61 @@ TEST a_nat_rewritten_unheard_is_written_before_a_withdraw(void) {
     PASS();
 }
 
+static void raw_base(firc_ipt_t *ipt) {
+    (void)firc_ipt_register_chain_patch(ipt, "raw", "PREROUTING");
+    (void)firc_ipt_register_chain_patch(ipt, "raw", "OUTPUT");
+    (void)firc_ipt_register_chain_patch(ipt, "raw_out", "POSTROUTING");
+}
+
+static firc_err_t sealed_pass(firc_ipt_t *ipt, bool a, bool guard) {
+    base(ipt);
+    raw_base(ipt);
+    if (a) { group(ipt, 1); }
+    if (guard) {
+        (void)firc_ipt_register_chain_override(ipt, "raw", "FIRC_UNSEAL");
+        (void)add(ipt, "raw", "FIRC_UNSEAL", "-j NDMMARK --set-xmark 0x4/0x10000004");
+        (void)add(ipt, "raw", "PREROUTING", "-j FIRC_UNSEAL");
+        (void)firc_ipt_register_chain_override(ipt, "raw_out", "FIRC_GUARD");
+        (void)add(ipt, "raw_out", "FIRC_GUARD", "-m ndmmark --mark 0x10000000/0x10000000 -j RETURN");
+        (void)add(ipt, "raw_out", "POSTROUTING", "-j FIRC_GUARD");
+    }
+    return firc_ipt_commit(ipt);
+}
+
+TEST the_guard_is_written_after_every_other_table_and_taken_away_before_them(void) {
+    firc_fake_ipt_t *f;
+    firc_ipt_t *ipt = engine(&f);
+    firc_fake_xt_add_raw(firc_fake_ipt_xt(f));
+    ASSERT_EQ_FMT(FIRC_OK, sealed_pass(ipt, true, true), "%d");
+    char *first = order_of(f);
+    ASSERT_STR_EQ("nat\nmangle\nnat\nraw\nraw_out\n", first);
+    ASSERT_EQ_FMT(FIRC_OK, sealed_pass(ipt, false, false), "%d");
+    char *second = order_of(f);
+    ASSERT_STR_EQ("raw_out\nnat\nmangle\nraw\n", second + strlen(first));
+    char *left = firc_fake_ipt_print(f, "raw_out");
+    ASSERT(strstr(left, "FIRC_") == NULL);
+    free(left);
+    free(first);
+    free(second);
+    firc_ipt_free(ipt);
+    PASS();
+}
+
+TEST a_refused_raw_leaves_the_marks_written_and_no_guard(void) {
+    firc_fake_ipt_t *f;
+    firc_ipt_t *ipt = engine(&f);
+    firc_fake_xt_add_raw(firc_fake_ipt_xt(f));
+    firc_fake_xt_fail_table(firc_fake_ipt_xt(f), "raw", EINVAL);
+    ASSERT_EQ_FMT(FIRC_ERR_IO, sealed_pass(ipt, true, true), "%d");
+    ASSERT_STR_EQ("raw", firc_ipt_refused_table(ipt));
+    ASSERT(has(f, "mangle", A_MARK));
+    char *left = firc_fake_ipt_print(f, "raw_out");
+    ASSERT(strstr(left, "FIRC_") == NULL);
+    free(left);
+    firc_ipt_free(ipt);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -798,5 +853,7 @@ int main(int argc, char **argv) {
     RUN_TEST(a_chain_staged_as_written_goes_into_both_nat_writes);
     RUN_TEST(an_untouched_table_stays_skipped);
     RUN_TEST(a_nat_rewritten_unheard_is_written_before_a_withdraw);
+    RUN_TEST(the_guard_is_written_after_every_other_table_and_taken_away_before_them);
+    RUN_TEST(a_refused_raw_leaves_the_marks_written_and_no_guard);
     GREATEST_MAIN_END();
 }

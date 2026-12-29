@@ -170,7 +170,9 @@ firc_err_t firc_purge(firc_ipt_t *ipt4, firc_ipt_t *ipt6, firc_rtnl_t *rtnl, fir
         if (paths->run_dir != NULL) {
             static const char *const k_dumps[] = {
                 "refused-ipv4-filter.bin", "refused-ipv4-mangle.bin", "refused-ipv4-nat.bin",
-                "refused-ipv6-filter.bin", "refused-ipv6-mangle.bin", "refused-ipv6-nat.bin"};
+                "refused-ipv4-raw.bin",    "refused-ipv4-raw_out.bin", "refused-ipv6-filter.bin",
+                "refused-ipv6-mangle.bin", "refused-ipv6-nat.bin",     "refused-ipv6-raw.bin",
+                "refused-ipv6-raw_out.bin"};
             for (size_t i = 0; i < sizeof(k_dumps) / sizeof(k_dumps[0]); i++) {
                 char dump[512];
                 if (snprintf(dump, sizeof(dump), "%s/%s", paths->run_dir, k_dumps[i]) < (int)sizeof(dump)) {

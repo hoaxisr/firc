@@ -468,10 +468,10 @@ static bool say_set(out_t *o, const view_t *v, const uint8_t *p) {
 
 static bool say_match(out_t *o, const view_t *v, bool v6, const char *name, uint8_t rev, const uint8_t *p) {
     if (strcmp(name, "set") == 0 && rev == 3) { return say_set(o, v, p); }
-    if (strcmp(name, "mark") == 0 && rev == 1) {
+    if ((strcmp(name, "mark") == 0 || strcmp(name, "ndmmark") == 0) && rev == 1) {
         xt_mark_mtinfo1_t mi;
         memcpy(&mi, p, sizeof(mi));
-        say(o, " -m mark");
+        say(o, " -m %s", name);
         if (mi.invert != 0) { say(o, " !"); }
         say(o, " --mark 0x%x", mi.mark);
         if (mi.mask != 0xffffffffu) { say(o, "/0x%x", mi.mask); }
@@ -557,10 +557,10 @@ static bool say_target(out_t *o, bool v6, const char *tname, uint8_t rev, const 
         } else {
             return false;
         }
-    } else if (strcmp(tname, "MARK") == 0 && rev == 2) {
+    } else if ((strcmp(tname, "MARK") == 0 && rev == 2) || (strcmp(tname, "NDMMARK") == 0 && rev == 1)) {
         xt_mark_tginfo2_t m;
         memcpy(&m, p, sizeof(m));
-        say(o, " -j MARK --set-xmark 0x%x/0x%x", m.mark, m.mask);
+        say(o, " -j %s --set-xmark 0x%x/0x%x", tname, m.mark, m.mask);
     } else if (strcmp(tname, "CONNMARK") == 0 && rev == 1) {
         xt_connmark_tginfo1_t c;
         memcpy(&c, p, sizeof(c));

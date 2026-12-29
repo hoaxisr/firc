@@ -148,6 +148,7 @@ NETFILTER_SRCS := \
     src/netfilter/mss.c \
     src/netfilter/keepmark.c \
     src/netfilter/localmark.c \
+    src/netfilter/seal.c \
     src/netfilter/checkroute.c \
     src/netlink/rtnl.c \
     src/netlink/watcher.c

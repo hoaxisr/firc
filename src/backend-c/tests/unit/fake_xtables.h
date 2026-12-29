@@ -10,6 +10,7 @@
 typedef struct firc_fake_xt firc_fake_xt_t;
 typedef enum firc_fake_xt_race { FIRC_FAKE_XT_RACE_NONE = 0, FIRC_FAKE_XT_RACE_SAME_COUNT, FIRC_FAKE_XT_RACE_MORE_ENTRIES, FIRC_FAKE_XT_RACE_SIZE_AT_SECOND_INFO } firc_fake_xt_race_t;
 firc_fake_xt_t *firc_fake_xt_new(firc_ipt_proto_t fam);
+void firc_fake_xt_add_raw(firc_fake_xt_t *f);
 void firc_fake_xt_free(firc_fake_xt_t *f);
 void firc_fake_xt_reset(firc_fake_xt_t *f);
 firc_xt_t *firc_fake_xt_handle(firc_fake_xt_t *f);

@@ -31,17 +31,22 @@ firc_err_t firc_netfilter_register_base_chains(firc_ipt_t *ipt4, firc_ipt_t *ipt
     static const struct {
         const char *table;
         const char *chain;
+        bool raw;
     } base[] = {
-        {"filter", "FORWARD"},
-        {"mangle", "PREROUTING"},
-        {"nat", "PREROUTING"},
-        {"nat", "POSTROUTING"},
+        {"filter", "FORWARD", false},
+        {"mangle", "PREROUTING", false},
+        {"nat", "PREROUTING", false},
+        {"nat", "POSTROUTING", false},
+        {"raw", "PREROUTING", true},
+        {"raw", "OUTPUT", true},
+        {"raw_out", "POSTROUTING", true},
     };
 
     firc_ipt_t *ipts[2] = {ipt4, ipt6};
     for (size_t i = 0; i < 2; i++) {
         if (!ipts[i]) { continue; }
         for (size_t b = 0; b < sizeof(base) / sizeof(base[0]); b++) {
+            if (base[b].raw && !firc_ipt_seals(ipts[i])) { continue; }
             firc_err_t err = firc_ipt_register_chain_patch(ipts[i], base[b].table, base[b].chain);
             if (err != FIRC_OK) { return err; }
         }

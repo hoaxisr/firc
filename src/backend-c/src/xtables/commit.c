@@ -10,15 +10,18 @@
 #include "firc/log.h"
 #include "firc/logrep.h"
 
+enum { N_SLOTS = 6 };
+
 struct firc_xt {
     firc_ipt_proto_t fam;
     const firc_xt_kernel_ops_t *ops;
     void *ud;
     uint32_t missing;
     uint8_t mac_rev;
-    firc_logrep_t failing[4];
-    firc_xt_info_t left[4];
-    uint64_t writes[4];
+    bool seals;
+    firc_logrep_t failing[N_SLOTS];
+    firc_xt_info_t left[N_SLOTS];
+    uint64_t writes[N_SLOTS];
     char *dump_dir;
     int refusal;
 };
@@ -97,7 +100,9 @@ static int table_slot(const char *table) {
     if (strcmp(table, "filter") == 0) { return 0; }
     if (strcmp(table, "mangle") == 0) { return 1; }
     if (strcmp(table, "nat") == 0) { return 2; }
-    return 3;
+    if (strcmp(table, "raw") == 0) { return 3; }
+    if (strcmp(table, "raw_out") == 0) { return 4; }
+    return N_SLOTS - 1;
 }
 
 static firc_err_t failed(firc_xt_t *xt, const char *table, firc_err_t err, const char *fmt, ...) FIRC_PRINTF(4, 5);
@@ -126,12 +131,12 @@ static int ask(firc_xt_t *xt, const firc_xt_ext_desc_t *x, uint8_t *rev) {
     return xt->ops->get_revision(xt->ud, xt->fam, false, x->name, 0);
 }
 
-static firc_err_t probe_set(firc_xt_t *xt, bool capture) {
+static firc_err_t probe_set(firc_xt_t *xt, firc_xt_ask_t ask_now) {
     firc_err_t worst = FIRC_OK;
     bool blind = false;
     for (size_t i = 0; i < firc_xt_n_exts; i++) {
         const firc_xt_ext_desc_t *x = &firc_xt_exts[i];
-        if (x->capture != capture) { continue; }
+        if (x->ask != ask_now) { continue; }
         uint8_t rev;
         int e = ask(xt, x, &rev);
         if (e == 0 && !blind) {
@@ -140,6 +145,10 @@ static firc_err_t probe_set(firc_xt_t *xt, bool capture) {
         }
         xt->missing |= x->bit;
         if (e == 0) { continue; }
+        if (ask_now == FIRC_XT_ASK_SEAL) {
+            worst = FIRC_ERR_NOSYS;
+            continue;
+        }
         char b[24];
         if (e == ENOENT || e == EPROTONOSUPPORT) {
             FIRC_ERROR("x_tables: no %s %s %s revision %u (%s): %s rules cannot be written", fam_name(xt),
@@ -157,10 +166,18 @@ static firc_err_t probe_set(firc_xt_t *xt, bool capture) {
 
 firc_err_t firc_xt_probe(firc_xt_t *xt) {
     xt->mac_rev = 0;
-    return probe_set(xt, false);
+    return probe_set(xt, FIRC_XT_ASK_START);
 }
 
-firc_err_t firc_xt_probe_capture(firc_xt_t *xt) { return probe_set(xt, true); }
+void firc_xt_probe_seal(firc_xt_t *xt) {
+    firc_xt_info_t info;
+    xt->seals = xt->ops->get_info(xt->ud, xt->fam, "raw", &info) == 0 &&
+                xt->ops->get_info(xt->ud, xt->fam, "raw_out", &info) == 0 && probe_set(xt, FIRC_XT_ASK_SEAL) == FIRC_OK;
+}
+
+bool firc_xt_seals(const firc_xt_t *xt) { return xt->seals; }
+
+firc_err_t firc_xt_probe_capture(firc_xt_t *xt) { return probe_set(xt, FIRC_XT_ASK_CAPTURE); }
 
 static void dump_refused(const firc_xt_t *xt, const char *table, const firc_xt_info_t *info, const uint8_t *blob) {
     if (xt->dump_dir == NULL) { return; }

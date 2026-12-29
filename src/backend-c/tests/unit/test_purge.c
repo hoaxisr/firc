@@ -183,6 +183,43 @@ TEST nothing_of_ours_is_left_and_nothing_of_anyone_elses_is_touched(void) {
     PASS();
 }
 
+TEST the_guard_goes_first_and_leaves_the_raw_tables_empty(void) {
+    fx_t f;
+    ASSERT(up(&f));
+    firc_fake_ipt_t *fakes[2] = {f.fake4, f.fake6};
+    firc_ipt_t *ipts[2];
+    static const char *unseal[] = {"-j", "NDMMARK", "--set-xmark", "0x4/0x10000004"}, *drop[] = {"-j", "DROP"};
+    static const char *to_unseal[] = {"-j", "FIRC_UNSEAL"}, *to_guard[] = {"-j", "FIRC_GUARD"};
+    static const struct { const char *table, *chain; const char *const *rule; size_t n; } k[] = {
+        {"raw", "FIRC_UNSEAL", unseal, 4}, {"raw", "PREROUTING", to_unseal, 2},
+        {"raw_out", "FIRC_GUARD", drop, 2}, {"raw_out", "POSTROUTING", to_guard, 2}};
+    for (size_t i = 0; i < 2; i++) {
+        firc_fake_xt_add_raw(firc_fake_ipt_xt(fakes[i]));
+        for (size_t r = 0; r < 4; r++) {
+            ASSERT_EQ(FIRC_OK, firc_fake_ipt_set_initial_rules(fakes[i], k[r].table, k[r].chain, &k[r].rule, &k[r].n, 1));
+        }
+        firc_xt_t *xt = firc_fake_ipt_as_xt(fakes[i]);
+        firc_xt_probe_seal(xt);
+        ipts[i] = firc_ipt_new(xt, "FIRC_");
+    }
+    char *before = firc_fake_xt_write_order(firc_fake_ipt_xt(f.fake4));
+    ASSERT_EQ(FIRC_OK, firc_purge(ipts[0], ipts[1], f.rtnl, NULL, NULL, "FIRC_", NULL, NULL, NULL));
+    char *after = firc_fake_xt_write_order(firc_fake_ipt_xt(f.fake4));
+    ASSERT_EQ(0, strncmp(after + strlen(before), "raw_out\n", 8));
+    for (size_t i = 0; i < 2; i++) {
+        for (size_t r = 0; r < 4; r += 2) {
+            char *text = firc_fake_ipt_print(fakes[i], k[r].table);
+            ASSERT(text != NULL && strstr(text, "FIRC_") == NULL);
+            free(text);
+        }
+        firc_ipt_free(ipts[i]);
+    }
+    free(before);
+    free(after);
+    down(&f);
+    PASS();
+}
+
 /* Catches: a purge write that loses a race to the firmware not retried. */
 TEST a_raced_iptables_write_is_retried(void) {
     fx_t f;
@@ -302,11 +339,12 @@ TEST without_netlink_the_chains_still_go(void) {
 TEST the_refused_table_dumps_go_with_the_purge(void) {
     fx_t f;
     ASSERT(up(&f));
-    static const char *const names[] = {"refused-ipv4-filter.bin", "refused-ipv4-mangle.bin",
-                                        "refused-ipv4-nat.bin",    "refused-ipv6-filter.bin",
-                                        "refused-ipv6-mangle.bin", "refused-ipv6-nat.bin"};
-    char path[6][160];
-    for (int i = 0; i < 6; i++) {
+    static const char *const names[] = {"refused-ipv4-filter.bin",  "refused-ipv4-mangle.bin", "refused-ipv4-nat.bin",
+                                        "refused-ipv4-raw.bin",     "refused-ipv4-raw_out.bin", "refused-ipv6-filter.bin",
+                                        "refused-ipv6-mangle.bin",  "refused-ipv6-nat.bin",    "refused-ipv6-raw.bin",
+                                        "refused-ipv6-raw_out.bin"};
+    char path[10][160];
+    for (int i = 0; i < 10; i++) {
         snprintf(path[i], sizeof(path[i]), "%s/%s", f.dir, names[i]);
         FILE *fp = fopen(path[i], "w");
         ASSERT(fp != NULL);
@@ -317,7 +355,7 @@ TEST the_refused_table_dumps_go_with_the_purge(void) {
     firc_purge_report_t rep;
     (void)firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, &p, &rep);
     struct stat st;
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 10; i++) {
         ASSERT(stat(path[i], &st) != 0 && errno == ENOENT);
     }
     ASSERT(rep.run_dir_removed);
@@ -1068,6 +1106,7 @@ int main(int argc, char **argv) {
     GREATEST_SET_TEARDOWN_CB(tmpdirs_teardown, NULL);
     RUN_TEST(nothing_of_ours_is_left_and_nothing_of_anyone_elses_is_touched);
     RUN_TEST(the_input_accept_chain_and_its_jump_are_removed_and_a_foreign_input_rule_stays);
+    RUN_TEST(the_guard_goes_first_and_leaves_the_raw_tables_empty);
     RUN_TEST(a_raced_iptables_write_is_retried);
     RUN_TEST(a_route_the_kernel_will_not_delete_is_reported_not_hidden);
     RUN_TEST(a_route_still_there_after_a_tolerated_delete_is_reported);

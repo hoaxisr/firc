@@ -5,6 +5,7 @@
 #include "firc/keepmark.h"
 #include "firc/mark.h"
 #include "firc/runsort.h"
+#include "firc/seal.h"
 
 #include <linux/rtnetlink.h>
 #include <netinet/in.h>
@@ -144,7 +145,7 @@ static void emit_chunk_rule(void *ud, const char *group_id, unsigned family,
     }
 
     if (e->at.mark_str == NULL) {
-        const char *drop[] = {"-m", "conntrack", "--ctorigdst", cidr, "-j", e->at.jump != NULL ? e->at.jump : "DROP"};
+        const char *drop[] = {"-m", "conntrack", "--ctorigdst", cidr, "-j", "DROP"};
         e->err = put(&e->at, drop, 6);
         return;
     }
@@ -206,9 +207,7 @@ static firc_err_t emit_devices_chain(const spot_t *at, const firc_nf_devices_t *
     bool is6 = firc_ipt_proto(at->ipt) == FIRC_IPT_PROTO_IPV6;
     firc_err_t err = firc_ipt_register_chain_override(at->ipt, at->table, at->chain);
     if (err != FIRC_OK) { return err; }
-    const char *mark[] = {"-j", "MARK", "--set-xmark", at->mark_str}, *drop[] = {"-j", "DROP"};
-    const char *const *take = at->mark_str != NULL ? mark : drop;
-    size_t n_take = at->mark_str != NULL ? 4 : 2;
+    const char *take[] = {"-j", "MARK", "--set-xmark", at->mark_str};
     char text[64];
     const char *r[12];
     size_t n = 0;
@@ -220,17 +219,16 @@ static firc_err_t emit_devices_chain(const spot_t *at, const firc_nf_devices_t *
         if (err != FIRC_OK) { return err; }
     }
     if (dev->allow_all) {
-        err = put(at, take, n_take);
+        err = put(at, take, 4);
         if (err != FIRC_OK) { return err; }
     } else {
         for (size_t i = 0; i < dev->n_allow; i++) {
             if (!source_match(&dev->allow[i], is6, text, sizeof(text), r, &n)) { continue; }
-            for (size_t k = 0; k < n_take; k++) { r[n++] = take[k]; }
+            for (size_t k = 0; k < 4; k++) { r[n++] = take[k]; }
             err = put(at, r, n);
             if (err != FIRC_OK) { return err; }
         }
     }
-    if (at->mark_str == NULL) { return FIRC_OK; }
     const char *cm[] = {"-m", "mark", "--mark", at->mark_str, "-j", "CONNMARK", "--save-mark",
                         "--nfmask", "0x40ff0000", "--ctmask", "0x40ff0000"};
     return put(at, cm, 11);
@@ -395,8 +393,8 @@ static firc_err_t build_iptables_rules(firc_ipset_to_link_t *l, firc_ipt_t *ipt)
     err = firc_ipset_to_link_build_subnet_rules_dev(ipt, l->chain_name, l->mark, l->subs.v4, l->subs.n4,
                                                     l->subs.v6, l->subs.n6, &l->dev, l->wans, l->nets);
     if (err != FIRC_OK) { return err; }
-    return firc_ipset_to_link_build_gap(ipt, l->chain_name, snap, l->group_id, l->subs.v4, l->subs.n4, l->subs.v6,
-                                        l->subs.n6, &l->dev, l->wans, l->nets);
+    return firc_ipset_to_link_build_guard(ipt, l->chain_name, snap, l->group_id, l->subs.v4, l->subs.n4, l->subs.v6,
+                                          l->subs.n6, l->nets);
 }
 
 static firc_nf_print_t print_bare(const firc_subnets_t *s, uint8_t family, const firc_nf_nets_t *nets);
@@ -1014,54 +1012,30 @@ static void count_chunk(void *ud, const char *group_id, unsigned family, const f
     n[family == FIRC_FAM_V6]++;
 }
 
-static firc_err_t open_gap(firc_ipt_t *ipt, const char *gchain) {
-    char gap[128];
-    int w = snprintf(gap, sizeof(gap), "%s%s", firc_ipt_prefix(ipt), FIRC_GAP_CHAIN_SUFFIX);
-    if (w < 0 || (size_t)w >= sizeof(gap)) { return FIRC_ERR_INVAL; }
-    firc_err_t err = firc_ipt_register_chain_override(ipt, "filter", gchain);
-    if (err == FIRC_OK && !firc_ipt_staged(ipt, "filter", gap)) {
-        char unmarked[32], policy[32];
-        snprintf(unmarked, sizeof(unmarked), "0x0/0x%x", FIRC_MARK_HANDLED);
-        snprintf(policy, sizeof(policy), "0x%x/0x%x", FIRC_MARK_FIRMWARE, FIRC_MARK_FIRMWARE_MASK);
-        const char *fresh[] = {"-m", "mark", "--mark", unmarked, "-m", "conntrack", "--ctstate", "NEW", "-j", gap};
-        const char *stamped[] = {"-m", "mark", "--mark", unmarked, "-m", "connmark", "--mark", policy, "-m", "conntrack",
-                                 "--ctstate", "ESTABLISHED", "--ctdir", "ORIGINAL", "-j", gap};
-        err = firc_ipt_register_chain_override(ipt, "filter", gap);
-        if (err == FIRC_OK) { err = firc_ipt_insert(ipt, "filter", "FORWARD", 1, stamped, 16); }
-        if (err == FIRC_OK) { err = firc_ipt_insert(ipt, "filter", "FORWARD", 1, fresh, 10); }
-    }
-    const char *jump[] = {"-j", gchain};
-    return err == FIRC_OK ? firc_ipt_append(ipt, "filter", gap, jump, 2) : err;
-}
-
-firc_err_t firc_ipset_to_link_build_gap(firc_ipt_t *ipt, const char *chain_name, const firc_fakeip_snapshot_t *snap,
-                                        const char *group_id, const firc_ipv4_subnet_t *v4, size_t n4,
-                                        const firc_ipv6_subnet_t *v6, size_t n6, const firc_nf_devices_t *dev,
-                                        const firc_nf_wans_t *wans, const firc_nf_nets_t *nets) {
+firc_err_t firc_ipset_to_link_build_guard(firc_ipt_t *ipt, const char *chain_name, const firc_fakeip_snapshot_t *snap,
+                                          const char *group_id, const firc_ipv4_subnet_t *v4, size_t n4,
+                                          const firc_ipv6_subnet_t *v6, size_t n6, const firc_nf_nets_t *nets) {
     if (!ipt) { return FIRC_OK; }
+    char guard[128], gchain[128];
+    int g = snprintf(guard, sizeof(guard), "%s%s", firc_ipt_prefix(ipt), FIRC_SEAL_GUARD_SUFFIX);
+    int w = snprintf(gchain, sizeof(gchain), "%s%s", chain_name, FIRC_GUARD_GROUP_SUFFIX);
+    if (g < 0 || (size_t)g >= sizeof(guard) || w < 0 || (size_t)w >= sizeof(gchain)) { return FIRC_ERR_INVAL; }
     bool is6 = firc_ipt_proto(ipt) == FIRC_IPT_PROTO_IPV6;
     bool named = snap != NULL && group_id != NULL;
     size_t chunks[2] = {0, 0};
     if (named) { firc_fakeip_snapshot_walk_chunks(snap, group_id, count_chunk, chunks); }
-    if (chunks[is6] == 0 && (is6 ? n6 : n4) == 0) { return FIRC_OK; }
-    bool with_dev = dev != NULL && dev->active;
-    char gchain[128], dchain[128];
-    int w = snprintf(gchain, sizeof(gchain), "%s%s", chain_name, FIRC_GAP_GROUP_SUFFIX);
-    if (w < 0 || (size_t)w >= sizeof(gchain) ||
-        firc_ipset_to_link_devices_chain_of(chain_name, dchain, sizeof(dchain)) != FIRC_OK) {
-        return FIRC_ERR_INVAL;
-    }
-    const spot_t devices = {.ipt = ipt, .table = "filter", .chain = dchain};
-    firc_err_t err = with_dev ? emit_devices_chain(&devices, dev) : FIRC_OK;
-    if (err == FIRC_OK) { err = open_gap(ipt, gchain); }
+    if (!firc_ipt_staged(ipt, "raw_out", guard) || (chunks[is6] == 0 && (is6 ? n6 : n4) == 0)) { return FIRC_OK; }
+    firc_err_t err = firc_ipt_register_chain_override(ipt, "raw_out", gchain);
+    const char *jump[] = {"-j", gchain};
+    if (err == FIRC_OK) { err = firc_ipt_append(ipt, "raw_out", guard, jump, 2); }
     if (err != FIRC_OK) { return err; }
     chunk_emit_t e = {
-        .at = {.ipt = ipt, .table = "filter", .chain = gchain, .jump = with_dev ? dchain : NULL},
+        .at = {.ipt = ipt, .table = "raw_out", .chain = gchain},
         .want_family = is6 ? FIRC_FAM_V6 : FIRC_FAM_V4,
         .err = FIRC_OK,
     };
     if (named) { firc_fakeip_snapshot_walk_chunks(snap, group_id, emit_chunk_rule, &e); }
-    return e.err != FIRC_OK ? e.err : build_subnets(&e.at, chain_name, v4, n4, v6, n6, wans, nets);
+    return e.err != FIRC_OK ? e.err : build_subnets(&e.at, chain_name, v4, n4, v6, n6, NULL, nets);
 }
 
 firc_err_t firc_ipset_to_link_build_subnet_rules(firc_ipt_t *ipt, const char *chain_name,

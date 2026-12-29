@@ -433,14 +433,17 @@ TEST the_probe_list_names_what_the_encoder_writes(void) {
         {FIRC_XT_EXT_ADDRTYPE, "-m addrtype --dst-type LOCAL -j RETURN", "-m addrtype --dst-type LOCAL -j RETURN"},
         {FIRC_XT_EXT_TCPMSS, "-p tcp --tcp-flags SYN SYN -j TCPMSS --clamp-mss-to-pmtu",
          "-p tcp --tcp-flags SYN SYN -j TCPMSS --clamp-mss-to-pmtu"},
+        {FIRC_XT_EXT_NDMMARK, "-m ndmmark --mark 0x1/0x1 -j RETURN", "-m ndmmark --mark 0x1/0x1 -j RETURN"},
+        {FIRC_XT_EXT_NDMMARK_TARGET, "-j NDMMARK --set-xmark 0x1/0x1", "-j NDMMARK --set-xmark 0x1/0x1"},
     };
+    const uint32_t seal = FIRC_XT_EXT_NDMMARK | FIRC_XT_EXT_NDMMARK_TARGET;
     const uint32_t capture = FIRC_XT_EXT_LIMIT | FIRC_XT_EXT_LENGTH | FIRC_XT_EXT_CONNBYTES | FIRC_XT_EXT_STRING |
                              FIRC_XT_EXT_NFLOG;
     size_t n_uses = sizeof(uses) / sizeof(uses[0]);
     ASSERT_EQ_FMT(n_uses, firc_xt_n_exts, "%zu");
     for (size_t d = 0; d < firc_xt_n_exts; d++) {
         const firc_xt_ext_desc_t *x = &firc_xt_exts[d];
-        ASSERT_EQ(x->capture, (x->bit & capture) != 0);
+        ASSERT_EQ(x->ask, (x->bit & capture) ? FIRC_XT_ASK_CAPTURE : (x->bit & seal) ? FIRC_XT_ASK_SEAL : FIRC_XT_ASK_START);
         size_t u = 0;
         while (u < n_uses && uses[u].bit != x->bit) { u++; }
         ASSERT(u < n_uses);
@@ -799,6 +802,33 @@ TEST the_connmark_match_values(void) {
 
 static const uint8_t *target_of(firc_ipt_proto_t fam, const firc_xt_entry_t *e) {
     return e->bytes + firc_xt_rd16(e->bytes + firc_xt_at_toff(fam)) + XT_MATCH_HDR_LEN;
+}
+
+TEST the_firmwares_own_mark_is_matched_and_written_at_revision_one(void) {
+    for (size_t f = 0; f < 2; f++) {
+        firc_xt_entry_t e;
+        uint32_t exts = 0;
+        ASSERT_EQ_FMT(FIRC_OK, enc(k_fams[f], "-m ndmmark --mark 0x10000000/0x10000004 -j NDMMARK --set-xmark 0x10000004/0x4", &e, &exts),
+                      "%d");
+        const uint8_t *m = match_named(k_fams[f], &e, "ndmmark"), *t = target_of(k_fams[f], &e);
+        ASSERT(m != NULL);
+        ASSERT_EQ_FMT(1u, m[-1], "%u");
+        ASSERT_EQ_FMT(48u, firc_xt_rd16(m - 32), "%u");
+        ASSERT_EQ_FMT(0x10000000u, firc_xt_rd32(m), "%x");
+        ASSERT_EQ_FMT(0x10000004u, firc_xt_rd32(m + 4), "%x");
+        ASSERT_EQ_FMT(0u, firc_xt_rd32(m + 8), "%x");
+        ASSERT_STR_EQ("NDMMARK", (const char *)t - 30);
+        ASSERT_EQ_FMT(1u, t[-1], "%u");
+        ASSERT_EQ_FMT(40u, firc_xt_rd16(t - 32), "%u");
+        ASSERT_EQ_FMT(0x10000004u, firc_xt_rd32(t), "%x");
+        ASSERT_EQ_FMT(4u, firc_xt_rd32(t + 4), "%x");
+        ASSERT_EQ_FMT((uint32_t)(FIRC_XT_EXT_NDMMARK | FIRC_XT_EXT_NDMMARK_TARGET), exts, "%x");
+        firc_xt_entry_clear(&e);
+        ASSERT_EQ_FMT(FIRC_ERR_INVAL, enc(k_fams[f], "-m ndmmark ! --mark 0x1/0x1 -j RETURN", &e, &exts), "%d");
+        ASSERT_EQ_FMT(FIRC_ERR_INVAL, enc(k_fams[f], "-m ndmmark -j RETURN", &e, &exts), "%d");
+        ASSERT_EQ_FMT(FIRC_ERR_INVAL, enc(k_fams[f], "-j NDMMARK", &e, &exts), "%d");
+    }
+    PASS();
 }
 
 /* Catches: a default or a flag the goldens never exercise written wrong: --save-mark's masks, a mark without a mask, the reject codes, state and flag names. */
@@ -1176,6 +1206,7 @@ int main(int argc, char **argv) {
     RUN_TEST(the_filter_and_mangle_values);
     RUN_TEST(the_barrier_encodes_as_iptables_restore_wrote_it);
     RUN_TEST(the_connmark_match_values);
+    RUN_TEST(the_firmwares_own_mark_is_matched_and_written_at_revision_one);
     RUN_TEST(the_capture_values);
     RUN_TEST(the_captures_own_rules_encode_in_both_families);
     RUN_TEST(a_set_match_keeps_its_place_among_the_matches);
