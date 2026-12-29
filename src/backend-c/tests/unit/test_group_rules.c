@@ -444,12 +444,16 @@ TEST prefixes_set_on_the_object_reach_both_engines(void)
     ASSERT(any_arg_equals(f6, "mangle", "FIRC_g1", "FIRC_g1S6"));
     ASSERT_FALSE(any_arg_equals(f4, "mangle", "FIRC_g1", "FIRC_g1S6"));
     ASSERT_FALSE(any_arg_equals(f6, "mangle", "FIRC_g1", "FIRC_g1S4"));
+    ASSERT(any_arg_equals(f4, "filter", "FIRC_g1G", "FIRC_g1S4"));
+    ASSERT(any_arg_equals(f6, "filter", "FIRC_g1G", "FIRC_g1S6"));
 
     ASSERT_EQ(FIRC_OK, link_set_subnets(l, NULL, 0, NULL, 0, NULL));
     ASSERT_EQ(FIRC_OK, firc_netfilter_register_base_chains(ipt4, ipt6));
     ASSERT_EQ(FIRC_OK, firc_ipset_to_link_stage_for_test(l));
     ASSERT_EQ(FIRC_OK, firc_ipt_commit(ipt4));
     ASSERT_FALSE(any_arg_equals(f4, "mangle", "FIRC_g1", "FIRC_g1S4"));
+    ASSERT_FALSE(firc_fake_ipt_chain_exists(f4, "filter", "FIRC_g1G"));
+    ASSERT_FALSE(firc_fake_ipt_chain_exists(f4, "filter", "FIRC_GAP"));
 
     firc_ipset_to_link_free(l);
     firc_ipt_free(ipt4);
@@ -647,6 +651,8 @@ static bool build_g1_list(built_t *b, firc_ipt_proto_t proto, const char *const 
     return firc_ipset_to_link_build_rules_list(b->ipt, "FIRC_g1", ifaces, n_ifaces, mark, 5, b->snap, "g1", dev) == FIRC_OK &&
            firc_ipset_to_link_build_subnet_rules_dev(b->ipt, "FIRC_g1", mark, v4, n4, v6, n6, dev, wans, nets) ==
                FIRC_OK &&
+           firc_ipset_to_link_build_gap(b->ipt, "FIRC_g1", b->snap, "g1", v4, n4, v6, n6, dev, wans, nets) == FIRC_OK &&
+           firc_ipset_to_link_build_gap(b->ipt, "FIRC_g2", b->snap, "none", NULL, 0, NULL, 0, dev, wans, nets) == FIRC_OK &&
            firc_ipt_commit(b->ipt) == FIRC_OK;
 }
 
@@ -1815,6 +1821,89 @@ TEST a_wide_rule_marks_after_the_returns_for_the_networks_it_holds(void)
     PASS();
 }
 
+#define FAKE "-m conntrack --ctorigdst "
+#define NOT_POOL "-m conntrack --ctstate DNAT -j RETURN"
+
+TEST the_gap_guard_drops_what_the_group_would_have_marked(void)
+{
+    static const firc_nf_wans_t one = {.name = {"ppp0"}, .n = 1};
+    static const firc_ipv4_subnet_t v4[] = {
+        {.addr = {0}, .cidr = 0},
+        {.addr = {10, 10, 1, 0}, .cidr = 24},
+        {.addr = {172, 16, 0, 0}, .cidr = 12, .proto = IPPROTO_TCP, .ports = "443"},
+        {.addr = {10, 0, 0, 0}, .cidr = 8, .proto = IPPROTO_UDP, .ports = "53,123"},
+    };
+    static const firc_ipv6_subnet_t v6[] = {{.addr = {0x20, 0x01, 0x0d, 0xb8}, .cidr = 32}};
+    static const char *const want4[] = {
+        FAKE "198.18.0.64/26 -j DROP",
+        FAKE "198.18.0.0/26 -j DROP",
+        "-i ppp0 -j RETURN",
+        NOT_POOL,
+        "-m set --match-set FIRC_g1S4 dst -j DROP",
+        "-d 172.16.0.0/12 -p tcp -m tcp --dport 443 -j DROP",
+        "-d 10.10.1.0/24 -j RETURN",
+        "-d 192.168.5.0/24 -j RETURN",
+        "-j DROP",
+        "-d 10.0.0.0/8 -p udp -m multiport --dports 53,123 -j DROP",
+    };
+    static const char *const want6[] = {
+        FAKE "fd37:9a00::/64 -j DROP", "-i ppp0 -j RETURN",           NOT_POOL,
+        "-d 2001:db8:5::/64 -j RETURN", "-d 2001:db8::/32 -j DROP",
+    };
+    static const char *const order[] = {"-j FIRC_g1G"};
+    static const char *const nwg0[] = {"nwg0"};
+    built_t b4, b6;
+    ASSERT(build_g1_list(&b4, FIRC_IPT_PROTO_IPV4, nwg0, 1, NULL, v4, 4, v6, 1, &one, &k_nets));
+    ASSERT(build_g1_list(&b6, FIRC_IPT_PROTO_IPV6, nwg0, 1, NULL, v4, 4, v6, 1, &one, &k_nets));
+    ASSERT(rules_are(b4.f, "filter", "FIRC_g1G", want4, 10));
+    ASSERT(rules_are(b6.f, "filter", "FIRC_g1G", want6, 5));
+    ASSERT(rules_are(b4.f, "filter", "FIRC_GAP", order, 1));
+    firc_ipt_rule_t *const *rules = NULL;
+    size_t n = 0;
+    ASSERT(firc_fake_ipt_get_rules(b4.f, "filter", "FORWARD", &rules, &n));
+    ASSERT(n >= 2);
+    char *fresh = firc_ipt_rule_string(rules[0]), *stamped = firc_ipt_rule_string(rules[1]);
+    ASSERT_STR_EQ("-m mark --mark 0x0/0x40000000 -m conntrack --ctstate NEW -j FIRC_GAP", fresh);
+    ASSERT_STR_EQ("-m mark --mark 0x0/0x40000000 -m connmark --mark 0xffffa00/0xfffff00 -m conntrack --ctstate "
+                  "ESTABLISHED --ctdir ORIGINAL -j FIRC_GAP",
+                  stamped);
+    free(fresh);
+    free(stamped);
+    built_free(&b4);
+    built_free(&b6);
+    PASS();
+}
+
+TEST the_gap_guard_lets_a_device_the_group_does_not_admit_pass(void)
+{
+    static const firc_ipv4_subnet_t v4[] = {{.addr = {10, 1, 0, 0}, .cidr = 16, .proto = IPPROTO_TCP}};
+    firc_nf_devices_t dev = {.active = true};
+    const firc_nf_source_t deny = {.kind = FIRC_NF_SRC_ADDR, .family = 4, .prefix = 32, .addr = {192, 168, 1, 7}};
+    const firc_nf_source_t mac = {.kind = FIRC_NF_SRC_MAC, .mac = {0xaa, 0xbb, 0xcc, 1, 2, 3}};
+    const firc_nf_source_t policy = {.kind = FIRC_NF_SRC_MARK, .mark = 0x0ffffaaa};
+    ASSERT_EQ(FIRC_OK, firc_nf_devices_push(&dev, true, &deny));
+    ASSERT_EQ(FIRC_OK, firc_nf_devices_push(&dev, false, &mac));
+    ASSERT_EQ(FIRC_OK, firc_nf_devices_push(&dev, false, &policy));
+    static const char *const group[] = {
+        FAKE "198.18.0.64/26 -j FIRC_g1D",
+        FAKE "198.18.0.0/26 -j FIRC_g1D",
+        NOT_POOL,
+        "-d 10.1.0.0/16 -p tcp -j FIRC_g1D",
+    };
+    static const char *const devices[] = {
+        "-s 192.168.1.7/32 -j RETURN",
+        "-m mac --mac-source AA:BB:CC:01:02:03 -j DROP",
+        "-m mark --mark 0xf00faaa/0xbf00ffff -j DROP",
+    };
+    built_t b;
+    ASSERT(build_g1_subnets(&b, FIRC_IPT_PROTO_IPV4, &dev, v4, 1, NULL, 0));
+    ASSERT(rules_are(b.f, "filter", "FIRC_g1G", group, 4));
+    ASSERT(rules_are(b.f, "filter", "FIRC_g1D", devices, 3));
+    built_free(&b);
+    firc_nf_devices_clear(&dev);
+    PASS();
+}
+
 TEST a_link_takes_its_set_print_anew_when_the_networks_move(void)
 {
     static const firc_ipv4_subnet_t v4[] = {{.addr = {10, 0, 0, 0}, .cidr = 8}};
@@ -2219,6 +2308,8 @@ int main(int argc, char **argv)
     RUN_TEST(a_wan_is_returned_for_after_the_chunks_and_before_the_subnets);
     RUN_TEST(a_group_without_subnet_rules_has_no_wan_return);
     RUN_TEST(a_wide_rule_marks_after_the_returns_for_the_networks_it_holds);
+    RUN_TEST(the_gap_guard_drops_what_the_group_would_have_marked);
+    RUN_TEST(the_gap_guard_lets_a_device_the_group_does_not_admit_pass);
     RUN_TEST(a_link_takes_its_set_print_anew_when_the_networks_move);
     RUN_TEST(the_router_s_networks_are_its_lan_prefixes);
     RUN_TEST(at_the_cap_lan_networks_go_first_and_each_family_keeps_room);

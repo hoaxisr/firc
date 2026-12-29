@@ -7779,8 +7779,8 @@ TEST a_group_refused_in_nat_is_taken_out_of_mangle_too(void) {
     ASSERT_EQm("one refusal may be a lost race: that pass fails", FIRC_ERR_IO, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
     char *after = firc_fake_xt_write_order(firc_fake_ipt_xt(l.fake));
-    ASSERT_STR_EQm("mangle with the group, nat refused, then filter, mangle and nat without it",
-                   "mangle\nfilter\nmangle\nnat\n", after + strlen(before));
+    ASSERT_STR_EQm("filter and mangle with the group, nat refused, then filter, mangle and nat without it",
+                   "filter\nmangle\nfilter\nmangle\nnat\n", after + strlen(before));
     free(before);
     free(after);
     ASSERT_EQ_FMT(0, group_in_kernel(&l, tag_id(2)), "%d");
@@ -13499,7 +13499,7 @@ TEST a_piece_found_refused_is_not_tried_again_with_every_group(void) {
     ASSERT(feed_up(&l, NULL, &feed, &a, &b));
     ASSERT_EQ(FIRC_OK, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
     ASSERT(bad_group_added(&l));
-    firc_fake_ipt_refuse_rules_containing(l.fake, "10.66.");
+    firc_fake_ipt_refuse_rules_containing(l.fake, "-p tcp -m conntrack --ctdir ORIGINAL");
     ASSERT_EQ(FIRC_OK, firc_app_add_group(l.app, tcp_group(4, "bad-too", "d.example", FIRC_RULE_SUBNET, "10.66.1.0/24")));
     ASSERT_EQ(FIRC_ERR_IO, firc_app_rebuild_netfilter_kind(l.app, NULL, false));
     char *before = firc_fake_xt_write_order(firc_fake_ipt_xt(l.fake));

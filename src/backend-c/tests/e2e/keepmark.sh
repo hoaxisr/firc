@@ -130,6 +130,13 @@ groups:
     enable: true
     rules:
       - { id: 0000ab01, type: subnet, rule: 10.82.0.0/24, enable: true }
+  - id: 0000aa02
+    name: G1
+    interface: w0
+    enable: true
+    devices: { deny: [10.77.0.2] }
+    rules:
+      - { id: 0000ab02, type: subnet, rule: 10.85.0.0/24, enable: true }
 EOF
 "$FIRCD" --config /etc/firc/firc.conf >> "$W/fircd.log" 2>&1 &
 FP=$!
@@ -189,8 +196,25 @@ zero
 send 10.84.0.5 40002 >/dev/null
 check "a flow another program marked keeps the mark of its packets" 5 "$(out z0)"
 
+iptables-legacy -t nat -A PREROUTING -d 10.77.0.1 -p udp --dport 9999 -j DNAT --to-destination 10.82.0.7
+zero
+send 10.77.0.1 40005 >/dev/null
+check "a port forward into a group's subnet, asked by the router's own address, is not the group's" "0 5" "$(out w0) $(out p0)"
+
 kill -STOP "$FP"
 iptables-legacy -t mangle -F FIRC_0000aa01
+iptables-legacy -t mangle -F FIRC_0000aa02
+zero
+send 10.82.0.5 40000 >/dev/null
+check "with the marks gone a group's running flow is stopped" "0 0" "$(out w0) $(out p0)"
+send 10.82.0.5 40003 >/dev/null
+check "and so is a new one" "0 0" "$(out w0) $(out p0)"
+send 10.83.0.5 40004 >/dev/null
+check "while a flow of no group leaves by the default route" "0 5" "$(out w0) $(out p0)"
+send 10.85.0.5 40006 >/dev/null
+check "and one of a device the group does not take does too" "0 10" "$(out w0) $(out p0)"
+
+iptables-legacy -t filter -F FIRC_0000aa01G
 zero
 send 10.82.0.5 40000 >/dev/null
 check "a flow no group takes any more leaves by the default route" "0 5" "$(out w0) $(out p0)"

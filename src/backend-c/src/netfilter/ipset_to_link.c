@@ -110,12 +110,21 @@ void firc_ipset_to_link_free(firc_ipset_to_link_t *l) {
 
 typedef struct {
     firc_ipt_t *ipt;
+    const char *table;
     const char *chain;
     const char *mark_str;
-    const char *jump; /* the devices chain, for a selector group; else NULL */
+    const char *jump;
+} spot_t;
+
+typedef struct {
+    spot_t at;
     unsigned want_family;
     firc_err_t err;
 } chunk_emit_t;
+
+static firc_err_t put(const spot_t *at, const char *const *parts, size_t n) {
+    return firc_ipt_append(at->ipt, at->table, at->chain, parts, n);
+}
 
 static void emit_chunk_rule(void *ud, const char *group_id, unsigned family,
                             const firc_ip_t *base, uint8_t prefix) {
@@ -134,18 +143,22 @@ static void emit_chunk_rule(void *ud, const char *group_id, unsigned family,
         return;
     }
 
-    if (e->jump != NULL) {
-        const char *j[] = {"-d", cidr, "-j", e->jump};
-        e->err = firc_ipt_append(e->ipt, "mangle", e->chain, j, 4);
+    if (e->at.mark_str == NULL) {
+        const char *drop[] = {"-m", "conntrack", "--ctorigdst", cidr, "-j", e->at.jump != NULL ? e->at.jump : "DROP"};
+        e->err = put(&e->at, drop, 6);
+        return;
+    }
+    if (e->at.jump != NULL) {
+        const char *j[] = {"-d", cidr, "-j", e->at.jump};
+        e->err = put(&e->at, j, 4);
         return;
     }
 
-    const char *mk[] = {"-d", cidr, "-j", "MARK", "--set-xmark", e->mark_str};
-    e->err = firc_ipt_append(e->ipt, "mangle", e->chain, mk, 6);
+    const char *mk[] = {"-d", cidr, "-j", "MARK", "--set-xmark", e->at.mark_str};
+    e->err = put(&e->at, mk, 6);
     if (e->err != FIRC_OK) { return; }
-    /* Only firc's bits reach ctmark. */
     const char *cm[] = {"-d", cidr, "-j", "CONNMARK", "--save-mark", "--nfmask", "0x40ff0000", "--ctmask", "0x40ff0000"};
-    e->err = firc_ipt_append(e->ipt, "mangle", e->chain, cm, 9);
+    e->err = put(&e->at, cm, 9);
 }
 
 firc_err_t firc_ipset_to_link_devices_chain_of(const char *chain, char *out, size_t cap) {
@@ -189,12 +202,13 @@ static bool source_match(const firc_nf_source_t *s, bool is6, char *text, size_t
     }
 }
 
-/* Deny RETURNs, allow MARKs, then CONNMARK only on packets this chain marked. */
-static firc_err_t emit_devices_chain(firc_ipt_t *ipt, const char *dchain, const char *mark_str,
-                                     const firc_nf_devices_t *dev) {
-    bool is6 = firc_ipt_proto(ipt) == FIRC_IPT_PROTO_IPV6;
-    firc_err_t err = firc_ipt_register_chain_override(ipt, "mangle", dchain);
+static firc_err_t emit_devices_chain(const spot_t *at, const firc_nf_devices_t *dev) {
+    bool is6 = firc_ipt_proto(at->ipt) == FIRC_IPT_PROTO_IPV6;
+    firc_err_t err = firc_ipt_register_chain_override(at->ipt, at->table, at->chain);
     if (err != FIRC_OK) { return err; }
+    const char *mark[] = {"-j", "MARK", "--set-xmark", at->mark_str}, *drop[] = {"-j", "DROP"};
+    const char *const *take = at->mark_str != NULL ? mark : drop;
+    size_t n_take = at->mark_str != NULL ? 4 : 2;
     char text[64];
     const char *r[12];
     size_t n = 0;
@@ -202,27 +216,24 @@ static firc_err_t emit_devices_chain(firc_ipt_t *ipt, const char *dchain, const 
         if (!source_match(&dev->deny[i], is6, text, sizeof(text), r, &n)) { continue; }
         r[n++] = "-j";
         r[n++] = "RETURN";
-        err = firc_ipt_append(ipt, "mangle", dchain, r, n);
+        err = put(at, r, n);
         if (err != FIRC_OK) { return err; }
     }
     if (dev->allow_all) {
-        const char *all[] = {"-j", "MARK", "--set-xmark", mark_str};
-        err = firc_ipt_append(ipt, "mangle", dchain, all, 4);
+        err = put(at, take, n_take);
         if (err != FIRC_OK) { return err; }
     } else {
         for (size_t i = 0; i < dev->n_allow; i++) {
             if (!source_match(&dev->allow[i], is6, text, sizeof(text), r, &n)) { continue; }
-            r[n++] = "-j";
-            r[n++] = "MARK";
-            r[n++] = "--set-xmark";
-            r[n++] = mark_str;
-            err = firc_ipt_append(ipt, "mangle", dchain, r, n);
+            for (size_t k = 0; k < n_take; k++) { r[n++] = take[k]; }
+            err = put(at, r, n);
             if (err != FIRC_OK) { return err; }
         }
     }
-    const char *cm[] = {"-m", "mark", "--mark", mark_str, "-j", "CONNMARK", "--save-mark",
+    if (at->mark_str == NULL) { return FIRC_OK; }
+    const char *cm[] = {"-m", "mark", "--mark", at->mark_str, "-j", "CONNMARK", "--save-mark",
                         "--nfmask", "0x40ff0000", "--ctmask", "0x40ff0000"};
-    return firc_ipt_append(ipt, "mangle", dchain, cm, 11);
+    return put(at, cm, 11);
 }
 
 static firc_err_t open_egress(firc_ipt_t *ipt, const char *chain) {
@@ -332,20 +343,16 @@ firc_err_t firc_ipset_to_link_build_rules_list(firc_ipt_t *ipt, const char *chai
 
     if (snap != NULL && group_id != NULL) {
         chunk_emit_t e = {
-            .ipt = ipt,
-            .chain = chain_name,
-            .mark_str = mark_str,
-            .jump = with_dev ? dchain : NULL,
+            .at = {.ipt = ipt, .table = "mangle", .chain = chain_name, .mark_str = mark_str, .jump = with_dev ? dchain : NULL},
             .want_family = firc_ipt_proto(ipt) == FIRC_IPT_PROTO_IPV6 ? FIRC_FAM_V6 : FIRC_FAM_V4,
             .err = FIRC_OK,
         };
-        /* Snapshot only: the loop thread frees live chunks without a lock. */
         firc_fakeip_snapshot_walk_chunks(snap, group_id, emit_chunk_rule, &e);
         if (e.err != FIRC_OK) { return e.err; }
     }
 
-    if (with_dev) { return emit_devices_chain(ipt, dchain, mark_str, dev); }
-    return FIRC_OK;
+    const spot_t devices = {.ipt = ipt, .table = "mangle", .chain = dchain, .mark_str = mark_str};
+    return with_dev ? emit_devices_chain(&devices, dev) : FIRC_OK;
 }
 
 firc_err_t firc_ipset_to_link_build_rules_dev(firc_ipt_t *ipt, const char *chain_name, const char *iface_name,
@@ -385,8 +392,11 @@ static firc_err_t build_iptables_rules(firc_ipset_to_link_t *l, firc_ipt_t *ipt)
                                                          snap, l->group_id, &l->dev);
     if (err == FIRC_OK) { err = leave_pool_to_chunks(l, ipt, snap); }
     if (err != FIRC_OK) { return err; }
-    return firc_ipset_to_link_build_subnet_rules_dev(ipt, l->chain_name, l->mark, l->subs.v4, l->subs.n4,
-                                                     l->subs.v6, l->subs.n6, &l->dev, l->wans, l->nets);
+    err = firc_ipset_to_link_build_subnet_rules_dev(ipt, l->chain_name, l->mark, l->subs.v4, l->subs.n4,
+                                                    l->subs.v6, l->subs.n6, &l->dev, l->wans, l->nets);
+    if (err != FIRC_OK) { return err; }
+    return firc_ipset_to_link_build_gap(ipt, l->chain_name, snap, l->group_id, l->subs.v4, l->subs.n4, l->subs.v6,
+                                        l->subs.n6, &l->dev, l->wans, l->nets);
 }
 
 static firc_nf_print_t print_bare(const firc_subnets_t *s, uint8_t family, const firc_nf_nets_t *nets);
@@ -851,10 +861,8 @@ static const char *proto_name(uint8_t proto) {
     return proto == IPPROTO_TCP ? "tcp" : proto == IPPROTO_UDP ? "udp" : NULL;
 }
 
-/* Original direction and not yet handled. */
-static firc_err_t emit_subnet_rule(firc_ipt_t *ipt, const char *chain, const char *const *dst, size_t nd,
-                                   const char *const *set, size_t ns, uint8_t proto, const char *ports,
-                                   const char *mark_str, const char *jump) {
+static firc_err_t emit_subnet_rule(const spot_t *at, const char *const *dst, size_t nd, const char *const *set, size_t ns,
+                                   uint8_t proto, const char *ports) {
     char handled[32];
     snprintf(handled, sizeof(handled), "0x%x/0x%x", FIRC_MARK_HANDLED, FIRC_MARK_HANDLED);
     const char *pn = proto_name(proto);
@@ -875,28 +883,29 @@ static firc_err_t emit_subnet_rule(firc_ipt_t *ipt, const char *chain, const cha
     size_t nm = 0, nc = 0;
     for (size_t i = 0; i < nh; i++) { mk[nm++] = head[i]; cm[nc++] = head[i]; }
     const char *dir[] = {"-m", "conntrack", "--ctdir", "ORIGINAL"};
-    for (size_t i = 0; i < 4; i++) { mk[nm++] = dir[i]; cm[nc++] = dir[i]; }
     const char *unm[] = {"-m", "mark", "!", "--mark", handled};
-    for (size_t i = 0; i < 5; i++) { mk[nm++] = unm[i]; }
+    if (at->mark_str != NULL) {
+        for (size_t i = 0; i < 4; i++) { mk[nm++] = dir[i]; cm[nc++] = dir[i]; }
+        for (size_t i = 0; i < 5; i++) { mk[nm++] = unm[i]; }
+    }
     for (size_t i = 0; i < ns; i++) { mk[nm++] = set[i]; cm[nc++] = set[i]; }
     for (size_t i = 0; i < np; i++) { mk[nm++] = pm[i]; cm[nc++] = pm[i]; }
-    if (jump != NULL) {
+    if (at->jump != NULL || at->mark_str == NULL) {
         mk[nm++] = "-j";
-        mk[nm++] = jump;
-        return firc_ipt_append(ipt, "mangle", chain, mk, nm);
+        mk[nm++] = at->jump != NULL ? at->jump : "DROP";
+        return put(at, mk, nm);
     }
-    const char *tgt[] = {"-j", "MARK", "--set-xmark", mark_str};
+    const char *tgt[] = {"-j", "MARK", "--set-xmark", at->mark_str};
     for (size_t i = 0; i < 4; i++) { mk[nm++] = tgt[i]; }
-    firc_err_t err = firc_ipt_append(ipt, "mangle", chain, mk, nm);
+    firc_err_t err = put(at, mk, nm);
     if (err != FIRC_OK) { return err; }
     const char *save[] = {"-j", "CONNMARK", "--save-mark", "--nfmask", "0x40ff0000", "--ctmask", "0x40ff0000"};
     for (size_t i = 0; i < 7; i++) { cm[nc++] = save[i]; }
-    return firc_ipt_append(ipt, "mangle", chain, cm, nc);
+    return put(at, cm, nc);
 }
 
-static firc_err_t emit_singles(firc_ipt_t *ipt, const char *chain, const firc_ipv4_subnet_t *v4,
-                               const firc_ipv6_subnet_t *v6, size_t n, const firc_nf_nets_t *nets, bool wide,
-                               const char *mark_str, const char *jump) {
+static firc_err_t emit_singles(const spot_t *at, const firc_ipv4_subnet_t *v4, const firc_ipv6_subnet_t *v6, size_t n,
+                               const firc_nf_nets_t *nets, bool wide) {
     bool is6 = v6 != NULL;
     uint8_t fam = is6 ? 6 : 4;
     char addr[INET6_ADDRSTRLEN], cidr[64];
@@ -908,16 +917,15 @@ static firc_err_t emit_singles(firc_ipt_t *ipt, const char *chain, const firc_ip
         if (inet_ntop(is6 ? AF_INET6 : AF_INET, raw, addr, sizeof(addr)) == NULL) { return FIRC_ERR_INVAL; }
         snprintf(cidr, sizeof(cidr), "%s/%u", addr, (unsigned)prefix);
         const char *dst[] = {"-d", cidr};
-        firc_err_t err = emit_subnet_rule(ipt, chain, dst, prefix != 0 ? 2 : 0, NULL, 0,
-                                          is6 ? v6[i].proto : v4[i].proto, is6 ? v6[i].ports : v4[i].ports,
-                                          mark_str, jump);
+        firc_err_t err = emit_subnet_rule(at, dst, prefix != 0 ? 2 : 0, NULL, 0, is6 ? v6[i].proto : v4[i].proto,
+                                          is6 ? v6[i].ports : v4[i].ports);
         if (err != FIRC_OK) { return err; }
     }
     return FIRC_OK;
 }
 
-static firc_err_t emit_net_returns(firc_ipt_t *ipt, const char *chain, const firc_ipv4_subnet_t *v4,
-                                   const firc_ipv6_subnet_t *v6, size_t n, const firc_nf_nets_t *nets) {
+static firc_err_t emit_net_returns(const spot_t *at, const firc_ipv4_subnet_t *v4, const firc_ipv6_subnet_t *v6, size_t n,
+                                   const firc_nf_nets_t *nets) {
     bool is6 = v6 != NULL;
     uint8_t fam = is6 ? 6 : 4;
     char addr[INET6_ADDRSTRLEN], cidr[64];
@@ -931,10 +939,53 @@ static firc_err_t emit_net_returns(firc_ipt_t *ipt, const char *chain, const fir
         if (inet_ntop(is6 ? AF_INET6 : AF_INET, c->addr, addr, sizeof(addr)) == NULL) { return FIRC_ERR_INVAL; }
         snprintf(cidr, sizeof(cidr), "%s/%u", addr, (unsigned)c->cidr);
         const char *ret[] = {"-d", cidr, "-j", "RETURN"};
-        firc_err_t err = firc_ipt_append(ipt, "mangle", chain, ret, 4);
+        firc_err_t err = put(at, ret, 4);
         if (err != FIRC_OK) { return err; }
     }
     return FIRC_OK;
+}
+
+static firc_err_t build_subnets(const spot_t *at, const char *chain_name, const firc_ipv4_subnet_t *v4, size_t n4,
+                                const firc_ipv6_subnet_t *v6, size_t n6, const firc_nf_wans_t *wans,
+                                const firc_nf_nets_t *nets) {
+    bool is6 = firc_ipt_proto(at->ipt) == FIRC_IPT_PROTO_IPV6;
+    size_t n = is6 ? n6 : n4;
+    const firc_ipv4_subnet_t *f4 = is6 ? NULL : v4;
+    const firc_ipv6_subnet_t *f6 = is6 ? v6 : NULL;
+    if (n == 0) { return FIRC_OK; }
+    bool any_bare = false;
+    for (size_t i = 0; i < n; i++) {
+        if ((is6 ? v6[i].proto : v4[i].proto) == 0 && firc_ports_text(is6 ? v6[i].ports : v4[i].ports)[0] != '\0') {
+            return FIRC_ERR_INVAL;
+        }
+        any_bare = any_bare || (is6 ? firc_subnet6_is_bare(&v6[i], nets) : firc_subnet4_is_bare(&v4[i], nets));
+    }
+    for (size_t i = 0; wans != NULL && i < wans->n; i++) {
+        const char *in[] = {"-i", wans->name[i], "-j", "RETURN"};
+        firc_err_t err = put(at, in, 4);
+        if (err != FIRC_OK) { return err; }
+    }
+    firc_err_t err = FIRC_OK;
+    if (at->mark_str == NULL) {
+        const char *other[] = {"-m", "conntrack", "--ctstate", "DNAT", "-j", "RETURN"};
+        err = put(at, other, 6);
+    } else if (firc_ipt_has(at->ipt, "addrtype")) {
+        const char *local[] = {"-m", "addrtype", "--dst-type", "LOCAL", "-j", "RETURN"};
+        err = put(at, local, 6);
+    }
+    if (err != FIRC_OK) { return err; }
+    if (any_bare) {
+        char set[FIRC_SET_NAME_MAX];
+        err = firc_ipset_to_link_set_name_of(chain_name, is6 ? 6 : 4, false, set, sizeof(set));
+        if (err != FIRC_OK) { return err; }
+        const char *dst[] = {"-m", "set", "--match-set", set, "dst"};
+        err = emit_subnet_rule(at, NULL, 0, dst, 5, 0, "");
+        if (err != FIRC_OK) { return err; }
+    }
+    err = emit_singles(at, f4, f6, n, nets, false);
+    if (err == FIRC_OK) { err = emit_net_returns(at, f4, f6, n, nets); }
+    if (err == FIRC_OK) { err = emit_singles(at, f4, f6, n, nets, true); }
+    return err;
 }
 
 firc_err_t firc_ipset_to_link_build_subnet_rules_dev(firc_ipt_t *ipt, const char *chain_name, uint32_t mark,
@@ -950,42 +1001,67 @@ firc_err_t firc_ipset_to_link_build_subnet_rules_dev(firc_ipt_t *ipt, const char
     }
     char mark_str[32];
     snprintf(mark_str, sizeof(mark_str), "0x%x/0x%x", mark, FIRC_MARK_WRITE_MASK);
+    const spot_t at = {.ipt = ipt, .table = "mangle", .chain = chain_name, .mark_str = mark_str,
+                       .jump = with_dev ? dchain : NULL};
+    return build_subnets(&at, chain_name, v4, n4, v6, n6, wans, nets);
+}
+
+static void count_chunk(void *ud, const char *group_id, unsigned family, const firc_ip_t *base, uint8_t prefix) {
+    (void)group_id;
+    (void)base;
+    (void)prefix;
+    size_t *n = ud;
+    n[family == FIRC_FAM_V6]++;
+}
+
+static firc_err_t open_gap(firc_ipt_t *ipt, const char *gchain) {
+    char gap[128];
+    int w = snprintf(gap, sizeof(gap), "%s%s", firc_ipt_prefix(ipt), FIRC_GAP_CHAIN_SUFFIX);
+    if (w < 0 || (size_t)w >= sizeof(gap)) { return FIRC_ERR_INVAL; }
+    firc_err_t err = firc_ipt_register_chain_override(ipt, "filter", gchain);
+    if (err == FIRC_OK && !firc_ipt_staged(ipt, "filter", gap)) {
+        char unmarked[32], policy[32];
+        snprintf(unmarked, sizeof(unmarked), "0x0/0x%x", FIRC_MARK_HANDLED);
+        snprintf(policy, sizeof(policy), "0x%x/0x%x", FIRC_MARK_FIRMWARE, FIRC_MARK_FIRMWARE_MASK);
+        const char *fresh[] = {"-m", "mark", "--mark", unmarked, "-m", "conntrack", "--ctstate", "NEW", "-j", gap};
+        const char *stamped[] = {"-m", "mark", "--mark", unmarked, "-m", "connmark", "--mark", policy, "-m", "conntrack",
+                                 "--ctstate", "ESTABLISHED", "--ctdir", "ORIGINAL", "-j", gap};
+        err = firc_ipt_register_chain_override(ipt, "filter", gap);
+        if (err == FIRC_OK) { err = firc_ipt_insert(ipt, "filter", "FORWARD", 1, stamped, 16); }
+        if (err == FIRC_OK) { err = firc_ipt_insert(ipt, "filter", "FORWARD", 1, fresh, 10); }
+    }
+    const char *jump[] = {"-j", gchain};
+    return err == FIRC_OK ? firc_ipt_append(ipt, "filter", gap, jump, 2) : err;
+}
+
+firc_err_t firc_ipset_to_link_build_gap(firc_ipt_t *ipt, const char *chain_name, const firc_fakeip_snapshot_t *snap,
+                                        const char *group_id, const firc_ipv4_subnet_t *v4, size_t n4,
+                                        const firc_ipv6_subnet_t *v6, size_t n6, const firc_nf_devices_t *dev,
+                                        const firc_nf_wans_t *wans, const firc_nf_nets_t *nets) {
+    if (!ipt) { return FIRC_OK; }
     bool is6 = firc_ipt_proto(ipt) == FIRC_IPT_PROTO_IPV6;
-    size_t n = is6 ? n6 : n4;
-    const firc_ipv4_subnet_t *f4 = is6 ? NULL : v4;
-    const firc_ipv6_subnet_t *f6 = is6 ? v6 : NULL;
-    if (n == 0) { return FIRC_OK; }
-    bool any_bare = false;
-    for (size_t i = 0; i < n; i++) {
-        if ((is6 ? v6[i].proto : v4[i].proto) == 0 && firc_ports_text(is6 ? v6[i].ports : v4[i].ports)[0] != '\0') {
-            return FIRC_ERR_INVAL;
-        }
-        any_bare = any_bare || (is6 ? firc_subnet6_is_bare(&v6[i], nets) : firc_subnet4_is_bare(&v4[i], nets));
+    bool named = snap != NULL && group_id != NULL;
+    size_t chunks[2] = {0, 0};
+    if (named) { firc_fakeip_snapshot_walk_chunks(snap, group_id, count_chunk, chunks); }
+    if (chunks[is6] == 0 && (is6 ? n6 : n4) == 0) { return FIRC_OK; }
+    bool with_dev = dev != NULL && dev->active;
+    char gchain[128], dchain[128];
+    int w = snprintf(gchain, sizeof(gchain), "%s%s", chain_name, FIRC_GAP_GROUP_SUFFIX);
+    if (w < 0 || (size_t)w >= sizeof(gchain) ||
+        firc_ipset_to_link_devices_chain_of(chain_name, dchain, sizeof(dchain)) != FIRC_OK) {
+        return FIRC_ERR_INVAL;
     }
-    for (size_t i = 0; wans != NULL && i < wans->n; i++) {
-        const char *in[] = {"-i", wans->name[i], "-j", "RETURN"};
-        firc_err_t err = firc_ipt_append(ipt, "mangle", chain_name, in, 4);
-        if (err != FIRC_OK) { return err; }
-    }
-    firc_err_t err = FIRC_OK;
-    if (firc_ipt_has(ipt, "addrtype")) {
-        const char *local[] = {"-m", "addrtype", "--dst-type", "LOCAL", "-j", "RETURN"};
-        err = firc_ipt_append(ipt, "mangle", chain_name, local, 6);
-        if (err != FIRC_OK) { return err; }
-    }
-    const char *jump = with_dev ? dchain : NULL;
-    if (any_bare) {
-        char set[FIRC_SET_NAME_MAX];
-        err = firc_ipset_to_link_set_name_of(chain_name, is6 ? 6 : 4, false, set, sizeof(set));
-        if (err != FIRC_OK) { return err; }
-        const char *dst[] = {"-m", "set", "--match-set", set, "dst"};
-        err = emit_subnet_rule(ipt, chain_name, NULL, 0, dst, 5, 0, "", mark_str, jump);
-        if (err != FIRC_OK) { return err; }
-    }
-    err = emit_singles(ipt, chain_name, f4, f6, n, nets, false, mark_str, jump);
-    if (err == FIRC_OK) { err = emit_net_returns(ipt, chain_name, f4, f6, n, nets); }
-    if (err == FIRC_OK) { err = emit_singles(ipt, chain_name, f4, f6, n, nets, true, mark_str, jump); }
-    return err;
+    const spot_t devices = {.ipt = ipt, .table = "filter", .chain = dchain};
+    firc_err_t err = with_dev ? emit_devices_chain(&devices, dev) : FIRC_OK;
+    if (err == FIRC_OK) { err = open_gap(ipt, gchain); }
+    if (err != FIRC_OK) { return err; }
+    chunk_emit_t e = {
+        .at = {.ipt = ipt, .table = "filter", .chain = gchain, .jump = with_dev ? dchain : NULL},
+        .want_family = is6 ? FIRC_FAM_V6 : FIRC_FAM_V4,
+        .err = FIRC_OK,
+    };
+    if (named) { firc_fakeip_snapshot_walk_chunks(snap, group_id, emit_chunk_rule, &e); }
+    return e.err != FIRC_OK ? e.err : build_subnets(&e.at, chain_name, v4, n4, v6, n6, wans, nets);
 }
 
 firc_err_t firc_ipset_to_link_build_subnet_rules(firc_ipt_t *ipt, const char *chain_name,

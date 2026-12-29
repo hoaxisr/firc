@@ -31,6 +31,9 @@ static inline bool firc_mark_is_firmware(uint32_t mark) {
 /* The egress dispatch chain, shared by every routed group, is `<prefix>` + this. */
 #define FIRC_EGRESS_CHAIN_SUFFIX "EGRESS"
 
+#define FIRC_GAP_CHAIN_SUFFIX "GAP"
+#define FIRC_GAP_GROUP_SUFFIX "G"
+
 /* Field 0 means no group; past 255 a group is refused, never wrapped. */
 #define FIRC_MARK_MAX_GROUPS 255u
 
