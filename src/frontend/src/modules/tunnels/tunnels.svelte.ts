@@ -1,8 +1,9 @@
 import { fetchInterfaces, interfaces } from "../../data/interfaces.svelte";
 import { t } from "../../data/locale.svelte";
 import { settings } from "../settings/settings.svelte";
-import { loadStrategies } from "./strategies.svelte";
+import { loadStrategies, strategiesFresh } from "./strategies.svelte";
 
+import { changes } from "../../data/changes";
 import type {
   DesyncGroup,
   DesyncKey,
@@ -39,6 +40,7 @@ import {
 } from "./tunnels-data";
 
 export const STATE_POLL_MS = 2000 as const;
+const STRATEGY_COUNTS_MS = 10_000 as const;
 const STATE_TIMEOUT_MS = 4000 as const;
 const MEMORY_TIMEOUT_MS = 10000 as const;
 
@@ -64,7 +66,7 @@ export class TunnelsStore {
   #desyncBusy = new Map<string, symbol>();
   #dispose: (() => void) | null = null;
   #active = false;
-  #timer: ReturnType<typeof setInterval> | null = null;
+  #unwatch: (() => void)[] = [];
   #seq = 0;
   #taken = 0;
   #pollFailing = false;
@@ -474,14 +476,14 @@ export class TunnelsStore {
     }
   }
 
-  pollState = async (): Promise<void> => {
+  pollState = async (): Promise<boolean> => {
     const seq = ++this.#seq;
     try {
       const answer = await fetcher.get<{ tunnels?: TunnelState[] }>("/tunnels/state", {
         quiet: true,
         signal: AbortSignal.timeout(STATE_TIMEOUT_MS),
       });
-      if (seq <= this.#taken) return;
+      if (seq <= this.#taken) return true;
       this.#taken = seq;
       this.states = answer?.tunnels ?? [];
       this.statesAt = performance.now();
@@ -489,6 +491,7 @@ export class TunnelsStore {
       this.#followSwitches();
       if (this.#pollFailing) console.info("Tunnel state polls answer again");
       this.#pollFailing = false;
+      return true;
     } catch (error) {
       if (!this.#pollFailing) {
         console.error(
@@ -497,36 +500,41 @@ export class TunnelsStore {
         );
       }
       this.#pollFailing = true;
+      return false;
     }
   };
 
   onVisibility = () => {
-    if (!this.#active) return;
-    if (document.visibilityState === "visible") {
-      void this.pollState();
-      this.#refreshStrategies();
-      this.#arm();
-    } else {
-      this.#disarm();
-    }
+    this.polling = this.#active && document.visibilityState === "visible";
   };
 
-  #refreshStrategies() {
-    if (this.data.some((tunnel) => tunnel.desync)) void loadStrategies(true);
-  }
+  #refreshStrategies = async (): Promise<boolean> => {
+    if (!this.data.some((tunnel) => tunnel.desync)) return true;
+    await loadStrategies(true);
+    return strategiesFresh();
+  };
 
   #arm() {
-    this.#disarm();
-    this.#timer = setInterval(() => {
-      void this.pollState();
-      this.#refreshStrategies();
-    }, STATE_POLL_MS);
-    this.polling = true;
+    this.#unwatch = [
+      changes.watch({
+        part: "tunnels",
+        read: this.pollState,
+        pollMs: STATE_POLL_MS,
+        tickMs: STATE_POLL_MS,
+      }),
+      changes.watch({
+        part: "strategies",
+        read: this.#refreshStrategies,
+        pollMs: STATE_POLL_MS,
+        tickMs: STRATEGY_COUNTS_MS,
+        gapMs: STATE_POLL_MS,
+      }),
+    ];
   }
 
   #disarm() {
-    if (this.#timer !== null) clearInterval(this.#timer);
-    this.#timer = null;
+    for (const off of this.#unwatch) off();
+    this.#unwatch = [];
     this.polling = false;
   }
 
@@ -540,8 +548,9 @@ export class TunnelsStore {
       return;
     }
     document.addEventListener("visibilitychange", this.onVisibility);
-    if (document.visibilityState === "visible") this.#arm();
-    const first = document.visibilityState === "visible" ? this.pollState() : Promise.resolve();
+    this.#arm();
+    this.onVisibility();
+    const first = this.polling ? this.pollState() : Promise.resolve();
     const headers =
       this.headerDefaults.length === 0 ? this.loadHeaderDefaults() : Promise.resolve();
     if (!this.loaded && !this.dirty) await this.load();

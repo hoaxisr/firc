@@ -1,8 +1,9 @@
 import { t } from "../../data/locale.svelte";
 
+import { changes } from "../../data/changes";
 import type { TunnelSpeedState } from "../../types";
 import { toast } from "../../utils/events";
-import { fetcher, HttpError } from "../../utils/fetcher";
+import { fetcher, HttpError, READ_MS } from "../../utils/fetcher";
 
 const POLL_MS = 1000;
 const FAILS_MAX = 4;
@@ -36,6 +37,7 @@ class SpeedTest {
   #inflight: AbortController | null = null;
   #fails = 0;
   #active = false;
+  #unwatch = () => {};
 
   get busy(): boolean {
     return Boolean(this.state?.running);
@@ -51,16 +53,20 @@ class SpeedTest {
     this.#active = active;
     if (active) {
       document.addEventListener("visibilitychange", this.#onVisibility);
-      void this.load();
+      this.#unwatch = changes.watch({
+        part: "speedtest",
+        read: () => this.load(),
+        first: true,
+      });
     } else {
       document.removeEventListener("visibilitychange", this.#onVisibility);
+      this.#unwatch();
       this.#stop();
     }
   }
 
   #onVisibility = () => {
     if (document.hidden) this.#stop();
-    else void this.load();
   };
 
   #adopt(next: TunnelSpeedState) {
@@ -83,25 +89,32 @@ class SpeedTest {
       this.#timer = setTimeout(() => void this.load(), ms);
   }
 
-  async load(): Promise<void> {
+  async load(): Promise<boolean> {
     this.#inflight?.abort();
     const ctl = new AbortController();
     this.#inflight = ctl;
+    const late = setTimeout(() => ctl.abort(), READ_MS);
     try {
       const next = await fetcher.get<TunnelSpeedState>("/tunnels/speedtest", {
         quiet: true,
         signal: ctl.signal,
       });
-      if (!ctl.signal.aborted) this.#adopt(next);
+      if (this.#inflight === ctl) this.#adopt(next);
+      return true;
     } catch {
-      if (ctl.signal.aborted) return;
-      if (++this.#fails < FAILS_MAX) return void this.#schedule(POLL_MS * 2 ** this.#fails);
+      if (this.#inflight !== ctl) return true;
+      if (++this.#fails < FAILS_MAX) {
+        this.#schedule(POLL_MS * 2 ** this.#fails);
+        return false;
+      }
       if (this.state?.running) {
         this.#lost = this.state.running;
         this.state = { ...this.state, running: null };
       }
       this.#schedule(RETRY_MS);
+      return false;
     } finally {
+      clearTimeout(late);
       if (this.#inflight === ctl) this.#inflight = null;
     }
   }
@@ -134,6 +147,7 @@ class SpeedTest {
       toast.info(t("Speed test cancelled"));
     } catch {
       toast.error(t("Request failed"));
+      void this.load();
     }
   }
 

@@ -986,6 +986,27 @@ app.use(`${API_BASE}/*`, async (c, next) => {
   await next();
 });
 
+let WRITES = 0;
+app.use("*", async (c, next) => {
+  await next();
+  if (c.req.method !== "GET" && c.res.ok) WRITES++;
+});
+
+app.get(`${API_BASE}/system/changes`, (c) =>
+  streamSSE(c, async (stream) => {
+    const every = "groups,tunnels,autolist,journal,capture,speedtest,strategies,settings";
+    const asked = (c.req.query("parts") ?? every).split(",");
+    let seen = WRITES;
+    await stream.writeSSE({ data: JSON.stringify({ changed: [] }) });
+    for (let n = 1; !stream.aborted; n++) {
+      await stream.sleep(1000);
+      const changed = seen !== WRITES ? asked : n % 5 === 0 ? asked.slice(0, 4) : [];
+      seen = WRITES;
+      if (changed.length > 0) await stream.writeSSE({ data: JSON.stringify({ changed }) });
+    }
+  }),
+);
+
 app.get(`${API_BASE}/auth`, async (c) => {
   return c.json({ enabled: AUTH_ENABLED }, 200);
 });

@@ -1110,8 +1110,15 @@ test.describe("The dialog that finds strategies", () => {
   test("a page that comes back to the front looks at once", async ({ page }) => {
     const ui = await open(page);
     await expect.poll(() => ui.asked("GET", "/strategy-check").length).toBeGreaterThan(0);
+    const show = (state: string) =>
+      page.evaluate((value) => {
+        Object.defineProperty(document, "visibilityState", { value, configurable: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, state);
+    await show("hidden");
+    await page.waitForTimeout(3500);
     const before = ui.asked("GET", "/strategy-check").length;
-    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await show("visible");
     await expect
       .poll(() => ui.asked("GET", "/strategy-check").length, { timeout: 2000 })
       .toBeGreaterThan(before);

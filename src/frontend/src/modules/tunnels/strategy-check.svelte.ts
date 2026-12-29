@@ -338,7 +338,7 @@ export class StrategyImport extends StrategyRun {
     if (id) void this.#inLine(() => haltCheck(id)).catch(() => {});
   }
 
-  open = (): Promise<void> => this.look();
+  open = (): Promise<unknown> => this.look();
 
   close() {
     clearTimeout(this.#parseTimer);
@@ -348,8 +348,8 @@ export class StrategyImport extends StrategyRun {
     this.#drop();
   }
 
-  poll(): Promise<void> {
-    return this.running || this.other ? this.look() : Promise.resolve();
+  async poll(): Promise<void> {
+    if (this.running || this.other) await this.look();
   }
 
   protected read = async (now: StrategyCheckRes) => () => this.#take(now);

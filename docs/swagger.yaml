@@ -4806,11 +4806,12 @@ paths:
 
 
         `groups` -- the groups and all their settings, `live` and
-        `liveReason`, the active interface, the states of an interface list,
-        the resolver and why it last failed, the progress and result of a
-        list sync, and, while a rule has a strategy, what its `strategyError`
-        depends on: the desync tunnels, the strategies they lost and, for a
-        `user:` strategy, any change of the strategy files.
+        `liveReason`, why the netfilter rules are not written, the active
+        interface, the states of an interface list, the resolver and why it
+        last failed, the progress and result of a list sync, and, while a rule
+        has a strategy, what its `strategyError` depends on: the desync
+        tunnels, the strategies they lost and, for a `user:` strategy, any
+        change of the strategy files.
 
 
         `tunnels` -- the tunnels' configuration and status, nodes up and down,
@@ -4857,7 +4858,7 @@ paths:
         `{"changed":[]}`. Nothing from before is replayed: after a reconnect
         read everything once. Events come at most once a second, and the
         changes in between fold into one. A line starting with `:` is a
-        comment; one is sent after 25 seconds without an event to keep the
+        comment; one is sent after 10 seconds without an event to keep the
         connection open through a proxy.
 
 

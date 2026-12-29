@@ -967,8 +967,10 @@ test("a pending stats probe reads every 2 s and slows down after its result", as
   await row.getByRole("button", { name: "Won't open" }).click();
   await expect(row.locator(".spin")).toBeVisible();
   let before = autolistReads(fake);
-  await page.clock.runFor(10_000);
-  await expect.poll(() => autolistReads(fake) - before).toBeGreaterThanOrEqual(5);
+  for (let n = 1; n <= 5; n++) {
+    await page.clock.runFor(2_000);
+    await expect.poll(() => autolistReads(fake) - before).toBeGreaterThanOrEqual(n);
+  }
   await page.waitForTimeout(300);
   expect(autolistReads(fake) - before).toBeLessThanOrEqual(6);
 
@@ -977,8 +979,10 @@ test("a pending stats probe reads every 2 s and slows down after its result", as
   await expect(row).toContainText("opened with a short answer (3 KB)");
   await page.waitForTimeout(300);
   before = autolistReads(fake);
-  await page.clock.runFor(10_000);
-  await page.waitForTimeout(300);
+  for (let n = 0; n < 5; n++) {
+    await page.clock.runFor(2_000);
+    await page.waitForTimeout(100);
+  }
   expect(autolistReads(fake) - before).toBeLessThanOrEqual(2);
 });
 

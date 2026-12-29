@@ -46,6 +46,10 @@ export abstract class StrategyRun extends StrategyPicks {
     return this.check !== null && !this.running;
   }
 
+  protected get missed(): boolean {
+    return this.#misses > 0;
+  }
+
   get silent(): boolean {
     return this.#misses >= SILENT_POLLS;
   }
@@ -71,21 +75,23 @@ export abstract class StrategyRun extends StrategyPicks {
     if (this.wait > 0) this.#timer = setTimeout(() => void this.look(), this.wait);
   }
 
-  async look(): Promise<void> {
-    if (this.asleep) return;
+  async look(): Promise<boolean> {
+    if (this.asleep) return true;
     this.outdate();
     const asked = this.#polled;
     try {
       const now = await ask<StrategyCheckRes>("/strategy-check");
       const take = await this.read(now);
-      if (asked !== this.#polled) return;
+      if (asked !== this.#polled) return true;
       this.#misses = 0;
       const heard = `${now.id} ${now.state}`;
       if (heard !== this.#heard) this.problem = null;
       this.#heard = heard;
       take();
+      return true;
     } catch {
       if (asked === this.#polled) this.#misses++;
+      return false;
     } finally {
       if (asked === this.#polled) this.#arm();
     }

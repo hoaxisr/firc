@@ -56,6 +56,7 @@ if (processObj) {
 }
 const { GroupsStore } = await import("../../src/modules/groups/groups.svelte");
 const { fetcher } = await import("../../src/utils/fetcher");
+const { changes } = await import("../../src/data/changes");
 if (processObj) {
   if (originalProcessEnvDescriptor) {
     Object.defineProperty(processObj, "env", originalProcessEnvDescriptor);
@@ -1216,6 +1217,53 @@ describe("GroupsStore live state, fix round 1", () => {
       await store.pollLive();
       assert.strictEqual(store.noAnswer, false, "the next answer clears it");
     } finally {
+      (Date as any).now = realNow;
+      stub.restore();
+    }
+  });
+
+  it("a quiet live stream keeps the last answer fresh", async () => {
+    const id = "11ve0104";
+    const realNow = Date.now;
+    let clock = 3_000_000;
+    (Date as any).now = () => clock;
+    let failing = false;
+    const stub = installFetchStub({
+      "/groups": () =>
+        failing ? { __status: 502, __body: { error: "gone" } } : liveAnswer([{ id, live: true }]),
+      "/system/netfilter": { ok: true },
+    });
+    try {
+      const store = new GroupsStore();
+      seed(store, [makeGroup(id)]);
+      changes.heardAt = clock;
+      assert.strictEqual(store.checkedAt, 0, "the stream alone is not an answer");
+      await store.pollLive();
+      assert.strictEqual(store.checkedAt, 3_000_000);
+
+      changes.heardAt = 3_600_000;
+      assert.strictEqual(store.checkedAt, 3_600_000, "ten quiet minutes");
+
+      changes.liveAt = 3_600_000;
+      assert.strictEqual(
+        store.checkedAt,
+        3_000_000,
+        "a new stream knows nothing of the old answer",
+      );
+      changes.liveAt = 0;
+
+      failing = true;
+      clock = 3_605_000;
+      await store.pollLive();
+      assert.strictEqual(store.noAnswer, false, "heard 5 s ago");
+      changes.heardAt = 3_606_000;
+      assert.strictEqual(store.checkedAt, 3_600_000, "a failed read is not vouched for");
+      clock = 3_616_000;
+      await store.pollLive();
+      assert.strictEqual(store.noAnswer, true, "16 s after the last good word");
+    } finally {
+      changes.heardAt = 0;
+      changes.liveAt = 0;
       (Date as any).now = realNow;
       stub.restore();
     }

@@ -91,18 +91,15 @@ class Journal {
 
 export const journal = new Journal();
 
-/* One poll at a time: two polls on the same cursor append the same page twice. */
 let inflight = false;
 
-export async function pollEvents() {
-  if (inflight) return;
+export async function pollEvents(): Promise<boolean> {
+  if (inflight) return false;
   inflight = true;
   let catchingUp = journal.cursor === 0;
   try {
     for (;;) {
-      const data = await fetcher.get<EventsRes>(`/system/events?since=${journal.cursor}`, {
-        quiet: true,
-      });
+      const data = await fetcher.read<EventsRes>(`/system/events?since=${journal.cursor}`);
       journal.failed = false;
       if (journal.boot !== "" && data.boot !== journal.boot) {
         journal.boot = data.boot;
@@ -119,11 +116,12 @@ export async function pollEvents() {
         journal.events = trimHeld(journal.events.concat(data.events));
         noteGroups(data.events);
       }
-      if (data.events.length < PAGE) return;
+      if (data.events.length < PAGE) return true;
     }
   } catch (error) {
     console.error("Failed to fetch the journal:", error);
     journal.failed = true;
+    return false;
   } finally {
     inflight = false;
   }

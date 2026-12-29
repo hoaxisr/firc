@@ -25,6 +25,7 @@
   import OwnStrategy from "./StrategyRow.svelte";
 
   import { ChevronRight } from "../../../components/ui/icons";
+  import { changes } from "../../../data/changes";
   import { draggable, droppable, type Edge } from "../../../lib/dnd";
   import type { StrategyFile, StrategyRow } from "../../../types";
   import { HttpError } from "../../../utils/fetcher";
@@ -45,6 +46,7 @@
   import { orderAfterDrop } from "../tunnel-editor";
 
   const SAID_MS = 5000;
+  const SEARCH_GAP_MS = 3000;
 
   let { active, tunnels }: { active: boolean; tunnels: SearchTunnel[] } = $props();
 
@@ -82,6 +84,12 @@
     untrack(() => search.watch(front));
     return () => search.watch("off");
   });
+
+  $effect(() =>
+    untrack(() =>
+      changes.watch({ part: "strategies", read: () => search.look(), gapMs: SEARCH_GAP_MS }),
+    ),
+  );
 
   const hunt = $derived.by(() => {
     if (search.running) return searchLine(search.check!, search.check!.found ?? 0, t);
@@ -390,7 +398,6 @@
   onfocusin={(event) => {
     if (event.target !== owed?.was) owed = null;
   }}
-  onvisibilitychange={() => void search.look()}
 />
 
 <section class="sec" bind:this={section} aria-labelledby="strategies-title" data-strategies>

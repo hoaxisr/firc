@@ -43,6 +43,12 @@ static uint64_t stamp_list(uint64_t h, const firc_group_list_t *l)
     return firc_stamp_num(firc_stamp_num(h, l->sync_progress.bytes), l->sync_progress.lines);
 }
 
+uint64_t firc_changes_health(uint64_t h, const firc_nfcommit_health_t *health)
+{
+    h = firc_stamp_num(h, (uint64_t)health->first_pending << 1 | health->failing);
+    return firc_stamp_num(firc_stamp_num(h, (uint64_t)health->err), (uint64_t)health->since);
+}
+
 uint64_t firc_changes_resolver(uint64_t h, const firc_app_resolver_info_t *info)
 {
     h = firc_stamp_num(firc_stamp_num(h, (uint64_t)info->source), info->n_servers);
@@ -137,7 +143,9 @@ static uint64_t stamp_pins(uint64_t h, const firc_changes_ctx_t *ctx, const firc
 
 static uint64_t groups_stamp(const firc_changes_ctx_t *ctx)
 {
-    uint64_t h = FIRC_STAMP_START;
+    firc_nfcommit_health_t health;
+    firc_app_netfilter_health(ctx->app, &health);
+    uint64_t h = firc_changes_health(FIRC_STAMP_START, &health);
     size_t n = firc_app_user_group_count(ctx->app);
     bool pins = false;
     bool files = false;

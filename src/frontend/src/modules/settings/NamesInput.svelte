@@ -20,6 +20,7 @@
 
   let text = $state("");
   let editing = $state(false);
+  let before = "";
   $effect(() => {
     if (!editing) text = values.join("\n");
   });
@@ -33,10 +34,13 @@
   {placeholder}
   rows={Math.min(8, Math.max(3, values.length + 1))}
   bind:value={text}
-  onfocus={() => (editing = true)}
+  onfocus={() => {
+    editing = true;
+    before = text;
+  }}
   onblur={() => {
     editing = false;
-    onchange(parseNames(text));
+    if (text !== before) onchange(parseNames(text));
   }}
 ></textarea>
 

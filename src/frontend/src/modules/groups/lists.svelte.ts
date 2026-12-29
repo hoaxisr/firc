@@ -84,6 +84,7 @@ type FullList = {
 
 export const LIST_SWITCH_MAX = 10000;
 const FULL_PAGE = 500;
+const SYNC_STREAMS = 2;
 
 export type ListSwitchState = {
   state: "on" | "off" | "mixed" | "none";
@@ -123,6 +124,8 @@ export class ListsController {
   #syncFollows = new Map<string, Promise<void>>();
 
   #syncAborts = new Map<string, AbortController>();
+  #streams = 0;
+  #waiting = new Map<AbortController, { groupId: string; go: () => void }>();
 
   #followedUrl = new Map<string, string>();
 
@@ -833,6 +836,31 @@ export class ListsController {
   }
 
   async #readSyncStream(groupId: string, abort: AbortController): Promise<boolean> {
+    if (this.#streams >= SYNC_STREAMS) {
+      await new Promise<void>((go) => {
+        this.#waiting.set(abort, { groupId, go });
+        abort.signal.addEventListener("abort", () => go());
+      });
+      this.#waiting.delete(abort);
+    }
+    this.#streams++;
+    try {
+      return await this.#followStream(groupId, abort);
+    } finally {
+      this.#streams--;
+      if (this.#streams < SYNC_STREAMS) this.#waiting.values().next().value?.go();
+    }
+  }
+
+  passWaiting(records: { id: string; lists?: { sync?: { state?: string } }[] }[]) {
+    for (const { groupId, go } of this.#waiting.values()) {
+      const lists = records.find(({ id }) => id === groupId)?.lists ?? [];
+      const queued = lists.some(({ sync }) => sync?.state === "queued");
+      if (!queued || lists.some(({ sync }) => sync?.state === "fetching")) go();
+    }
+  }
+
+  async #followStream(groupId: string, abort: AbortController): Promise<boolean> {
     if (this.#stopped || abort.signal.aborted) return true;
 
     const headers: Record<string, string> = {};

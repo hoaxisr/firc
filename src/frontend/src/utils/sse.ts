@@ -2,7 +2,10 @@ export type SseEvent = { event: string; data: string };
 
 const LINE_BREAK = /\r\n|\n|\r/;
 
-export async function* readEvents(response: Response): AsyncGenerator<SseEvent> {
+export async function* readEvents(
+  response: Response,
+  onBytes?: () => void,
+): AsyncGenerator<SseEvent> {
   const body = response.body;
   if (!body) return;
 
@@ -38,7 +41,6 @@ export async function* readEvents(response: Response): AsyncGenerator<SseEvent> 
     for (;;) {
       const match = LINE_BREAK.exec(buffer);
       if (!match) return;
-      /* A trailing \r is held: its \n may start the next chunk. */
       if (!final && match[0] === "\r" && match.index === buffer.length - 1) return;
       field(buffer.slice(0, match.index));
       buffer = buffer.slice(match.index + match[0].length);
@@ -49,6 +51,7 @@ export async function* readEvents(response: Response): AsyncGenerator<SseEvent> 
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      onBytes?.();
       buffer += decoder.decode(value, { stream: true });
       consume(false);
       while (ready.length > 0) yield ready.shift() as SseEvent;

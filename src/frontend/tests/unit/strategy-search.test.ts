@@ -1,6 +1,7 @@
 import assert from "node:assert";
 import { afterEach, beforeEach, describe, it } from "jsr:@std/testing@1.0.19/bdd";
 
+import { Clock, realClear, realTimeout, settle } from "../mocks/clock";
 import { installSvelteRunesMocks } from "../mocks/setup-svelte-runes";
 
 installSvelteRunesMocks();
@@ -18,46 +19,13 @@ Object.defineProperty(globalThis, "localStorage", {
   writable: true,
 });
 
+const { changes } = await import("../../src/data/changes");
 const { StrategySearch } = await import("../../src/modules/tunnels/strategy-search.svelte");
 const { slows } = await import("../../src/modules/tunnels/strategies.ts");
 const { strategies } = await import("../../src/modules/tunnels/strategies.svelte");
 
 type Json = Record<string, any>;
 type Call = { method: string; path: string; body?: any; signal?: AbortSignal };
-
-const realTimeout = globalThis.setTimeout;
-const realClear = globalThis.clearTimeout;
-const settle = () => new Promise((resolve) => realTimeout(resolve, 0));
-
-class Clock {
-  now = 0;
-  #n = 0;
-  #due = new Map<number, { at: number; run: () => void }>();
-  constructor() {
-    (globalThis as any).setTimeout = (run: () => void, ms = 0) => {
-      this.#due.set(++this.#n, { at: this.now + ms, run });
-      return this.#n;
-    };
-    (globalThis as any).clearTimeout = (id: number) => void this.#due.delete(id);
-  }
-  get waiting() {
-    return this.#due.size;
-  }
-  async pass(ms: number) {
-    const end = this.now + ms;
-    for (;;) {
-      const next = [...this.#due].filter(([, d]) => d.at <= end).sort((a, b) => a[1].at - b[1].at);
-      if (next.length === 0) break;
-      const [id, { at, run }] = next[0];
-      this.#due.delete(id);
-      this.now = at;
-      run();
-      await settle();
-    }
-    this.now = end;
-    await settle();
-  }
-}
 
 const refuse = (status: number, body: Json) => ({ __status: status, body });
 
@@ -667,6 +635,36 @@ describe("the search for strategies", () => {
     await Promise.all(old);
     assert.strictEqual(fails.length, 4);
     assert.strictEqual(search.silent, false);
+  });
+
+  it("a look that did not get the finds says so, and the next one gets them", async () => {
+    const search = await opened();
+    answers["GET /strategy-check"] = done({ found: 1 });
+    answers["GET /strategy-finds"] = refuse(502, { error: "bad gateway" });
+    assert.strictEqual(await search.look(), false);
+    answers["GET /strategy-finds"] = hunted([find("a", 1, 3, 100)]);
+    assert.strictEqual(await search.look(), true);
+    assert.deepStrictEqual([search.unread, search.finds.found.length], [false, 1]);
+  });
+
+  it("a dialog opened on a live stream asks again after a failure, and then rests", async () => {
+    changes.live = true;
+    try {
+      answers["GET /strategy-check"] = done({ found: 1 });
+      answers["GET /strategy-finds"] = refuse(502, { error: "bad gateway" });
+      const search = new StrategySearch();
+      search.watch("dialog");
+      await settle();
+      assert.strictEqual(search.finds.found.length, 0);
+      answers["GET /strategy-finds"] = hunted([find("a", 1, 3, 100)]);
+      await clock.pass(10_000);
+      assert.strictEqual(search.finds.found.length, 1);
+      const before = asked("GET", "/strategy-check").length;
+      await clock.pass(600_000);
+      assert.strictEqual(asked("GET", "/strategy-check").length, before);
+    } finally {
+      changes.live = false;
+    }
   });
 
   it("two presses start one search", async () => {

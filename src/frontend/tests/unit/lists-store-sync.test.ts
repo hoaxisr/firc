@@ -331,6 +331,88 @@ describe("a group's list, synced over its event stream", () => {
     }
   });
 
+  const syncing = async (
+    ids: string[],
+    run: (at: {
+      store: any;
+      streams: ReturnType<typeof syncStreams>;
+      follows: Promise<void>[];
+      opened: () => string[];
+    }) => Promise<void>,
+  ) => {
+    const streams = syncStreams();
+    const stub = installFetchStub(
+      Object.fromEntries(
+        ids.map((id) => [
+          `/groups/${id}/sync/events`,
+          (init: Init) => ({ body: streams.body(init.signal) }),
+        ]),
+      ),
+    );
+    const opened = () =>
+      stub.calls.filter((path) => path.endsWith("/sync/events")).map((path) => path.split("/")[2]);
+    try {
+      const store = new GroupsStore();
+      seed(
+        store,
+        ids.map((id) => makeGroup(id)),
+      );
+      await withWindowStub(async () => {
+        const follows = ids.map((id) => store.lists.followSync(id));
+        await run({ store, streams, follows, opened });
+        store.lists.destroy();
+        await Promise.all(follows);
+      });
+    } finally {
+      stub.restore();
+    }
+  };
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 20));
+  const [A, B, C, D] = ["5a000001", "5a000002", "5a000003", "5a000004"];
+
+  it("groups syncing at once hold two streams, the next gets the first free one", () =>
+    syncing([A, B, C, D], async ({ streams, follows, opened }) => {
+      const first = await streams.open(1);
+      await streams.open(2);
+      await pause();
+      assert.deepStrictEqual(opened(), [A, B]);
+      first.emit("done", listEvent(A, "idle", 0, {}));
+      first.close();
+      await follows[0];
+      await streams.open(3);
+      await pause();
+      assert.deepStrictEqual(opened(), [A, B, C]);
+    }));
+
+  it("a waiting group is asked about once its sync runs or is over", () =>
+    syncing([A, B, C, D], async ({ store, streams, opened }) => {
+      const record = (id: string, state: string) => ({ id, lists: [{ sync: { state } }] });
+      await streams.open(2);
+      store.lists.passWaiting([record(C, "queued"), record(D, "queued")]);
+      await pause();
+      assert.deepStrictEqual(opened(), [A, B]);
+      store.lists.passWaiting([record(C, "queued"), record(D, "idle")]);
+      await streams.open(3);
+      store.lists.passWaiting([record(C, "fetching")]);
+      await streams.open(4);
+      assert.deepStrictEqual(opened(), [A, B, D, C]);
+    }));
+
+  it("a group that stops waiting leaves its turn to the next", () =>
+    syncing([A, B, C, D], async ({ store, streams, follows, opened }) => {
+      const first = await streams.open(1);
+      await streams.open(2);
+      const next = { ...listRecord(C, "queued").lists[0], url: "https://example.com/other.txt" };
+      store.lists.adoptQueuedSync(C, next, true);
+      await follows[2];
+      first.emit("done", listEvent(A, "idle", 0, {}));
+      first.close();
+      await follows[0];
+      await streams.open(3);
+      await pause();
+      assert.deepStrictEqual(opened(), [A, B, D]);
+    }));
+
   it("a sync of an edited url leaves the url for the Save to write", async () => {
     const id = "a1b2c3e5";
     const next = `https://example.com/${id}-next.txt`;

@@ -53,16 +53,24 @@ export function take(res: SettingsRes) {
   settings.failed = false;
 }
 
-export async function loadSettings(): Promise<void> {
+export async function rereadSettings(): Promise<boolean> {
+  if (!settings.loaded) return true;
+  if (settings.saving || settings.restarting || settings.fieldError) return false;
+  return loadSettings();
+}
+
+export async function loadSettings(): Promise<boolean> {
   const gen = nextGeneration();
   try {
-    const res = await fetcher.get<SettingsRes>("/system/settings", { quiet: true });
-    if (gen !== generation) return;
+    const res = await fetcher.read<SettingsRes>("/system/settings");
+    if (gen !== generation) return false;
     take(res);
+    return true;
   } catch (error) {
-    if (gen !== generation) return;
+    if (gen !== generation) return false;
     console.error("Failed to load settings:", error);
     settings.failed = true;
+    return false;
   }
 }
 

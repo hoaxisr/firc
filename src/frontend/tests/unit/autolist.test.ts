@@ -10,6 +10,8 @@ const { autolistTip } = await import("../../src/utils/autolist-tip");
 const { latestResult, prefixContains, ruleCovering, ruleOf, whyClass, whyLabel } =
   await import("../../src/data/autolist.svelte");
 
+const { autolist, autolistState } = await import("../../src/data/autolist.svelte");
+
 const say = (key: string) => (ru as Record<string, string>)[key] ?? key;
 
 describe("whyClass", () => {
@@ -168,5 +170,39 @@ describe("autolistTip", () => {
 
   it("shows an unknown device by its address", () => {
     assert.match(tip([cand({ clients: ["192.168.1.9"] })]), /\(192\.168\.1\.9\)/);
+  });
+});
+
+describe("the automatic list, read twice at once", () => {
+  const answer = (domain: string) => ({
+    enabled: true,
+    candidates: [{ domain }],
+    probes: { running: null, results: [] },
+  });
+
+  async function race(first: number, second: number) {
+    const original = globalThis.fetch;
+    const waiting: ((domain: string) => void)[] = [];
+    (globalThis as any).fetch = () =>
+      new Promise((done) =>
+        waiting.push((domain) =>
+          done({ ok: true, status: 200, body: true, json: async () => answer(domain) }),
+        ),
+      );
+    try {
+      const reads = [autolist.poll(), autolist.poll()];
+      waiting[first](first === 0 ? "older" : "newer");
+      await reads[first];
+      waiting[second](second === 0 ? "older" : "newer");
+      const taken = await Promise.all(reads);
+      return { shown: (autolistState.data as any).candidates[0].domain, taken };
+    } finally {
+      globalThis.fetch = original;
+    }
+  }
+
+  it("shows the answer asked for last, in whatever order they come", async () => {
+    assert.deepStrictEqual(await race(0, 1), { shown: "newer", taken: [true, true] });
+    assert.deepStrictEqual(await race(1, 0), { shown: "newer", taken: [false, true] });
   });
 });

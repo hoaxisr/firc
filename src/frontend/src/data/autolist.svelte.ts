@@ -11,10 +11,11 @@ export const autolistState = $state({
   asked: {} as Record<string, number>,
 });
 
-let generation = 0;
+let asked = 0;
+let taken = 0;
 
-function take(data: AutolistRes) {
-  generation++;
+function take(data: AutolistRes, ticket = ++asked) {
+  taken = ticket;
   autolistState.data = data;
   autolistState.failed = false;
   for (const host of Object.keys(autolistState.asked)) {
@@ -129,16 +130,18 @@ export const autolist = {
     if (autolistState.data) return;
     await this.poll();
   },
-  async poll(): Promise<void> {
-    const gen = generation;
+  async poll(): Promise<boolean> {
+    const ticket = ++asked;
     try {
-      const data = await fetcher.get<AutolistRes>("/system/autolist", { quiet: true });
-      if (gen !== generation) return;
-      take(data);
+      const data = await fetcher.read<AutolistRes>("/system/autolist");
+      if (ticket < taken) return false;
+      take(data, ticket);
+      return true;
     } catch (error) {
-      if (gen !== generation) return;
+      if (ticket < taken) return false;
       console.error("Failed to read the automatic list:", error);
       autolistState.failed = true;
+      return false;
     }
   },
   async add(domain: string): Promise<void> {

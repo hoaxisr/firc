@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Popover } from "bits-ui";
-  import { onDestroy, onMount, untrack } from "svelte";
+  import { onMount, untrack } from "svelte";
 
   import Button from "../../components/ui/Button.svelte";
   import SearchClear from "../../components/ui/SearchClear.svelte";
@@ -27,6 +27,7 @@
   import UnopenedTab from "./UnopenedTab.svelte";
 
   import { Clear, Filter, Pause, Play, Search } from "../../components/ui/icons";
+  import { changes } from "../../data/changes";
   import { counted } from "../../utils/plural";
   import type { JournalView } from "../../utils/tab-path";
   import {
@@ -56,6 +57,7 @@
   }: { onRenderComplete?: () => void; active?: boolean; view?: JournalView } = $props();
 
   const POLL_MS = 2000;
+  const HIDDEN_MS = 30_000;
   const VIEWS: JournalView[] = ["events", "stats", "connections", "unopened", "capture"];
   const SOURCE_COLOR: Record<Source, string> = {
     fircd: "var(--src-fircd)",
@@ -73,8 +75,6 @@
   let query = $state("");
   let group = $state("");
   let cleared = $state<{ boot: string; seq: number; dropped: number } | null>(null);
-  let timer: ReturnType<typeof setInterval> | undefined;
-  let captureTimer: ReturnType<typeof setTimeout> | undefined;
   let pane = $state<HTMLDivElement | undefined>(undefined);
   let atEnd = true;
   let toolbarWidth = $state(0);
@@ -187,56 +187,67 @@
     if (pane) atEnd = pane.scrollHeight - pane.clientHeight - pane.scrollTop <= 4;
   }
 
-  function scheduleCaptureTick() {
-    if (captureTimer) clearTimeout(captureTimer);
-    captureTimer = setTimeout(() => void captureTick(), capture.running ? 2000 : 10000);
-  }
+  $effect(() =>
+    untrack(() =>
+      changes.watch({
+        part: "journal",
+        read: pollEvents,
+        first: true,
+        pollMs: POLL_MS,
+        gapMs: POLL_MS,
+        hiddenMs: HIDDEN_MS,
+      }),
+    ),
+  );
 
-  async function captureTick() {
-    await pollCapture();
-    scheduleCaptureTick();
-  }
+  $effect(() =>
+    untrack(() =>
+      changes.watch({
+        part: "capture",
+        read: pollCapture,
+        first: true,
+        pollMs: () => (capture.running ? 2000 : 10000),
+        tickMs: () => (capture.running ? 2000 : 0),
+      }),
+    ),
+  );
+  $effect(() => {
+    void capture.running;
+    untrack(() => changes.rearm("capture"));
+  });
 
   const autolistWanted = $derived(
     autolist.data?.enabled === true || view === "unopened" || autolist.asking,
   );
+  const autolistPollMs = $derived(
+    !autolistWanted ? 0 : autolist.busy ? AUTOLIST_BUSY_MS : AUTOLIST_REFRESH_MS,
+  );
+  const autolistTickMs = $derived(active && view === "unopened" ? AUTOLIST_REFRESH_MS : 0);
 
+  $effect(() =>
+    untrack(() =>
+      changes.watch({
+        part: "autolist",
+        read: () => autolist.poll(),
+        pollMs: () => autolistPollMs,
+        tickMs: () => autolistTickMs,
+      }),
+    ),
+  );
   $effect(() => {
-    if (!autolistWanted) return;
-    const timer = setInterval(
-      () => void autolist.poll(),
-      autolist.busy ? AUTOLIST_BUSY_MS : AUTOLIST_REFRESH_MS,
-    );
-    return () => clearInterval(timer);
+    void [autolistPollMs, autolistTickMs];
+    untrack(() => changes.rearm("autolist"));
   });
 
   $effect(() => {
-    if (active) untrack(() => void autolist.poll());
+    if (active) untrack(() => changes.read("autolist"));
   });
-
-  async function onCaptureStart() {
-    await startCapture();
-    scheduleCaptureTick();
-  }
-
-  async function onCaptureStop() {
-    await stopCapture();
-    scheduleCaptureTick();
-  }
 
   onMount(() => {
     void ensureKnownGroups();
     void fetchHosts();
-    void pollEvents();
-    timer = setInterval(() => void pollEvents(), POLL_MS);
-    void captureTick();
-    if (!active) void autolist.poll();
+    if (!active) changes.read("autolist");
     onRenderComplete?.();
-  });
-
-  onDestroy(() => {
-    if (timer) clearInterval(timer);
-    if (captureTimer) clearTimeout(captureTimer);
   });
 
   $effect(() => {
@@ -513,8 +524,8 @@
       clock={captureClock}
       {stamp}
       row={eventRow}
-      onStart={() => void onCaptureStart()}
-      onStop={() => void onCaptureStop()}
+      onStart={() => void startCapture()}
+      onStop={() => void stopCapture()}
     />
   {:else if view === "connections"}
     <ConnectionsTab active={active && view === "connections"} {narrow} />

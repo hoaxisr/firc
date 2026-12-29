@@ -7,6 +7,7 @@ import { ChangeTracker } from "../../utils/change-tracker.svelte";
 import { ask } from "../../utils/confirm.svelte";
 import { listKey, ListsController } from "./lists.svelte";
 
+import { changes } from "../../data/changes";
 import { answerMode, answersItself, DNS, type AnswerMode } from "../../data/iface-choices";
 import {
   DEFAULT_RESOLVE,
@@ -62,6 +63,8 @@ const IMPORT_RULES_CHUNK_SIZE = 300 as const;
 const IMPORT_GROUPS_CLONE_CHUNK_SIZE = 20 as const;
 const IMPORT_GROUPS_INSERT_CHUNK_SIZE = 25 as const;
 const LIVE_POLL_MS = 5000 as const;
+const LIVE_TICK_MS = 30_000 as const;
+const LIVE_GAP_MS = 2000 as const;
 /* One poll's longest wait for an answer, under LIVE_POLL_MS. */
 const LIVE_TIMEOUT_MS = 4000 as const;
 /* Three polls missed: the daemon's last word is no longer vouched for. */
@@ -705,15 +708,20 @@ export class GroupsStore {
 
   #live = $state<Record<string, GroupLive>>({});
   netfilter = $state<NetfilterState | null>(null);
-  checkedAt = $state(0);
+  #answeredAt = $state(0);
   noAnswer = $state(false);
-  #liveTimer: ReturnType<typeof setInterval> | null = null;
   #livePolling = false;
   #pollFailing = false;
-  /* An answer is taken only if its ticket beats the last taken: a PUT's can land after a later poll's. */
   #liveSeq = 0;
   #liveTaken = 0;
   #netfilterTaken = 0;
+  #unwatch = () => {};
+
+  get checkedAt(): number {
+    const vouched = this.#answeredAt > 0 && this.#answeredAt >= changes.liveAt;
+    if (!vouched || this.#pollFailing) return this.#answeredAt;
+    return Math.max(this.#answeredAt, changes.heardAt);
+  }
 
   liveOf(groupId: string): GroupLive | undefined {
     return this.#live[groupId];
@@ -738,7 +746,7 @@ export class GroupsStore {
       if (live) next[record.id] = live;
     }
     this.#live = next;
-    this.checkedAt = ticket.sentAt;
+    this.#answeredAt = ticket.sentAt;
     this.noAnswer = false;
   }
 
@@ -750,8 +758,8 @@ export class GroupsStore {
     );
   }
 
-  pollLive = async () => {
-    if (this.#livePolling) return;
+  pollLive = async (): Promise<boolean> => {
+    if (this.#livePolling) return false;
     this.#livePolling = true;
     const ticket = this.#liveTicket();
     const opts = { quiet: true, signal: AbortSignal.timeout(LIVE_TIMEOUT_MS) };
@@ -762,50 +770,33 @@ export class GroupsStore {
       ]);
       this.#takeNetfilter(netfilter, ticket);
       this.#takeLive(answer?.groups ?? [], ticket);
+      this.lists.passWaiting(answer?.groups ?? []);
       if (this.#pollFailing) console.info("Live state polls answer again");
       this.#pollFailing = false;
+      return true;
     } catch (error) {
-      /* Once per run of failures, not twice every five seconds. */
-      if (!this.#pollFailing) console.error("Failed to poll live state:", error);
+      if (!this.#pollFailing) {
+        console.error("Failed to poll live state:", error);
+        this.#answeredAt = this.checkedAt;
+      }
       this.#pollFailing = true;
       if (this.checkedAt > 0 && Date.now() - this.checkedAt > LIVE_STALE_MS) {
         this.noAnswer = true;
       }
+      return false;
     } finally {
       this.#livePolling = false;
     }
   };
 
-  #onVisibility = () => {
-    if (document.visibilityState === "visible") {
-      void this.pollLive();
-      this.#armLiveTimer();
-    } else {
-      this.#disarmLiveTimer();
-    }
-  };
-
-  #armLiveTimer() {
-    this.#disarmLiveTimer();
-    this.#liveTimer = setInterval(() => void this.pollLive(), LIVE_POLL_MS);
-  }
-
-  #disarmLiveTimer() {
-    if (this.#liveTimer !== null) clearInterval(this.#liveTimer);
-    this.#liveTimer = null;
-  }
-
   startLivePolling() {
-    if (typeof document === "undefined") return;
-    document.addEventListener("visibilitychange", this.#onVisibility);
-    if (document.visibilityState === "visible") this.#armLiveTimer();
-  }
-
-  #stopLivePolling() {
-    this.#disarmLiveTimer();
-    if (typeof document !== "undefined") {
-      document.removeEventListener("visibilitychange", this.#onVisibility);
-    }
+    this.#unwatch = changes.watch({
+      part: "groups",
+      read: this.pollLive,
+      pollMs: LIVE_POLL_MS,
+      tickMs: LIVE_TICK_MS,
+      gapMs: LIVE_GAP_MS,
+    });
   }
 
   isAllRendered = $derived(
@@ -955,7 +946,7 @@ export class GroupsStore {
     }
 
     this.lists.destroy();
-    this.#stopLivePolling();
+    this.#unwatch();
     this.#offWrite();
 
     if (this.#dispose) {

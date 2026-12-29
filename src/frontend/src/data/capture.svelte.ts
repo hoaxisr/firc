@@ -71,15 +71,17 @@ function take(data: CaptureRes, gen: number) {
   if (!data.running) mine.current = null;
 }
 
-export async function pollCapture(): Promise<void> {
+export async function pollCapture(): Promise<boolean> {
   const gen = generation;
   try {
-    const data = await fetcher.get<CaptureRes>("/system/capture", { quiet: true });
+    const data = await fetcher.read<CaptureRes>("/system/capture");
     take(data, gen);
+    return gen === generation;
   } catch (error) {
-    if (gen !== generation) return;
+    if (gen !== generation) return false;
     console.error("Failed to read the capture:", error);
     note(error);
+    return false;
   }
 }
 

@@ -13,6 +13,7 @@
 #include "fake_iptables.h"
 #include "fake_nflog.h"
 #include "fake_rtnl.h"
+#include "firc/stamp.h"
 #include "firc/capture.h"
 #include "firc/changes.h"
 #include "firc/doh.h"
@@ -441,6 +442,37 @@ TEST groups_change_when_the_active_interface_moves(void)
     uint64_t was = value(FIRC_CHANGES_GROUPS);
     ASSERT_EQ(FIRC_OK, firc_app_move_group(hx.app, x->id, 1, false));
     ASSERT_STR_EQ("nwg1", firc_ruleset_active_iface(rs));
+    ASSERT(value(FIRC_CHANGES_GROUPS) != was);
+    PASS();
+}
+
+TEST groups_change_with_why_the_rules_are_not_written(void)
+{
+    const firc_nfcommit_health_t was = {.first_pending = true};
+    const firc_nfcommit_health_t others[] = {
+        {.first_pending = false},
+        {.first_pending = true, .failing = true, .err = FIRC_ERR_IO, .since = 5},
+        {.first_pending = true, .failing = true, .err = FIRC_ERR_NOMEM, .since = 5},
+        {.first_pending = true, .failing = true, .err = FIRC_ERR_IO, .since = 6},
+    };
+    uint64_t seen[5] = {firc_changes_health(FIRC_STAMP_START, &was)};
+    for (size_t i = 0; i < 4; i++) {
+        seen[i + 1] = firc_changes_health(FIRC_STAMP_START, &others[i]);
+        for (size_t k = 0; k <= i; k++) {
+            ASSERT(seen[i + 1] != seen[k]);
+        }
+    }
+    PASS();
+}
+
+TEST groups_change_when_the_first_write_is_awaited(void)
+{
+    ASSERT(up());
+    uint64_t was = value(FIRC_CHANGES_GROUPS);
+    ASSERT_EQ(FIRC_OK, firc_app_start_netfilter_committer(hx.app));
+    firc_nfcommit_health_t h;
+    firc_app_netfilter_health(hx.app, &h);
+    ASSERT(h.first_pending);
     ASSERT(value(FIRC_CHANGES_GROUPS) != was);
     PASS();
 }
@@ -1604,10 +1636,10 @@ static int64_t until_ping(void)
     return chg_now() - from;
 }
 
-TEST a_silent_stream_is_pinged_every_25_ticks_and_an_event_puts_the_ping_off(void)
+TEST a_silent_stream_is_pinged_every_10_ticks_and_an_event_puts_the_ping_off(void)
 {
     ASSERT(up());
-    hx.ctx.tick_ms = 20;
+    hx.ctx.tick_ms = 50;
     ASSERT(chg_open(&hx.c, dial(), pump, ALL));
     ASSERT_STR_EQ("{\"changed\":[]}", next());
     (void)until_ping();
@@ -1648,6 +1680,8 @@ SUITE(changes)
     RUN_TEST(each_field_of_a_group_counts_or_does_not);
     RUN_TEST(groups_change_with_the_number_of_a_lists_rules);
     RUN_TEST(groups_change_when_the_active_interface_moves);
+    RUN_TEST(groups_change_with_why_the_rules_are_not_written);
+    RUN_TEST(groups_change_when_the_first_write_is_awaited);
     RUN_TEST(groups_change_when_their_resolver_does);
     RUN_TEST(groups_change_when_a_tunnel_loses_a_strategy_a_rule_plays);
     RUN_TEST(groups_with_a_strategy_change_when_their_tunnel_stops_being_a_desync_one);
@@ -1697,7 +1731,7 @@ SUITE(changes)
     RUN_TEST(the_ninth_subscriber_is_refused_until_one_leaves);
     RUN_TEST(a_page_that_stops_reading_is_closed_when_its_socket_is_full_and_the_others_go_on);
     RUN_TEST(a_page_whose_host_is_gone_is_dropped_after_30_seconds);
-    RUN_TEST(a_silent_stream_is_pinged_every_25_ticks_and_an_event_puts_the_ping_off);
+    RUN_TEST(a_silent_stream_is_pinged_every_10_ticks_and_an_event_puts_the_ping_off);
     RUN_TEST(a_shutdown_ends_a_held_stream);
 }
 

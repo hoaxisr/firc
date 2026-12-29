@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { untrack } from "svelte";
+
   import "./app.css";
 
   import AuthPage from "./components/AuthPage.svelte";
@@ -7,8 +9,10 @@
   import { dnsProxy, loadDnsProxy } from "./data/dns-proxy.svelte";
   import { fetchInterfaces } from "./data/interfaces.svelte";
   import TooltipLayer from "./lib/tooltip/TooltipLayer.svelte";
+  import { rereadSettings } from "./modules/settings/settings.svelte";
   import { loadUpdate } from "./modules/settings/update.svelte";
 
+  import { changes, followChanges } from "./data/changes";
   import { dnsPollMs } from "./modules/settings/dns-proxy";
   import { UPDATE_POLL_MS } from "./modules/settings/update";
 
@@ -26,18 +30,24 @@
   });
 
   $effect(() => {
+    if (token.current) return untrack(followChanges);
+  });
+
+  $effect(() => {
     if (!token.current) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let stopped = false;
-    const tick = async () => {
-      await loadDnsProxy();
-      if (!stopped) timer = setTimeout(() => void tick(), dnsPollMs(dnsProxy.state));
-    };
-    void tick();
-    return () => {
-      stopped = true;
-      clearTimeout(timer);
-    };
+    return untrack(() =>
+      changes.watch({
+        part: "settings",
+        read: loadDnsProxy,
+        first: true,
+        pollMs: () => dnsPollMs(dnsProxy.state),
+      }),
+    );
+  });
+
+  $effect(() => {
+    if (token.current)
+      return untrack(() => changes.watch({ part: "settings", read: rereadSettings }));
   });
 </script>
 

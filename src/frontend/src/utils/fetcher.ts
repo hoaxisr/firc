@@ -87,6 +87,11 @@ fetcher.get = <T>(url: string, opts: { quiet?: boolean; signal?: AbortSignal } =
     ...opts,
   });
 
+export const READ_MS = 15_000;
+
+fetcher.read = <T>(url: string) =>
+  fetcher.get<T>(url, { quiet: true, signal: AbortSignal.timeout(READ_MS) });
+
 fetcher.post = <T>(url: string, body: any, opts: { quiet?: boolean } = {}) =>
   fetcher<T>(url, {
     method: "POST",

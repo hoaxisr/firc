@@ -7,11 +7,12 @@ export const dnsProxy = $state({
   now: Date.now(),
 });
 
-export async function loadDnsProxy(): Promise<void> {
+export async function loadDnsProxy(): Promise<boolean> {
   try {
-    dnsProxy.state = await fetcher.get<DnsProxyState>("/system/dnsproxy", { quiet: true });
+    dnsProxy.state = await fetcher.read<DnsProxyState>("/system/dnsproxy");
+    return true;
   } catch {
-    return;
+    return false;
   } finally {
     dnsProxy.now = Date.now();
   }

@@ -7,10 +7,11 @@
 #include "firc/dnsproxy.h"
 #include "firc/httpd.h"
 #include "firc/loop.h"
+#include "firc/nfcommit.h"
 #include "firc/tunnels_api.h"
 
 #define FIRC_CHANGES_SUBS_MAX 8
-#define FIRC_CHANGES_PING_TICKS 25
+#define FIRC_CHANGES_PING_TICKS 10
 
 typedef enum {
     FIRC_CHANGES_GROUPS,
@@ -38,6 +39,7 @@ typedef struct firc_changes_ctx {
 } firc_changes_ctx_t;
 
 uint64_t firc_changes_value(const firc_changes_ctx_t *ctx, firc_changes_part_t part);
+uint64_t firc_changes_health(uint64_t h, const firc_nfcommit_health_t *health);
 uint64_t firc_changes_resolver(uint64_t h, const firc_app_resolver_info_t *info);
 uint64_t firc_changes_check(uint64_t h, const firc_stratcheck_view_t *v);
 uint64_t firc_changes_listen(uint64_t h, const firc_dnsproxy_listen_t *st, const char *error);

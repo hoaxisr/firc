@@ -2,6 +2,7 @@ import { strategies, strategyFailure } from "./strategies.svelte";
 import { hostOf } from "./strategy-check.svelte";
 import { ask, StrategyRun } from "./strategy-run.svelte";
 
+import { changes } from "../../data/changes";
 import type { StrategyCheckRes, StrategyFindsRes, StrategyFound, StrategySet } from "../../types";
 import { slows } from "./strategies";
 
@@ -214,9 +215,9 @@ export class StrategySearch extends StrategyRun {
     void this.look();
   }
 
-  refresh(): Promise<void> {
+  async refresh(): Promise<void> {
     this.#read = "";
-    return this.look();
+    await this.look();
   }
 
   protected get asleep(): boolean {
@@ -227,7 +228,8 @@ export class StrategySearch extends StrategyRun {
   protected get wait(): number {
     if (this.#front === "off") return 0;
     if (this.#front === "dialog" && (this.running || this.other)) return DIALOG_MS;
-    return this.running ? BLOCK_MS : IDLE_MS;
+    if (this.running) return BLOCK_MS;
+    return changes.live && !this.missed ? 0 : IDLE_MS;
   }
 
   protected async read(now: StrategyCheckRes) {

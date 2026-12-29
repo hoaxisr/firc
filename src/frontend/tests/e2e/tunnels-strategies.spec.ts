@@ -270,6 +270,12 @@ const spareFile = (name: string, usedBy: string[] = []) => ({
   usedBy,
 });
 
+const stopPolls = (page: Page) =>
+  page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+
 test.describe("The strategies block", () => {
   test("each own strategy says in Russian what it did, with a dot of the same meaning", async ({
     page,
@@ -1013,6 +1019,7 @@ test.describe("The strategies block", () => {
   test("a list that never loaded says so and is asked again by the button", async ({ page }) => {
     const { seen, section, rows } = await setup(page, { seen: { failGets: 1000 } });
     await expect(section.getByRole("alert")).toContainText("Could not load strategies");
+    await stopPolls(page);
     seen.failGets = 0;
     await section.getByRole("button", { name: "Try again" }).click();
     await expect(rows).toHaveCount(6);
@@ -1121,6 +1128,7 @@ test.describe("The strategies block", () => {
   test("a folded block still says its list did not load and asks again", async ({ page }) => {
     const { seen, section, rows } = await setup(page, { folded: true, seen: { failGets: 1000 } });
     await expect(section.getByRole("alert")).toContainText("Could not load strategies");
+    await stopPolls(page);
     seen.failGets = 0;
     const retry = section.getByRole("button", { name: "Try again" });
     await retry.focus();

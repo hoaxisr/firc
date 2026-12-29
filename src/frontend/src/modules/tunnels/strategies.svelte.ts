@@ -35,6 +35,8 @@ let filesWanted = false;
 let rowMisses = 0;
 let fileMisses = 0;
 
+export const strategiesFresh = () => rowMisses === 0 && fileMisses === 0;
+
 export const faultOf = (row: DesyncKey) =>
   strategies.loaded && !strategies.failed ? pinFault(row, strategies.rows) : "";
 
@@ -49,7 +51,7 @@ export const ownRows = () =>
 async function fetchRows(asked: boolean): Promise<void> {
   const seen = ordersDone;
   try {
-    const answer = await fetcher.get<StrategiesRes>("/strategies", { quiet: true });
+    const answer = await fetcher.read<StrategiesRes>("/strategies");
     strategies.rows = answer.strategies ?? [];
     strategies.order = answer.order;
     settle(seen);
@@ -64,7 +66,7 @@ async function fetchRows(asked: boolean): Promise<void> {
 
 async function fetchFiles(asked: boolean): Promise<void> {
   try {
-    const answer = await fetcher.get<StrategyFilesRes>("/strategy-files", { quiet: true });
+    const answer = await fetcher.read<StrategyFilesRes>("/strategy-files");
     strategyFiles.list = answer.files ?? [];
     strategyFiles.loaded = true;
     strategyFiles.failed = false;

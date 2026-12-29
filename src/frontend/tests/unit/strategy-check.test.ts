@@ -1,6 +1,7 @@
 import assert from "node:assert";
 import { afterEach, beforeEach, describe, it } from "jsr:@std/testing@1.0.19/bdd";
 
+import { Clock, realClear, realTimeout, settle } from "../mocks/clock";
 import { installSvelteRunesMocks } from "../mocks/setup-svelte-runes";
 
 installSvelteRunesMocks();
@@ -26,40 +27,6 @@ const { strategies, strategyFailure } = await import("../../src/modules/tunnels/
 
 type Json = Record<string, any>;
 type Call = { method: string; path: string; body?: any };
-
-const realTimeout = globalThis.setTimeout;
-const realClear = globalThis.clearTimeout;
-const settle = () => new Promise((resolve) => realTimeout(resolve, 0));
-
-class Clock {
-  now = 0;
-  #n = 0;
-  #due = new Map<number, { at: number; run: () => void }>();
-  constructor() {
-    (globalThis as any).setTimeout = (run: () => void, ms = 0) => {
-      this.#due.set(++this.#n, { at: this.now + ms, run });
-      return this.#n;
-    };
-    (globalThis as any).clearTimeout = (id: number) => void this.#due.delete(id);
-  }
-  get waiting() {
-    return this.#due.size;
-  }
-  async pass(ms: number) {
-    const end = this.now + ms;
-    for (;;) {
-      const next = [...this.#due].filter(([, d]) => d.at <= end).sort((a, b) => a[1].at - b[1].at);
-      if (next.length === 0) break;
-      const [id, { at, run }] = next[0];
-      this.#due.delete(id);
-      this.now = at;
-      run();
-      await settle();
-    }
-    this.now = end;
-    await settle();
-  }
-}
 
 const refuse = (status: number, body: Json) => ({ __status: status, body });
 
