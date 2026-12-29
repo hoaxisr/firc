@@ -1016,19 +1016,25 @@ end = time.time() + float(sys.argv[2])
 stop = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 got = 0
 out = open(sys.argv[1], "a")
+seen = open(sys.argv[1] + ".in", "w")
 while time.time() < end:
     try:
         p = s.recv(2048)
     except socket.timeout:
         continue
-    if len(p) < 28 or p[0] >> 4 != 4 or p[9] != 1:
+    if len(p) < 28 or p[0] >> 4 != 4:
         continue
     ihl = (p[0] & 15) * 4
+    if p[9] == 17:
+        print(struct.unpack(">H", p[ihl:ihl + 2])[0], file=seen, flush=True)
+    if p[9] != 1:
+        continue
     t, c = p[ihl], p[ihl + 1]
     q = p[ihl + 8:]
     qi = (q[0] & 15) * 4
-    out.write("%d %d proto=%d dst=%s dport=%d len=%d\n" % (
-        t, c, q[9], socket.inet_ntoa(q[16:20]), struct.unpack(">H", q[qi + 2:qi + 4])[0], len(p)))
+    sport, dport = struct.unpack(">HH", q[qi:qi + 4])
+    out.write("%d %d proto=%d dst=%s dport=%d len=%d sport=%d\n" % (
+        t, c, q[9], socket.inet_ntoa(q[16:20]), dport, len(p), sport))
     out.flush()
     got += 1
     if stop and got >= stop:
@@ -1257,7 +1263,7 @@ wait_in "$tmp/qicmp.cap" READY
 check "quic_closed_gets_icmp_and_no_wan_packet: the client sees a refusal" REFUSED "$(qrun "$tmp/c.hex" 2 | tail -n 1)"
 wait "$CP" 2>/dev/null
 check "quic_closed_gets_icmp_and_no_wan_packet: type 3 code 3 quoting the flow" \
-    "3 3 proto=17 dst=10.78.0.2 dport=443 len=56" "$(grep -v READY "$tmp/qicmp.cap" | head -1)"
+    "3 3 proto=17 dst=10.78.0.2 dport=443 len=56" "$(grep -v READY "$tmp/qicmp.cap" | head -1 | sed 's/ sport=.*//')"
 check "quic_closed_gets_icmp_and_no_wan_packet: the server host sees no datagram" 0 "$(grep -cE '^(RAW|INIT|FAKE)' "$tmp/peer.out")"
 stop_tun
 
@@ -1818,8 +1824,15 @@ ip netns exec dsd-c python3 -I -c "$UDPSEND" 40 "$tmp/c.hex" u >"$tmp/udp40.out"
 wait "$CP" 2>/dev/null
 check "udp_into_desync_gets_icmp_unreachable: the client sees a refusal" REFUSED "$(cat "$tmp/udp1.out")"
 check "udp_into_desync_gets_icmp_unreachable: type 3 code 3 quoting the datagram" \
-    "3 3 proto=17 dst=198.18.0.5 dport=443 len=56" "$(grep -v READY "$tmp/icmp.cap" | head -1)"
+    "3 3 proto=17 dst=198.18.0.5 dport=443 len=56 sport=40990" "$(grep -v READY "$tmp/icmp.cap" | head -1)"
 check "udp_into_desync_gets_icmp_unreachable: every datagram of a burst is answered, not only the first" 41 "$(grep -vc READY "$tmp/icmp.cap")"
+if [ "$(grep -vc READY "$tmp/icmp.cap")" != 41 ]; then
+    for p in 40990 $(seq 41000 41039); do
+        grep -q "sport=$p\$" "$tmp/icmp.cap" ||
+            echo "     port $p got no answer; datagrams from it on dsd0: $(grep -cx "$p" "$tmp/icmp.cap.in")"
+    done
+    cat "$tmp/tun.log"
+fi
 check "udp_refusal_log_rate_limited: the burst of 40 datagrams was sent whole" SENT "$(cat "$tmp/udp40.out")"
 check "udp_refusal_log_rate_limited: 41 refusals make one log line" 1 "$(grep -c 'desync refuses UDP' "$tmp/tun.log")"
 stop_tun

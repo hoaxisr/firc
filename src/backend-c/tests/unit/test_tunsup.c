@@ -219,9 +219,18 @@ static pid_t nth_pid(const char *text, const char *device, int nth)
     return -1;
 }
 
+static int signal_child(pid_t pid, int sig)
+{
+    if (pid <= 0) {
+        errno = ESRCH;
+        return -1;
+    }
+    return kill(pid, sig);
+}
+
 static bool gone(pid_t pid)
 {
-    return pid > 0 && kill(pid, 0) == -1 && errno == ESRCH;
+    return pid > 0 && signal_child(pid, 0) == -1 && errno == ESRCH;
 }
 
 static bool no_children(void)
@@ -437,6 +446,9 @@ static void teardown(void *ud)
     alarm(0);
     firc_tun_addr_set_ifaddrs_for_test(NULL, 0);
     if (g_open != NULL) {
+        char buf[2048];
+        size_t n = read_file(g_starts, buf, sizeof buf);
+        fprintf(stderr, "starts, %zu bytes:\n%s\n", n, buf);
         rec_close(g_open);
     }
     if (g_log_fd >= 0) {
@@ -742,8 +754,8 @@ TEST a_new_check_url_restarts_each_nodes_child_once(void)
     ASSERT_EQ(2, count_starts(r.snap_starts, "tunvless0"));
     ASSERT_EQ(1, count_starts(r.snap_starts, "tunvless1"));
     ASSERT(gone(nth_pid(r.snap_starts, "tunvless0", 0)));
-    ASSERT_EQ(0, kill(nth_pid(r.snap_starts, "tunvless0", 1), 0));
-    ASSERT_EQ(0, kill(nth_pid(r.snap_starts, "tunvless1", 0), 0));
+    ASSERT_EQ(0, signal_child(nth_pid(r.snap_starts, "tunvless0", 1), 0));
+    ASSERT_EQ(0, signal_child(nth_pid(r.snap_starts, "tunvless1", 0), 0));
     ASSERT(journal_has(FIRC_LOG_INFO, "tunvless0", "the check URL changed, restarting"));
     ASSERT_FALSE(journal_has(FIRC_LOG_INFO, "tunvless1", "the check URL changed, restarting"));
     rec_close(&r);
@@ -1440,7 +1452,6 @@ TEST apply_unchanged_keeps_child(void)
 
 TEST apply_changed_restarts_only_that(void)
 {
-    /* catches: a changed tunnel left running, or its neighbour restarted with it */
     env_setup("ok");
     char *links[] = {"vless://u@h:443#x"};
     firc_tunnel_t t[2], t2[2];
@@ -1462,8 +1473,8 @@ TEST apply_changed_restarts_only_that(void)
     ASSERT_EQ(1, count_starts(r.snap_starts, "tunvless0"));
     ASSERT_EQ(2, count_starts(r.snap_starts, "tunvless1"));
     ASSERT(gone(nth_pid(r.snap_starts, "tunvless1", 0)));
-    ASSERT_EQ(0, kill(nth_pid(r.snap_starts, "tunvless0", 0), 0));
-    ASSERT_EQ(0, kill(nth_pid(r.snap_starts, "tunvless1", 1), 0));
+    ASSERT_EQ(0, signal_child(nth_pid(r.snap_starts, "tunvless0", 0), 0));
+    ASSERT_EQ(0, signal_child(nth_pid(r.snap_starts, "tunvless1", 1), 0));
     ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "a").status);
     ASSERT_EQ(FIRC_TUN_ST_UP, state_of(r.s, "b").status);
     rec_close(&r);
@@ -1944,7 +1955,7 @@ static void on_reap_rec(const char *id, const char *device, pid_t pid, void *ud)
         g_reaps.pid[g_reaps.n] = pid;
         g_reaps.n++;
     }
-    if (kill(pid, 0) == 0) {
+    if (signal_child(pid, 0) == 0) {
         g_reaps.alive++;
     }
 }
@@ -2130,7 +2141,6 @@ TEST a_child_that_closed_stdin_is_restarted_for_new_nodes(void)
 
 TEST a_full_pin_table_restarts_the_child_once(void)
 {
-    /* catches: pins_full ignored, or logged and acted on more than once */
     env_setup("pins");
     log_to_file();
     char *l1[] = {"vless://u@h1:1#x"};
@@ -2144,7 +2154,7 @@ TEST a_full_pin_table_restarts_the_child_once(void)
     read_file(g_starts, buf, sizeof buf);
     ASSERT_EQ(2, count_starts(buf, "tunvless0"));
     ASSERT(gone(nth_pid(buf, "tunvless0", 0)));
-    ASSERT_EQ(0, kill(nth_pid(buf, "tunvless0", 1), 0));
+    ASSERT_EQ(0, signal_child(nth_pid(buf, "tunvless0", 1), 0));
     rec_close(&r);
     log_done();
     char log[4096];
@@ -5286,7 +5296,7 @@ TEST a_retired_starved_tunnel_is_not_restarted(void)
     run_ms(&r, 100);
     char buf[512];
     read_file(g_starts, buf, sizeof buf);
-    ASSERT_EQ(0, kill(nth_pid(buf, "tunvless0", 0), 0));
+    ASSERT_EQ(0, signal_child(nth_pid(buf, "tunvless0", 0), 0));
     ASSERT_EQ(0, firc_tunsup_restart_starved(r.s));
     run_ms(&r, 300);
     ASSERT_EQ(1, starts_now());

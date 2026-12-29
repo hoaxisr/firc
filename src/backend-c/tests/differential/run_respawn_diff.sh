@@ -17,10 +17,10 @@ cat > "$WORK/bin/fircd" <<SH
 #!/bin/sh
 [ "\${1:-}" = --version ] && { echo test; exit 0; }
 [ "\${1:-}" = --release ] && { echo release >> "$WORK/releases"; exit 0; }
+rm -f "$SOCK"
 echo \$\$ > "$WORK/fircd.pid"
 echo launched >> "$WORK/launches"
 [ ! -e "$WORK/broken" ] || exit 1
-rm -f "$SOCK"
 python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$SOCK"
 exec sleep 300
 SH

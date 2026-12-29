@@ -1582,7 +1582,19 @@ static void an_ip_node_verifies_its_configured_ip_not_the_hop_target(void) {
           cfg.c.qc.sni && !strcmp(cfg.c.qc.sni, "node.test") && cfg.c.qc.verify_name == NULL);
 }
 
+static int host_has_ip6_loopback(void) {
+    struct sockaddr_in6 a = { .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT };
+    int fd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    int ok = fd >= 0 && bind(fd, (struct sockaddr *)&a, sizeof a) == 0;
+    if (fd >= 0) close(fd);
+    return ok;
+}
+
 static void an_ipv6_node_verifies_its_configured_ip_not_the_hop_target(void) {
+    if (!host_has_ip6_loopback()) {
+        printf("ipv6 node hop verify: skipped, this host has no ::1\n");
+        return;
+    }
     g_srv_cert_mode = 2;
     uint16_t port = srv_start(&g_srv, "::1", 0);
     g_srv_cert_mode = 0;

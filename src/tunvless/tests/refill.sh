@@ -57,7 +57,7 @@ NX nft add chain inet tvr in '{ type filter hook input priority 0; policy accept
 NX nft add rule inet tvr in tcp dport $PU drop
 
 conns() { HX nft list counter inet tvr c801 | sed -n 's/.*packets \([0-9]*\).*/\1/p'; }
-now() { date +%s.%N; }
+now() { date +%s.%3N; }
 le() { awk -v a="$1" -v b="$2" 'BEGIN { print (a != "" && a + 0 <= b + 0) ? "yes" : "no" }'; }
 sub() { awk -v a="$1" -v b="$2" 'BEGIN { if (a == "" || b == "") print ""; else printf "%.1f\n", a - b }'; }
 

@@ -1,6 +1,11 @@
 #!/bin/sh
 printf '%s\n' "$@" > "${FAKE_ARGV_OUT:-/dev/null}"
-[ -n "${FAKE_STARTS_OUT:-}" ] && printf '%s %s\n' "$3" "$$" >> "$FAKE_STARTS_OUT"
+if [ -n "${FAKE_STARTS_OUT:-}" ]; then
+    exec 9>> "$FAKE_STARTS_OUT"
+    flock 9
+    printf '%s %s\n' "$3" "$$" >&9
+    exec 9>&-
+fi
 [ -n "${FAKE_PID_DIR:-}" ] && printf '%s\n' "$$" > "$FAKE_PID_DIR/$3.pid"
 [ "$3" = "${FAKE_STUBBORN_DEV:-}" ] && trap '' TERM
 [ "$1" = "--probe" ] && [ "${FAKE_MODE:-ok}" = ok ] && FAKE_MODE=probe
