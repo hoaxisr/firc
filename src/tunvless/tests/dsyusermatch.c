@@ -2029,7 +2029,7 @@ static void scan_takes_the_first_32_valid(void) {
     for (int i = 33; i >= 0; i--) {
         snprintf(name, sizeof name, "s%02d", i);
         if (i == 2) put(dir, name, "--lua-desync=rst:urp=1");
-        else if (i == 10) put(dir, name, "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:repeats=1 --lua-desync=multisplit:pos=1,midsld");
+        else if (i == 10) put(dir, name, "--lua-desync=multisplit:pos=1,19");
         else {
             snprintf(text, sizeof text, "--lua-desync=multisplit:pos=1,%d", 10 + i);
             put(dir, name, text);
@@ -2111,7 +2111,7 @@ static void scan_takes_the_first_32_valid(void) {
     if (system(path) != 0) check("cleanup", 0, -1);
 }
 
-static void scan_skips_a_silver_duplicate(void) {
+static void scan_keeps_a_file_equal_to_a_built_in(void) {
     char dir[] = "/tmp/dsyuserXXXXXX";
     char names[4][33];
     char path[300];
@@ -2125,11 +2125,12 @@ static void scan_skips_a_silver_duplicate(void) {
     struct dsy_user_files f;
     size_t n = dsy_user_scan_files(dir, names, NULL, 4, &f);
     check("files rows for the silver case", 2, (long)f.n);
-    if (f.n == 2) check("silver duplicate named by its own label", 1, strncmp(f.v[0].why, "same strategy as silver:", 24) == 0);
+    if (f.n == 2) check("a file equal to a Silver row has its place", 0, f.v[0].index);
+    if (f.n == 2) check_str("a file equal to a Silver row is not refused", "", f.v[0].why);
     dsy_user_files_free(&f);
     n = dsy_user_scan(dir, names, NULL, 4);
-    check("scan skips a file equal to a Silver row", 1, (long)n);
-    check_str("scan keeps the other file", "b-own", names[0]);
+    check("scan keeps a file equal to a Silver row", 2, (long)n);
+    check_str("scan keeps the other file", "b-own", names[1]);
     snprintf(path, sizeof path, "rm -rf '%s'", dir);
     if (system(path) != 0) check("cleanup", 0, -1);
 }
@@ -2210,14 +2211,13 @@ static void scan_files_reports_every_verdict(void) {
     char names[3][33];
     char path[300];
     struct dsy_user_files f;
-    const char *g1 = "--lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:repeats=1 --lua-desync=multisplit:pos=1,midsld";
     if (!mkdtemp(dir)) {
         check("mkdtemp", 0, -1);
         return;
     }
     put(dir, "a-ok", "--lua-desync=multisplit:pos=1,71");
     put(dir, "b-bad", "--lua-desync=rst:urp=1");
-    put(dir, "c-dupg", g1);
+    put(dir, "c-dupu", "--lua-desync=multisplit:pos=1,71");
     put(dir, "d-dupu", "--lua-desync=multisplit:pos=1,71");
     put(dir, "e-ok", "--lua-desync=multisplit:pos=1,72");
     put(dir, "f-ok", "--lua-desync=multisplit:pos=1,73");
@@ -2249,7 +2249,7 @@ static void scan_files_reports_every_verdict(void) {
         check("row 2 refused", -1, f.v[2].index);
         check_str("row 2 reason", "stage 1: rst is not supported", f.v[2].why);
         check_str("row 2 text kept", "--lua-desync=rst:urp=1", f.v[2].text);
-        check_str("row 3 reason", "same strategy as golden:1", f.v[3].why);
+        check_str("row 3 reason", "same strategy as user:a-ok", f.v[3].why);
         check_str("row 4 reason", "same strategy as user:a-ok", f.v[4].why);
         check("row 5 valid index", 1, f.v[5].index);
         check("row 6 valid index", 2, f.v[6].index);
@@ -2260,7 +2260,7 @@ static void scan_files_reports_every_verdict(void) {
         check_str("row 9 name", "z-link", f.v[9].name);
         check_str("row 9 reason", "not a regular file", f.v[9].why);
         check("row 9 no text", 1, f.v[9].text == NULL);
-        static const char *const codes[][2] = {{"name", "H"},          {"", ""},     {"function", "rst"}, {"same", "golden:1"},
+        static const char *const codes[][2] = {{"name", "H"},          {"", ""},     {"function", "rst"}, {"same", "user:a-ok"},
                                                {"same", "user:a-ok"},  {"", ""},     {"", ""},            {"room", "1"},
                                                {"other", ""},          {"other", ""}};
         for (int i = 0; i < 10; i++) {
@@ -3896,7 +3896,7 @@ int main(void) {
     a_warm_up_leaves_its_syn_data_behind();
     names();
     scan_takes_the_first_32_valid();
-    scan_skips_a_silver_duplicate();
+    scan_keeps_a_file_equal_to_a_built_in();
     an_order_is_one_name_per_line_and_a_star();
     an_order_has_room_for_256_names_in_16384_bytes();
     an_order_is_read_from_the_strategies_directory();

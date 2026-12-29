@@ -52,7 +52,7 @@ export function manyRows(n: number, now: number): any[] {
           : quic
             ? `quic:${1 + pick(25)}`
             : pick(4) === 0
-              ? `silver:${1 + pick(18)}`
+              ? `silver:${1 + pick(20)}`
               : `golden:${1 + pick(45)}`,
       wins: lost ? 0 : 1 + pick(90),
       losses: pick(9),

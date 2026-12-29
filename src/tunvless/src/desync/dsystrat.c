@@ -1,5 +1,6 @@
 #include "dsystrat.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,11 +14,27 @@ static struct dsy_user g_user[DSY_USER_MAX];
 static char g_name[DSY_USER_MAX][33];
 static int g_n;
 
+static uint64_t builtin_ident(int slot) {
+    struct dsy_profile g;
+    return dsy_golden(slot, &g) == 0 ? dsy_profile_ident(&g) : 0;
+}
+
+static void part_from_built_ins(void) {
+    for (int k = 1; g_n && k < USER_BASE; k++) {
+        uint64_t built = builtin_ident(k);
+        for (int i = 0; i < g_n; i++)
+            if (g_user[i].ident == built) g_user[i].ident = ~built;
+    }
+}
+
 int dsystrat_load_dir(const char *dir) {
     g_n = 0;
     size_t n = dsy_user_scan(dir, g_name, g_user, DSY_USER_MAX);
     if (n == (size_t)-1) return -1;
     g_n = (int)n;
+    int err = errno;
+    part_from_built_ins();
+    errno = err;
     return g_n;
 }
 
@@ -93,10 +110,8 @@ int dsystrat_find(enum dsy_proto p, const char *id) {
 }
 
 uint64_t dsystrat_ident(int slot) {
-    struct dsy_profile g;
-    if (slot >= USER_BASE && slot < USER_BASE + g_n) return g_user[slot - USER_BASE].ident;
-    if (slot < 1 || slot >= USER_BASE || dsy_golden(slot, &g) != 0) return 0;
-    return dsy_profile_ident(&g);
+    if (slot < 1 || slot >= USER_BASE + g_n) return 0;
+    return slot < USER_BASE ? builtin_ident(slot) : g_user[slot - USER_BASE].ident;
 }
 
 int dsystrat_order(const char *dir, uint8_t key[DSY_USER_MAX]) {

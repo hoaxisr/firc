@@ -12,7 +12,7 @@ static struct dsy_profile get(int n) {
     return p;
 }
 
-static void golden_rows_1_to_45_and_range_ends_at_63(void) {
+static void golden_rows_1_to_45_and_range_ends_at_65(void) {
     struct dsy_profile p;
     int ok = 1, fam = 1;
     for (int n = 1; n <= 45; n++) {
@@ -23,7 +23,7 @@ static void golden_rows_1_to_45_and_range_ends_at_63(void) {
     check("1..45 compile with their number", 1, ok);
     check("1..45 carry a family in 1..5", 1, fam);
     check("0 refused", -1, dsy_golden(0, &p));
-    check("64 refused", -1, dsy_golden(64, &p));
+    check("66 refused", -1, dsy_golden(66, &p));
     check("-1 refused", -1, dsy_golden(-1, &p));
 }
 
@@ -201,7 +201,7 @@ static void stage_counts_follow_families(void) {
 
 static const struct {
     const char *stage0, *stage1, *init;
-} silver[18] = {
+} silver[20] = {
     {"--lua-desync=fake:blob=public_tls_pattern:tcp_ts=-1000:repeats=1", MS1, MAXRU},
     {"--lua-desync=multisplit:blob=public_tls_pattern:tcp_seq=1000000:pos=2:nodrop:repeats=1", MS1, GOOG},
     {"--lua-desync=hostfakesplit:host=9e1ca.test:tcp_ts=-1000:repeats=1", NULL, NULL},
@@ -220,12 +220,14 @@ static const struct {
     {"--lua-desync=fake:blob=reasm_data:tls_mod=sni=9e1ca.test:tcp_seq=1000000:repeats=1", MS1, NULL},
     {"--lua-desync=oob:urp=midsld", NULL, NULL},
     {"--lua-desync=wssize:wsize=1:scale=1:warm", MS_D1, NULL},
+    {"--lua-desync=fake:blob=zero64:tcp_ts=-600000:tcp_ts_up", MS_D1, NULL},
+    {MS_D1, NULL, NULL},
 };
-static const int silver_family[18] = {6, 7, 9, 10, 6, 7, 9, 10, 6, 7, 9, 10, 6, 7, 9, 10, 11, 12};
+static const int silver_family[20] = {6, 7, 9, 10, 6, 7, 9, 10, 6, 7, 9, 10, 6, 7, 9, 10, 11, 12, 13, 14};
 
 static void silver_rows_are_the_chosen_numbers(void) {
     int bad = 0, fam = 0, stages = 0;
-    for (int i = 0; i < 18; i++) {
+    for (int i = 0; i < 20; i++) {
         struct dsy_profile p, want;
         char a[512], b[512];
         memset(&want, 0, sizeof want);
@@ -247,11 +249,11 @@ static void silver_rows_are_the_chosen_numbers(void) {
             if (strcmp(a, b)) bad++;
         }
     }
-    check("silver rows 46..63 equal the chosen catalogue rows", 0, bad);
-    check("silver rows follow families 6 7 9 10 in turn, then 11, then 12", 0, fam);
+    check("silver rows 46..65 equal the chosen catalogue rows", 0, bad);
+    check("silver rows follow families 6 7 9 10 in turn, then 11 to 14", 0, fam);
     check("silver rows carry their stage counts", 0, stages);
-    check("silver count", 18, DSY_SILVER_N);
-    check("builtin count", 63, DSY_BUILTIN_N);
+    check("silver count", 20, DSY_SILVER_N);
+    check("builtin count", 65, DSY_BUILTIN_N);
 }
 
 static void silver_rows_are_sane_and_unlike_golden(void) {
@@ -287,7 +289,8 @@ static void on_disk_idents_of_built_ins(void) {
         0x97a6cf747398dfb1ULL, 0x98c7014aba3938aaULL, 0x9861e0ba908f46e6ULL, 0x7a0ce25d6beac955ULL,
         0xc9fd41736c0920d9ULL, 0x338e935ce45da15dULL, 0xe096721dae75d81cULL, 0x79a306ff43a4ba86ULL,
         0x0b2e1d574f423a7fULL, 0x78666863b35894feULL, 0xcc622cd63e6acc23ULL, 0xc45207316e7a6340ULL,
-        0x4b8be7853d8afe56ULL, 0x26b19993ca32ab6cULL, 0x0aa78d9096d06b02ULL,
+        0x4b8be7853d8afe56ULL, 0x26b19993ca32ab6cULL, 0x0aa78d9096d06b02ULL, 0x5048420b119a2323ULL,
+        0x2401b23e7a05d406ULL,
     };
     int bad = 0;
     for (int n = 1; n <= DSY_BUILTIN_N; n++) {
@@ -335,7 +338,7 @@ static void a_number_over_the_range_is_refused(void) {
 }
 
 int main(void) {
-    golden_rows_1_to_45_and_range_ends_at_63();
+    golden_rows_1_to_45_and_range_ends_at_65();
     profile_1();
     profile_2_and_3_positions();
     profile_4_to_11_initializer_sni();

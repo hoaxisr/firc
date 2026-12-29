@@ -13,9 +13,11 @@
 #include <unistd.h>
 #include "unit.h"
 
-#define TCP_SLOTS 64
+#define TCP_SLOTS 66
 #define WARM 63
 #define OOB 62
+#define ZEROS 64
+#define CUT 65
 #define QUIC_SLOTS 26
 #define GOOGLE 25
 #include "../src/desync/dsymem.h"
@@ -64,9 +66,9 @@ static void first_qualifying_level_wins(void) {
 
 static int in_built_in_order(const uint8_t *order, int n) {
     if (n != TCP_SLOTS || order[0] != 0 || order[1] != OOB) return 0;
-    for (int i = 2; i < n; i++)
-        if (order[i] != (i == n - 1 ? WARM : i - 1)) return 0;
-    return 1;
+    for (int i = 2; i < 63; i++)
+        if (order[i] != i - 1) return 0;
+    return order[63] == ZEROS && order[64] == CUT && order[65] == WARM;
 }
 
 static double gate_case(int hosts, int succ) {
@@ -94,7 +96,7 @@ static void unknown_half_in_id_order(void) {
     uint8_t order[TCP_SLOTS];
     int n = dsymem_rank(m, DSY_TCP, "fresh.com", order, TCP_SLOTS, 0);
     check("fresh count", TCP_SLOTS, n);
-    check("fresh order is the plain hello, the urgent byte, then 1..61", 1, in_built_in_order(order, n));
+    check("fresh order is the plain hello, the urgent byte, 1..61, the two cuts, the warm-up", 1, in_built_in_order(order, n));
     double sc = 0;
     check("peek unknown ok", 0, dsymem_peek(m, DSY_TCP, "fresh.com", 9, &sc, 0));
     checkf("unknown is 0.5", 0.5, sc);
@@ -611,13 +613,13 @@ static void loader_rejections(void) {
     check("an ident of a golden slot rejected", 0, load_count_now(b, n, 0, 100));
 
     tmp_path();
-    struct tids id127 = {1, {127}, {7}};
-    n = build_ids(b, 5, 0, 1, &ok1, 1, 0, &id127);
+    struct tids id129 = {1, {129}, {7}};
+    n = build_ids(b, 5, 0, 1, &ok1, 1, 0, &id129);
     check("an ident of the last slot loads", 1, load_count_now(b, n, 0, 100));
 
     tmp_path();
-    struct tids id128 = {1, {128}, {7}};
-    n = build_ids(b, 5, 0, 1, &ok1, 1, 0, &id128);
+    struct tids id130 = {1, {130}, {7}};
+    n = build_ids(b, 5, 0, 1, &ok1, 1, 0, &id130);
     check("an ident past the last slot rejected", 0, load_count_now(b, n, 0, 100));
 
     tmp_path();
@@ -857,21 +859,21 @@ static void set_ids(struct dsy_mem *m, int n, uint64_t s46, uint64_t s64, uint64
     uint64_t v[DSY_MEM_MAX] = {0};
     v[46] = s46;
     v[63] = S18;
-    v[64] = s64;
-    v[65] = s65;
+    v[66] = s64;
+    v[67] = s65;
     dsymem_set_idents(m, v, n);
 }
 
 static void save_user_rows(void) {
     tmp_path();
     struct dsy_mem *m = dsymem_new(0);
-    set_ids(m, 66, SV, U1, U2);
+    set_ids(m, 68, SV, U1, U2);
     feed(m, "a.com", 3, 1, 0, 10);
     feed(m, "a.com", 46, 1, 0, 11);
     feed(m, "a.com", 46, 1, 0, 12);
-    feed(m, "a.com", 65, 1, 0, 13);
-    feed(m, "a.com", 64, 0, 0, 14);
-    feed(m, "b.com", 64, 0, 0, 15);
+    feed(m, "a.com", 67, 1, 0, 13);
+    feed(m, "a.com", 66, 0, 0, 14);
+    feed(m, "b.com", 66, 0, 0, 15);
     check("three entries saved", 3, (long)dsymem_count(m));
     check("saved", 0, dsymem_save_due(m, tpath, 0, 20, 1));
     dsymem_free(m);
@@ -896,7 +898,7 @@ static void header_lists_every_silver_and_user_ident(void) {
     uint8_t *f = slurp_file(&n);
     check("version 5", 5, f[4] | f[5] << 8);
     check("empty token", 0, f[6]);
-    check("slots 46 to 65 named", 20, f[7]);
+    check("slots 46 to 67 named", 22, f[7]);
     check("first named slot", 46, f[8]);
     uint8_t sv[8] = {0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01};
     check_mem("silver ident little-endian", sv, f + 9, 8);
@@ -905,59 +907,59 @@ static void header_lists_every_silver_and_user_ident(void) {
     check("slot 63", 63, f[8 + 17 * 9]);
     uint8_t s18[8] = {0x21, 0x43, 0x65, 0x87, 0xA9, 0xCB, 0xED, 0x0F};
     check_mem("slot 63 ident little-endian", s18, f + 9 + 17 * 9, 8);
-    check("slot 64", 64, f[8 + 18 * 9]);
+    check("slot 66", 66, f[8 + 20 * 9]);
     uint8_t u1[8] = {7, 0, 0, 0, 1, 0, 0, 0};
-    check_mem("user ident little-endian", u1, f + 9 + 18 * 9, 8);
-    check("slot 65", 65, f[8 + 19 * 9]);
+    check_mem("user ident little-endian", u1, f + 9 + 20 * 9, 8);
+    check("slot 67", 67, f[8 + 21 * 9]);
     uint8_t cnt[4] = {3, 0, 0, 0};
-    check_mem("entry count after the idents", cnt, f + 8 + 20 * 9, 4);
+    check_mem("entry count after the idents", cnt, f + 8 + 22 * 9, 4);
     free(f);
     unlink(tpath);
 }
 
 static void same_idents_keep_every_row(void) {
     save_user_rows();
-    struct dsy_mem *r = load_as(66, SV, U1, U2);
+    struct dsy_mem *r = load_as(68, SV, U1, U2);
     check("three entries", 3, (long)dsymem_count(r));
     checkf("golden row", 2.0 / 3, score(r, "a.com", 3));
     checkf("silver row", 3.0 / 4, score(r, "a.com", 46));
-    checkf("first user row", 1.0 / 3, score(r, "a.com", 64));
-    checkf("second user row", 2.0 / 3, score(r, "a.com", 65));
+    checkf("first user row", 1.0 / 3, score(r, "a.com", 66));
+    checkf("second user row", 2.0 / 3, score(r, "a.com", 67));
     dsymem_free(r);
     unlink(tpath);
 }
 
 static void swapped_user_rows_follow_their_ident(void) {
     save_user_rows();
-    struct dsy_mem *r = load_as(66, SV, U2, U1);
+    struct dsy_mem *r = load_as(68, SV, U2, U1);
     check("three entries", 3, (long)dsymem_count(r));
     checkf("golden row stays", 2.0 / 3, score(r, "a.com", 3));
     checkf("silver row stays", 3.0 / 4, score(r, "a.com", 46));
-    checkf("the win moved to 64", 2.0 / 3, score(r, "a.com", 64));
-    checkf("the loss moved to 65", 1.0 / 3, score(r, "a.com", 65));
-    checkf("b's loss moved to 65", 1.0 / 3, score(r, "b.com", 65));
+    checkf("the win moved to 66", 2.0 / 3, score(r, "a.com", 66));
+    checkf("the loss moved to 67", 1.0 / 3, score(r, "a.com", 67));
+    checkf("b's loss moved to 67", 1.0 / 3, score(r, "b.com", 67));
     dsymem_free(r);
     unlink(tpath);
 }
 
 static void a_vanished_ident_drops_its_rows(void) {
     save_user_rows();
-    struct dsy_mem *r = load_as(65, SV, U2, 0);
+    struct dsy_mem *r = load_as(67, SV, U2, 0);
     check("b's only row gone with its entry", 2, (long)dsymem_count(r));
     checkf("golden row kept", 2.0 / 3, score(r, "a.com", 3));
     checkf("silver row kept", 3.0 / 4, score(r, "a.com", 46));
-    checkf("the surviving user row moved to 64", 2.0 / 3, score(r, "a.com", 64));
-    checkf("no row left at 65", 0.5, score(r, "a.com", 65));
+    checkf("the surviving user row moved to 66", 2.0 / 3, score(r, "a.com", 66));
+    checkf("no row left at 67", 0.5, score(r, "a.com", 67));
     dsymem_free(r);
     unlink(tpath);
 }
 
 static void a_changed_silver_ident_drops_its_row(void) {
     save_user_rows();
-    struct dsy_mem *r = load_as(66, SV + 1, U1, U2);
+    struct dsy_mem *r = load_as(68, SV + 1, U1, U2);
     checkf("silver row dropped", 0.5, score(r, "a.com", 46));
     checkf("golden row kept", 2.0 / 3, score(r, "a.com", 3));
-    checkf("user row kept", 2.0 / 3, score(r, "a.com", 65));
+    checkf("user row kept", 2.0 / 3, score(r, "a.com", 67));
     dsymem_free(r);
     unlink(tpath);
 }
@@ -971,12 +973,12 @@ static void a_row_of_an_unnamed_slot_is_dropped(void) {
     spew(b, n);
     struct dsy_mem *r = dsymem_new(0);
     uint64_t v[DSY_MEM_MAX] = {0};
-    dsymem_set_idents(r, v, 64);
+    dsymem_set_idents(r, v, 66);
     check("loaded", 0, dsymem_load(r, tpath, 20));
     check("entry kept", 1, (long)dsymem_count(r));
     checkf("golden row kept", 2.0 / 3, score(r, "a.com", 3));
     checkf("unnamed row dropped", 0.5, score(r, "a.com", 50));
-    for (int k = 46; k < 64; k++) checkf("no slot took it", 0.5, score(r, "a.com", k));
+    for (int k = 46; k < 66; k++) checkf("no slot took it", 0.5, score(r, "a.com", k));
     dsymem_free(r);
     unlink(tpath);
 }
@@ -993,14 +995,14 @@ static void a_file_of_sixty_two_built_ins_moves_its_user_row_past_silver_18(void
     v[46] = SV;
     v[62] = 0xAA;
     v[63] = S18;
-    v[64] = U1;
-    dsymem_set_idents(r, v, 65);
+    v[66] = U1;
+    dsymem_set_idents(r, v, 67);
     check("loaded", 0, dsymem_load(r, tpath, 20));
     check("entry kept", 1, (long)dsymem_count(r));
     checkf("golden row kept", 2.0 / 3, score(r, "a.com", 3));
     checkf("silver:17 row kept", 2.0 / 3, score(r, "a.com", 62));
     checkf("nothing on silver:18", 0.5, score(r, "a.com", 63));
-    checkf("the user row is at 64", 2.0 / 3, score(r, "a.com", 64));
+    checkf("the user row is at 66", 2.0 / 3, score(r, "a.com", 66));
     dsymem_free(r);
     unlink(tpath);
 }
@@ -1015,7 +1017,7 @@ static void two_rows_of_one_ident_rejected(void) {
     struct dsy_mem *r = dsymem_new(0);
     uint64_t v[DSY_MEM_MAX] = {0};
     v[50] = 7;
-    dsymem_set_idents(r, v, 64);
+    dsymem_set_idents(r, v, 66);
     check("loaded", 0, dsymem_load(r, tpath, 20));
     check("file rejected", 0, (long)dsymem_count(r));
     dsymem_free(r);
@@ -1025,22 +1027,22 @@ static void two_rows_of_one_ident_rejected(void) {
 static void quic_rows_follow_their_ident(void) {
     tmp_path();
     struct dsy_mem *m = dsymem_new(0);
-    set_ids(m, 66, SV, U1, U2);
+    set_ids(m, 68, SV, U1, U2);
     qfeed(m, "q.com", 3, 0, 10);
-    qfeed(m, "q.com", 64, 1, 10);
+    qfeed(m, "q.com", 66, 1, 10);
     check("saved", 0, dsymem_save_due(m, tpath, 0, 20, 1));
     dsymem_free(m);
-    struct dsy_mem *r = load_as(66, SV, U2, U1);
+    struct dsy_mem *r = load_as(68, SV, U2, U1);
     double sc = -1;
     dsymem_peek(r, DSY_QUIC, "q.com", 3, &sc, 20);
     checkf("the built-in quic row stays", 1.0 / 3, sc);
-    dsymem_peek(r, DSY_QUIC, "q.com", 65, &sc, 20);
+    dsymem_peek(r, DSY_QUIC, "q.com", 67, &sc, 20);
     checkf("the own quic row moved with its file", 2.0 / 3, sc);
-    dsymem_peek(r, DSY_QUIC, "q.com", 64, &sc, 20);
+    dsymem_peek(r, DSY_QUIC, "q.com", 66, &sc, 20);
     checkf("and left its old slot", 0.5, sc);
     dsymem_free(r);
-    r = load_as(66, SV, U1 + 100, U2);
-    dsymem_peek(r, DSY_QUIC, "q.com", 64, &sc, 20);
+    r = load_as(68, SV, U1 + 100, U2);
+    dsymem_peek(r, DSY_QUIC, "q.com", 66, &sc, 20);
     checkf("a changed file starts anew", 0.5, sc);
     dsymem_free(r);
     unlink(tpath);
@@ -1048,23 +1050,23 @@ static void quic_rows_follow_their_ident(void) {
 
 static void the_row_of_the_64th_file_follows_it(void) {
     tmp_path();
-    uint64_t v[128] = {0};
-    v[64] = U1;
-    v[127] = U2;
+    uint64_t v[130] = {0};
+    v[66] = U1;
+    v[129] = U2;
     struct dsy_mem *m = dsymem_new(0);
-    dsymem_set_idents(m, v, 128);
-    feed(m, "a.com", 127, 1, 0, 10);
+    dsymem_set_idents(m, v, 130);
+    feed(m, "a.com", 129, 1, 0, 10);
     check("saved", 0, dsymem_save_due(m, tpath, 0, 20, 1));
     dsymem_free(m);
     struct dsy_mem *r = dsymem_new(0);
-    dsymem_set_idents(r, v, 128);
+    dsymem_set_idents(r, v, 130);
     check("loaded", 0, dsymem_load(r, tpath, 20));
-    checkf("the last slot keeps its row", 2.0 / 3, score(r, "a.com", 127));
+    checkf("the last slot keeps its row", 2.0 / 3, score(r, "a.com", 129));
     dsymem_free(r);
-    r = load_as(66, 0, U1, U2);
-    checkf("with fewer files the row moved", 2.0 / 3, score(r, "a.com", 65));
+    r = load_as(68, 0, U1, U2);
+    checkf("with fewer files the row moved", 2.0 / 3, score(r, "a.com", 67));
     dsymem_free(r);
-    r = load_as(65, 0, U1, 0);
+    r = load_as(67, 0, U1, 0);
     check("with the file gone the entry goes", 0, (long)dsymem_count(r));
     dsymem_free(r);
     unlink(tpath);
@@ -1592,6 +1594,7 @@ static void tcp_untried_ids_lead_a_hosts_losses(void) {
     want[k++] = OOB;
     fill(want, &k, 9, 39);
     fill(want, &k, 41, 61);
+    fill(want, &k, ZEROS, CUT);
     fill(want, &k, 0, 5);
     want[k++] = WARM;
     fill(want, &k, 6, 8);
@@ -1618,7 +1621,7 @@ static void every_id_tried_orders_losses_by_host_score(void) {
     fill(want, &k, 1, 9);
     fill(want, &k, 11, 19);
     fill(want, &k, 21, 61);
-    want[k++] = WARM;
+    fill(want, &k, WARM, CUT);
     want[k++] = 10;
     want[k++] = 20;
     dsymem_rank(m, DSY_TCP, "blocked-c.org", order, TCP_SLOTS, 13);
@@ -2333,14 +2336,14 @@ static void name_closes_after_every_quic_id_failed(void) {
         uint8_t order[DSY_MEM_MAX];
         int n = dsymem_rank(m, DSY_QUIC, "all.example", order, DSY_MEM_MAX, 100), foreign = 0;
         check("quic closing: every quic slot is ranked", 26 + own, n);
-        for (int i = 0; i < n; i++) foreign += order[i] > DSY_QCAT_MAX && order[i] < 66;
+        for (int i = 0; i < n; i++) foreign += order[i] > DSY_QCAT_MAX && order[i] < 68;
         check("quic closing: no tls slot is ranked", 0, foreign);
-        if (own) check_mem("quic closing: the untried own ones go behind the plain hello", ((uint8_t[]){0, 66, 67}), order, 3);
+        if (own) check_mem("quic closing: the untried own ones go behind the plain hello", ((uint8_t[]){0, 68, 69}), order, 3);
         for (int i = 0; i + 1 < n; i++) qfeed(m, "all.example", order[i], 0, 100);
         check("quic closing: one left", 0, dsymem_closed(m, "all.example", 100));
         qfeed(m, "all.example", order[n - 1], 0, 100);
         check("quic closing: none left", 1, dsymem_closed(m, "all.example", 100));
-        check("quic closing: tls ranks no quic slot", 66, dsymem_rank(m, DSY_TCP, "all.example", order, DSY_MEM_MAX, 100));
+        check("quic closing: tls ranks no quic slot", 68, dsymem_rank(m, DSY_TCP, "all.example", order, DSY_MEM_MAX, 100));
         dsymem_free(m);
     }
     own_files(0, 0);
@@ -2355,20 +2358,20 @@ static void check_rank(const char *what, struct dsy_mem *m, const char *sni, con
 static void untried_user_slot_goes_before_global_winners(void) {
     users(2);
     struct dsy_mem *m = dsymem_new(0);
-    check_rank("own first: an empty memory", m, "new.org", (uint8_t[]){0, 64, 65, OOB, 1, 2}, 6, 10);
+    check_rank("own first: an empty memory", m, "new.org", (uint8_t[]){0, 66, 67, OOB, 1, 2}, 6, 10);
     feed(m, "won.org", 7, 1, 0, 10);
-    check_rank("own first: before the global winner", m, "new.org", (uint8_t[]){0, 64, 65, 7, OOB, 1, 2}, 7, 10);
+    check_rank("own first: before the global winner", m, "new.org", (uint8_t[]){0, 66, 67, 7, OOB, 1, 2}, 7, 10);
     uint8_t order[DSY_MEM_MAX];
-    check("own first: every slot is ranked", 66, dsymem_rank(m, DSY_TCP, "new.org", order, DSY_MEM_MAX, 10));
-    check("own first: the learner sweeps every slot", 66, dsymem_sweep(m, DSY_TCP, "new.org", 95, order, DSY_MEM_MAX, 10));
-    check_mem("own first: the learner takes the same order", ((uint8_t[]){0, 64, 65, 7, OOB, 1, 2}), order, 7);
+    check("own first: every slot is ranked", 68, dsymem_rank(m, DSY_TCP, "new.org", order, DSY_MEM_MAX, 10));
+    check("own first: the learner sweeps every slot", 68, dsymem_sweep(m, DSY_TCP, "new.org", 95, order, DSY_MEM_MAX, 10));
+    check_mem("own first: the learner takes the same order", ((uint8_t[]){0, 66, 67, 7, OOB, 1, 2}), order, 7);
     feed(m, "won.org", 0, 1, 0, 10);
     feed(m, "won.org", 0, 0, 0, 10);
     feed(m, "won.org", 0, 0, 0, 10);
     check_rank("own first: the plain hello stays ahead with a bad global score", m, "new.org",
-               (uint8_t[]){0, 64, 65, 7, OOB, 1, 2}, 7, 10);
+               (uint8_t[]){0, 66, 67, 7, OOB, 1, 2}, 7, 10);
     feed(m, "new.org", 0, 0, 0, 11);
-    check_rank("own first: a plain hello lost here is no longer ahead", m, "new.org", (uint8_t[]){64, 65, 7, OOB, 1, 2}, 6, 11);
+    check_rank("own first: a plain hello lost here is no longer ahead", m, "new.org", (uint8_t[]){66, 67, 7, OOB, 1, 2}, 6, 11);
     check("own first: quic has no own slots", 26, dsymem_rank(m, DSY_QUIC, "new.org", order, DSY_MEM_MAX, 11));
     check_mem("own first: quic order is as it was", ((uint8_t[]){0, GOOGLE, 1, 2}), order, 4);
     dsymem_free(m);
@@ -2381,11 +2384,11 @@ static void name_that_has_a_winner_keeps_it_first(void) {
     feed(m, "a.org", 7, 1, 0, 10);
     feed(m, "b.org", 9, 1, 0, 10);
     feed(m, "b.org", 9, 1, 0, 10);
-    check_rank("winner first: its own, then plain, own, global", m, "a.org", (uint8_t[]){7, 0, 64, 65, 9, OOB, 1}, 7, 10);
+    check_rank("winner first: its own, then plain, own, global", m, "a.org", (uint8_t[]){7, 0, 66, 67, 9, OOB, 1}, 7, 10);
     for (int i = 0; i < 3; i++) feed(m, "a.org", 7, 0, 0, 11);
-    check_rank("winner first: also with one win of four", m, "a.org", (uint8_t[]){7, 0, 64, 65, 9, OOB, 1}, 7, 11);
-    feed(m, "c.org", 64, 1, 0, 12);
-    check_rank("winner first: an own strategy that won", m, "c.org", (uint8_t[]){64, 0, 65, 9}, 4, 12);
+    check_rank("winner first: also with one win of four", m, "a.org", (uint8_t[]){7, 0, 66, 67, 9, OOB, 1}, 7, 11);
+    feed(m, "c.org", 66, 1, 0, 12);
+    check_rank("winner first: an own strategy that won", m, "c.org", (uint8_t[]){66, 0, 67, 9}, 4, 12);
     dsymem_free(m);
     users(0);
 }
@@ -2394,18 +2397,18 @@ static void user_slot_with_any_result_is_ranked_by_score(void) {
     users(2);
     struct dsy_mem *m = dsymem_new(0);
     feed(m, "won.org", 7, 1, 0, 10);
-    feed(m, "dead.org", 64, 0, 0, 10);
-    check_rank("by score: one loss on another name ends the lead", m, "new.org", (uint8_t[]){0, 65, 7, OOB, 1, 2}, 6, 10);
+    feed(m, "dead.org", 66, 0, 0, 10);
+    check_rank("by score: one loss on another name ends the lead", m, "new.org", (uint8_t[]){0, 67, 7, OOB, 1, 2}, 6, 10);
     uint8_t order[DSY_MEM_MAX];
     dsymem_rank(m, DSY_TCP, "new.org", order, DSY_MEM_MAX, 10);
-    check("by score: it stands in id order among the unknown", 64, order[64]);
-    feed(m, "dead.org", 65, 0, 0, 10);
+    check("by score: it stands in id order among the unknown", 66, order[66]);
+    feed(m, "dead.org", 67, 0, 0, 10);
     check_rank("by score: with none untried the global winner leads again", m, "new.org", (uint8_t[]){7, 0, OOB, 1, 2}, 5, 10);
-    feed(m, "good.org", 65, 1, 0, 10);
-    feed(m, "good.org", 65, 1, 0, 10);
-    check_rank("by score: two wins elsewhere put it above one", m, "new.org", (uint8_t[]){65, 7, 0, OOB, 1}, 5, 10);
+    feed(m, "good.org", 67, 1, 0, 10);
+    feed(m, "good.org", 67, 1, 0, 10);
+    check_rank("by score: two wins elsewhere put it above one", m, "new.org", (uint8_t[]){67, 7, 0, OOB, 1}, 5, 10);
     dsymem_rank(m, DSY_TCP, "dead.org", order, DSY_MEM_MAX, 10);
-    check("by score: lost here, it goes last", 65, order[65]);
+    check("by score: lost here, it goes last", 67, order[67]);
     dsymem_free(m);
     users(0);
 }
@@ -2417,21 +2420,21 @@ static void a_skipped_user_slot_no_longer_leads(void) {
     uint8_t order[DSY_MEM_MAX];
     dsymem_epoch_token(m, "wan1");
     feed(m, "won.org", 7, 1, 0, 100);
-    dsymem_skipped(m, 64, 0, 100);
-    check_rank("skipped: the other own strategy still leads", m, "new.org", (uint8_t[]){0, 65, 7, OOB, 1, 2}, 6, 100);
-    dsymem_skipped(m, 65, 0, 100);
+    dsymem_skipped(m, 66, 0, 100);
+    check_rank("skipped: the other own strategy still leads", m, "new.org", (uint8_t[]){0, 67, 7, OOB, 1, 2}, 6, 100);
+    dsymem_skipped(m, 67, 0, 100);
     check_rank("skipped: with none left the global winner leads", m, "new.org", (uint8_t[]){7, 0, OOB, 1, 2}, 5, 100);
     dsymem_sweep(m, DSY_TCP, "new.org", 95, order, DSY_MEM_MAX, 100);
     check_mem("skipped: the learner tries the global winner before them", ((uint8_t[]){0, 7, OOB, 1, 2}), order, 5);
-    dsymem_owns(m, 64, 1, &o, 100);
+    dsymem_owns(m, 66, 1, &o, 100);
     check("skipped: it is not a try", 0, (long)(o.tried + o.won));
-    dsymem_skipped(m, 64, 0, 50);
+    dsymem_skipped(m, 66, 0, 50);
     dsymem_skipped(m, 7, 0, 100);
     feed(m, "won.org", 7, 1, 0, 80000);
     check_rank("skipped: for a day", m, "new.org", (uint8_t[]){7, 0, OOB, 1, 2}, 5, 100 + 86400);
-    check_rank("skipped: not longer", m, "new.org", (uint8_t[]){0, 64, 65, 7, OOB, 1}, 6, 100 + 86401);
+    check_rank("skipped: not longer", m, "new.org", (uint8_t[]){0, 66, 67, 7, OOB, 1}, 6, 100 + 86401);
     dsymem_epoch_token(m, "wan2");
-    check_rank("skipped: they lead on another route", m, "new.org", (uint8_t[]){0, 64, 65, OOB, 1}, 5, 100);
+    check_rank("skipped: they lead on another route", m, "new.org", (uint8_t[]){0, 66, 67, OOB, 1}, 5, 100);
     dsymem_free(m);
     users(0);
 }
@@ -2441,20 +2444,20 @@ static void a_quic_strategy_that_never_plays_keeps_no_name_open(void) {
     own_files(1, 2);
     struct dsy_mem *m = dsymem_new(0);
     for (int id = 0; id <= DSY_QCAT_MAX; id++) qfeed(m, "c.example", id, 0, 100);
-    qfeed(m, "c.example", 65, 0, 100);
+    qfeed(m, "c.example", 67, 0, 100);
     check(NAME ": one untried", 0, dsymem_closed(m, "c.example", 100));
-    dsymem_skipped(m, 66, 1, 100);
+    dsymem_skipped(m, 68, 1, 100);
     check(NAME ": it cannot be played", 1, dsymem_closed(m, "c.example", 100));
     for (int i = 0; i < 300; i++) {
-        dsymem_skipped(m, 66, 1, 100);
+        dsymem_skipped(m, 68, 1, 100);
         if (!dsymem_closed(m, "c.example", 100)) check(NAME ": however often it is skipped", -1, i);
     }
-    qfeed(m, "other.example", 66, 0, 100);
+    qfeed(m, "other.example", 68, 0, 100);
     check(NAME ": it was played on another name, so it can be here", 0, dsymem_closed(m, "c.example", 100));
-    dsymem_skipped(m, 66, 1, 100);
+    dsymem_skipped(m, 68, 1, 100);
     dsymem_clear(m);
     for (int id = 0; id <= DSY_QCAT_MAX; id++) qfeed(m, "c.example", id, 0, 100);
-    qfeed(m, "c.example", 65, 0, 100);
+    qfeed(m, "c.example", 67, 0, 100);
     check(NAME ": forgotten with the memory", 0, dsymem_closed(m, "c.example", 100));
     dsymem_free(m);
     own_files(0, 0);
@@ -2464,41 +2467,41 @@ static void a_quic_strategy_that_never_plays_keeps_no_name_open(void) {
 static void a_user_slot_unfit_five_times_in_a_row_no_longer_leads(void) {
 #define NAME "a_user_slot_unfit_five_times_in_a_row_no_longer_leads"
     struct dsy_mem *m = dsymem_new(0);
-    for (int i = 0; i < 4; i++) dsymem_skipped(m, 64, 1, 100);
-    check(NAME ": four are not enough", 1, dsymem_own_leads(m, "new.org", 64, 100));
-    dsymem_skipped(m, 64, 1, 100);
-    check(NAME ": the fifth is", 0, dsymem_own_leads(m, "new.org", 64, 100));
-    check(NAME ": the other one leads on", 1, dsymem_own_leads(m, "new.org", 65, 100));
-    check(NAME ": again after a day", 1, dsymem_own_leads(m, "new.org", 64, 100 + 86401));
-    for (int i = 0; i < 4; i++) dsymem_skipped(m, 64, 1, 100 + 86401);
-    check(NAME ": the count starts afresh", 1, dsymem_own_leads(m, "new.org", 64, 100 + 86401));
-    feed(m, "dead.org", 64, 0, 0, 100 + 86401);
-    for (int i = 0; i < 4; i++) dsymem_skipped(m, 64, 1, 100 + 2 * 86401 + 1);
-    check(NAME ": and after a try", 1, dsymem_own_leads(m, "new.org", 64, 100 + 2 * 86401 + 1));
+    for (int i = 0; i < 4; i++) dsymem_skipped(m, 66, 1, 100);
+    check(NAME ": four are not enough", 1, dsymem_own_leads(m, "new.org", 66, 100));
+    dsymem_skipped(m, 66, 1, 100);
+    check(NAME ": the fifth is", 0, dsymem_own_leads(m, "new.org", 66, 100));
+    check(NAME ": the other one leads on", 1, dsymem_own_leads(m, "new.org", 67, 100));
+    check(NAME ": again after a day", 1, dsymem_own_leads(m, "new.org", 66, 100 + 86401));
+    for (int i = 0; i < 4; i++) dsymem_skipped(m, 66, 1, 100 + 86401);
+    check(NAME ": the count starts afresh", 1, dsymem_own_leads(m, "new.org", 66, 100 + 86401));
+    feed(m, "dead.org", 66, 0, 0, 100 + 86401);
+    for (int i = 0; i < 4; i++) dsymem_skipped(m, 66, 1, 100 + 2 * 86401 + 1);
+    check(NAME ": and after a try", 1, dsymem_own_leads(m, "new.org", 66, 100 + 2 * 86401 + 1));
     dsymem_free(m);
 #undef NAME
 }
 
 static void own_leads_until_a_result_or_a_skip(void) {
     struct dsy_mem *m = dsymem_new(0);
-    check("own leads: nothing known", 1, dsymem_own_leads(m, "new.org", 64, 100));
+    check("own leads: nothing known", 1, dsymem_own_leads(m, "new.org", 66, 100));
     check("own leads: a built-in one never does", 0, dsymem_own_leads(m, "new.org", OOB, 100));
-    check("own leads: not for a flow without a name", 0, dsymem_own_leads(m, "", 64, 100));
-    feed(m, "dead.org", 64, 0, 0, 100);
-    check("own leads: not after a result", 0, dsymem_own_leads(m, "new.org", 64, 100));
-    dsymem_skipped(m, 65, 0, 100);
-    check("own leads: not after a skip", 0, dsymem_own_leads(m, "new.org", 65, 100));
-    check("own leads: again after a day", 1, dsymem_own_leads(m, "new.org", 65, 100 + 86401));
+    check("own leads: not for a flow without a name", 0, dsymem_own_leads(m, "", 66, 100));
+    feed(m, "dead.org", 66, 0, 0, 100);
+    check("own leads: not after a result", 0, dsymem_own_leads(m, "new.org", 66, 100));
+    dsymem_skipped(m, 67, 0, 100);
+    check("own leads: not after a skip", 0, dsymem_own_leads(m, "new.org", 67, 100));
+    check("own leads: again after a day", 1, dsymem_own_leads(m, "new.org", 67, 100 + 86401));
     dsymem_free(m);
 }
 
 static void a_user_slot_is_untried_again_when_its_results_are_gone(void) {
     users(1);
     tmp_path();
-    const uint8_t first[] = {0, 64, OOB}, tried[] = {0, OOB, 1};
+    const uint8_t first[] = {0, 66, OOB}, tried[] = {0, OOB, 1};
     struct dsy_mem *m = dsymem_new(0);
     dsymem_epoch_token(m, "wan1");
-    feed(m, "dead.org", 64, 0, 0, 100);
+    feed(m, "dead.org", 66, 0, 0, 100);
     check_rank("untried again: not while the result lives", m, "new.org", tried, 3, 100 + 86400);
     check_rank("untried again: after a day", m, "new.org", first, 3, 100 + 86401);
     dsymem_epoch_token(m, "wan2");
@@ -2506,32 +2509,32 @@ static void a_user_slot_is_untried_again_when_its_results_are_gone(void) {
     dsymem_epoch_token(m, "wan1");
     check_rank("untried again: not back on the first route", m, "new.org", tried, 3, 100);
     struct dsy_mem *r = dsymem_new(0);
-    uint64_t ident[65];
-    for (int i = 0; i < 65; i++) ident[i] = dsystrat_ident(i);
-    dsymem_set_idents(m, ident, 65);
+    uint64_t ident[67];
+    for (int i = 0; i < 67; i++) ident[i] = dsystrat_ident(i);
+    dsymem_set_idents(m, ident, 67);
     check("untried again: saved with its identity", 0, dsymem_save_due(m, tpath, 1, 100, 1));
-    dsymem_set_idents(r, ident, 65);
+    dsymem_set_idents(r, ident, 67);
     check("untried again: loaded", 0, dsymem_load(r, tpath, 100));
     check_rank("untried again: not after a restart", r, "new.org", tried, 3, 100);
     dsymem_clear(m);
     check_rank("untried again: after a clear", m, "new.org", first, 3, 100);
-    feed(m, "dead.org", 64, 0, 0, 100);
-    feed(m, "gone.org", 64, 0, 0, 50);
+    feed(m, "dead.org", 66, 0, 0, 100);
+    feed(m, "gone.org", 66, 0, 0, 50);
     dsymem_epoch_token(m, "wan2");
     dsymem_epoch_token(m, "wan1");
     check_rank("untried again: the latest result counts", m, "new.org", tried, 3, 50 + 86401);
     dsymem_clear(m);
-    feed(m, "dead.org", 64, 0, 0, 100);
-    feed(m, "gone.org", 64, 0, 0, 50);
+    feed(m, "dead.org", 66, 0, 0, 100);
+    feed(m, "gone.org", 66, 0, 0, 50);
     check_rank("untried again: an older result does not hide a later one", m, "new.org", tried, 3, 50 + 86401);
     dsymem_clear(m);
-    dsymem_record_learn(m, DSY_TCP, "dead.org", 64, 0, 0, "silent", 100, 0);
+    dsymem_record_learn(m, DSY_TCP, "dead.org", 66, 0, 0, "silent", 100, 0);
     check_rank("untried again: not after a loss of the learner", m, "new.org", tried, 3, 100);
     dsymem_clear(m);
-    feed(m, "won.org", 64, 1, 0, 100);
+    feed(m, "won.org", 66, 1, 0, 100);
     feed(m, "won.org", 7, 1, 0, 80000);
     feed(m, "won.org", 7, 1, 0, 80000);
-    check_rank("untried again: not while a shared score holds its win", m, "new.org", (uint8_t[]){7, 64, 0, OOB, 1}, 5, 90000);
+    check_rank("untried again: not while a shared score holds its win", m, "new.org", (uint8_t[]){7, 66, 0, OOB, 1}, 5, 90000);
     dsymem_free(m);
     dsymem_free(r);
     unlink(tpath);
@@ -2541,33 +2544,33 @@ static void a_user_slot_is_untried_again_when_its_results_are_gone(void) {
 static void won_counts_a_win_that_no_longer_leads(void) {
     struct dsy_mem *m = dsymem_new(0);
     static struct dsy_own o;
-    feed(m, "a.com", 64, 1, 0, 10);
-    for (int i = 0; i < 4; i++) feed(m, "a.com", 64, 0, 0, 11);
+    feed(m, "a.com", 66, 1, 0, 10);
+    for (int i = 0; i < 4; i++) feed(m, "a.com", 66, 0, 0, 11);
     for (int i = 0; i < 4; i++) feed(m, "a.com", 7, 1, 0, 12);
-    feed(m, "b.com", 64, 0, 0, 13);
+    feed(m, "b.com", 66, 0, 0, 13);
     feed(m, "c.com", 7, 1, 0, 14);
-    feed(m, "d.com", 64, 1, 0, 15);
-    feed(m, "e.com", 65, 1, 0, 16);
-    qfeed(m, "q.com", 66, 1, 17);
-    dsymem_owns(m, 64, 1, &o, 20);
+    feed(m, "d.com", 66, 1, 0, 15);
+    feed(m, "e.com", 67, 1, 0, 16);
+    qfeed(m, "q.com", 68, 1, 17);
+    dsymem_owns(m, 66, 1, &o, 20);
     check("own stats: tried on three names", 3, (long)o.tried);
     check("own stats: won on two", 2, (long)o.won);
     check("own stats: two names", 2, o.nnames);
     check_str("own stats: the latest first", "d.com", o.names[0]);
     check_str("own stats: a win that no longer leads", "a.com", o.names[1]);
     feed(m, "a.com", 7, 1, 0, 18);
-    dsymem_owns(m, 64, 1, &o, 20);
+    dsymem_owns(m, 66, 1, &o, 20);
     check_str("own stats: a name used again moves up", "a.com", o.names[0]);
     static struct dsy_own two[2];
-    dsymem_owns(m, 64, 2, two, 20);
+    dsymem_owns(m, 66, 2, two, 20);
     check("own stats: both at once, the first", 3, (long)two[0].tried);
     check("own stats: both at once, the second", 1, (long)two[1].tried);
     check_str("own stats: both at once, its name", "e.com", two[1].names[0]);
-    dsymem_owns(m, 66, 1, &o, 20);
+    dsymem_owns(m, 68, 1, &o, 20);
     check("own stats: a quic strategy counts too", 1, (long)o.won);
     check_str("own stats: its name", "q.com", o.names[0]);
     dsymem_clear(m);
-    dsymem_owns(m, 64, 1, &o, 20);
+    dsymem_owns(m, 66, 1, &o, 20);
     check("own stats: nothing after a clear", 0, (long)(o.tried + o.won) + o.nnames);
     dsymem_free(m);
 }
@@ -2578,9 +2581,9 @@ static void own_stats_name_the_32_latest(void) {
     char sni[64];
     for (int i = 0; i < 40; i++) {
         snprintf(sni, sizeof sni, "n%d.com", (i * 7) % 40);
-        feed(m, sni, 64, 1, 0, 100 + (uint64_t)((i * 7) % 40));
+        feed(m, sni, 66, 1, 0, 100 + (uint64_t)((i * 7) % 40));
     }
-    dsymem_owns(m, 64, 1, &o, 200);
+    dsymem_owns(m, 66, 1, &o, 200);
     check("32 names: every win counts", 40, (long)o.won);
     check("32 names: 32 named", 32, o.nnames);
     int ok = 1;
@@ -2592,9 +2595,9 @@ static void own_stats_name_the_32_latest(void) {
     dsymem_clear(m);
     for (int i = 0; i < 40; i++) {
         snprintf(sni, sizeof sni, "n%d.com", i);
-        feed(m, sni, 64, 1, 0, 100);
+        feed(m, sni, 66, 1, 0, 100);
     }
-    dsymem_owns(m, 64, 1, &o, 200);
+    dsymem_owns(m, 66, 1, &o, 200);
     ok = 1;
     for (int i = 0; i < 32; i++) {
         snprintf(sni, sizeof sni, "n%d.com", i);
@@ -2608,17 +2611,17 @@ static void expired_and_other_route_entries_do_not_count(void) {
     struct dsy_mem *m = dsymem_new(0);
     static struct dsy_own o;
     dsymem_epoch_token(m, "wan1");
-    feed(m, "old.com", 64, 1, 0, 100);
-    feed(m, "new.com", 64, 1, 0, 200);
-    dsymem_owns(m, 64, 1, &o, 100 + 86400);
+    feed(m, "old.com", 66, 1, 0, 100);
+    feed(m, "new.com", 66, 1, 0, 200);
+    dsymem_owns(m, 66, 1, &o, 100 + 86400);
     check("not counted: both live at a day", 2, (long)o.tried);
-    dsymem_owns(m, 64, 1, &o, 100 + 86401);
+    dsymem_owns(m, 66, 1, &o, 100 + 86401);
     check("not counted: one expired", 1, (long)o.tried);
     check("not counted: its win neither", 1, (long)o.won);
     check_str("not counted: the live one is named", "new.com", o.names[0]);
     dsymem_epoch_token(m, "wan2");
-    feed(m, "there.com", 64, 0, 0, 201);
-    dsymem_owns(m, 64, 1, &o, 201);
+    feed(m, "there.com", 66, 0, 0, 201);
+    dsymem_owns(m, 66, 1, &o, 201);
     check("not counted: another route's names", 1, (long)o.tried);
     check("not counted: another route's wins", 0, (long)o.won);
     dsymem_free(m);
@@ -2627,9 +2630,9 @@ static void expired_and_other_route_entries_do_not_count(void) {
 static void parent_and_global_keys_do_not_count(void) {
     struct dsy_mem *m = dsymem_new(0);
     static struct dsy_own o;
-    feed(m, "www.a.com", 64, 1, 0, 10);
+    feed(m, "www.a.com", 66, 1, 0, 10);
     check("host, parent and global entries", 3, (long)dsymem_count(m));
-    dsymem_owns(m, 64, 1, &o, 10);
+    dsymem_owns(m, 66, 1, &o, 10);
     check("host entries only: tried", 1, (long)o.tried);
     check("host entries only: won", 1, (long)o.won);
     check("host entries only: names", 1, o.nnames);
@@ -2640,13 +2643,13 @@ static void parent_and_global_keys_do_not_count(void) {
 static void a_name_that_is_no_host_name_counts_unnamed(void) {
     struct dsy_mem *m = dsymem_new(0);
     static struct dsy_own o[2];
-    feed(m, "a_b\"c", 64, 1, 0, 9);
-    feed(m, "www.a.com", 64, 1, 0, 10);
-    feed(m, "a_b.example.org", 64, 1, 0, 11);
-    feed(m, "a_b.example.org", 65, 0, 0, 11);
+    feed(m, "a_b\"c", 66, 1, 0, 9);
+    feed(m, "www.a.com", 66, 1, 0, 10);
+    feed(m, "a_b.example.org", 66, 1, 0, 11);
+    feed(m, "a_b.example.org", 67, 0, 0, 11);
     feed(m, "a_b.example.org", 7, 1, 0, 11);
     feed(m, "www.a.com", 7, 1, 0, 10);
-    dsymem_owns(m, 64, 2, o, 11);
+    dsymem_owns(m, 66, 2, o, 11);
     check("no host name: tried", 3, (long)o[0].tried);
     check("no host name: won", 3, (long)o[0].won);
     check("no host name: not named", 1, o[0].nnames);
@@ -2703,19 +2706,17 @@ static void the_name_test_of_the_video_hosts(void) {
     }
 }
 
-static void a_video_name_puts_the_warm_up_second(void) {
+static void a_video_name_starts_with_what_opens_video_nodes(void) {
     struct dsy_mem *m = dsymem_new(0);
     uint8_t v[DSY_MEM_MAX];
     int n = dsymem_rank(m, DSY_TCP, VIDEO, v, DSY_MEM_MAX, 10);
     check("video: every slot is ranked", TCP_SLOTS, n);
-    check("video: the plain hello first", 0, v[0]);
-    check("video: the warm-up second", WARM, v[1]);
-    check("video: the urgent byte third", OOB, v[2]);
-    check("video: golden:1 fourth", 1, v[3]);
-    check("video: the warm-up stands once", 1, place_of(v, n, WARM) == 1 && v[n - 1] == 61);
+    check_mem("video: the zeros, the warm-up, the bare cut, the plain hello, the rest",
+              ((uint8_t[]){ZEROS, WARM, CUT, 0, OOB, 1}), v, 6);
+    check("video: each stands once", 1, v[n - 1] == 61);
     n = dsymem_sweep(m, DSY_TCP, VIDEO, DSY_MEM_MAX - 1, v, DSY_MEM_MAX, 10);
     check("video: the learner tries every slot", TCP_SLOTS, n);
-    check_mem("video: the learner takes the same order", ((uint8_t[]){0, WARM, OOB, 1}), v, 4);
+    check_mem("video: the learner takes the same order", ((uint8_t[]){0, ZEROS, WARM, CUT, OOB, 1}), v, 6);
     n = dsymem_rank(m, DSY_QUIC, VIDEO, v, DSY_MEM_MAX, 10);
     check("video: quic is as it was", 1, n > 3 && v[0] == 0 && v[1] == GOOGLE && v[2] == 1);
     dsymem_free(m);
@@ -2756,12 +2757,12 @@ static void a_learned_video_name_keeps_its_winner_first(void) {
     uint8_t v[DSY_MEM_MAX];
     feed(m, VIDEO, 3, 1, 0, 10);
     int n = dsymem_rank(m, DSY_TCP, VIDEO, v, DSY_MEM_MAX, 11);
-    check_mem("learned: the winner, the warm-up, the plain hello", ((uint8_t[]){3, WARM, 0, OOB, 1}), v, 5);
+    check_mem("learned: the winner, the warm-up, the cuts, the plain hello", ((uint8_t[]){3, WARM, ZEROS, CUT, 0, OOB, 1}), v, 7);
     check("learned: the warm-up stands once", 1, place_of(v, n, WARM));
     feed(m, VIDEO, WARM, 1, 0, 12);
     feed(m, VIDEO, WARM, 1, 0, 13);
     n = dsymem_rank(m, DSY_TCP, VIDEO, v, DSY_MEM_MAX, 14);
-    check_mem("won by the warm-up: it is first and not moved", ((uint8_t[]){WARM, 3, 0, OOB}), v, 4);
+    check_mem("won by the warm-up: it is first and not moved", ((uint8_t[]){WARM, 3, ZEROS, CUT, 0, OOB}), v, 6);
     check("won by the warm-up: it stands once", 1, place_of(v, n, WARM) == 0);
     dsymem_free(m);
 }
@@ -2780,7 +2781,7 @@ static void a_weaker_win_of_the_warm_up_is_not_lifted(void) {
 static void the_warm_up_goes_before_untried_user_slots(void) {
     users(1);
     struct dsy_mem *m = dsymem_new(0);
-    check_rank("video: the warm-up before a new user strategy", m, VIDEO, (uint8_t[]){0, WARM, 64, OOB, 1}, 5, 10);
+    check_rank("video: the warm-up before a new user strategy", m, VIDEO, (uint8_t[]){0, WARM, 66, OOB, 1}, 5, 10);
     dsymem_free(m);
     users(0);
 }
@@ -2808,14 +2809,14 @@ static void check_tail(const char *what, struct dsy_mem *m, enum dsy_proto p, co
 static void an_order_puts_own_strategies_above_and_below_the_built_ins(void) {
     users(5);
     struct dsy_mem *m = dsymem_new(0);
-    check_rank("order: none saved", m, "new.org", (uint8_t[]){0, 64, 65, 66, 67, 68, OOB, 1}, 8, 10);
+    check_rank("order: none saved", m, "new.org", (uint8_t[]){0, 66, 67, 68, 69, 70, OOB, 1}, 8, 10);
     five_in_order(m);
-    check_rank("order: the new one first, then the list", m, "new.org", (uint8_t[]){0, 65, 68, 66, OOB, 1, 2}, 7, 10);
-    check_tail("order: below after every built-in", m, DSY_TCP, "new.org", (uint8_t[]){60, 61, WARM, 67, 64}, 5, 69, 10);
+    check_rank("order: the new one first, then the list", m, "new.org", (uint8_t[]){0, 67, 70, 68, OOB, 1, 2}, 7, 10);
+    check_tail("order: below after every built-in", m, DSY_TCP, "new.org", (uint8_t[]){ZEROS, CUT, WARM, 69, 66}, 5, 71, 10);
     dsymem_clear(m);
-    check_rank("order: a clear keeps it", m, "new.org", (uint8_t[]){0, 65, 68, 66, OOB}, 5, 10);
+    check_rank("order: a clear keeps it", m, "new.org", (uint8_t[]){0, 67, 70, 68, OOB}, 5, 10);
     dsymem_set_order(m, NULL);
-    check_rank("order: dropped again", m, "new.org", (uint8_t[]){0, 64, 65, 66, 67, 68, OOB, 1}, 8, 10);
+    check_rank("order: dropped again", m, "new.org", (uint8_t[]){0, 66, 67, 68, 69, 70, OOB, 1}, 8, 10);
     dsymem_free(m);
     users(0);
 }
@@ -2825,14 +2826,14 @@ static void a_placed_strategy_keeps_its_place_after_results_elsewhere(void) {
     struct dsy_mem *m = dsymem_new(0);
     five_in_order(m);
     feed(m, "won.org", 7, 1, 0, 10);
-    feed(m, "dead.org", 66, 0, 0, 10);
     feed(m, "dead.org", 68, 0, 0, 10);
-    feed(m, "dead.org", 65, 0, 0, 10);
-    for (int i = 0; i < 4; i++) feed(m, "good.org", 64, 1, 0, 10);
-    check_rank("placed: losses elsewhere move nothing", m, "new.org", (uint8_t[]){0, 65, 68, 66, 7, OOB, 1}, 7, 10);
-    check_tail("placed: wins elsewhere lift no one from below", m, DSY_TCP, "new.org", (uint8_t[]){WARM, 67, 64}, 3, 69, 10);
+    feed(m, "dead.org", 70, 0, 0, 10);
+    feed(m, "dead.org", 67, 0, 0, 10);
+    for (int i = 0; i < 4; i++) feed(m, "good.org", 66, 1, 0, 10);
+    check_rank("placed: losses elsewhere move nothing", m, "new.org", (uint8_t[]){0, 67, 70, 68, 7, OOB, 1}, 7, 10);
+    check_tail("placed: wins elsewhere lift no one from below", m, DSY_TCP, "new.org", (uint8_t[]){WARM, 69, 66}, 3, 71, 10);
     dsymem_set_order(m, NULL);
-    check_rank("placed: without the order they rank by score", m, "new.org", (uint8_t[]){0, 67, 64, 7, OOB}, 5, 10);
+    check_rank("placed: without the order they rank by score", m, "new.org", (uint8_t[]){0, 69, 66, 7, OOB}, 5, 10);
     dsymem_free(m);
     users(0);
 }
@@ -2841,16 +2842,16 @@ static void what_is_known_of_a_name_wins_over_the_order(void) {
     users(5);
     struct dsy_mem *m = dsymem_new(0);
     five_in_order(m);
-    feed(m, "a.org", 64, 1, 0, 10);
-    check_rank("known: won here, from below", m, "a.org", (uint8_t[]){64, 0, 65, 68, 66, OOB}, 6, 10);
-    feed(m, "b.org", 66, 0, 0, 10);
-    check_rank("known: lost here leaves its place", m, "b.org", (uint8_t[]){0, 65, 68, OOB}, 4, 10);
-    check_tail("known: lost here goes last", m, DSY_TCP, "b.org", (uint8_t[]){67, 64, 66}, 3, 69, 10);
-    dsymem_froze(m, DSY_TCP, "c.org", 68, 10);
-    check_rank("known: frozen leaves its place", m, "c.org", (uint8_t[]){0, 65, 66, OOB}, 4, 10);
-    check_tail("known: frozen after those below", m, DSY_TCP, "c.org", (uint8_t[]){67, 64, 68}, 3, 69, 10);
+    feed(m, "a.org", 66, 1, 0, 10);
+    check_rank("known: won here, from below", m, "a.org", (uint8_t[]){66, 0, 67, 70, 68, OOB}, 6, 10);
+    feed(m, "b.org", 68, 0, 0, 10);
+    check_rank("known: lost here leaves its place", m, "b.org", (uint8_t[]){0, 67, 70, OOB}, 4, 10);
+    check_tail("known: lost here goes last", m, DSY_TCP, "b.org", (uint8_t[]){69, 66, 68}, 3, 71, 10);
+    dsymem_froze(m, DSY_TCP, "c.org", 70, 10);
+    check_rank("known: frozen leaves its place", m, "c.org", (uint8_t[]){0, 67, 68, OOB}, 4, 10);
+    check_tail("known: frozen after those below", m, DSY_TCP, "c.org", (uint8_t[]){69, 66, 70}, 3, 71, 10);
     feed(m, "c.org", 0, 0, 0, 10);
-    check_rank("known: a plain hello lost here", m, "c.org", (uint8_t[]){65, 66, OOB}, 3, 10);
+    check_rank("known: a plain hello lost here", m, "c.org", (uint8_t[]){67, 68, OOB}, 3, 10);
     dsymem_free(m);
     users(0);
 }
@@ -2861,9 +2862,9 @@ static void a_parent_with_proof_wins_over_the_order(void) {
     five_in_order(m);
     for (int i = 0; i < 4; i++) feed(m, "a.example.com", 9, 1, 0, 10);
     for (int i = 0; i < 4; i++) feed(m, "b.example.com", 9, 1, 0, 10);
-    check_rank("parent: two names are no proof", m, "d.example.com", (uint8_t[]){0, 65, 68, 66, 9, OOB}, 6, 10);
+    check_rank("parent: two names are no proof", m, "d.example.com", (uint8_t[]){0, 67, 70, 68, 9, OOB}, 6, 10);
     feed(m, "c.example.com", 3, 1, 0, 10);
-    check_rank("parent: three names and eight wins are", m, "d.example.com", (uint8_t[]){9, 0, 65, 68, 66, 3}, 6, 10);
+    check_rank("parent: three names and eight wins are", m, "d.example.com", (uint8_t[]){9, 0, 67, 70, 68, 3}, 6, 10);
     dsymem_free(m);
     users(0);
 }
@@ -2872,13 +2873,13 @@ static void the_warm_up_follows_the_own_ones_above(void) {
     users(5);
     struct dsy_mem *m = dsymem_new(0);
     five_in_order(m);
-    check_rank("order video: after those above", m, VIDEO, (uint8_t[]){0, 65, 68, 66, WARM, OOB, 1}, 7, 10);
+    check_rank("order video: after those above", m, VIDEO, (uint8_t[]){0, 67, 70, 68, WARM, OOB, 1}, 7, 10);
     feed(m, VIDEO, 3, 1, 0, 10);
-    check_rank("order video: a winner and the plain hello first", m, VIDEO, (uint8_t[]){3, 0, 65, 68, 66, WARM, OOB}, 7, 11);
+    check_rank("order video: a winner and the plain hello first", m, VIDEO, (uint8_t[]){3, 0, 67, 70, 68, WARM, OOB}, 7, 11);
     uint8_t key[DSY_USER_MAX];
     memset(key, DSY_ORDER_BELOW, sizeof key);
     dsymem_set_order(m, key);
-    check_rank("order video: none above, second as without one", m, VIDEO, (uint8_t[]){3, WARM, 0, OOB}, 4, 11);
+    check_rank("order video: none above, second as without one", m, VIDEO, (uint8_t[]){3, WARM, ZEROS, CUT, 0, OOB}, 6, 11);
     dsymem_free(m);
     users(0);
 }
@@ -2889,9 +2890,9 @@ static void the_learner_sweeps_in_the_same_order(void) {
     uint8_t order[DSY_MEM_MAX];
     five_in_order(m);
     int n = dsymem_sweep(m, DSY_TCP, "new.org", 95, order, DSY_MEM_MAX, 10);
-    check("order sweep: every slot", 69, n);
-    check_mem("order sweep: the head", ((uint8_t[]){0, 65, 68, 66, OOB}), order, 5);
-    check_mem("order sweep: the tail", ((uint8_t[]){WARM, 67, 64}), order + n - 3, 3);
+    check("order sweep: every slot", 71, n);
+    check_mem("order sweep: the head", ((uint8_t[]){0, 67, 70, 68, OOB}), order, 5);
+    check_mem("order sweep: the tail", ((uint8_t[]){WARM, 69, 66}), order + n - 3, 3);
     dsymem_free(m);
     users(0);
 }
@@ -2900,7 +2901,7 @@ static void own_quic_strategies_take_the_same_order(void) {
     own_files(1, 2);
     struct dsy_mem *m = dsymem_new(0);
     uint8_t key[DSY_USER_MAX] = {0};
-    check_rank("order quic: none saved", m, "q.org", (uint8_t[]){0, 64, OOB}, 3, 10);
+    check_rank("order quic: none saved", m, "q.org", (uint8_t[]){0, 66, OOB}, 3, 10);
     key[0] = DSY_ORDER_BELOW;
     key[1] = DSY_ORDER_BELOW;
     key[2] = 1;
@@ -2908,9 +2909,9 @@ static void own_quic_strategies_take_the_same_order(void) {
     uint8_t order[DSY_MEM_MAX];
     int n = dsymem_rank(m, DSY_QUIC, "q.org", order, DSY_MEM_MAX, 10);
     check("order quic: every quic slot", 28, n);
-    check_mem("order quic: above first", ((uint8_t[]){0, 66, GOOGLE, 1}), order, 4);
-    check("order quic: below last", 65, order[n - 1]);
-    check_tail("order quic: tls below too", m, DSY_TCP, "q.org", (uint8_t[]){WARM, 64}, 2, 65, 10);
+    check_mem("order quic: above first", ((uint8_t[]){0, 68, GOOGLE, 1}), order, 4);
+    check("order quic: below last", 67, order[n - 1]);
+    check_tail("order quic: tls below too", m, DSY_TCP, "q.org", (uint8_t[]){WARM, 66}, 2, 67, 10);
     dsymem_free(m);
     own_files(0, 0);
 }
@@ -2918,17 +2919,17 @@ static void own_quic_strategies_take_the_same_order(void) {
 static void an_own_strategy_below_never_plays_before_the_fallback(void) {
     struct dsy_mem *m = dsymem_new(0);
     five_in_order(m);
-    check("order leads: below never", 0, dsymem_own_leads(m, "new.org", 64, 100));
-    check("order leads: a new one does", 1, dsymem_own_leads(m, "new.org", 65, 100));
-    check("order leads: one above does", 1, dsymem_own_leads(m, "new.org", 66, 100));
-    feed(m, "dead.org", 66, 0, 0, 100);
-    check("order leads: on every new name", 1, dsymem_own_leads(m, "new.org", 66, 100));
-    check("order leads: not where it lost", 0, dsymem_own_leads(m, "dead.org", 66, 101));
-    dsymem_froze(m, DSY_TCP, "cold.org", 65, 100);
-    check("order leads: not where it froze", 0, dsymem_own_leads(m, "cold.org", 65, 101));
+    check("order leads: below never", 0, dsymem_own_leads(m, "new.org", 66, 100));
+    check("order leads: a new one does", 1, dsymem_own_leads(m, "new.org", 67, 100));
+    check("order leads: one above does", 1, dsymem_own_leads(m, "new.org", 68, 100));
+    feed(m, "dead.org", 68, 0, 0, 100);
+    check("order leads: on every new name", 1, dsymem_own_leads(m, "new.org", 68, 100));
+    check("order leads: not where it lost", 0, dsymem_own_leads(m, "dead.org", 68, 101));
+    dsymem_froze(m, DSY_TCP, "cold.org", 67, 100);
+    check("order leads: not where it froze", 0, dsymem_own_leads(m, "cold.org", 67, 101));
     dsymem_set_order(m, NULL);
-    check("order leads: without it the one below leads", 1, dsymem_own_leads(m, "new.org", 64, 100));
-    check("order leads: without it once per route and day", 0, dsymem_own_leads(m, "new.org", 66, 100));
+    check("order leads: without it the one below leads", 1, dsymem_own_leads(m, "new.org", 66, 100));
+    check("order leads: without it once per route and day", 0, dsymem_own_leads(m, "new.org", 68, 100));
     dsymem_free(m);
 }
 
@@ -2937,16 +2938,45 @@ static void a_lost_or_frozen_warm_up_keeps_its_place(void) {
     uint8_t v[DSY_MEM_MAX];
     feed(m, VIDEO, WARM, 0, 0, 10);
     int n = dsymem_rank(m, DSY_TCP, VIDEO, v, DSY_MEM_MAX, 11);
-    check_mem("lost: the plain hello, the urgent byte, golden:1", ((uint8_t[]){0, OOB, 1}), v, 3);
+    check_mem("lost: the cuts, the plain hello, the urgent byte, golden:1", ((uint8_t[]){ZEROS, CUT, 0, OOB, 1}), v, 5);
     check("lost: it is last", n - 1, place_of(v, n, WARM));
     n = dsymem_sweep(m, DSY_TCP, VIDEO, DSY_MEM_MAX - 1, v, DSY_MEM_MAX, 11);
-    check_mem("lost: the learner starts as for any name", ((uint8_t[]){0, OOB, 1}), v, 3);
+    check_mem("lost: the learner starts with the plain hello", ((uint8_t[]){0, ZEROS, CUT, OOB, 1}), v, 5);
     check("lost: the learner has it behind the rest", 1, place_of(v, n, WARM) > 3);
     feed(m, "rr2.googlevideo.com", WARM, 1, 0, 20);
     dsymem_froze(m, DSY_TCP, "rr2.googlevideo.com", WARM, 21);
     n = dsymem_rank(m, DSY_TCP, "rr2.googlevideo.com", v, DSY_MEM_MAX, 22);
-    check_mem("frozen: the plain hello, the urgent byte, golden:1", ((uint8_t[]){0, OOB, 1}), v, 3);
+    check_mem("frozen: the cuts, the plain hello, the urgent byte, golden:1", ((uint8_t[]){ZEROS, CUT, 0, OOB, 1}), v, 5);
     check("frozen: it is behind the rest", 1, place_of(v, n, WARM) > 3);
+    dsymem_free(m);
+}
+
+static void a_video_name_moves_past_the_cuts_that_lost(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    uint8_t v[DSY_MEM_MAX];
+    feed(m, VIDEO, ZEROS, 0, 0, 10);
+    int n = dsymem_rank(m, DSY_TCP, VIDEO, v, DSY_MEM_MAX, 11);
+    check_mem("the zeros lost: the bare cut, the warm-up", ((uint8_t[]){CUT, WARM, 0, OOB, 1}), v, 5);
+    check("the zeros lost: they are last", ZEROS, v[n - 1]);
+    feed(m, VIDEO, CUT, 0, 0, 12);
+    n = dsymem_rank(m, DSY_TCP, VIDEO, v, DSY_MEM_MAX, 13);
+    check_mem("both lost: as it was", ((uint8_t[]){0, WARM, OOB, 1}), v, 4);
+    dsymem_froze(m, DSY_TCP, "rr2.googlevideo.com", ZEROS, 20);
+    dsymem_rank(m, DSY_TCP, "rr2.googlevideo.com", v, DSY_MEM_MAX, 21);
+    check_mem("the zeros froze: the bare cut leads", ((uint8_t[]){CUT, WARM, 0}), v, 3);
+    dsymem_free(m);
+}
+
+static void the_warm_up_that_won_on_one_node_leads_on_the_next(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    uint8_t v[DSY_MEM_MAX];
+    feed(m, VIDEO, WARM, 1, 0, 10);
+    dsymem_rank(m, DSY_TCP, "rr2---sn-y.googlevideo.com", v, DSY_MEM_MAX, 11);
+    check_mem("the next node: the warm-up, then the cuts", ((uint8_t[]){WARM, ZEROS, CUT, 0, OOB}), v, 5);
+    dsymem_clear(m);
+    feed(m, "rutracker.org", OOB, 1, 0, 10);
+    dsymem_rank(m, DSY_TCP, VIDEO, v, DSY_MEM_MAX, 11);
+    check_mem("a win on another site does not go first", ((uint8_t[]){ZEROS, WARM, CUT, OOB, 0}), v, 5);
     dsymem_free(m);
 }
 
@@ -3466,7 +3496,7 @@ int main(void) {
     a_name_that_is_no_host_name_counts_unnamed();
     own_stats_are_due_after_a_change_or_ten_minutes();
     the_name_test_of_the_video_hosts();
-    a_video_name_puts_the_warm_up_second();
+    a_video_name_starts_with_what_opens_video_nodes();
     other_names_keep_the_warm_up_last();
     wins_on_video_names_do_not_bring_the_warm_up_to_others();
     a_learned_video_name_keeps_its_winner_first();
@@ -3481,6 +3511,8 @@ int main(void) {
     own_quic_strategies_take_the_same_order();
     an_own_strategy_below_never_plays_before_the_fallback();
     a_lost_or_frozen_warm_up_keeps_its_place();
+    a_video_name_moves_past_the_cuts_that_lost();
+    the_warm_up_that_won_on_one_node_leads_on_the_next();
     a_frozen_win_is_no_longer_learned();
     a_freeze_warns_the_neighbours();
     a_freeze_is_forgiven_after_a_day();

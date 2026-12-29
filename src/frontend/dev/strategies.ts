@@ -124,6 +124,8 @@ function goldenStages(n: number): string[] {
 function silverStages(n: number): string[] {
   if (n === 17) return ["oob:urp=midsld"];
   if (n === 18) return ["wssize:wsize=1:scale=1:warm", "multidisorder:pos=1,midsld"];
+  if (n === 19) return ["fake:blob=zero64:tcp_ts=-600000:tcp_ts_up", "multidisorder:pos=1,midsld"];
+  if (n === 20) return ["multidisorder:pos=1,midsld"];
   const site = SITES[Math.floor((n - 1) / 2)];
   return n % 2
     ? [`hostfakesplit:host=${site}:tcp_md5`]
@@ -136,7 +138,7 @@ const BUILTIN = [
     kind: "golden" as const,
     stages: goldenStages(n),
   })),
-  ...range(18).map((n) => ({
+  ...range(20).map((n) => ({
     id: `silver:${n}`,
     kind: "silver" as const,
     stages: silverStages(n),

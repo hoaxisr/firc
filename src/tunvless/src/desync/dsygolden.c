@@ -74,6 +74,8 @@ static const struct row rows[DSY_BUILTIN_N] = {
     {10, "fake:blob=reasm_data:tls_mod=sni=9e1ca.test:tcp_seq=1000000:repeats=1", "multisplit:pos=1,midsld", NULL},
     {11, "oob:urp=midsld", NULL, NULL},
     {12, "wssize:wsize=1:scale=1:warm", "multidisorder:pos=1,midsld", NULL},
+    {13, "fake:blob=zero64:tcp_ts=-600000:tcp_ts_up", "multidisorder:pos=1,midsld", NULL},
+    {14, "multidisorder:pos=1,midsld", NULL, NULL},
 };
 
 int dsy_golden(int number, struct dsy_profile *p) {

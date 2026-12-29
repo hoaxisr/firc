@@ -58,16 +58,17 @@ describe("the mock's strategy routes", () => {
     ]);
   });
 
-  it("silver 18 is the last built-in and reads as the warm-up with a disorder", () => {
+  it("the last silver ones read as the warm-up, the zeros and the bare cut", () => {
     const rows = store().rows([], true).strategies;
-    const row = rows.find((r) => r.id === "silver:18")!;
-    assert.deepStrictEqual(row.parts, [
-      { kind: "warm", arg: "" },
-      { kind: "disorder", arg: "1,midsld" },
-    ]);
-    assert.strictEqual(rows.filter((r) => r.kind === "silver").length, 18);
+    const partsOf = (id: string) => rows.find((r) => r.id === id)!.parts;
+    const cut = { kind: "disorder", arg: "1,midsld" };
+    assert.deepStrictEqual(partsOf("silver:18"), [{ kind: "warm", arg: "" }, cut]);
+    assert.strictEqual(partsOf("silver:19")[0].kind, "fake");
+    assert.deepStrictEqual(partsOf("silver:19").at(-1), cut);
+    assert.deepStrictEqual(partsOf("silver:20"), [cut]);
+    assert.strictEqual(rows.filter((r) => r.kind === "silver").length, 20);
     assert.strictEqual(
-      rows.some((r) => r.id === "silver:19"),
+      rows.some((r) => r.id === "silver:21"),
       false,
     );
   });

@@ -21,7 +21,10 @@
 #define REASON_MAX 20
 #define LEVELS 3
 #define OWN_FIRST (1 + DSY_BUILTIN_N)
-#define WARM_SLOT DSY_BUILTIN_N
+#define URGENT_SLOT (DSY_GOLDEN_N + 17)
+#define WARM_SLOT (DSY_GOLDEN_N + 18)
+#define ZEROS_SLOT (DSY_GOLDEN_N + 19)
+#define CUT_SLOT (DSY_GOLDEN_N + 20)
 
 struct slot {
     uint32_t s, n;
@@ -594,6 +597,26 @@ static int ordered_tier(struct dsy_mem *m, const struct keys *ks, int id, uint64
     return below(m, id) ? TIER_BELOW : TIER_UNTRIED_OWN;
 }
 
+static void lift(uint8_t *all, int n, int id, int to) {
+    int at = 0;
+    while (at < n && all[at] != id) at++;
+    if (at <= to || at == n) return;
+    memmove(all + to + 1, all + to, (size_t)(at - to));
+    all[to] = (uint8_t)id;
+}
+
+static void video_first(struct dsy_mem *m, const struct keys *ks, const struct entry *he, const uint8_t *tier, int own,
+                        uint8_t *all, int n, uint64_t now_s) {
+    static const uint8_t early[] = {CUT_SLOT, ZEROS_SLOT};
+    int won = 0, above = 1;
+    while (won < n && (all[won] == WARM_SLOT || known_win(m, ks, all[won], now_s))) won++;
+    for (int i = 0; i < n; i++)
+        if (tier[all[i]] == TIER_UNTRIED_OWN) above = i + 1;
+    for (size_t i = 0; above == 1 && i < sizeof early; i++)
+        if (tier[early[i]] != TIER_FROZEN && !(he && he->slot[early[i]].n > 0)) lift(all, n, early[i], won);
+    if (tier[WARM_SLOT] != TIER_FROZEN && !(he && he->slot[WARM_SLOT].n > 0)) lift(all, n, WARM_SLOT, own ? 1 : above);
+}
+
 static int rank_locked(struct dsy_mem *m, enum dsy_proto p, const struct keys *ks, uint8_t *all, int top, uint64_t now_s) {
     double w[DSY_MEM_MAX];
     uint8_t tier[DSY_MEM_MAX];
@@ -621,7 +644,7 @@ static int rank_locked(struct dsy_mem *m, enum dsy_proto p, const struct keys *k
     }
     int n = 0;
     for (int i = 0; i <= top; i++) {
-        int id = in_turn(i, p == DSY_QUIC ? DSY_QCAT_MAX : WARM_SLOT - 1);
+        int id = in_turn(i, p == DSY_QUIC ? DSY_QCAT_MAX : URGENT_SLOT);
         if (!dsystrat_has(p, id)) continue;
         int j = n++;
         while (j > 0 && ranks_after(m, ordered, tier, w, all[j - 1], id)) {
@@ -630,16 +653,7 @@ static int rank_locked(struct dsy_mem *m, enum dsy_proto p, const struct keys *k
         }
         all[j] = (uint8_t)id;
     }
-    if (ks && ks->video && tier[WARM_SLOT] != TIER_FROZEN && !(he && he->slot[WARM_SLOT].n > 0)) {
-        int at = 0, to = 1;
-        for (int i = 0; ordered && i < n; i++)
-            if (tier[all[i]] == TIER_UNTRIED_OWN) to = i + 1;
-        while (at < n && all[at] != WARM_SLOT) at++;
-        if (at > to && at < n) {
-            memmove(all + to + 1, all + to, (size_t)(at - to));
-            all[to] = WARM_SLOT;
-        }
-    }
+    if (ks && ks->video) video_first(m, ks, he, tier, own, all, n, now_s);
     return n;
 }
 

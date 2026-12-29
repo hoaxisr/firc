@@ -1,5 +1,6 @@
 #include "firc/tunproto.h"
 #include "firc/utf8.h"
+#include "dsygolden.h"
 
 #include <arpa/inet.h>
 #include <cjson/cJSON.h>
@@ -281,8 +282,8 @@ bool firc_dsy_strategy_ok(const char *id, bool quic)
     if (quic)
         return strncmp(id, "quic:", 5) == 0 && number_in(id + 5, FIRC_DSY_QUIC_N);
     if (strncmp(id, "golden:", 7) == 0)
-        return number_in(id + 7, 45);
-    return strncmp(id, "silver:", 7) == 0 && number_in(id + 7, 18);
+        return number_in(id + 7, DSY_GOLDEN_N);
+    return strncmp(id, "silver:", 7) == 0 && number_in(id + 7, DSY_SILVER_N);
 }
 
 static bool parse_proto(const cJSON *root, firc_tev_t *out)

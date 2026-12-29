@@ -1717,8 +1717,6 @@ size_t dsy_user_scan_files(const char *dir, char names[][33], struct dsy_user *u
     struct dirent *e;
     char (*all)[256] = NULL;
     uint64_t *seen = NULL;
-    int bnum[DSY_BUILTIN_N];
-    size_t nb = 0;
     size_t n = 0, room = 0, nseen = 0, out = 0, frooms = 0, late = 0, quic = 0;
     int oom = 0, err = 0;
     if (files) {
@@ -1754,19 +1752,11 @@ size_t dsy_user_scan_files(const char *dir, char names[][33], struct dsy_user *u
     }
     if (!oom) err = errno;
     if (files) files->err = err;
-    if (!oom) seen = malloc((DSY_BUILTIN_N + cap) * sizeof *seen);
+    if (!oom) seen = malloc(cap * sizeof *seen);
     if (!seen) oom = 1;
     if (!oom) {
-        struct dsy_profile g;
         struct dsy_user u;
         if (n) qsort(all, n, sizeof *all, by_name);
-        for (int k = 1; k <= DSY_BUILTIN_N; k++)
-            if (dsy_golden(k, &g)) {
-                oom = 1;
-            } else {
-                bnum[nb++] = g.number;
-                seen[nseen++] = dsy_profile_ident(&g);
-            }
         dsy_files_asked();
         for (size_t i = 0; !oom && i < n && (files || out < cap); i++) {
             const struct dsy_say to = into(&u, NULL);
@@ -1781,8 +1771,7 @@ size_t dsy_user_scan_files(const char *dir, char names[][33], struct dsy_user *u
                 while (j < nseen && seen[j] != u.ident) j++;
                 if (j < nseen) {
                     char same[40];
-                    if (j < nb) dsy_builtin_label(bnum[j], same, sizeof same);
-                    else snprintf(same, sizeof same, "user:%s", names[j - nb]);
+                    snprintf(same, sizeof same, "user:%s", names[j]);
                     r = dsy_refuse(DSY_NO_SAME, dsy_about(&to, "%s", same), "same strategy as %s", same);
                 } else if (out >= cap) {
                     r = dsy_refuse(DSY_NO_ROOM, dsy_about(&to, "%zu", ++late), DSY_USER_LIMIT_FMT, (int)cap);

@@ -373,7 +373,8 @@ try_built_ins() {
     name="$3"
     filtered "$1"
     n=1 JOBS=""
-    while [ $n -le 62 ]; do
+    while [ $n -le 65 ]; do
+        [ $n != 63 ] || n=64
         DSY_REPLY=600 ip netns exec dsh-c "$DRIVER" 10.78.0.2 443 $n 0 >"$d/$n.drv" 2>&1 &
         JOBS="$JOBS $!"
         [ $((n % 12)) != 0 ] || { wait $JOBS; JOBS=""; }
@@ -382,7 +383,7 @@ try_built_ins() {
     wait $JOBS
     unfiltered
     got="$(grep -lE "$2" "$d"/*.drv | wc -l)"
-    [ "$got" = 62 ] && r=OK || r="$got of 62"
+    [ "$got" = 64 ] && r=OK || r="$got of 64"
 }
 up_to_six try_built_ins answer "^reply=([6-9]|[1-9][0-9])[0-9][0-9]" "every_other_built_in_opens_a_plain_server"
 up_to_six try_built_ins window-dpi "^reply=-1$" "every_other_built_in_loses_to_the_filter"
