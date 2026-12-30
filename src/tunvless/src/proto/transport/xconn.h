@@ -34,7 +34,14 @@
 #define XC_READ_UNIT       8192
 #define XC_RX_BUDGET       (16u * 1024 * 1024)
 #define XC_RX_HARD         (32u * 1024 * 1024)
-#define XC_RX_RESUME       (28u * 1024 * 1024)
+#define XC_RX_HARD_MIN     (12u * 1024 * 1024)
+#define XC_RX_RESUME(hard) ((hard) / 8 * 7)
+static inline uint32_t xc_rx_hard(unsigned loops) {
+    return XC_RX_HARD / loops > XC_RX_HARD_MIN ? XC_RX_HARD / loops : XC_RX_HARD_MIN;
+}
+
+#define XC_H1_HOLD         65536
+
 #define XC_STALL_MS        30000
 #define XC_STALL_NEXT_MS   1000
 
@@ -70,22 +77,27 @@ struct xc_st {
     uint64_t mark;
 };
 
+struct h2m_conf_own { struct h2m_conf c; uint16_t id[5]; uint32_t val[5]; };
+
 struct xconn {
     struct xc_ref ref;
+    void *ud;
     int state, rc, done;
-    uint8_t shared, retired, counted;
+    uint8_t shared, retired;
     struct tr_node node;
     struct tr_link link;
     struct h2m h2;
     const struct h2m_conf *h2c;
+    struct h2m_conf_own h2own;
     uint32_t goaway_code;
     uint64_t last_rx_ms, ping_at_ms, idle_since_ms;
-    int64_t keepalive_ms;
+    int64_t keepalive_ms, ping_wait_ms, write_ms;
+    uint64_t wr_ms;
 
     uint64_t now_ms;
-    struct xconn *prev, *next;
+    struct xconn *prev, *next, *pair;
     struct xc_st *st;
-    uint16_t st_cap, nstreams, cut_n;
+    uint16_t st_cap, nstreams, cut_n, starved_n;
     uint16_t map[H2M_STREAMS];
     struct xc_chunk *stage;
     size_t stage_pay;
@@ -101,7 +113,9 @@ struct xconn {
     size_t pre_n;
 };
 
-struct xc_host { void (*wake)(void *arg, uint16_t owner, unsigned what, int rc); void *arg; };
+struct xc_host { void (*wake)(void *arg, uint16_t owner, unsigned what, int rc); void *arg; int silence_s; void (*hot)(void *ud); };
+
+extern int (*xc_http1)(const char *security, const char *alpn);
 
 void xc_set_host(const struct xc_host *h);
 void xc_pend_set(uint32_t limit);
@@ -113,6 +127,8 @@ unsigned xc_free_n(void);
 
 struct xconn *xconn_new(const struct tr_node *n, int64_t keepalive_s, int shared);
 struct xconn *xconn_new_conf(const struct tr_node *n, int64_t keepalive_s, int shared, const struct h2m_conf *c);
+void h2m_conf_of(const struct xh_h2 *p, struct h2m_conf_own *o);
+void xconn_params(struct xconn *x, const struct xh_h2 *p);
 void xconn_discard(struct xconn *x);
 int  xconn_dial(struct xconn *x, int timeout_s);
 int  xconn_dial2(struct xconn *a, struct xconn *b, int timeout_s);
@@ -137,7 +153,6 @@ long xs_room(const struct xs *s);
 long xc_post_room(const struct xconn *x, size_t n);
 int  xc_slot_free(const struct xconn *x);
 int  xc_lets_in(const struct xconn *x);
-void xconn_count(struct xconn *x);
 size_t xc_pend_free(void);
 int  xs_send(const struct xs *s, const unsigned char *d, size_t n, int end);
 int  xs_send_q(const struct xs *s, struct xc_q *q, size_t n, int end);

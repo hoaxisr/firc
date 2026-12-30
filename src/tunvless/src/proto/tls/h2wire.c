@@ -1,9 +1,11 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
 #include "h2wire.h"
 #include "tscratch.h"
+#include "ua.h"
 
 /* ---- HPACK on send for gRPC ---------------------------------------------------------
  *
@@ -22,18 +24,6 @@
 #define HP_CONTENT_TYPE 31
 #define HP_REFERER     51
 #define HP_USER_AGENT  58
-
-/* ---- browser look for xhttp ---------------------------------------------------------
- *
- * xhttp is a plain HTTP request to an ordinary-looking path, and it should come from what the
- * ClientHello already claims to be: a browser. gRPC headers (`te: trailers`,
- * `user-agent: grpc-go/1.60.0`) give xhttp away: nodes with CDN-cache-like paths
- * (`/static/v1/cache/<hash>`) answered them with RST/GOAWAY even though Reality accepted us;
- * something in front of the server cut them.
- *
- * The sets are Xray's (transport/internet/splithttp/config.go: GetRequestHeader →
- * TryDefaultHeadersWith(header, "fetch") → applyMasqueradedHeaders(browser, fetch)), one table
- * per look, repeated name by name. The strings are in h2.h, shared with ws and httpupgrade. */
 
 struct wbuf { unsigned char *p; size_t n, cap; };
 
@@ -81,45 +71,47 @@ static void hp_indexed(struct wbuf *b, unsigned index) {
 
 struct hf { unsigned idx; const char *name, *value; };
 enum lk { LK_F, LK_X, LK_S };
-struct lf { const char *name, *value; enum lk kind; };
+struct lf { const char *name, *value; enum lk kind; size_t ua; };
+
+#define LF_UA(name, kind, field) { name, NULL, kind, offsetof(struct ua_set, field) }
 
 #define LF_FETCH(lang, prio) \
-    { "accept", "*/*", LK_S }, \
-    { "sec-fetch-site", "same-origin", LK_F }, \
-    { "sec-fetch-mode", "cors", LK_F }, \
-    { "sec-fetch-dest", "empty", LK_F }, \
-    { "accept-language", lang, LK_F }, \
-    { "priority", prio, LK_S }, \
-    { "cache-control", "no-cache", LK_S }, \
-    { "pragma", "no-cache", LK_S }
+    { "accept", "*/*", LK_S, 0 }, \
+    { "sec-fetch-site", "same-origin", LK_F, 0 }, \
+    { "sec-fetch-mode", "cors", LK_F, 0 }, \
+    { "sec-fetch-dest", "empty", LK_F, 0 }, \
+    { "accept-language", lang, LK_F, 0 }, \
+    { "priority", prio, LK_S, 0 }, \
+    { "cache-control", "no-cache", LK_S, 0 }, \
+    { "pragma", "no-cache", LK_S, 0 }
 
 static const struct lf lk_chrome[] = {
-    { "sec-ch-ua", UA_CH_CHROME, LK_X },
-    { "sec-ch-ua-mobile", "?0", LK_X },
-    { "sec-ch-ua-platform", "\"Windows\"", LK_X },
-    { "dnt", "1", LK_X },
-    { "user-agent", UA_CHROME, LK_F },
+    LF_UA("sec-ch-ua", LK_X, ch_chrome),
+    { "sec-ch-ua-mobile", "?0", LK_X, 0 },
+    { "sec-ch-ua-platform", "\"Windows\"", LK_X, 0 },
+    { "dnt", "1", LK_X, 0 },
+    LF_UA("user-agent", LK_F, chrome),
     LF_FETCH("en-US,en;q=0.9", "u=1, i"),
 };
 static const struct lf lk_edge[] = {
-    { "sec-ch-ua", UA_CH_EDGE, LK_X },
-    { "sec-ch-ua-mobile", "?0", LK_X },
-    { "sec-ch-ua-platform", "\"Windows\"", LK_X },
-    { "dnt", "1", LK_X },
-    { "user-agent", UA_EDGE, LK_F },
+    LF_UA("sec-ch-ua", LK_X, ch_edge),
+    { "sec-ch-ua-mobile", "?0", LK_X, 0 },
+    { "sec-ch-ua-platform", "\"Windows\"", LK_X, 0 },
+    { "dnt", "1", LK_X, 0 },
+    LF_UA("user-agent", LK_F, edge),
     LF_FETCH("en-US,en;q=0.9", "u=1, i"),
 };
 static const struct lf lk_firefox[] = {
-    { "dnt", "1", LK_X },
-    { "user-agent", UA_FIREFOX, LK_F },
+    { "dnt", "1", LK_X, 0 },
+    LF_UA("user-agent", LK_F, firefox),
     LF_FETCH("en-US,en;q=0.5", "u=4"),
 };
 static const struct lf lk_safari[] = {
-    { "user-agent", UA_SAFARI, LK_F },
+    LF_UA("user-agent", LK_F, safari),
     LF_FETCH("en-US,en;q=0.9", "u=3, i"),
 };
 static const struct lf lk_curl[] = {
-    { "user-agent", UA_CURL, LK_F },
+    LF_UA("user-agent", LK_F, curl),
 };
 
 struct look { const struct lf *l; size_t n, head; };
@@ -164,12 +156,6 @@ static void hp_list(struct wbuf *b, const struct hf *l, size_t n) {
     }
 }
 
-static size_t hf_size(const struct hf *l, size_t n) {
-    size_t s = 0;
-    for (size_t i = 0; i < n; i++) s += strlen(l[i].name) + strlen(l[i].value) + 32;
-    return s;
-}
-
 static void hp_user(struct wbuf *b, const struct h2_field *f) {
     size_t n = strlen(f->name);
     if (n == 7 && strncasecmp(f->name, "referer", 7) == 0) {
@@ -189,7 +175,7 @@ static const char *const go_drop[] = {
     "host", "content-length", "connection", "proxy-connection", "transfer-encoding", "upgrade", "keep-alive",
 };
 
-struct gl { struct h2w_list *o; struct h2wire_scratch *s; size_t rn, bn; int over; };
+struct gl { struct h2w_list *o; struct h2wire_scratch *s; const struct ua_set *ua; size_t rn, bn; int over; };
 
 static struct h2wire_scratch *scratch(void) {
     return ts_get(TS_H2WIRE, sizeof(struct h2wire_scratch));
@@ -225,7 +211,7 @@ static const char *gl_lower(struct gl *g, const char *name) {
 static void gl_look(struct gl *g, const struct look *k, size_t from, size_t to, const struct h2_req *r) {
     for (size_t i = from; i < to; i++) {
         const struct lf *l = &k->l[i];
-        if (l->kind != LK_S || !hf_set(r, l->name)) gl_rest(g, l->name, l->value);
+        if (l->kind != LK_S || !hf_set(r, l->name)) gl_rest(g, l->name, l->value ? l->value : (const char *)g->ua + l->ua);
     }
 }
 
@@ -272,68 +258,151 @@ static int go_cl(const struct h2_req *r) {
     return !strcmp(r->method, "POST") || !strcmp(r->method, "PUT") || !strcmp(r->method, "PATCH");
 }
 
-int h2w_go_fields(const struct h2_req *r, uint64_t *rng, struct h2w_list *out) {
+static const char *const chromium_order[] = {
+    "pragma", "cache-control", "", "sec-ch-ua-platform", "user-agent", "sec-ch-ua", "dnt", "content-type",
+    "sec-ch-ua-mobile", "accept", "origin", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "referer",
+    "accept-encoding", "accept-language", "cookie", "priority",
+};
+#define RANK_OTHER 2
+
+static uint8_t rank_of(const char *name) {
+    for (uint8_t i = 0; i < NELEM(chromium_order); i++)
+        if (!strcmp(name, chromium_order[i])) return i;
+    return RANK_OTHER;
+}
+
+static int canon(const char *s, size_t i) {
+    int c = (unsigned char)s[i];
+    return c >= 'a' && c <= 'z' && (!i || s[i - 1] == '-') ? c - ('a' - 'A') : c;
+}
+
+static int canon_cmp(const char *a, const char *b) {
+    size_t i = 0;
+    while (a[i] && a[i] == b[i]) i++;
+    return canon(a, i) - canon(b, i);
+}
+
+static void gl_sort(struct gl *g) {
+    struct h2wire_scratch *s = g->s;
+    for (size_t i = 0; i < g->rn; i++) {
+        struct h2_field f = s->rest[i];
+        uint8_t r = rank_of(f.name);
+        size_t j = i;
+        for (; j && (s->rank[j - 1] > r || (s->rank[j - 1] == r && canon_cmp(s->rest[j - 1].name, f.name) > 0)); j--) {
+            s->rest[j] = s->rest[j - 1];
+            s->rank[j] = s->rank[j - 1];
+        }
+        s->rest[j] = f;
+        s->rank[j] = r;
+    }
+}
+
+int h2w_fields(const struct h2_req *r, uint32_t day, struct h2w_list *out) {
     struct h2wire_scratch *s = scratch();
     if (!s) return H2_EIO;
-    struct gl g = { out, s, 0, 0, 0 };
+    struct gl g = { out, s, ua_get(day), 0, 0, 0 };
     out->n = 0;
-    gl_out(&g, ":authority", r->authority);
     gl_out(&g, ":method", r->method);
-    gl_out(&g, ":path", r->path);
+    gl_out(&g, ":authority", r->authority);
     gl_out(&g, ":scheme", "https");
-    const struct look *k = look_of(r);
-    gl_look(&g, k, 0, k->head, r);
-    int ua = gl_user(&g, r) || look_takes(k, r, "user-agent");
-    gl_look(&g, k, k->head, k->n, r);
-    if (r->content_type) gl_rest(&g, "content-type", r->content_type);
-    if (g.over) return H2_ETOOBIG;
-    size_t units = 0;
-    for (size_t i = 0; i < g.rn; i++) {
-        size_t u = 0;
-        while (u < units && strcmp(s->rest[s->first[u]].name, s->rest[i].name)) u++;
-        if (u == units) {
-            s->first[units] = (uint16_t)i;
-            s->perm[units] = (uint16_t)units;
-            units++;
-        }
-        s->unit[i] = (uint16_t)u;
-    }
-    for (size_t i = units; i > 1; i--) {
-        size_t j = (size_t)(h2w_rng(rng) % i);
-        uint16_t t = s->perm[i - 1];
-        s->perm[i - 1] = s->perm[j];
-        s->perm[j] = t;
-    }
-    for (size_t j = 0; j < units; j++)
-        for (size_t i = 0; i < g.rn; i++)
-            if (s->unit[i] == s->perm[j]) gl_out(&g, s->rest[i].name, s->rest[i].value);
+    gl_out(&g, ":path", r->path);
     if (go_cl(r)) {
         char n[24];
         int k = snprintf(n, sizeof n, "%lld", (long long)r->body_len);
         gl_out(&g, "content-length", gl_copy(&g, n, (size_t)k, 0));
     }
+    const struct look *k = look_of(r);
+    gl_look(&g, k, 0, k->head, r);
+    int ua = gl_user(&g, r) || look_takes(k, r, "user-agent");
+    gl_look(&g, k, k->head, k->n, r);
+    if (r->content_type) gl_rest(&g, "content-type", r->content_type);
     if (!gl_has(&g, "accept-encoding") && !gl_has(&g, "range") && strcmp(r->method, "HEAD"))
-        gl_out(&g, "accept-encoding", "gzip");
+        gl_rest(&g, "accept-encoding", "gzip");
+    if (g.over) return H2_ETOOBIG;
+    gl_sort(&g);
+    for (size_t i = 0; i < g.rn; i++) gl_out(&g, s->rest[i].name, s->rest[i].value);
     if (!ua) gl_out(&g, "user-agent", "Go-http-client/2.0");
     return g.over ? H2_ETOOBIG : 0;
 }
 
-size_t h2w_list_size(const struct h2_req *r, int browser) {
-    size_t s = 0;
-    if (browser) {
-        struct h2wire_scratch *x = scratch();
-        uint64_t rng = 0;
-        if (!x || h2w_go_fields(r, &rng, &x->l)) return SIZE_MAX;
-        for (size_t i = 0; i < x->l.n; i++) s += strlen(x->l.f[i].name) + strlen(x->l.f[i].value) + 32;
-        return s;
+static int digit(char c) { return c >= '0' && c <= '9'; }
+static int lower(char c) { return c >= 'a' && c <= 'z'; }
+static int alpha(char c) { return lower(c) || (c >= 'A' && c <= 'Z'); }
+static int among(char c, const char *set) { return c && strchr(set, c); }
+
+static size_t sf_key(const char *s) {
+    size_t i = 0;
+    if (lower(*s) || *s == '*')
+        while (lower(s[i]) || digit(s[i]) || among(s[i], "_-.*")) i++;
+    return i;
+}
+
+static size_t sf_num(const char *s) {
+    size_t a = *s == '-', i = a, dot = 0;
+    for (; digit(s[i]) || (s[i] == '.' && !dot && i > a); i++)
+        if (s[i] == '.') dot = i;
+    if (i == a || i - a > (dot ? 16u : 15u)) return 0;
+    return dot && (i == dot + 1 || i > dot + 4) ? 0 : i;
+}
+
+static size_t sf_item(const char *s) {
+    size_t i = 0;
+    if (*s == '-' || digit(*s)) return sf_num(s);
+    if (*s == '?') return s[1] == '0' || s[1] == '1' ? 2 : 0;
+    if (alpha(*s) || *s == '*') {
+        while (alpha(s[i]) || digit(s[i]) || among(s[i], "!#$%&'*+-.^_`|~:/")) i++;
+        return i;
     }
-    s = strlen(":method") + strlen(r->method) + 32;
-    s += strlen(":scheme") + strlen("https") + 32;
-    s += strlen(":path") + strlen(r->path) + 32;
-    s += strlen(":authority") + strlen(r->authority) + 32;
-    if (r->content_type) s += strlen("content-type") + strlen(r->content_type) + 32;
-    for (size_t i = 0; i < r->fields_n; i++) s += strlen(r->fields[i].name) + strlen(r->fields[i].value) + 32;
-    return s + hf_size(grpc_tail, NELEM(grpc_tail));
+    if (*s != '"') return 0;
+    for (i = 1; s[i] && s[i] != '"'; i++)
+        if (s[i] < ' ' || s[i] > '~' || (s[i] == '\\' && !among(s[++i], "\"\\"))) return 0;
+    return s[i] ? i + 1 : 0;
+}
+
+static size_t sf_member(const char *s, int *val) {
+    size_t i = sf_key(s), n;
+    *val = 0;
+    if (!i) return 0;
+    if (s[i] == '=') {
+        *val = (int)++i;
+        if (!(n = sf_item(s + i))) return 0;
+        i += n;
+    }
+    while (s[i] == ';') {
+        i++;
+        i += strspn(s + i, " \t");
+        if (!(n = sf_key(s + i))) return 0;
+        i += n;
+        if (s[i] != '=') continue;
+        if (!(n = sf_item(s + ++i))) return 0;
+        i += n;
+    }
+    return i;
+}
+
+uint8_t h2w_weight(const char *priority) {
+    static const uint8_t weight[8] = { 255, 219, 182, 146, 109, 73, 73, 73 };
+    int u = 1, val;
+    for (size_t n; (n = sf_member(priority, &val)); ) {
+        if (val == 2 && *priority == 'u') {
+            size_t k = sf_num(priority + 2);
+            long v = k && !memchr(priority + 2, '.', k) ? strtol(priority + 2, NULL, 10) : -1;
+            if (v >= 0 && v <= 7) u = (int)v;
+        }
+        priority += n;
+        priority += strspn(priority, " \t");
+        if (*priority == ',') priority++;
+        priority += strspn(priority, " \t");
+    }
+    return weight[u];
+}
+
+size_t h2w_list_size(const struct h2_req *r, uint32_t day) {
+    struct h2wire_scratch *x = scratch();
+    size_t s = 0;
+    if (!x || h2w_fields(r, day, &x->l)) return SIZE_MAX;
+    for (size_t i = 0; i < x->l.n; i++) s += strlen(x->l.f[i].name) + strlen(x->l.f[i].value) + 32;
+    return s;
 }
 
 size_t h2w_headers(unsigned char *out, size_t cap, const struct h2_req *r) {
@@ -430,7 +499,7 @@ size_t h2w_preface(unsigned char *out, size_t cap, int conn_update) {
 
 size_t h2w_settings_preface(unsigned char *out, size_t cap, const uint16_t *id, const uint32_t *val, size_t n,
                              uint32_t inc) {
-    size_t len = 24 + 9 + 6 * n + 13;
+    size_t len = 24 + 9 + 6 * n + (inc ? 13 : 0);
     if (cap < len) return 0;
     memcpy(out, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24);
     h2w_frame_hdr(out + 24, (uint32_t)(6 * n), FR_SETTINGS, 0, 0);
@@ -440,13 +509,8 @@ size_t h2w_settings_preface(unsigned char *out, size_t cap, const uint16_t *id, 
         e[1] = (unsigned char)id[i];
         put32(e + 2, val[i]);
     }
+    if (!inc) return len;
     h2w_frame_hdr(out + 33 + 6 * n, 4, FR_WINDOW_UPDATE, 0, 0);
     put32(out + 42 + 6 * n, inc);
     return len;
-}
-
-size_t h2w_go_preface(unsigned char *out, size_t cap) {
-    static const uint16_t id[4] = { 0x02, 0x04, 0x05, 0x06 };
-    static const uint32_t val[4] = { 0, H2M_STREAM_WIN, H2M_FRAME_IN, H2M_HDR_LIST };
-    return h2w_settings_preface(out, cap, id, val, 4, H2M_CONN_INC);
 }

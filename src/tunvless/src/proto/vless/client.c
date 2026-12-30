@@ -348,8 +348,8 @@ static int probe_once(const struct vless_node *node, int64_t until, char *why, s
         vision_init(&vis, uuid);
         unsigned char framed[8192];
         size_t header_n = req_n - http_used;
-        size_t fn = 0;
-        if (vision_wrap(&vis, req + header_n, req_n - header_n, 0, framed, sizeof(framed), &fn)) { transport_close(&c); snprintf(why, why_n, "cannot build the Vision frame"); ck_set(CK_LOCAL, NULL); return TR_EIO; }
+        size_t fn = 0, used;
+        if (vision_wrap(&vis, req + header_n, req_n - header_n, 0, framed, sizeof(framed), &fn, &used)) { transport_close(&c); snprintf(why, why_n, "cannot build the Vision frame"); ck_set(CK_LOCAL, NULL); return TR_EIO; }
         /* One write: the header and the frame must leave together, or their split across
          * records becomes a recognisable feature itself. */
         unsigned char together[8704];
@@ -642,10 +642,10 @@ static long vsvc_wr(void *u, const unsigned char *b, size_t n) {
             s->c.xh.until_ms = s->stop ? (uint64_t)s->until : 0;
         }
         struct vision saved = s->vis;
-        size_t fn = 0;
+        size_t fn = 0, used;
         int wr = VISION_PLAIN;
         if (s->vision && (s->vis.is_padding || vision_filtering(&s->vis)))
-            wr = vision_wrap(&s->vis, b, n, 0, s->out + len, cap, &fn);
+            wr = vision_wrap(&s->vis, b, n, 0, s->out + len, cap, &fn, &used);
         if (wr == VISION_EFIT) return -1;
         if (wr == VISION_PLAIN) {
             memcpy(s->out + len, b, n);

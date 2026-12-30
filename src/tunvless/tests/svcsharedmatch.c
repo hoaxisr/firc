@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "unit.h"
+#include "xconn.h"
 #include "ckcode.h"
 #include "svcget.h"
 #include "svcurl.h"
@@ -848,7 +849,14 @@ static void t_a_failed_check_leaves_the_ck_it_left_before(void) {
     }
 }
 
+static int h2_only(const char *security, const char *alpn) {
+    (void)security;
+    (void)alpn;
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    xc_http1 = h2_only;
     signal(SIGPIPE, SIG_IGN);
     const char *tx = getenv("QC_TEST_TIME_X");
     if (tx && atoi(tx) > 0) g_tx = atoi(tx) > 16 ? 16 : atoi(tx);

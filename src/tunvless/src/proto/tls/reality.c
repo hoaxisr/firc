@@ -338,10 +338,11 @@ static int chrome_body(struct buf *b, size_t *xl, const struct reality_cfg *cfg,
         px[pn].type = 0xFE0D; px[pn].body = b_ech; px[pn].n = eb.len; pn++;
     }
 
-    /* application_settings (ALPS), new codepoint 0x44cd: a list of one "h2". */
-    { struct buf ab = { b_alps, 0, sizeof(b_alps) };
-      put16(&ab, 3); put8(&ab, 2); put(&ab, car && car->alpn_h3 ? "h3" : "h2", 2);
-      px[pn].type = 0x44CD; px[pn].body = b_alps; px[pn].n = ab.len; pn++; }
+    if (!car || !car->alpn_http11 || car->ech) {
+        struct buf ab = { b_alps, 0, sizeof(b_alps) };
+        put16(&ab, 3); put8(&ab, 2); put(&ab, car && car->alpn_h3 ? "h3" : "h2", 2);
+        px[pn].type = 0x44CD; px[pn].body = b_alps; px[pn].n = ab.len; pn++;
+    }
 
     b_reneg[0] = 0;
     px[pn].type = 0xFF01; px[pn].body = b_reneg; px[pn].n = 1; pn++;

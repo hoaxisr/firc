@@ -44,6 +44,7 @@
 #include "trpath.h"
 #include "reality.h"
 #include "vless.h"
+#include "wrapday.h"
 
 /* ---- TLS and Reality stubs: the test link is plain, they are never reached --------- */
 
@@ -211,8 +212,8 @@ static void test_path(void) {
 
 /* ---- 2. Upgrade request ------------------------------------------------------------ */
 
-#define UA "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
-#define CH "\"Not-A.Brand\";v=\"99\", \"Google Chrome\";v=\"157\", \"Chromium\";v=\"157\""
+#define UA "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+#define CH "\"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\""
 
 static void node0(struct tr_node *n, const char *type) {
     memset(n, 0, sizeof(*n));
@@ -325,29 +326,29 @@ static void test_request(void) {
         "Upgrade: websocket\r\n\r\n", out);
     static const struct { const char *word, *want; } B[] = {
         { "firefox",
-          "GET /w HTTP/1.1\r\nHost: h\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) "
-          "Gecko/20100101 Firefox/153.0\r\nAccept: */*\r\nAccept-Language: en-US,en;q=0.5\r\n"
+          "GET /w HTTP/1.1\r\nHost: h\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) "
+          "Gecko/20100101 Firefox/161.0\r\nAccept: */*\r\nAccept-Language: en-US,en;q=0.5\r\n"
           "Cache-Control: no-cache\r\nConnection: Upgrade\r\nDNT: 1\r\nPragma: no-cache\r\n"
           "Sec-Fetch-Dest: empty\r\nSec-Fetch-Mode: websocket\r\nSec-Fetch-Site: same-origin\r\n"
           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
           "Upgrade: websocket\r\n\r\n" },
         { "safari",
           "GET /w HTTP/1.1\r\nHost: h\r\nUser-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-          "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.6 Safari/605.1.15\r\nAccept: */*\r\n"
+          "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.1 Safari/605.1.15\r\nAccept: */*\r\n"
           "Accept-Language: en-US,en;q=0.9\r\nCache-Control: no-cache\r\nConnection: Upgrade\r\n"
           "Pragma: no-cache\r\nSec-Fetch-Dest: websocket\r\nSec-Fetch-Mode: websocket\r\n"
           "Sec-Fetch-Site: same-origin\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
           "Sec-WebSocket-Version: 13\r\nUpgrade: websocket\r\n\r\n" },
         { "edge",
-          "GET /w HTTP/1.1\r\nHost: h\r\nUser-Agent: " UA "Edg/157.0.0.0\r\nAccept: */*\r\n"
+          "GET /w HTTP/1.1\r\nHost: h\r\nUser-Agent: " UA " Edg/159.0.0.0\r\nAccept: */*\r\n"
           "Accept-Language: en-US,en;q=0.9\r\nCache-Control: no-cache\r\nConnection: Upgrade\r\n"
-          "DNT: 1\r\nPragma: no-cache\r\nSec-CH-UA: \"Not-A.Brand\";v=\"99\", \"Microsoft Edge\";v=\"157\", "
-          "\"Chromium\";v=\"157\"\r\nSec-CH-UA-Mobile: ?0\r\nSec-CH-UA-Platform: \"Windows\"\r\n"
+          "DNT: 1\r\nPragma: no-cache\r\nSec-CH-UA: \"Microsoft Edge\";v=\"159\", \"Not/A)Brand\";v=\"8\", "
+          "\"Chromium\";v=\"159\"\r\nSec-CH-UA-Mobile: ?0\r\nSec-CH-UA-Platform: \"Windows\"\r\n"
           "Sec-Fetch-Dest: empty\r\nSec-Fetch-Mode: websocket\r\nSec-Fetch-Site: same-origin\r\n"
           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
           "Upgrade: websocket\r\n\r\n" },
         { "curl",
-          "GET /w HTTP/1.1\r\nHost: h\r\nUser-Agent: curl/8.20.0\r\nConnection: Upgrade\r\n"
+          "GET /w HTTP/1.1\r\nHost: h\r\nUser-Agent: curl/8.22.0\r\nConnection: Upgrade\r\n"
           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
           "Upgrade: websocket\r\n\r\n" },
         { "golang",

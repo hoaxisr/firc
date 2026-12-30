@@ -118,13 +118,13 @@ static int g_sess_pipe[2] = { -1, -1 };
 static int g_send_rc;                 /* what transport_write returns: 0 or H2_EWINDOW */
 static int g_send_again_n;            /* return H2_EWINDOW this many times, then 0 */
 static int g_send_calls;
-static size_t g_send_last_n;          /* length of the last transport_write */
+static size_t g_send_last_n;
+static int vis_opening(size_t n) { return n >= 44 + 21 + 900 && n < 44 + 21 + 900 + 500; }
 static size_t g_send_sz[64];
 static int g_send_szn;
 static int g_tx_direct_n;
 static int g_send_dir[64];
 static int g_send_ok_first;
-static int g_whole;
 static long g_grpc_win = -1;
 /* The node's room (transport_room): -1 no limit. g_room_on_read, when not -2, becomes the room at
  * the next read, as a WINDOW_UPDATE read from the node would make it. */
@@ -217,7 +217,6 @@ int transport_write(struct transport *c, const unsigned char *d, size_t n) {
     }
     return rc;
 }
-int transport_whole_writes(const struct transport *t) { (void)t; return g_whole; }
 const struct transport_ops tr_tcp = { .name = "tcp" };
 const struct transport_ops tr_grpc = { .name = "grpc" };
 int transport_read_zc(struct transport *c, unsigned char *buf, size_t cap,
@@ -254,8 +253,6 @@ void transport_close(struct transport *c) {
 }
 void transport_moved(struct transport *c) { (void)c; }
 void transport_set_loop(struct transport *c) { (void)c; }
-static int g_up_fd = -1;
-int transport_up_fd(const struct transport *t) { (void)t; return g_up_fd; }
 static int g_full, g_mask = 1, g_tail;
 int transport_full(const struct transport *c, int udp) { (void)c; return g_full >> !!udp & 1; }
 int fm_masked(const struct fm_link *l) { return l && g_mask; }
@@ -436,7 +433,7 @@ static void t_no_connectors(void) {
  * the node the destination only in the request header, so the stack must send the header alone
  * after SERVER_FIRST_MS, once, and without a Vision frame (as Xray's client does). Before this
  * such a flow never opened: the node waited for the header, the client for the greeting. */
-static void server_first(const char *flow, size_t header_n) {
+static void server_first(const char *flow) {
     snprintf(g_node.flow, sizeof(g_node.flow), "%s", flow);
     struct flow_key k = cli_key();
     cli_send(1000, 0, TCP_SYN, 65535, NULL, 0);
@@ -462,9 +459,9 @@ static void server_first(const char *flow, size_t header_n) {
     check(g_send_calls == calls, what);
     conn_deadlines(c, &g_tun, c->estab_ns + 500 * 1000000ull);
     const struct vl_sess *vs = SESS(c);
-    snprintf(what, sizeof(what), "server first%s: then at 500 ms the %zu-byte header alone",
-             flow[0] ? ", Vision" : "", header_n);
-    check(g_send_calls == calls + 1 && g_send_last_n == header_n && vs->header_sent, what);
+    snprintf(what, sizeof(what), "server first%s: then at 500 ms the header%s",
+             flow[0] ? ", Vision" : "", flow[0] ? " and an empty padded frame" : " alone");
+    check(g_send_calls == calls + 1 && (flow[0] ? vis_opening(g_send_last_n) : g_send_last_n == 26) && vs->header_sent, what);
     conn_deadlines(c, &g_tun, c->estab_ns + 600 * 1000000ull);
     snprintf(what, sizeof(what), "server first%s: and only once", flow[0] ? ", Vision" : "");
     check(g_send_calls == calls + 1, what);
@@ -474,8 +471,8 @@ static void server_first(const char *flow, size_t header_n) {
 }
 
 static void t_server_first(void) {
-    server_first("", 26);                    /* version, UUID, no addons, cmd, port, IPv4 */
-    server_first("xtls-rprx-vision", 44);    /* plus the flow addon: 0a 10 "xtls-rprx-vision" */
+    server_first("");
+    server_first("xtls-rprx-vision");
 }
 
 static struct conn *sf_pending(int connect_ms) {
@@ -529,7 +526,7 @@ static void t_server_first_from_ready(void) {
     conn_deadlines(c, &g_tun, t0 + 600 * 1000000ull);
     check(g_send_calls == calls, "server first from ready: nothing 600 ms after the client's handshake");
     conn_deadlines(c, &g_tun, c->estab_ns + 500 * 1000000ull);
-    check(g_send_calls == calls + 1 && g_send_last_n == 44,
+    check(g_send_calls == calls + 1 && vis_opening(g_send_last_n),
           "server first from ready: the header alone 500 ms after the link is ready");
     sf_end(c);
 }
@@ -558,7 +555,7 @@ static void t_server_first_early_twin(void) {
     int gone = conn_deadlines(c, &g_tun, c->estab_ns + 500 * 1000000ull);
     if (!gone) gone = conn_deadlines(c, &g_tun, c->estab_ns + 1000 * 1000000ull);
     int lone = 0;
-    for (int i = 0; i < g_send_szn; i++) lone |= g_send_sz[i] == 44;
+    for (int i = 0; i < g_send_szn; i++) lone |= vis_opening(g_send_sz[i]);
     check(!gone && g_send_calls == calls + 1 && !lone && first_wait_left(c, c->estab_ns + 1000 * 1000000ull) < 0,
           "server first early: no lone header after the data");
     sf_end(gone ? NULL : c);
@@ -617,7 +614,7 @@ static void t_server_first_early_refused(void) {
     }
     int gone = conn_deadlines(c, &g_tun, c->estab_ns + 500 * 1000000ull);
     int lone = 0;
-    for (int i = 0; i < g_send_szn; i++) lone |= g_send_sz[i] == 44;
+    for (int i = 0; i < g_send_szn; i++) lone |= vis_opening(g_send_sz[i]);
     if (!gone) gone = conn_deadlines(c, &g_tun, c->estab_ns + 600 * 1000000ull);
     g_send_again_n = 0;
     check(!gone && !lone && !c->early && g_send_last_n > 44 + 100,
@@ -852,7 +849,7 @@ static int half_closed_after(const char *req, const char *resp, const char *more
     fo = vless_dialer;
     fo.finish = t_fin_count;
     fo.send = t_send_take;
-    if (g_half_due) fo.due = g_half_due, fo.fd_up = NULL;
+    if (g_half_due) fo.due = g_half_due, fo.caps &= ~(unsigned)DC_DUE_HOLDS;
     static struct dialer fd = { .ops = &fo, .ctx = &g_node };
     stack_setup(&fd);
     g_fin_rc = SEND_OK;
@@ -995,7 +992,6 @@ static void up_close(struct conn *c) {
     g_send_ok_first = 0;
     g_send_again_n = 0;
     g_send_rc = 0;
-    g_whole = 0;
     g_room = -1;
     g_grpc_win = -1;
     g_recv_rc = 0;
@@ -1174,21 +1170,6 @@ static void t_up_cut_fatal(void) {
     up_close(NULL);
 }
 
-static void t_up_whole_packet_up(void) {
-    /* catches: private packet-up cut into two POSTs per gather */
-    up_stream_fill();
-    struct conn *c = up_open();
-    if (!c) { check(0, "up whole: test connection did not open"); up_close(NULL); return; }
-    uint32_t seq = c->client_seq;
-    g_whole = 1;
-    up_gather(seq, 16);
-    up_flush(&g_tun);
-    check(g_send_szn == 1 && g_send_sz[0] == 16000 && c->client_seq == seq + 16000 &&
-              !memcmp(g_wire, g_up_stream, 16000),
-          "up whole: packet-up keeps the 16000-byte gather as one write");
-    up_close(c);
-}
-
 static struct conn *first_open(const char *flow) {
     snprintf(g_node.flow, sizeof(g_node.flow), "%s", flow);
     struct flow_key k = cli_key();
@@ -1279,17 +1260,6 @@ static void t_first_write_as_xray(void) {
               c->client_seq == 10001,
           "Vision, as Xray: header + 4096 + 4096, then 808");
     up_close(c);
-
-    hn = first_header(0, h);
-    c = first_open("");
-    if (!c) { check(0, "first write: packet-up connection did not open"); up_close(NULL); return; }
-    g_whole = 1;
-    up_gather(1001, 9);
-    up_flush(&g_tun);
-    check(g_send_szn == 1 && g_send_sz[0] == 9026 && !memcmp(g_wire, h, 26) &&
-              !memcmp(g_wire + 26, g_up_stream, 9000),
-          "first write, packet-up: header + 9000 as one write of 9026");
-    up_close(c);
 }
 
 static void t_first_write_cut_per_piece(void) {
@@ -1313,7 +1283,7 @@ static void t_up_write_size(void) {
     /* catches: the first piece sized without the header, or with the wrong header for the host, family or flow */
     static struct vl_sess s;
     struct flow_key k = cli_key();
-    size_t v4, host, v6, vis, sent, whole;
+    size_t v4, host, v6, vis, sent;
     memset(&s, 0, offsetof(struct vl_sess, dg));
     s.t.link.fd = -1;
     vless_dialer.clear(&s);
@@ -1323,9 +1293,6 @@ static void t_up_write_size(void) {
     host = vless_dialer.up_write(&g_node, &s);
     s.header_sent = 1;
     sent = vless_dialer.up_write(&g_node, &s);
-    g_whole = 1;
-    whole = vless_dialer.up_write(&g_node, &s);
-    g_whole = 0;
     k.v6 = 1;
     vless_dialer.clear(&s);
     vless_dialer.flow_open(&g_node, &s, &k, 0, 0);
@@ -1337,7 +1304,7 @@ static void t_up_write_size(void) {
     vis = vless_dialer.up_write(&g_node, &s);
     g_node.flow[0] = 0;
     check(v4 == 8192 - 26 && host == 8192 - 34 && v6 == 8192 - 38 && vis == 8192 &&
-              sent == 8192 && whole == 0,
+              sent == 8192,
           "up_write: 8192 less the unsent header (IPv4 26, host 34, IPv6 38), Vision 8192, then 8192");
 }
 
@@ -1437,39 +1404,31 @@ static void switch_up(int can, int again) {
     rn += vframe(r + rn, 0, hs, sh(hs, 0x1301, 1));
     int dr = vless_dialer.deliver(&g_node, vs, 0, r, rn, down_emit, NULL);
     int xtls = vs->vis.enable_xtls;
-    size_t at = g_wire_n;
+    snprintf(what, sizeof what, "vision switch up%s: CH continues, the ServerHello enables", tag);
+    check(s1 == SEND_OK && dr == 0 && ch == VISION_CMD_CONTINUE && xtls == 1 && g_tx_direct_n == 0, what);
     n = up_fl(d);
-    int s2 = upstream_send(c, d, n);
-    int fl = wire_frame(at, d, n);
-    snprintf(what, sizeof what, "vision switch up%s: CH and Finished continue, the ServerHello enables", tag);
-    check(s1 == SEND_OK && s2 == SEND_OK && dr == 0 && ch == VISION_CMD_CONTINUE && xtls == 1 &&
-              fl == VISION_CMD_CONTINUE && g_tx_direct_n == 0, what);
-    n = up_get(d);
-    int refused = 0;
     if (again) {
         g_send_again_n = 1;
         int sa = upstream_send(c, d, n);
-        refused = sa == SEND_AGAIN && g_tx_direct_n == 0 && vs->vis.is_padding == 1 && vs->vis.tx_switch == 0;
-        snprintf(what, sizeof what, "vision switch up%s: a refused GET keeps padding and does not switch", tag);
-        check(refused, what);
+        snprintf(what, sizeof what, "vision switch up%s: a refused Finished keeps padding and does not switch", tag);
+        check(sa == SEND_AGAIN && g_tx_direct_n == 0 && vs->vis.is_padding == 1 && vs->vis.tx_switch == 0, what);
     }
-    at = g_wire_n;
+    size_t at = g_wire_n;
     int wi = g_send_szn;
-    int s3 = upstream_send(c, d, n);
-    int get = wire_frame(at, d, n);
-    snprintf(what, sizeof what, "vision switch up%s: GET frame %s, switch %s", tag,
+    int s2 = upstream_send(c, d, n);
+    int fl = wire_frame(at, d, n);
+    snprintf(what, sizeof what, "vision switch up%s: Finished frame %s, switch %s", tag,
              can ? "direct" : "end", can ? "once, after its write" : "never");
     if (can)
-        check(s3 == SEND_OK && get == VISION_CMD_DIRECT && g_tx_direct_n == 1 && wi < 64 &&
+        check(s2 == SEND_OK && fl == VISION_CMD_DIRECT && g_tx_direct_n == 1 && wi < 64 &&
                   g_send_szn == wi + 1 && g_send_dir[wi] == 0, what);
     else
-        check(s3 == SEND_OK && get == VISION_CMD_END && g_tx_direct_n == 0, what);
-    unsigned char u[100];
-    memset(u, 'u', sizeof u);
-    int s4 = upstream_send(c, u, sizeof u);
-    snprintf(what, sizeof what, "vision switch up%s: the next 100 B go as they are", tag);
-    check(s4 == SEND_OK && g_send_last_n == 100 && g_wire_n >= 100 &&
-              !memcmp(g_wire + g_wire_n - 100, u, 100) && g_tx_direct_n == (can ? 1 : 0), what);
+        check(s2 == SEND_OK && fl == VISION_CMD_END && g_tx_direct_n == 0, what);
+    n = up_get(d);
+    int s3 = upstream_send(c, d, n);
+    snprintf(what, sizeof what, "vision switch up%s: the GET goes as it is", tag);
+    check(s3 == SEND_OK && g_send_last_n == n && g_wire_n >= n &&
+              !memcmp(g_wire + g_wire_n - n, d, n) && g_tx_direct_n == (can ? 1 : 0), what);
     up_close(c);
     g_can_direct = 1;
 }
@@ -3129,12 +3088,6 @@ static void t_dns_evict(void) {
 /* Spare pool: a ready session is handed to a connection, and its slot is empty afterwards. The
  * move is the dialer's take, checked in tests/takematch.c on the real transport; the pool slot is
  * the stack's job, checked here. */
-static const void *g_fdup_sess;
-static int f_fd_up(const void *sess) {
-    g_fdup_sess = sess;
-    return g_up_fd;
-}
-
 static unsigned silence_of(int fd) {
     unsigned ms = 0;
     socklen_t l = sizeof ms;
@@ -3142,19 +3095,16 @@ static unsigned silence_of(int fd) {
     return ms;
 }
 
-static void t_silence_on_both_links(void) {
+static void t_silence_on_the_link(void) {
     static struct dialer_ops ops;
     ops = vless_dialer;
-    ops.fd_up = f_fd_up;
     static struct dialer d = { .ops = &ops, .ctx = &g_node, .silence_s = 20 };
     const struct dialer *prev = g_dl;
     int l = socket(AF_INET, SOCK_STREAM, 0), down = socket(AF_INET, SOCK_STREAM, 0);
-    int a = socket(AF_INET, SOCK_STREAM, 0), b = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in la = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     socklen_t ln = sizeof la;
     check(!bind(l, (struct sockaddr *)&la, ln) && !listen(l, 1) && !getsockname(l, (struct sockaddr *)&la, &ln) &&
               !connect(down, (struct sockaddr *)&la, ln), "fixture: a connected link");
-    check(vless_dialer.fd_up != NULL, "silence: vless names its POST link");
     g_dl = &d;
     struct conn *c = conn_take();
     memset(c, 0, sizeof *c);
@@ -3164,9 +3114,9 @@ static void t_silence_on_both_links(void) {
     struct vl_sess *s = SESS(c);
     memset(s, 0, offsetof(struct vl_sess, dg));
     s->t.link.fd = down;
-    g_up_fd = a;
     conn_ready(c, &g_tun);
-    check(silence_of(down) == 20000 && silence_of(a) == 20000, "silence: set on the POST link of a split download too");
+    check(silence_of(down) == 20000, "silence: set on the link");
+    setsockopt(down, IPPROTO_TCP, TCP_USER_TIMEOUT, &(unsigned){ 0 }, sizeof(unsigned));
     static struct vl_sess spare;
     memset(&spare, 0, sizeof spare);
     spare.t.link.fd = down;
@@ -3176,19 +3126,15 @@ static void t_silence_on_both_links(void) {
     sp->state = SPARE_READY;
     sp->born_ns = now_ns();
     g_spare_want = 1;
-    g_up_fd = b;
     int fl = flow_link(c, 1);
-    check(fl == 0 && silence_of(b) == 20000, "silence: and on a link taken from the spares");
+    check(fl == 0 && silence_of(down) == 20000, "silence: and on a link taken from the spares");
     *sp = save;
     g_spare_want = want;
-    g_up_fd = -1;
     s->t.link.fd = -1;
     c->fd = -1;
     if (c->used) conn_drop(c);
     close(l);
     close(down);
-    close(a);
-    close(b);
     g_dl = prev;
 }
 
@@ -3795,7 +3741,6 @@ static void t_pool_up_write(void) {
     up_ops = f_ops;
     up_ops.pair_ready = f_pair_ready;
     up_ops.up_write = f_up_write;
-    up_ops.fd_up = f_fd_up;
     up_proto = f_proto;
     up_proto.ops = &up_ops;
     g_pproto = &up_proto;
@@ -3810,10 +3755,6 @@ static void t_pool_up_write(void) {
     size_t w = g_pl_ops.up_write ? g_pl_ops.up_write(&g_pl, s) : 0;
     check(w == 4321 && s->node && g_upw_ctx == s->node && g_upw_sess == INNER(s),
           "pool: the piece size is the inner dialer's, asked for the inner session");
-    g_up_fd = 91;
-    check(g_pl_ops.fd_up && g_pl_ops.fd_up(s) == 91 && g_fdup_sess == INNER(s),
-          "pool: the POST link is the inner dialer's");
-    g_up_fd = -1;
     unsigned char data = 42;
     check(g_pl_ops.pair_ready && g_pl_ops.pair_ready(&g_pl, s, &data, 1),
           "pair: pool forwards inner session and payload");
@@ -13285,7 +13226,7 @@ static void t_server_first_wakes_loop(void) {
         turns++;
     }
     uint64_t at = now_ns();
-    check(g_send_calls == calls + 1 && g_send_last_n == 44, "server first loop: the header alone leaves");
+    check(g_send_calls == calls + 1 && vis_opening(g_send_last_n), "server first loop: the opening leaves");
     check(at >= est + 500 * 1000000ull && at < est + 900 * 1000000ull,
           "server first loop: at 500 ms, not at the loop's next wake");
     check(turns <= 4, "server first loop: without spinning");
@@ -13309,7 +13250,7 @@ static void t_server_first_due_at_sleep(void) {
     uint64_t t = now_ns();
     loop_turn(&g_L_due, 1000);
     uint64_t took = now_ns() - t;
-    check(g_send_calls == calls + 1 && g_send_last_n == 44 && took < 300 * 1000000ull,
+    check(g_send_calls == calls + 1 && vis_opening(g_send_last_n) && took < 300 * 1000000ull,
           "server first due: a flow past its deadline sends on a turn that does not sleep");
     due_close(&g_L_due);
     g_node.flow[0] = 0;
@@ -13343,7 +13284,7 @@ static void t_server_first_again_no_spin(void) {
     g_send_hold = 0;
     calls = g_send_calls;
     loop_turn(&g_L_due, 200);
-    int sent = g_send_calls == calls + 1 && g_send_last_n == 44 && c->sent_any && !c->fw_again;
+    int sent = g_send_calls == calls + 1 && vis_opening(g_send_last_n) && c->sent_any && !c->fw_again;
     loop_turn(&g_L_due, 50);
     check(sent && g_send_calls == calls + 1, "server first again: the header leaves once on the next turn");
     due_close(&g_L_due);
@@ -18183,7 +18124,7 @@ static void t_tcp_fd_split(void) {
         g_loops = 1;
         g_tcp_n = 2;
         g_splice_enabled = 0;
-        rlim_t lim = (rlim_t)FD_FIXED + PARK_MIN + 2 * (rlim_t)MUX_IDX_MAX + TCP_FD_FIXED + 400;
+        rlim_t lim = (rlim_t)FD_FIXED + PARK_MIN + 2 * (rlim_t)MUX_IDX_MAX + TCP_FD_FIXED + 600;
         struct rlimit rl = { lim, lim };
         if (setrlimit(RLIMIT_NOFILE, &rl) != 0) _exit(2);
         fd_limits_init();
@@ -20828,14 +20769,14 @@ static void t_table_holds_1024_flows(void) {
 }
 
 static void t_conn_cap_from_the_fd_limit(void) {
-    check(fd_need(1) == 2680 && fd_need(2) == 4856,
-          "fd need: 248 fixed (144 inbound) + per thread 128 mux links and 2 per slot + 256 parked");
-    check(conn_cap_for(2680, 1) == 1024 && conn_cap_for(2488, 1) == 1024 && conn_cap_for(2487, 1) == 1023,
-          "  the cap stays 1024 down to 248 + 64 + 128 + 2048 fds");
-    check(conn_cap_for(1024, 1) == 292 && conn_cap_for(1024, 2) == 114 && conn_cap_for(200, 1) == 1,
+    check(fd_need(1) == 3704 && fd_need(2) == 6904,
+          "fd need: 248 fixed (144 inbound) + per thread 128 mux links and 3 per slot + 256 parked");
+    check(conn_cap_for(3704, 1) == 1024 && conn_cap_for(3512, 1) == 1024 && conn_cap_for(3511, 1) == 1023,
+          "  the cap stays 1024 down to 248 + 64 + 128 + 3072 fds");
+    check(conn_cap_for(1024, 1) == 194 && conn_cap_for(1024, 2) == 76 && conn_cap_for(200, 1) == 1,
           "  below that it is what the limit leaves after 312 fds and 128 per thread, split by thread, at least 1");
-    check(park_room_for(1024, 292, 1) == 64 && park_room_for(1024, 114, 2) == 64 && park_room_for(2680, 1024, 1) == 256 &&
-              park_room_for(2424 + PARK_ROOM_MAX, 1024, 1) == PARK_ROOM_MAX && park_room_for(2000, 1024, 1) == 0,
+    check(park_room_for(1024, 194, 1) == 66 && park_room_for(1024, 76, 2) == 64 && park_room_for(3704, 1024, 1) == 256 &&
+              park_room_for(3448 + PARK_ROOM_MAX, 1024, 1) == PARK_ROOM_MAX && park_room_for(3000, 1024, 1) == 0,
           "  the parked room is what is left after the slots and the mux links");
     check(ib_reserve_for(1024) == 64 && ib_reserve_for(100) == 25 && ib_reserve_for(1) == 0,
           "  the inbound reserve is 64 slots, a quarter of a smaller cap");
@@ -20869,7 +20810,7 @@ static void t_conn_cap_when_the_raise_fails(void) {
             getrlimit(RLIMIT_NOFILE, &got);
             r.cap = g_conn_cap;
             r.park = park_cap();
-            r.logged = strstr(err, "the open file limit is 1024") != NULL && strstr(err, "292 connection slots") != NULL;
+            r.logged = strstr(err, "the open file limit is 1024") != NULL && strstr(err, "194 connection slots") != NULL;
             r.raised = got.rlim_cur > 1024;
         }
         if (write(pp[1], &r, sizeof r) != (ssize_t)sizeof r) _exit(1);
@@ -20883,15 +20824,15 @@ static void t_conn_cap_when_the_raise_fails(void) {
         printf("fd limit refused: SKIPPED (the raise succeeded, privileged)\n");
         return;
     }
-    check(n == (ssize_t)sizeof seen && seen.cap == 292 && seen.park == 64 && seen.logged == 1,
-          "fd limit: a refused raise (soft 1000, hard 1024) lifts soft to 1024, caps the slots at 292, parks 64, says so");
+    check(n == (ssize_t)sizeof seen && seen.cap == 194 && seen.park == 66 && seen.logged == 1,
+          "fd limit: a refused raise (soft 1000, hard 1024) lifts soft to 1024, caps the slots at 194, parks 66, says so");
 }
 
 static void t_conn_cap_raises_the_limit(void) {
     struct rlimit save, rl;
     getrlimit(RLIMIT_NOFILE, &save);
     rl = save;
-    int room = save.rlim_max >= 2680;
+    int room = save.rlim_max >= 3704;
     rl.rlim_cur = 1024;
     if (room) setrlimit(RLIMIT_NOFILE, &rl);
     unsigned loops = g_loops;
@@ -20905,10 +20846,10 @@ static void t_conn_cap_raises_the_limit(void) {
     g_conn_cap = MAX_CONNS;
     g_park_room = PARK_ROOM_MAX;
     if (!room) {
-        printf("fd limit raise: SKIPPED (hard limit below 2680)\n");
+        printf("fd limit raise: SKIPPED (hard limit below 3704)\n");
         return;
     }
-    check(got.rlim_cur == 2680 && cap == 1024 && park == PARK_MAX, "fd limit: a soft limit of 1024 is raised to the 2680 a thread needs");
+    check(got.rlim_cur == 3704 && cap == 1024 && park == PARK_MAX, "fd limit: a soft limit of 1024 is raised to the 3704 a thread needs");
 }
 
 static void t_conn_cap_evicts_at_the_cap(void) {
@@ -22634,6 +22575,15 @@ static void t_mux_indexes_do_not_collide(void) {
     if (p[1] >= 0) close(p[1]);
     if (g_pl_ops.mux) g_pl_ops.mux->event(3, EPOLLIN);
     check(g_d0.event == 1 && g_d0_ev == 3 && g_d1.event == 1, "  an event below XC_MAX goes to the kind-0 mux as is");
+    int q[2] = { -1, -1 };
+    w = pipe(q) == 0 && write(q[1], "x", 1) == 1 ? g_L.mh.watch(MUX_TOK_MAX - 1, q[0], EPOLLIN) : -1;
+    loop_turn(&g_L, 0);
+    check(w == 0 && g_d0.event == 2 && g_d0_ev == MUX_TOK_MAX - 1 && g_d1.event == 1,
+          "  so does the last link of a flow's own");
+    check(g_L.mh.watch(MUX_TOK_MAX, q[0], EPOLLIN) == -1, "  no index past it is watched");
+    if (w == 0) g_L.mh.watch(MUX_TOK_MAX - 1, q[0], 0);
+    if (q[0] >= 0) close(q[0]);
+    if (q[1] >= 0) close(q[1]);
     memset(g_d1_rec, 0, sizeof g_d1_rec);
     pthread_barrier_init(&g_d1_bar, NULL, 2);
     g_d1_hold = 1;
@@ -23264,7 +23214,7 @@ int main(int argc, char **argv) {
     t_from_key_quotes_addresses_and_ports();
     t_dns_evict();
     t_spare_slot();
-    t_silence_on_both_links();
+    t_silence_on_the_link();
     t_spare_churn();
     t_host_is_atyp_domain();
     t_no_host_stays_ipv4();
@@ -23301,7 +23251,6 @@ int main(int argc, char **argv) {
     t_up_cut_resend_wrap();
     t_up_cut_resend_early();
     t_up_cut_fatal();
-    t_up_whole_packet_up();
     t_first_write_as_xray();
     t_first_write_cut_per_piece();
     t_first_write_room();

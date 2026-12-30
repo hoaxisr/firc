@@ -151,28 +151,19 @@ static int sec_tls_hello(struct tr_link *l, const struct tr_node *n, const char 
         return REALITY_EBADKEY;
     unsigned char *hello = p->hello;
     size_t hello_n = 0;
-    /* ws and httpupgrade offer ONLY http/1.1 in ALPN, as Xray does (uTLS
-     * WebsocketHandshakeContext rewrites the fingerprint's ALPN to http/1.1 alone) and as Chrome
-     * does on a WebSocket connection. With the usual "h2, http/1.1" the server behind TLS may pick
-     * h2, and the HTTP/1.1 Upgrade request becomes garbage on an HTTP/2 connection. For the other
-     * transports the Hello does not change by a bit (tests/hellofreeze.c): the carrier is used
-     * only for these two. */
-    struct reality_carrier car = { .alpn_http11 = 1 };
+    const int real_ech = is_tls && n->ech && n->ech[0];
+    struct reality_carrier car = { .alpn_http11 = 1, .ech = real_ech };
     const int h11 = alpn && !strcmp(alpn, "http/1.1");
     int rc = h11 ? reality_build_hello_carry(&cfg, rst, &car, hello, sizeof(p->hello), &hello_n)
                  : reality_build_hello(&cfg, rst, hello, sizeof(p->hello), &hello_n);
     if (rc) return rc;
 
-    /* ECH (security=tls, the node's `ech=`): the Hello built above, with the real SNI, becomes the
-     * inner one; the outer one with public_name from the ECHConfig goes on the wire (ech.h). The
-     * buffers are on the heap: the outer Hello holds an encrypted copy of the inner one, twice the
-     * usual size, and the threads that run handshakes have small stacks (connectors: 128 KB). */
     struct ech_heap *eh = NULL;
     struct tls13_ech *te = &p->te;
     *te = (struct tls13_ech){ 0 };
     const unsigned char *send_hello = hello;
     size_t send_n = hello_n;
-    if (is_tls && n->ech && n->ech[0]) {
+    if (real_ech) {
         eh = calloc(1, sizeof *eh);
         if (!eh) return TR_EIO;
         int ln = ech_b64_decode(n->ech, eh->list, sizeof eh->list);

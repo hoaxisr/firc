@@ -121,11 +121,12 @@ static void grpc_req(struct fake_io *io, const struct h2_req *r) {
     io->sent_n += 9 + n;
 }
 
+#define T_DAY 20817
+
 static struct h2w_list g_gl;
 
 static void go_req(const struct h2_req *r) {
-    uint64_t rng = 7;
-    if (h2w_go_fields(r, &rng, &g_gl)) g_gl.n = 0;
+    if (h2w_fields(r, T_DAY, &g_gl)) g_gl.n = 0;
     g_blk.n = 0;
     for (size_t i = 0; i < g_gl.n && i < HR_MAX; i++) {
         snprintf(g_blk.f[i].name, sizeof g_blk.f[i].name, "%s", g_gl.f[i].name);
@@ -168,16 +169,6 @@ static void t_req_fields_lowercase(void) {
     check("no referer unless given", -1, hr_find(&g_blk, "referer"));
 }
 
-static void t_list_size_counts_32_per_field(void) {
-    struct h2 h;
-    struct fake_io io;
-    memset(&io, 0, sizeof io);
-    struct h2_io ops = { &io, fake_write, fake_read };
-    struct h2_req r = { .authority = "a", .path = "/p", .method = "POST" };
-    h2_start_req(&h, &ops, &r);
-    check("list size of a gRPC-look request", 267, (int)h2w_list_size(&r, 0));
-}
-
 static void t_list_size_browser_matches_decoded_block(void) {
     const struct h2_field fl[] = { { "X-Pad", "abc" }, { "referer", "https://a/p" } };
     struct h2_req r = { .authority = "a", .path = "/p", .content_type = "application/grpc",
@@ -187,7 +178,7 @@ static void t_list_size_browser_matches_decoded_block(void) {
     for (size_t i = 0; i < g_blk.n; i++)
         want += strlen(g_blk.f[i].name) + strlen(g_blk.f[i].value) + 32;
     check("browser list size: 22 fields listed", 22, (int)g_blk.n);
-    check("browser list size equals the listed fields", (int)want, (int)h2w_list_size(&r, 1));
+    check("browser list size equals the listed fields", (int)want, (int)h2w_list_size(&r, T_DAY));
 }
 
 static void t_block_too_big_writes_nothing(void) {
@@ -243,7 +234,7 @@ static void t_user_fields_join_the_look(void) {
     check("user fields: the look present", 1, hr_find(&g_blk, "sec-ch-ua") >= 4);
     check("user fields: referer present", 1, hr_find(&g_blk, "referer") >= 4);
     check("user fields: list size equals the listed fields", (int)decoded_size(&g_blk),
-          (int)h2w_list_size(&r, 1));
+          (int)h2w_list_size(&r, T_DAY));
 }
 
 static void t_field_named_like_a_look_field_replaces_it(void) {
@@ -258,7 +249,7 @@ static void t_field_named_like_a_look_field_replaces_it(void) {
     check("replace: pragma is ours", 0, strcmp(g_blk.f[hr_find(&g_blk, "pragma")].value, "p"));
     check("replace: the rest of the look stays", 1, hr_find(&g_blk, "sec-fetch-dest") > 0);
     check("replace: list size equals the listed fields", (int)decoded_size(&g_blk),
-          (int)h2w_list_size(&r, 1));
+          (int)h2w_list_size(&r, T_DAY));
 }
 
 static int has_value(const char *name, const char *value) {
@@ -286,7 +277,7 @@ static void t_look_keeps_its_identity_fields_over_ours(void) {
     check("identity: header[\"Sec-CH-UA\"] beside Header.Add's Sec-Ch-Ua, x among them", 1, has_value("sec-ch-ua", "x"));
     check("identity: an unrelated field stays", 0, strcmp(g_blk.f[hr_find(&g_blk, "x-a")].value, "1"));
     check("identity: list size equals the listed fields", (int)decoded_size(&g_blk),
-          (int)h2w_list_size(&r, 1));
+          (int)h2w_list_size(&r, T_DAY));
 }
 
 static void t_no_look_sends_only_the_fields(void) {
@@ -300,7 +291,7 @@ static void t_no_look_sends_only_the_fields(void) {
     check("no look: no sec-ch-ua", -1, hr_find(&g_blk, "sec-ch-ua"));
     check("no look: no pragma", -1, hr_find(&g_blk, "pragma"));
     check("no look: list size equals the listed fields", (int)decoded_size(&g_blk),
-          (int)h2w_list_size(&r, 1));
+          (int)h2w_list_size(&r, T_DAY));
 }
 
 static const char *gval(const char *name) {
@@ -319,8 +310,7 @@ static void t_go_cookie_split(void) {
     const struct h2_field fl[] = { { "Cookie", v }, { "x-z", "q" } };
     struct h2_req r = { .authority = "a", .path = "/p", .method = "GET", .end_stream = 1,
                         .fields = fl, .fields_n = 2, .look = H2L_NONE };
-    uint64_t rng = 7;
-    check("cookie split: listed", 0, h2w_go_fields(&r, &rng, &g_gl));
+    check("cookie split: listed", 0, h2w_fields(&r, T_DAY, &g_gl));
     memset(v, 'z', sizeof v - 1);
     const char *want[] = { "a=1", "b=2", "c=3", "", "d=4" };
     size_t at = 0;
@@ -332,7 +322,7 @@ static void t_go_cookie_split(void) {
     const struct h2_field one[] = { { "cookie", "s=2" } };
     r.fields = one;
     r.fields_n = 1;
-    check("cookie split: a single pair listed", 0, h2w_go_fields(&r, &rng, &g_gl));
+    check("cookie split: a single pair listed", 0, h2w_fields(&r, T_DAY, &g_gl));
     check("cookie split: a single pair stays one field", 7, (int)g_gl.n);
     char big[2100];
     memset(big, 'k', sizeof big - 1);
@@ -340,7 +330,7 @@ static void t_go_cookie_split(void) {
     big[2090] = ';';
     const struct h2_field over[] = { { "cookie", big } };
     r.fields = over;
-    check("cookie split: pairs past the copy room refused", H2_ETOOBIG, h2w_go_fields(&r, &rng, &g_gl));
+    check("cookie split: pairs past the copy room refused", H2_ETOOBIG, h2w_fields(&r, T_DAY, &g_gl));
 }
 
 static void t_rng_splitmix(void) {
@@ -362,21 +352,16 @@ static void t_go_fields_look(void) {
     /* catches: a look field lost or changed with the order, or a connection header Go drops sent */
     go_req(&r);
     check("go look: 4 pseudo, 13 look, referer, accept-encoding", 19, (int)g_blk.n);
-    check("go look: :authority first", 0, strcmp(g_blk.f[0].name, ":authority"));
-    check("go look: :method second", 0, strcmp(g_blk.f[1].name, ":method"));
-    check("go look: :path third", 0, strcmp(g_blk.f[2].name, ":path"));
-    check("go look: :scheme fourth", 0, strcmp(g_blk.f[3].name, ":scheme"));
-    check("go look: :scheme https", 0, strcmp(g_blk.f[3].value, "https"));
-    check("go look: accept-encoding last", 0, strcmp(g_blk.f[18].name, "accept-encoding"));
-    check("go look: gzip", 0, strcmp(g_blk.f[18].value, "gzip"));
+    check("go look: :scheme https", 1, gis(":scheme", "https"));
+    check("go look: gzip", 1, gis("accept-encoding", "gzip"));
     check("go look: sec-ch-ua", 1, gis("sec-ch-ua",
-          "\"Not-A.Brand\";v=\"99\", \"Google Chrome\";v=\"157\", \"Chromium\";v=\"157\""));
+          "\"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\""));
     check("go look: sec-ch-ua-mobile", 1, gis("sec-ch-ua-mobile", "?0"));
     check("go look: sec-ch-ua-platform", 1, gis("sec-ch-ua-platform", "\"Windows\""));
     check("go look: dnt", 1, gis("dnt", "1"));
     check("go look: user-agent", 1, gis("user-agent",
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-          "Chrome/157.0.0.0 Safari/537.36"));
+          "Chrome/159.0.0.0 Safari/537.36"));
     check("go look: accept", 1, gis("accept", "*/*"));
     check("go look: sec-fetch-site", 1, gis("sec-fetch-site", "same-origin"));
     check("go look: sec-fetch-mode", 1, gis("sec-fetch-mode", "cors"));
@@ -405,66 +390,65 @@ static void t_go_default_ua(void) {
           g_blk.n == 7 && !strcmp(g_blk.f[5].name, "accept-encoding") && !strcmp(g_blk.f[5].value, "gzip"));
     check("default ua: golang GET, Go's user-agent last", 1,
           g_blk.n == 7 && !strcmp(g_blk.f[6].name, "user-agent") && !strcmp(g_blk.f[6].value, go));
-    check("default ua: golang GET, size", (int)decoded_size(&g_blk), (int)h2w_list_size(&r, 1));
+    check("default ua: golang GET, size", (int)decoded_size(&g_blk), (int)h2w_list_size(&r, T_DAY));
     r.method = "POST";
     r.end_stream = 0;
     r.body_len = 10;
     go_req(&r);
     check("default ua: golang POST, 8 fields", 8, (int)g_blk.n);
-    check("default ua: golang POST, content-length sixth", 1,
-          g_blk.n == 8 && !strcmp(g_blk.f[5].name, "content-length") && !strcmp(g_blk.f[5].value, "10"));
+    check("default ua: golang POST, content-length fifth", 1,
+          g_blk.n == 8 && !strcmp(g_blk.f[4].name, "content-length") && !strcmp(g_blk.f[4].value, "10"));
     check("default ua: golang POST, accept-encoding seventh", 1,
           g_blk.n == 8 && !strcmp(g_blk.f[6].name, "accept-encoding"));
     check("default ua: golang POST, Go's user-agent last", 1,
           g_blk.n == 8 && !strcmp(g_blk.f[7].name, "user-agent") && !strcmp(g_blk.f[7].value, go));
-    check("default ua: golang POST, size", (int)decoded_size(&g_blk), (int)h2w_list_size(&r, 1));
+    check("default ua: golang POST, size", (int)decoded_size(&g_blk), (int)h2w_list_size(&r, T_DAY));
     r.method = "GET";
     r.end_stream = 1;
     r.body_len = 0;
     r.fields = gl;
     go_req(&r);
     check("default ua: golang word dropped, Go's user-agent once", 1, gis("user-agent", go));
-    check("default ua: golang word, size", (int)decoded_size(&g_blk), (int)h2w_list_size(&r, 1));
+    check("default ua: golang word, size", (int)decoded_size(&g_blk), (int)h2w_list_size(&r, T_DAY));
     r.fields = em;
     r.look = H2L_NONE;
     go_req(&r);
     check("default ua: empty user-agent sends none", -1, hr_find(&g_blk, "user-agent"));
     check("default ua: empty user-agent, 5 fields", 5, (int)g_blk.n);
-    check("default ua: empty user-agent, size", (int)decoded_size(&g_blk), (int)h2w_list_size(&r, 1));
+    check("default ua: empty user-agent, size", (int)decoded_size(&g_blk), (int)h2w_list_size(&r, T_DAY));
     r.fields = foo;
     go_req(&r);
     check("default ua: literal user-agent once", 1, gis("user-agent", "Foo"));
-    check("default ua: literal, size", (int)decoded_size(&g_blk), (int)h2w_list_size(&r, 1));
+    check("default ua: literal, size", (int)decoded_size(&g_blk), (int)h2w_list_size(&r, T_DAY));
     r.fields = xk;
     r.look = H2L_CHROME;
     go_req(&r);
     check("default ua: chrome look's user-agent once", 1, gis("user-agent",
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-          "Chrome/157.0.0.0 Safari/537.36"));
-    check("default ua: chrome, size", (int)decoded_size(&g_blk), (int)h2w_list_size(&r, 1));
+          "Chrome/159.0.0.0 Safari/537.36"));
+    check("default ua: chrome, size", (int)decoded_size(&g_blk), (int)h2w_list_size(&r, T_DAY));
 }
 
 #define T_CHROME_UA "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " \
-    "Chrome/157.0.0.0 Safari/537.36"
-#define T_FIREFOX_UA "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0"
+    "Chrome/159.0.0.0 Safari/537.36"
+#define T_FIREFOX_UA "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0"
 #define T_SAFARI_UA "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 " \
-    "(KHTML, like Gecko) Version/26.6 Safari/605.1.15"
+    "(KHTML, like Gecko) Version/27.1 Safari/605.1.15"
 
 static void look_req(int look, const struct h2_field *fl, size_t n) {
     struct h2_req r = { .authority = "a", .path = "/p", .method = "GET", .end_stream = 1,
                         .fields = fl, .fields_n = n, .look = look };
     go_req(&r);
-    check("look: list size equals the listed fields", (int)decoded_size(&g_blk), (int)h2w_list_size(&r, 1));
+    check("look: list size equals the listed fields", (int)decoded_size(&g_blk), (int)h2w_list_size(&r, T_DAY));
 }
 
 static void t_go_fields_edge(void) {
     /* catches: edge sent as Chrome, or Edge's brands out of getGreasedChUa's order */
     look_req(H2L_EDGE, NULL, 0);
     check("edge: 4 pseudo, 13 look, accept-encoding", 18, (int)g_blk.n);
-    check("edge: accept-encoding last", 1, g_blk.n == 18 && !strcmp(g_blk.f[17].name, "accept-encoding"));
-    check("edge: user-agent", 1, gis("user-agent", T_CHROME_UA "Edg/157.0.0.0"));
+    check("edge: user-agent", 1, gis("user-agent", T_CHROME_UA " Edg/159.0.0.0"));
     check("edge: sec-ch-ua", 1, gis("sec-ch-ua",
-          "\"Not-A.Brand\";v=\"99\", \"Microsoft Edge\";v=\"157\", \"Chromium\";v=\"157\""));
+          "\"Microsoft Edge\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\""));
     check("edge: sec-ch-ua-mobile", 1, gis("sec-ch-ua-mobile", "?0"));
     check("edge: sec-ch-ua-platform", 1, gis("sec-ch-ua-platform", "\"Windows\""));
     check("edge: dnt", 1, gis("dnt", "1"));
@@ -522,7 +506,7 @@ static void t_go_fields_curl(void) {
     look_req(H2L_CURL, NULL, 0);
     check("curl: 4 pseudo, user-agent, accept-encoding", 6, (int)g_blk.n);
     check("curl: user-agent fifth", 1, g_blk.n == 6 && !strcmp(g_blk.f[4].name, "user-agent") &&
-          !strcmp(g_blk.f[4].value, "curl/8.20.0"));
+          !strcmp(g_blk.f[4].value, "curl/8.22.0"));
     check("curl: accept-encoding last", 1, g_blk.n == 6 && !strcmp(g_blk.f[5].name, "accept-encoding") &&
           !strcmp(g_blk.f[5].value, "gzip"));
     check("curl: no accept", -1, hr_find(&g_blk, "accept"));
@@ -552,7 +536,7 @@ static void t_look_exact_keys(void) {
     check("exact keys chrome: dnt 0 and 1", 1, has_value("dnt", "0") && has_value("dnt", "1"));
     check("exact keys chrome: two sec-ch-ua", 2, count_named(&g_blk, "sec-ch-ua"));
     check("exact keys chrome: sec-ch-ua x and Chrome's", 1, has_value("sec-ch-ua", "x") &&
-          has_value("sec-ch-ua", "\"Not-A.Brand\";v=\"99\", \"Google Chrome\";v=\"157\", \"Chromium\";v=\"157\""));
+          has_value("sec-ch-ua", "\"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\""));
     check("exact keys chrome: two sec-ch-ua-platform", 2, count_named(&g_blk, "sec-ch-ua-platform"));
     check("exact keys chrome: platform Linux and Windows", 1, has_value("sec-ch-ua-platform", "\"Linux\"") &&
           has_value("sec-ch-ua-platform", "\"Windows\""));
@@ -606,36 +590,87 @@ static void t_go_fields_dropped(void) {
     check("go drops: pseudo and accept-encoding", 5, (int)g_blk.n);
 }
 
-static void t_go_fields_uniform(void) {
-    const struct h2_field fl[] = { { "a", "1" }, { "b", "2" }, { "cookie", "c=1" }, { "cookie", "d=2" } };
-    struct h2_req r = { .authority = "a", .path = "/p", .method = "GET", .end_stream = 1,
-                        .fields = fl, .fields_n = 4, .look = H2L_NONE };
-    static const char *const orders[6] = { "abc", "acb", "bac", "bca", "cab", "cba" };
-    int seen[6] = { 0 }, glued = 1, shape = 1;
-    /* catches: an order other than the documented uniform permutation, or cookies split apart */
-    for (uint64_t seed = 1; seed <= 6000; seed++) {
-        uint64_t rng = seed;
-        if (h2w_go_fields(&r, &rng, &g_gl) || g_gl.n != 10) { shape = 0; continue; }
-        char o[4] = { 0 };
-        int k = 0;
-        for (size_t i = 4; i < 8; i++) {
-            char c = g_gl.f[i].name[0];
-            if (k < 3 && (!k || o[k - 1] != c)) o[k++] = c;
-            if (!strcmp(g_gl.f[i].name, "cookie") && !strcmp(g_gl.f[i].value, "c=1"))
-                glued &= i + 1 < 8 && !strcmp(g_gl.f[i + 1].value, "d=2");
-        }
-        for (int j = 0; j < 6; j++) seen[j] += strcmp(o, orders[j]) == 0;
+static void order_is(const char *what, const char *want) {
+    static char got[4096];
+    size_t n = 0;
+    got[0] = 0;
+    for (size_t i = 0; i < g_gl.n && n < sizeof got; i++)
+        n += (size_t)snprintf(got + n, sizeof got - n, "%s%s", i ? " " : "", g_gl.f[i].name);
+    if (strcmp(got, want)) printf("%s\n want: %s\n got:  %s\n", what, want, got);
+    check(what, 0, strcmp(got, want) != 0);
+}
+
+#define T_PSEUDO ":method :authority :scheme :path "
+
+static void t_chromium_order(void) {
+    const struct h2_field ref[] = { { "Referer", "r" }, { "Cookie", "a=1;b=2" } };
+    const struct h2_field own[] = { { "x-own", "1" }, { "X-Data-2", "1" }, { "x-_", "1" }, { "x-data-10", "1" },
+                                    { "x-a", "1" }, { "X-OWN", "2" }, { "Sec-Fetch-User", "?1" }, { "Origin", "o" } };
+    const struct h2_field dnt[] = { { "DNT", "0" } };
+    struct h2_req r = { .authority = "a", .path = "/p", .method = "GET", .end_stream = 1, .fields = ref,
+                        .fields_n = 2, .look = H2L_CHROME };
+    go_req(&r);
+    order_is("order: chrome GET", T_PSEUDO "pragma cache-control sec-ch-ua-platform user-agent sec-ch-ua dnt "
+             "sec-ch-ua-mobile accept sec-fetch-site sec-fetch-mode sec-fetch-dest referer accept-encoding "
+             "accept-language cookie cookie priority");
+    r.look = H2L_FIREFOX;
+    go_req(&r);
+    order_is("order: firefox GET", T_PSEUDO "pragma cache-control user-agent dnt accept sec-fetch-site "
+             "sec-fetch-mode sec-fetch-dest referer accept-encoding accept-language cookie cookie priority");
+    r.look = H2L_GOLANG;
+    go_req(&r);
+    order_is("order: golang GET", T_PSEUDO "referer accept-encoding cookie cookie user-agent");
+    r.method = "POST";
+    r.end_stream = 0;
+    r.fields_n = 0;
+    r.body_len = 5;
+    r.look = H2L_SAFARI;
+    go_req(&r);
+    order_is("order: safari POST with a length", T_PSEUDO "content-length pragma cache-control user-agent accept "
+             "sec-fetch-site sec-fetch-mode sec-fetch-dest accept-encoding accept-language priority");
+    r.look = H2L_CURL;
+    go_req(&r);
+    order_is("order: curl POST with a length", T_PSEUDO "content-length user-agent accept-encoding");
+    r.body_len = -1;
+    r.content_type = "application/grpc";
+    r.look = H2L_EDGE;
+    go_req(&r);
+    order_is("order: edge streamed POST", T_PSEUDO "pragma cache-control sec-ch-ua-platform user-agent sec-ch-ua dnt "
+             "content-type sec-ch-ua-mobile accept sec-fetch-site sec-fetch-mode sec-fetch-dest accept-encoding "
+             "accept-language priority");
+    r.content_type = NULL;
+    r.look = H2L_CURL;
+    r.fields = own;
+    r.fields_n = 8;
+    go_req(&r);
+    order_is("order: others after cache-control, by Go's spelling", T_PSEUDO "sec-fetch-user x-a x-data-10 x-data-2 "
+             "x-own x-own x-_ user-agent origin accept-encoding");
+    check("order: a repeated name keeps its order", 1, g_gl.n == 14 && !strcmp(g_gl.f[8].value, "1") &&
+          !strcmp(g_gl.f[9].value, "2"));
+    r.look = H2L_FIREFOX;
+    r.fields = dnt;
+    r.fields_n = 1;
+    go_req(&r);
+    size_t at = 0;
+    while (at < g_gl.n && strcmp(g_gl.f[at].name, "dnt")) at++;
+    check("order: the look's DNT before the user's", 1, at + 1 < g_gl.n && !strcmp(g_gl.f[at].value, "1") &&
+          !strcmp(g_gl.f[at + 1].name, "dnt") && !strcmp(g_gl.f[at + 1].value, "0"));
+}
+
+static void t_priority_weight(void) {
+    static const struct { const char *p; int w; } k[] = {
+        { "", 219 }, { "v", 219 }, { "u=1, i", 219 }, { "u=0, i", 255 }, { "u=2", 182 }, { "u=3, i", 146 },
+        { "u=4", 109 }, { "u=5", 73 }, { "u=6", 73 }, { "u=7", 73 }, { "u=8", 219 }, { "u=9", 219 }, { "u=-1", 219 },
+        { "u=1.5", 219 }, { "u=0.0", 219 }, { "u=\"0\"", 219 }, { "u", 219 }, { "u=2, u=4", 109 }, { "u=2, u=9", 182 },
+        { "i, u=3", 146 }, { "i=?0,u=3", 146 }, { "a=\"u=0, \\\"\";q=1;z, u=5", 73 }, { "u=0;x=1", 255 }, { "u=0;=", 219 },
+        { "u=0, !, u=5", 255 }, { "u=", 219 }, { "U=0", 219 }, { "u=0,", 255 }, { "uu=0", 219 }, { " u=0", 219 },
+        { "u=0 , i", 255 }, { "u=07", 73 },
+    };
+    for (size_t i = 0; i < sizeof k / sizeof k[0]; i++) {
+        char what[80];
+        snprintf(what, sizeof what, "weight of \"%s\"", k[i].p);
+        check(what, k[i].w, h2w_weight(k[i].p));
     }
-    check("uniform: every list shaped", 1, shape);
-    check("uniform: c=1 directly before d=2", 1, glued);
-    int total = 0;
-    for (int j = 0; j < 6; j++) {
-        char what[64];
-        snprintf(what, sizeof what, "uniform: order %s between 850 and 1150", orders[j]);
-        check(what, 1, seen[j] >= 850 && seen[j] <= 1150);
-        total += seen[j];
-    }
-    check("uniform: 6000 lists of three units", 6000, total);
 }
 
 static const char *go_cl(const char *method, int64_t body_len) {
@@ -688,11 +723,11 @@ static void t_list_size_go(void) {
     struct h2_req r = { .authority = "a", .path = "/p", .method = "POST", .fields = fl, .fields_n = 1,
                         .body_len = 1000000 };
     /* catches: the list size leaving out content-length or accept-encoding, or counting a dropped field */
-    check("list size go: packet POST, 1018 + 53 + 51", 1122, (int)h2w_list_size(&r, 1));
+    check("list size go: packet POST, 1017 + 53 + 51", 1121, (int)h2w_list_size(&r, T_DAY));
     r.body_len = -1;
-    check("list size go: unknown body, 1018 + 51", 1069, (int)h2w_list_size(&r, 1));
+    check("list size go: unknown body, 1017 + 51", 1068, (int)h2w_list_size(&r, T_DAY));
     r.body_len = 0;
-    check("list size go: empty POST body, 1018 + 47 + 51", 1116, (int)h2w_list_size(&r, 1));
+    check("list size go: empty POST body, 1017 + 47 + 51", 1115, (int)h2w_list_size(&r, T_DAY));
 }
 
 struct step_io {
@@ -748,7 +783,8 @@ int main(void) {
     t_go_fields_soft_per_look();
     t_look_exact_keys();
     t_look_soft_empty();
-    t_go_fields_uniform();
+    t_chromium_order();
+    t_priority_weight();
     t_rng_splitmix();
     t_content_length_rule();
     t_gzip_rule();
@@ -759,7 +795,6 @@ int main(void) {
     t_no_look_sends_only_the_fields();
     t_req_put_method_not_collapsed_to_post();
     t_req_fields_lowercase();
-    t_list_size_counts_32_per_field();
     t_list_size_browser_matches_decoded_block();
     t_block_too_big_writes_nothing();
     t_block_at_16384_fits_16385_refused();

@@ -95,16 +95,25 @@ int vision_filter(struct vision *v, const unsigned char *b, size_t n) {
     return 0;
 }
 
-static int whole_records(const unsigned char *b, size_t n) {
-    size_t i = 0;
-    while (i < n) {
-        if (n - i < 5 || b[i] != 0x17 || b[i + 1] != 0x03 || b[i + 2] != 0x03) return 0;
-        size_t len = ((size_t)b[i + 3] << 8) | b[i + 4];
-        i += 5;
-        if (!len || n - i < len) return 0;
-        i += len;
+static size_t record_end(struct vision *v, const unsigned char *b, size_t n) {
+    size_t i = v->rec_left > 0 ? (size_t)v->rec_left : 0;
+    uint8_t type = v->rec_type;
+    int handshake = i && type == 0x16;
+    size_t end = i && type == 0x17 && i <= n ? i : 0;
+    v->rec_left = -1;
+    v->rec_type = 0;
+    while (i + 5 <= n) {
+        type = b[i];
+        if (type < 0x14 || type > 0x17 || b[i + 1] != 0x03) return 0;
+        if (type == 0x16) handshake = 1;
+        i += 5 + (((size_t)b[i + 3] << 8) | b[i + 4]);
+        if (type == 0x17 && i <= n) end = i;
     }
-    return 1;
+    if (i >= n) {
+        v->rec_left = (int32_t)(i - n);
+        v->rec_type = type;
+    }
+    return handshake ? 0 : end;
 }
 
 static size_t reshape_at(const unsigned char *b, size_t n) {
@@ -147,48 +156,43 @@ static int put_frame(struct vision *v, unsigned char *out, size_t cap, size_t *w
 }
 
 int vision_wrap(struct vision *v, const unsigned char *d, size_t n, int may_direct,
-                unsigned char *out, size_t cap, size_t *out_n) {
+                unsigned char *out, size_t cap, size_t *out_n, size_t *used) {
+    *used = n;
     struct vision save;
     memcpy(&save, v, sizeof save);
     *out_n = 0;
+    if (!n) return put_frame(v, out, cap, out_n, VISION_CMD_CONTINUE, (const unsigned char *)"", 0, 1) ? VISION_EFIT : 0;
     if (vision_filtering(v))
         for (size_t o = 0; o < n; o += VISION_BUF)
             if (vision_filter(v, d + o, n - o < VISION_BUF ? n - o : VISION_BUF)) break;
     if (!v->is_padding) return VISION_PLAIN;
     const int xtls = may_direct && v->enable_xtls;
     const int ender = xtls ? VISION_CMD_DIRECT : VISION_CMD_END;
-    const int complete = whole_records(d, n);
-    int lng = v->is_tls;
-    size_t w = 0;
-    for (size_t s = 0; s < n; s += VISION_BUF) {
-        size_t sn = n - s < VISION_BUF ? n - s : VISION_BUF;
-        size_t cut = reshape_at(d + s, sn);
-        for (int h = 0; h < 2; h++) {
-            const unsigned char *b = d + s + (h ? cut : 0);
+    const size_t rec = record_end(v, d, n);
+    const size_t end = v->is_tls ? rec : 0;
+    const size_t lim = end ? end : n;
+    const int early = !end && !v->tls12_or_above && v->filter_left <= 1;
+    size_t w = 0, at = 0;
+    while (at < lim && v->is_padding) {
+        size_t sn = lim - at < VISION_BUF ? lim - at : VISION_BUF;
+        size_t cut = reshape_at(d + at, sn);
+        for (int h = 0; h < 2 && v->is_padding; h++) {
             size_t bn = h ? sn - cut : cut;
             if (!bn) continue;
-            const int last = b + bn == d + n;
-            int cmd, frame_lng = lng;
-            if (v->is_tls && bn >= 6 && b[0] == 0x17 && b[1] == 0x03 && b[2] == 0x03 && complete) {
-                if (xtls) v->tx_switch = 1;
-                cmd = last ? ender : VISION_CMD_CONTINUE;
-                frame_lng = 1;
-                v->is_padding = 0;
-                lng = 0;
-            } else if (!v->tls12_or_above && v->filter_left <= 1) {
-                v->is_padding = 0;
-                if (put_frame(v, out, cap, &w, VISION_CMD_END, b, bn, lng) != 0) goto efit;
-                size_t rest = (size_t)(d + n - (b + bn));
-                if (cap - w < rest) goto efit;
-                memcpy(out + w, b + bn, rest);
-                w += rest;
-                *out_n = w;
-                return 0;
-            } else {
-                cmd = last && !v->is_padding ? ender : VISION_CMD_CONTINUE;
-            }
-            if (put_frame(v, out, cap, &w, cmd, b, bn, frame_lng) != 0) goto efit;
+            const int last = early || (end && at + bn == lim);
+            const int cmd = !last ? VISION_CMD_CONTINUE : early ? VISION_CMD_END : ender;
+            if (put_frame(v, out, cap, &w, cmd, d + at, bn, v->is_tls) != 0) goto efit;
+            at += bn;
+            if (last) v->is_padding = 0;
         }
+    }
+    if (end && xtls) {
+        v->tx_switch = 1;
+        *used = end;
+    } else {
+        if (cap - w < n - at) goto efit;
+        memcpy(out + w, d + at, n - at);
+        w += n - at;
     }
     *out_n = w;
     return 0;

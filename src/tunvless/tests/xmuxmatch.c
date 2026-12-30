@@ -15,6 +15,7 @@
 #include <netinet/in.h>
 #include <sys/epoll.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include "unit.h"
 #include "xmux.h"
@@ -443,6 +444,7 @@ extern unsigned tr_xmux_links_cap, tr_xmux_mgrs_cap;
 extern uint32_t (*tr_xmux_rnd)(uint32_t n);
 extern size_t tr_xmux_up_budget;
 size_t tr_xmux_bat_used(void);
+unsigned tr_xmux_awake(void);
 
 #define PC_MAX 8
 #define PS_MAX 32
@@ -669,7 +671,8 @@ static void p_frames(struct pc *c) {
             if (w > 0) c->dln += (size_t)w;
         }
         if (type == 1) {
-            p_path(c, body, len);
+            uint32_t prio = flags & 0x20 ? 5 : 0;
+            p_path(c, body + prio, len - prio);
             p_sess(c, sid);
             if (c->nsid < PS_MAX) c->sid[c->nsid++] = sid;
             unsigned char st = 0x88, code[4] = { 0, 0, 0, 2 }, refused[4] = { 0, 0, 0, 7 };
@@ -776,7 +779,7 @@ static void *p_run(void *arg) {
                 if (poll(&w, 1, 0) == 1 && (w.revents & POLLOUT)) {
                     static const unsigned char xs[4096] = { 'X' };
                     long k = c->pad_left < 4096 ? c->pad_left : 4096;
-                    if (c->pad_sent + k <= 4194304 + c->wus_sum && c->pad_sent + k <= 65535 + c->wu0_sum) {
+                    if (c->pad_sent + k <= 6291456 + c->wus_sum && c->pad_sent + k <= 65535 + c->wu0_sum) {
                         p_write(c->fd, 0, 0, c->pad_sid, xs, (uint32_t)k);
                         c->pad_left -= k;
                         c->pad_sent += k;
@@ -1110,7 +1113,7 @@ struct gw { uint16_t owner; unsigned what; int rc; };
 static struct gw g_gw[512];
 static int g_gw_n;
 static struct { void *link; int *done; } g_job[64];
-static int g_job_n, g_jobs, g_hold, g_ep = -1;
+static int g_job_n, g_jobs, g_hold, g_full, g_ep = -1;
 static uint64_t g_now;
 static int g_stale_on;
 static const void *g_stale_node, *g_stale_node2;
@@ -1121,7 +1124,7 @@ static void gl_wake(void *arg, uint16_t owner, unsigned what, int rc) {
 }
 
 static int gl_submit(void *link, int *done) {
-    if (g_job_n >= 64) return -1;
+    if (g_job_n >= 64 || g_full) return -1;
     g_job[g_job_n].link = link;
     g_job[g_job_n++].done = done;
     g_jobs++;
@@ -1140,7 +1143,7 @@ static int gl_watch(unsigned idx, int fd, unsigned ev) {
 
 static int gl_stale(const struct xc_ref *r) { return g_stale_on && (r->node == g_stale_node || r->node == g_stale_node2); }
 
-static const struct mux_host GL_HOST = { gl_submit, gl_watch, gl_wake, NULL, 1, 8000, 0, NULL, NULL, NULL };
+static const struct mux_host GL_HOST = { gl_submit, gl_watch, gl_wake, NULL, 1, 8000, 0, NULL, NULL, NULL, 0 };
 
 static void jobs_run(void) {
     while (g_job_n && !g_hold) {
@@ -1153,8 +1156,11 @@ static void jobs_run(void) {
     }
 }
 
+static void h_pump(void);
+
 static void turn(void) {
     jobs_run();
+    h_pump();
     tr_xmux_pass(g_now, MUXP_EARLY);
     struct epoll_event ev[16];
     int n = epoll_wait(g_ep, ev, 16, 3);
@@ -1833,17 +1839,17 @@ static void t_mgrs_cap(void) {
     gl_attach(1, &n, k2);
     UNTIL(gl_ready(0) && gl_ready(1));
     /* catches: manager table overflow */
-    check("glue mgrs: third node per flow", XA_NONE, gl_attach(2, &n, k3));
+    check("glue mgrs: no manager for a third node", H2_EFULL, gl_attach(2, &n, k3));
     check("glue mgrs: no state taken", 0, g_t[2].fr != NULL);
     gl_close(0);
     turns(3);
-    check("glue mgrs: a manager with a link stays", XA_NONE, gl_attach(2, &n, k3));
+    check("glue mgrs: a manager with a link stays", H2_EFULL, gl_attach(2, &n, k3));
     uint64_t t0 = g_now;
     for (g_now = t0 + 1000; g_now <= t0 + 300000; g_now += 1000) turn();
     UNTIL(P_GONE(0));
     check("glue mgrs: node 1 link closed", 1, P_GONE(0));
     check("glue mgrs: third node shares now", XA_WAIT, gl_attach(2, &n, k3));
-    check("glue mgrs: node 1 lost its slot", XA_NONE, gl_attach(3, &n, k1));
+    check("glue mgrs: node 1 lost its slot", H2_EFULL, gl_attach(3, &n, k1));
     gl_end();
 }
 
@@ -1888,14 +1894,185 @@ static void t_ping_wired(void) {
     gl_end();
 }
 
-static void t_encryption_stays_private(void) {
+static struct { int ticket, gap, hold, quiet, starts, steps, timeouts, closes; } g_ve;
+static struct ve { int sent; size_t got; } g_ves[8];
+
+static struct ve *ve_of(const struct transport *t) { return (struct ve *)(void *)t->enc; }
+
+int tr_venc_start(struct transport *t, const struct tr_node *n) {
+    g_ve.starts++;
+    if (!strcmp(n->encryption, "bad")) return TR_EVENC;
+    struct ve *v = &g_ves[t - g_t];
+    *v = (struct ve){ 0 };
+    t->enc = (struct venc *)(void *)v;
+    return g_ve.ticket ? 0 : 1;
+}
+
+int tr_venc_step(struct transport *t, uint64_t now_ms, int *next_ms) {
+    (void)now_ms;
+    struct ve *v = ve_of(t);
+    g_ve.steps++;
+    *next_ms = VENC_NEEDS_DATA;
+    if (g_ve.hold) {
+        *next_ms = g_ve.gap;
+        return 1;
+    }
+    if (!v->sent && !g_ve.quiet) {
+        int rc = t->fr->write(t, (const unsigned char *)"hello", 5);
+        if (rc == H2_EWINDOW) return 1;
+        if (rc) {
+            tr_venc_close(t);
+            return rc;
+        }
+        v->sent = 1;
+    }
+    unsigned char b[5];
+    size_t got = 0;
+    int rc = t->fr->read(t, b, sizeof b - v->got, &got);
+    if (rc) {
+        tr_venc_close(t);
+        return rc;
+    }
+    v->got += got;
+    return v->got < sizeof b;
+}
+
+int tr_venc_timeout(struct transport *t) {
+    g_ve.timeouts++;
+    tr_venc_close(t);
+    return TR_EVENC;
+}
+
+int tr_venc_write(struct transport *t, const unsigned char *d, size_t n) { return t->fr->write(t, d, n); }
+
+int tr_venc_read(struct transport *t, unsigned char *d, size_t cap, size_t *got) { return t->fr->read(t, d, cap, got); }
+
+void tr_venc_close(struct transport *t) {
+    g_ve.closes++;
+    t->enc = NULL;
+}
+
+static struct tr_node ve_begin(const char *mode) {
     gl_begin(0);
-    struct tr_node n = gl_node(g_p.port, NULL);
-    n.encryption = "mlkem768x25519plus.native.0rtt.AAAA";
-    /* catches: an encryption node put on a shared link, whose handshake would block the loop */
-    check("glue encryption: per flow", XA_NONE, gl_attach(0, &n, g_key));
-    check("glue encryption: no dial", 0, g_jobs);
+    memset(&g_ve, 0, sizeof g_ve);
+    struct tr_node n = gl_node(g_p.port, "xmux.maxConnections=1\nscMinPostsIntervalMs=-1\n");
+    n.mode = mode;
+    n.encryption = "on";
+    return n;
+}
+
+static void t_encryption_shares(void) {
+    struct tr_node n = ve_begin("stream-one");
+    check("encryption shared: the first flow waits", XA_WAIT, gl_attach(0, &n, g_key));
+    check("encryption shared: the second flow waits", XA_WAIT, gl_attach(1, &n, g_key));
+    UNTIL(g_t[0].enc && g_t[1].enc);
+    check("encryption shared: no flow is done before its handshake", 1, done_rc(0) == 1 && done_rc(1) == 1);
+    UNTIL(done_rc(0) != 1 && done_rc(1) != 1);
+    check("encryption shared: the first is done", 0, done_rc(0));
+    check("encryption shared: the second is done", 0, done_rc(1));
+    check("encryption shared: one handshake each", 2, g_ve.starts);
+    check("encryption shared: one connection", 1, P_ACCEPTS());
+    int steps = g_ve.steps;
+    turns(3);
+    check("encryption shared: a finished flow is not stepped", steps, g_ve.steps);
+    check("encryption shared: echo of the first", 1, gl_echo(0, "one"));
+    check("encryption shared: echo of the second", 1, gl_echo(1, "two"));
+    check("encryption shared: a third flow waits on a live link too", XA_WAIT, gl_attach(2, &n, g_key));
+    UNTIL(done_rc(2) != 1);
+    check("encryption shared: the third is done", 0, done_rc(2));
+    check("encryption shared: still one connection", 1, P_ACCEPTS());
     gl_end();
+}
+
+static void t_encryption_split(const char *mode, int split) {
+    char nm[96];
+    struct tr_node n = ve_begin(mode);
+    P_SET(split, split);
+    gl_attach(0, &n, g_key);
+    UNTIL(done_rc(0) != 1);
+    snprintf(nm, sizeof nm, "encryption %s: done after its handshake", mode);
+    check(nm, 1, done_rc(0) == 0 && g_ves[0].got == 5);
+    snprintf(nm, sizeof nm, "encryption %s: echo", mode);
+    check(nm, 1, gl_echo(0, "one"));
+    gl_end();
+}
+
+static void t_encryption_ticket(void) {
+    struct tr_node n = ve_begin("stream-one");
+    g_ve.ticket = 1;
+    check("encryption ticket: the first waits for the link", XA_WAIT, gl_attach(0, &n, g_key));
+    UNTIL(done_rc(0) != 1);
+    check("encryption ticket: done with the link", 0, done_rc(0));
+    check("encryption ticket: a flow on a live link is ready at once", XA_READY, gl_attach(1, &n, g_key));
+    check("encryption ticket: no step", 0, g_ve.steps);
+    gl_end();
+}
+
+static void t_encryption_ends(void) {
+    struct tr_node n = ve_begin("stream-one");
+    g_ve.hold = 1;
+    g_ve.gap = 37;
+    gl_attach(0, &n, g_key);
+    gl_attach(1, &n, g_key);
+    UNTIL(g_t[0].enc && g_t[1].enc);
+    turn();
+    check("encryption ends: the gap sets the next pass", 37, tr_xmux_pass(g_now, MUXP_LATE));
+    gl_close(0);
+    check("encryption ends: a flow closed in the middle", 1, g_ve.closes);
+    int steps = g_ve.steps;
+    tr_xmux_pass(g_now, MUXP_LATE);
+    check("encryption ends:   only the other is stepped", 1, g_ve.steps - steps);
+    g_now += 7999;
+    tr_xmux_pass(g_now, MUXP_LATE);
+    check("encryption ends: 8 s not over", 1, done_rc(1));
+    g_now += 1;
+    tr_xmux_pass(g_now, MUXP_LATE);
+    check("encryption ends: out of time", TR_EVENC, done_rc(1));
+    check("encryption ends:   once", 1, g_ve.timeouts);
+    tr_xmux_pass(g_now, MUXP_LATE);
+    check("encryption ends:   and off the list", 1, g_ve.timeouts);
+    gl_end();
+
+    n = ve_begin("stream-one");
+    g_ve.quiet = 1;
+    gl_attach(0, &n, g_key);
+    UNTIL(g_t[0].enc);
+    p_cmd(0, 1, 0, 0);
+    UNTIL(done_rc(0) != 1);
+    check("encryption ends: the link dies in the handshake", 1, done_rc(0) < 0);
+    gl_end();
+
+    n = ve_begin("stream-one");
+    n.encryption = "bad";
+    gl_attach(0, &n, g_key);
+    UNTIL(done_rc(0) != 1);
+    check("encryption ends: a key that does not parse", TR_EVENC, done_rc(0));
+    gl_end();
+}
+
+static void t_encryption_refused(void) {
+    static const struct { const char *what, *mode; int split, lim, over_left, rc, starts; } P[] = {
+        { "stream-one", "stream-one", 0, 0, 1, 0, 2 },
+        { "stream-one twice", "stream-one", 0, 0, 2, XC_EREFUSED, 2 },
+        { "the upload of stream-up", "stream-up", 1, 1, 1, 0, 2 },
+    };
+    for (size_t i = 0; i < sizeof P / sizeof *P; i++) {
+        char nm[96];
+        struct tr_node n = ve_begin(P[i].mode);
+        P_SET(split, P[i].split);
+        P_SET(lim, P[i].lim);
+        P_SET(over_left, P[i].over_left);
+        P_SET(over, 1);
+        gl_attach(0, &n, g_key);
+        UNTIL(done_rc(0) != 1);
+        snprintf(nm, sizeof nm, "encryption refused, %s: the result", P[i].what);
+        check(nm, P[i].rc, done_rc(0));
+        snprintf(nm, sizeof nm, "encryption refused, %s: handshakes", P[i].what);
+        check(nm, P[i].starts, g_ve.starts);
+        snprintf(nm, sizeof nm, "encryption refused, %s: echo", P[i].what);
+        if (!P[i].rc) check(nm, 1, gl_echo(0, "one"));
+        gl_end();
+    }
 }
 
 static int gl_send(int i, const char *msg) {
@@ -2528,7 +2705,7 @@ static void t_packet_window_across_links(void) {
     gl_end();
 }
 
-static void t_post_waits_for_a_stream_slot(void) {
+static void t_post_leaves_a_full_link(void) {
     gl_begin(3);
     P_SET(split, 2);
     P_SET(hold, 1);
@@ -2539,15 +2716,28 @@ static void t_post_waits_for_a_stream_slot(void) {
     turns(3);
     check("stream slot: flow 0 takes the last slot", 0, gl_post(0, "s0"));
     UNTIL(P_NHELD(0) == 1);
-    /* catches: a POST opened past the server's MAX_CONCURRENT_STREAMS while other flows hold the slots */
     check("stream slot: flow 1 taken", 0, transport_write(&g_t[1], (const unsigned char *)"t0", 2));
-    turns(10);
-    check("stream slot: flow 1 held", 2, (int)g_t[1].xh.f.bat.n);
-    check("stream slot: no third stream", 3, P_NSID(0));
-    p_release(0);
-    UNTIL(P_UPN(0) == 4);
-    check("stream slot: flow 1 after the answer", 4, P_NSID(0));
-    check("stream slot: one accept", 1, P_ACCEPTS());
+    UNTIL(P_UPN(1) == 2);
+    check("stream slot: no fourth stream", 3, P_NSID(0));
+    check("stream slot: flow 1 posts on a link of its client", 1, p_up_is(1, "t0"));
+    check("stream slot: one more accept", 2, P_ACCEPTS());
+    gl_end();
+}
+
+static void t_one_stream_a_link(void) {
+    gl_begin(1);
+    P_SET(split, 2);
+    struct tr_node n = gl_mode("xmux.maxConnections=1\n", "packet-up");
+    gl_attach(0, &n, g_key);
+    UNTIL(gl_ready(0) && P_NSID(0) == 1);
+    turns(3);
+    check("one stream: the GET holds the only one", 1, P_NSID(0));
+    check("one stream: a POST", 0, gl_post(0, "s0"));
+    UNTIL(P_UPN(1) == 2);
+    check("one stream: it goes over a second link", 1, p_up_is(1, "s0"));
+    check("one stream: the next POST", 0, gl_post(0, "s1"));
+    UNTIL(P_UPN(1) == 4);
+    check("one stream:   over the same", 2, P_ACCEPTS());
     gl_end();
 }
 
@@ -2558,7 +2748,7 @@ static int gl_answered(int i) {
     return f->post_n > 0;
 }
 
-static void t_header_post_waits_for_a_stream_slot(void) {
+static void t_header_post_leaves_a_full_link(void) {
     gl_begin(3);
     P_SET(split, 2);
     struct tr_node n = gl_mode("xmux.maxConnections=1\nuplinkDataPlacement=header\n", "packet-up");
@@ -2568,10 +2758,9 @@ static void t_header_post_waits_for_a_stream_slot(void) {
     turns(3);
     check("header slot: flow 0 takes the last slot", 0, gl_post(0, "a"));
     UNTIL(P_NSID(0) == 3);
-    /* catches: a POST with its data in headers opened past the server's MAX_CONCURRENT_STREAMS */
     check("header slot: flow 1 taken", 0, transport_write(&g_t[1], (const unsigned char *)"b", 1));
-    turns(10);
-    check("header slot: flow 1 held", 1, (int)g_t[1].xh.f.bat.n);
+    UNTIL(P_NSID(1) == 1);
+    check("header slot: flow 1 posts on another link", 1, P_NSID(1));
     check("header slot: flow 1 not failed", 0, g_t[1].xh.err);
     check("header slot: no fourth stream", 3, P_NSID(0));
     gl_end();
@@ -3209,12 +3398,12 @@ static long fed_batch(int i) {
     return tot;
 }
 
-static void fed_begin(int small) {
+static void fed_win(int small, int win) {
     static struct tr_node n;
     gl_begin(0);
     if (small) p_rcvbuf(16384);
     P_SET(split, 2);
-    P_SET(swin, 1048576);
+    P_SET(swin, win);
     tr_xmux_up_budget = 4194304;
     g_fh = 0xcbf29ce484222325ull;
     g_fw = 0;
@@ -3223,6 +3412,8 @@ static void fed_begin(int small) {
     UNTIL(gl_ready(0) && P_NSID(0) == 1);
     turns(3);
 }
+
+static void fed_begin(int small) { fed_win(small, 1048576); }
 
 static void fed_ramp(int k) {
     for (int i = 0; i < k; i++) {
@@ -3246,6 +3437,32 @@ static void t_post_ramps_past_out_high(void) {
     check("post size: every byte arrived", g_fw, (long)P_UPB(0));
     check("post size: bytes in order", 1, P_UPH(0) == g_fh);
     check("post size: counted exactly", 1, ACCT_OK());
+    gl_end();
+}
+
+static void t_post_past_a_small_stream_window(void) {
+    fed_win(0, 65536);
+    fed_ramp(8);
+    check("small window: the same POSTs", 1, p_cls_is(0, "- 16384 32768 65536 131072 262144 524288 1000000 1000000 "));
+    check("small window: every byte arrived", g_fw, (long)P_UPB(0));
+    check("small window: bytes in order", 1, P_UPH(0) == g_fh);
+    check("small window: counted exactly", 1, ACCT_OK());
+    gl_end();
+}
+
+static int send_every_other(const struct xs *s, struct xc_q *q, size_t n, int end) {
+    return ++g_send_calls & 1 ? H2_EWINDOW : xs_send_q(s, q, n, end);
+}
+
+static void t_post_waits_for_a_shut_window(void) {
+    fed_win(0, 65536);
+    g_send_calls = 0;
+    tr_xh_send_q = send_every_other;
+    fed_ramp(8);
+    tr_xh_send_q = xs_send_q;
+    check("shut window: the flow fine", 0, g_t[0].xh.err);
+    check("shut window: every byte arrived", g_fw, (long)P_UPB(0));
+    check("shut window: bytes in order", 1, P_UPH(0) == g_fh);
     gl_end();
 }
 
@@ -4144,7 +4361,7 @@ static void t_dl_mgr_slots(void) {
     gl_begin(0);
     tr_xmux_mgrs_cap = 1;
     struct tr_node n = gl_dl("xmux.maxConnections=1\n", "xmux.maxConnections=1\n", "packet-up");
-    check("dl mgrs: two slots needed", XA_NONE, gl_attach_dl(0, &n, g_key));
+    check("dl mgrs: two slots needed", H2_EFULL, gl_attach_dl(0, &n, g_key));
     check("dl mgrs: no state taken", 0, g_t[0].fr != NULL);
     check("dl mgrs: no dial", 0, g_jobs);
     tr_xmux_mgrs_cap = 2;
@@ -4158,7 +4375,7 @@ static void t_dl_mgr_slots(void) {
     gl_attach(2, &m, k2);
     UNTIL(gl_ready(2));
     struct tr_node n1 = gl_dl("xmux.maxConnections=1\n", "xmux.maxConnections=1\n", "packet-up");
-    check("dl mgrs: its main manager is not evicted for the block", XA_NONE, gl_attach_dl(3, &n1, k1));
+    check("dl mgrs: its main manager is not evicted for the block", H2_EFULL, gl_attach_dl(3, &n1, k1));
     check("dl mgrs: no state taken again", 0, g_t[3].fr != NULL);
     gl_end();
 }
@@ -4213,7 +4430,7 @@ static void t_dl_found_block_kept(void) {
     struct tr_node m = gl_node(g_p.port, "xmux.maxConnections=1\nxmux.hKeepAlivePeriod=-1\n");
     check("dl kept: another node takes the idle main slot", XA_WAIT, gl_attach(1, &m, k2));
     UNTIL(gl_ready(1));
-    check("dl kept: a new main node does not evict its block", XA_NONE, gl_attach_dl(2, &n, k3));
+    check("dl kept: a new main node does not evict its block", H2_EFULL, gl_attach_dl(2, &n, k3));
     check("dl kept: no state taken", 0, g_t[2].fr != NULL);
     gl_end();
 }
@@ -4232,7 +4449,7 @@ static void t_dl_failed_flow_keeps_its_managers(void) {
     check("dl failed: refused", TR_ECONNREFUSED, done_rc(0));
     turns(3);
     struct tr_node m = gl_node(g_p.port, NULL);
-    check("dl failed: its managers stay until its close", XA_NONE, gl_attach(1, &m, k3));
+    check("dl failed: its managers stay until its close", H2_EFULL, gl_attach(1, &m, k3));
     gl_close(0);
     check("dl failed: the block's slot free after the close", XA_WAIT, gl_attach(1, &m, k3));
     gl_end();
@@ -4340,20 +4557,24 @@ static void t_dl_place_keeps_its_main_link(void) {
     gl_end();
 }
 
-/* catches: POST response bytes on a main link held or never credited */
 static void t_dl_post_padding_discarded(void) {
     gl_begin(0);
     P_SET(split, 1);
     P_SET(pad_post, 1572864);
+    P_SET(pad_go, 0);
     struct tr_node n = gl_dl("xmux.maxConnections=1\n", "xmux.maxConnections=1\n", "stream-up");
     gl_attach_dl(0, &n, g_key);
     UNTIL(gl_ready(0) && P_NSID_AT(0) == 1 && P_NSID_AT(1) == 1);
+    struct xconn *m = g_t[0].xh.f.up.x;
+    m->h2.in_conn.hold = 4095;
+    for (uint16_t i = 0; i < m->h2.st_cap; i++) m->h2.st[i].in.hold = 4095;
+    P_SET(pad_go, 1);
     int mc = p_first_on(0);
     UNTIL(p_get(21, mc, 0) == 0 && p_get(20, mc, 0) >= (1572864 - 4095) / 1024);
     turns(5);
     check("dl padding: all of it sent", 0, p_get(21, mc, 0));
     check("dl padding: the stream credited", 1, p_get(20, mc, 0) >= (1572864 - 4095) / 1024);
-    check("dl padding: the connection credited past the preface", 1, p_get(19, mc, 0) >= (1073741824 + 1572864 - 4095) / 1024);
+    check("dl padding: the connection credited past the preface", 1, p_get(19, mc, 0) >= (15663105 + 1572864 - 4095) / 1024);
     check("dl padding: main link open", 1, P_OPEN(mc));
     check("dl padding: echo after", 1, gl_echo(0, "after"));
     gl_end();
@@ -4390,7 +4611,7 @@ static void t_dl_no_eviction_without_both_slots(void) {
     gl_attach(1, &m, k2);
     UNTIL(gl_ready(1));
     struct tr_node n = gl_dl("xmux.maxConnections=1\n", "xmux.maxConnections=1\n", "packet-up");
-    check("dl both slots: refused", XA_NONE, gl_attach_dl(2, &n, k3));
+    check("dl both slots: refused", H2_EFULL, gl_attach_dl(2, &n, k3));
     check("dl both slots: the idle node's flow", XA_WAIT, gl_attach(3, &m, k1));
     check("dl both slots: its manager was kept", 8, g_t[3].xh.f.cl->left_requests);
     gl_end();
@@ -4602,7 +4823,6 @@ static void t_dl_held_block_goaway(void) {
     gl_end();
 }
 
-/* catches: discard credit queued per frame while the socket does not drain */
 static void t_dl_discard_credit_coalesced(void) {
     gl_begin(0);
     p_rcvbuf(4096);
@@ -4614,6 +4834,7 @@ static void t_dl_discard_credit_coalesced(void) {
     UNTIL(gl_ready(0) && P_NSID_AT(0) == 1 && P_NSID_AT(1) == 1);
     turns(3);
     struct xconn *m = g_t[0].xh.f.up.x;
+    for (uint16_t i = 0; i < m->h2.st_cap; i++) m->h2.st[i].in.hold = 4095;
     int sb = 4096;
     setsockopt(m->link.fd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof sb);
     int mc = p_first_on(0);
@@ -4627,7 +4848,7 @@ static void t_dl_discard_credit_coalesced(void) {
     turns(10);
     size_t b1 = m->out.n;
     check("dl coalesce: all padding sent", 0, p_get(21, mc, 0));
-    check("dl coalesce: at most one update queued for the stream and one for the connection", 1, b1 >= b0 && b1 - b0 <= 26);
+    check("dl coalesce: at most one update queued for the stream", 1, b1 >= b0 && b1 - b0 <= 13);
     p_read_again(mc);
     UNTIL(p_get(20, mc, 0) >= (983040 - 4095) / 1024);
     check("dl coalesce: the held-back credit is paid once the socket drains", 1, p_get(20, mc, 0) >= (983040 - 4095) / 1024);
@@ -4703,7 +4924,6 @@ static void t_late_serves_before_batched_posts(void) {
     gl_end();
 }
 
-/* catches: DATA on a dead stream refunded later than Go's 4096 B rule, or twice */
 static void t_dead_stream_credit_per_frame(void) {
     gl_begin(0);
     p_rcvbuf(4096);
@@ -4719,6 +4939,7 @@ static void t_dead_stream_credit_per_frame(void) {
     turns(3);
     long before = (long)p_get(19, 0, 0);
     struct xconn *x = g_t[0].xh.f.up.x;
+    x->h2.in_conn.hold = 4095;
     int sb = 4096;
     setsockopt(x->link.fd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof sb);
     p_noread(0);
@@ -4776,22 +4997,38 @@ static void t_pin_is_released(void) {
     gl_end();
 }
 
+static void t_h2_params_on_the_link(void) {
+    gl_begin(0);
+    struct tr_node n = gl_node(g_p.port, "xmux.maxConnections=1\nh2Params.MaxReceiveBufferPerConnection=1048576\n");
+    gl_attach(0, &n, g_key);
+    UNTIL(gl_ready(0) && P_NSID(0) == 1);
+    check("h2 params: WINDOW_UPDATE 1048576 - 65535 in the preface", 983041, p_get(18, 0, 0));
+    struct transport t;
+    memset(&t, 0, sizeof t);
+    check("h2 params: a check's link opens", 0, transport_open(&t, &n, 2));
+    UNTIL(P_NSID(1) == 1);
+    check("h2 params:   and says the same", 983041, p_get(18, 1, 0));
+    transport_close(&t);
+    gl_end();
+}
+
 static void t_budget_per_loop(void) {
     gl_begin(0);
     struct mux_host h = GL_HOST;
     h.loops = 4096;
     tr_xmux_host(&h, gl_stale);
     struct tr_node n = gl_node(g_p.port, "xmux.maxConnections=1\n");
-    gl_attach(0, &n, g_key);
-    UNTIL(gl_ready(0) && P_NSID(0) == 1);
-    static unsigned char msg[9000];
-    memset(msg, 'b', sizeof msg);
-    /* catches: every loop given the whole process ceiling */
-    check("loop budget: 9000 written", 0, transport_write(&g_t[0], msg, sizeof msg));
+    for (int i = 0; i < 3; i++) gl_attach(i, &n, g_key);
+    UNTIL(gl_ready(0) && gl_ready(1) && gl_ready(2) && P_NSID(0) == 3);
     struct xconn *x = g_t[0].xh.f.one.x;
+    long sent = 0;
+    for (int i = 0; sent < 3 * 5L << 20 && xconn_wants_in(x) && i < 30000; i++) {
+        if (transport_write(&g_t[i % 3], gl_big, 8192) == 0) sent += 8192;
+        turn();
+    }
     UNTIL(!xconn_wants_in(x));
-    check("loop budget: paused at 32 MiB / 4096", 0, xconn_wants_in(x));
-    check("loop budget: held at least 8192", 1, xc_held() >= 8192);
+    check("loop budget: paused, a loop of 4096 has 12 MiB", 0, xconn_wants_in(x));
+    check("loop budget: not before", 1, xc_held() >= 12 << 20 && xc_held() < 13 << 20);
     gl_end();
 }
 
@@ -4967,6 +5204,8 @@ static void t_full_link_second_wait(void) {
     gl_end();
 }
 
+static void h1_all(void);
+
 static void glue(void) {
     signal(SIGPIPE, SIG_IGN);
     gl_big_fill();
@@ -5015,7 +5254,12 @@ static void glue(void) {
     t_mgrs_cap();
     t_stale_node_closes();
     t_ping_wired();
-    t_encryption_stays_private();
+    t_encryption_shares();
+    t_encryption_split("stream-up", 1);
+    t_encryption_split("packet-up", 2);
+    t_encryption_ticket();
+    t_encryption_ends();
+    t_encryption_refused();
     t_stream_up_same_link();
     t_packet_up_posts_move();
     t_posts_keep_a_retired_link();
@@ -5037,6 +5281,7 @@ static void glue(void) {
     t_share_among_uploaders();
     t_wake_after_all_flushes();
     t_paused_link_disarmed();
+    t_h2_params_on_the_link();
     t_budget_per_loop();
     t_close_frees_wakes();
     t_wake_no_double();
@@ -5046,6 +5291,8 @@ static void glue(void) {
     t_serve_skips_big_waiter();
     t_post_waits_for_window();
     t_post_ramps_past_out_high();
+    t_post_past_a_small_stream_window();
+    t_post_waits_for_a_shut_window();
     t_post_fed_across_passes();
     t_feed_stall_bounded();
     t_feed_passes_another_full_link();
@@ -5059,8 +5306,9 @@ static void glue(void) {
     t_close_mid_body();
     t_goaway_mid_body();
     t_link_dead_mid_body();
-    t_post_waits_for_a_stream_slot();
-    t_header_post_waits_for_a_stream_slot();
+    t_post_leaves_a_full_link();
+    t_one_stream_a_link();
+    t_header_post_leaves_a_full_link();
     t_stream_up_needs_two_slots();
     t_post_dial_fail();
     t_room_never_decides();
@@ -5108,6 +5356,7 @@ static void glue(void) {
     t_dl_post_400_body_fails_the_write();
     t_dl_no_eviction_without_both_slots();
     t_dl_shared_block_outlives_one_stale_node();
+    h1_all();
     close(g_ep);
 }
 
@@ -5122,7 +5371,595 @@ static void t_pend_limit_per_loop(void) {
     check("pend limit: one loop takes it all", 524288, (long)xc_pend_limit());
 }
 
+static int h2_only(const char *security, const char *alpn) {
+    (void)security;
+    (void)alpn;
+    return 0;
+}
+
+#define HC_MAX 512
+
+struct hc {
+    int fd, body, chunked, owe, reqs, ans, shut, get, isget, first, up;
+    long left;
+    char sess[40], line[160];
+    unsigned char b[20000], *o;
+    size_t bn, on, off;
+};
+
+static struct {
+    int lfd, one, hold, close_after, get_status, mute_from, reqs, posts, drop;
+    uint16_t port;
+    long got;
+    struct hc *c[HC_MAX];
+    int n;
+    char head[2048];
+} g_h = { .lfd = -1 };
+
+static int g_alpn;
+
+static char g_by_alpn[] = "none";
+
+static int h1_mix(const char *security, const char *alpn) { return security != g_by_alpn ? 1 : alpn ? g_alpn : 0; }
+
+static void h_out(struct hc *c, const void *d, size_t n) {
+    c->o = realloc(c->o, c->on + n);
+    if (!c->o) exit(2);
+    memcpy(c->o + c->on, d, n);
+    c->on += n;
+}
+
+static void h_text(struct hc *c, const char *s) { h_out(c, s, strlen(s)); }
+
+static void h_chunk(struct hc *c, const void *d, size_t n) {
+    char l[24];
+    h_out(c, l, (size_t)snprintf(l, sizeof l, "%zx\r\n", n));
+    h_out(c, d, n);
+    h_text(c, "\r\n");
+}
+
+static void h_drop(struct hc *c) {
+    if (c->fd >= 0) close(c->fd);
+    c->fd = -1;
+}
+
+static struct hc *h_get_of(const char *sess) {
+    for (int i = 0; i < g_h.n; i++)
+        if (g_h.c[i]->fd >= 0 && g_h.c[i]->get && !strcmp(g_h.c[i]->sess, sess)) return g_h.c[i];
+    return NULL;
+}
+
+static void h_answer(struct hc *c) {
+    c->owe = 0;
+    if (c->up) {
+        h_text(c, "0\r\n\r\n");
+        return;
+    }
+    if (g_h.close_after && ++c->ans >= g_h.close_after) {
+        h_text(c, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        c->shut = 1;
+        return;
+    }
+    h_text(c, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+}
+
+static void h_eat(struct hc *c, size_t n) {
+    memmove(c->b, c->b + n, c->bn - n);
+    c->bn -= n;
+}
+
+static int h_head(struct hc *c) {
+    unsigned char *e = memmem(c->b, c->bn, "\r\n\r\n", 4);
+    if (!e) return 0;
+    size_t n = (size_t)(e + 4 - c->b);
+    e[2] = 0;
+    const char *h = (const char *)c->b;
+    snprintf(g_h.head, sizeof g_h.head, "%.2000s", h);
+    snprintf(c->line, sizeof c->line, "%.*s", (int)strcspn(h, "\r"), h);
+    const char *p = strstr(c->line, "/x/"), *cl = strstr(h, "\r\nContent-Length: ");
+    if (p) snprintf(c->sess, sizeof c->sess, "%.36s", p + 3);
+    c->isget = !strncmp(h, "GET ", 4);
+    c->chunked = strstr(h, "\r\nTransfer-Encoding: chunked") != NULL;
+    c->reqs++;
+    g_h.reqs++;
+    if (c->isget && g_h.get_status) {
+        h_text(c, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    } else if (c->isget || g_h.one) {
+        c->get = 1;
+        h_text(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+    } else if (c->chunked) {
+        c->up = 1;
+        h_text(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+    }
+    c->body = !c->isget;
+    c->left = c->chunked ? -1 : cl ? atol(cl + 18) : 0;
+    h_eat(c, n);
+    return 1;
+}
+
+static int h_body(struct hc *c) {
+    if (c->left == -2) {
+        if (c->bn < 2) return 0;
+        h_eat(c, 2);
+        c->left = -1;
+        return 1;
+    }
+    if (c->left == -1) {
+        unsigned char *e = memmem(c->b, c->bn, "\r\n", 2);
+        if (!e) return 0;
+        long sz = strtol((const char *)c->b, NULL, 16);
+        if (!sz && c->bn < (size_t)(e + 4 - c->b)) return 0;
+        h_eat(c, (size_t)(e + (sz ? 2 : 4) - c->b));
+        c->left = sz;
+        if (sz) return 1;
+    } else if (c->left > 0) {
+        struct hc *g = g_h.one ? c : h_get_of(c->sess);
+        size_t n = c->bn < (size_t)c->left ? c->bn : (size_t)c->left;
+        if (!n || !g) return 0;
+        h_chunk(g, c->b, n);
+        h_eat(c, n);
+        g_h.got += (long)n;
+        c->left -= (long)n;
+        if (!c->left && c->chunked) c->left = -2;
+        if (c->left || c->chunked) return 1;
+    }
+    c->body = 0;
+    g_h.posts++;
+    if (g_h.hold) c->owe = 1;
+    else h_answer(c);
+    return 1;
+}
+
+static void h_pump(void) {
+    int fd;
+    while (g_h.lfd >= 0 && g_h.n < HC_MAX && (fd = accept4(g_h.lfd, NULL, NULL, SOCK_NONBLOCK)) >= 0) {
+        struct hc *c = calloc(1, sizeof *c);
+        if (!c) exit(2);
+        c->fd = fd;
+        g_h.c[g_h.n++] = c;
+    }
+    for (int i = 0; i < g_h.n; i++) {
+        struct hc *c = g_h.c[i];
+        if (c->fd < 0) continue;
+        ssize_t r = c->bn < sizeof c->b ? recv(c->fd, c->b + c->bn, sizeof c->b - c->bn, 0) : 1;
+        if (r > 0 && c->bn < sizeof c->b) c->bn += (size_t)r;
+        if (!r) {
+            h_drop(c);
+            continue;
+        }
+        while (c->bn && (c->body ? h_body(c) : h_head(c))) {}
+        while (c->off < c->on) {
+            ssize_t w = send(c->fd, c->o + c->off, c->on - c->off, MSG_NOSIGNAL);
+            if (w <= 0) break;
+            c->off += (size_t)w;
+        }
+        if (c->off == c->on) c->off = c->on = 0;
+        if (c->shut && !c->on) h_drop(c);
+        if (g_h.mute_from && i >= g_h.mute_from && c->reqs) h_drop(c);
+    }
+}
+
+static int h_open(void) {
+    int k = 0;
+    for (int i = 0; i < g_h.n; i++) k += g_h.c[i]->fd >= 0;
+    return k;
+}
+
+static struct hc *h_post_link(void) {
+    for (int i = g_h.n - 1; i >= 0; i--)
+        if (g_h.c[i]->fd >= 0 && !g_h.c[i]->get && g_h.c[i]->reqs) return g_h.c[i];
+    return NULL;
+}
+
+static struct tr_node h_begin(const char *mode) {
+    gl_begin(0);
+    memset(&g_h, 0, sizeof g_h);
+    g_h.port = lo_listen(&g_h.lfd);
+    listen(g_h.lfd, HC_MAX);
+    fcntl(g_h.lfd, F_SETFL, O_NONBLOCK);
+    g_h.one = !strcmp(mode, "stream-one");
+    xc_http1 = h1_mix;
+    struct tr_node n = gl_mode("", mode);
+    n.port = g_h.port;
+    return n;
+}
+
+static void h_end(void) {
+    gl_end();
+    for (int i = 0; i < g_h.n; i++) {
+        h_drop(g_h.c[i]);
+        free(g_h.c[i]->o);
+        free(g_h.c[i]);
+    }
+    close(g_h.lfd);
+    memset(&g_h, 0, sizeof g_h);
+    g_h.lfd = -1;
+    xc_http1 = h2_only;
+}
+
+static int h_bulk(int i, size_t total) {
+    static unsigned char in[70000];
+    size_t sent = 0, back = 0;
+    uint64_t dl = ms_now() + 20000;
+    while (back < total && ms_now() < dl) {
+        size_t n = total - sent < 9000 ? total - sent : 9000;
+        if (n && transport_room(&g_t[i]) >= (long)n) {
+            int rc = transport_write(&g_t[i], gl_big + sent, n);
+            if (rc && rc != H2_EWINDOW) return 0;
+            if (!rc) sent += n;
+        }
+        turn();
+        for (size_t got = 1; got;) {
+            got = 0;
+            if (transport_read(&g_t[i], in, sizeof in, &got) || memcmp(in, gl_big + back, got)) return 0;
+            back += got;
+        }
+    }
+    return back == total;
+}
+
+static void t_h1_modes(void) {
+    static const struct { const char *mode, *line; int links; } M[] = {
+        { "stream-one", "POST /x/ HTTP/1.1", 1 }, { "stream-up", "POST /x/", 2 }, { "packet-up", "POST /x/", 2 },
+    };
+    for (size_t i = 0; i < sizeof M / sizeof *M; i++) {
+        char nm[96];
+        struct tr_node n = h_begin(M[i].mode);
+        snprintf(nm, sizeof nm, "h1 %s: waits for its links", M[i].mode);
+        check(nm, XA_WAIT, gl_attach(0, &n, g_key));
+        snprintf(nm, sizeof nm, "h1 %s: one job", M[i].mode);
+        check(nm, 1, g_jobs);
+        UNTIL(gl_ready(0));
+        snprintf(nm, sizeof nm, "h1 %s: echo", M[i].mode);
+        check(nm, 1, gl_echo(0, "hello"));
+        snprintf(nm, sizeof nm, "h1 %s: its connections", M[i].mode);
+        check(nm, M[i].links, g_h.n);
+        struct hc *c = M[i].links == 1 ? g_h.c[0] : h_post_link();
+        snprintf(nm, sizeof nm, "h1 %s: the request line", M[i].mode);
+        check(nm, 0, c ? strncmp(c->line, M[i].line, strlen(M[i].line)) : 1);
+        snprintf(nm, sizeof nm, "h1 %s: 900 KB there and back", M[i].mode);
+        check(nm, 1, h_bulk(0, 900000));
+        snprintf(nm, sizeof nm, "h1 %s: the same connections", M[i].mode);
+        check(nm, M[i].links, g_h.n);
+        gl_attach(1, &n, g_key);
+        UNTIL(gl_ready(1));
+        snprintf(nm, sizeof nm, "h1 %s: the next flow has its own", M[i].mode);
+        UNTIL(g_h.n == 2 * M[i].links);
+        check(nm, 2 * M[i].links, g_h.n);
+        gl_close(0);
+        UNTIL(h_open() == M[i].links);
+        snprintf(nm, sizeof nm, "h1 %s: closed with the flow", M[i].mode);
+        check(nm, M[i].links, h_open());
+        h_end();
+    }
+}
+
+static void h_let(void) {
+    for (int i = 0; i < g_h.n; i++)
+        if (g_h.c[i]->fd >= 0 && g_h.c[i]->owe) h_answer(g_h.c[i]);
+}
+
+static void t_h1_one_post_at_a_time(void) {
+    struct tr_node n = h_begin("packet-up");
+    g_h.hold = 1;
+    gl_attach(0, &n, g_key);
+    UNTIL(gl_ready(0));
+    check("h1 posts: the first", 0, gl_post(0, "a"));
+    UNTIL(g_h.posts == 1);
+    check("h1 posts: the second is taken", 0, transport_write(&g_t[0], (const unsigned char *)"b", 1));
+    turns(10);
+    check("h1 posts: it waits for the answer", 1, g_h.posts);
+    check("h1 posts:   on no other link", 2, g_h.n);
+    h_let();
+    UNTIL(g_h.posts == 2);
+    check("h1 posts: it goes after the answer", 2, g_h.posts);
+    check("h1 posts:   on the same link", 2, g_h.n);
+    gl_got[0] = 0;
+    UNTIL(gl_read(0) || gl_got[0] >= 2);
+    check("h1 posts: both arrive in order", 0, memcmp(gl_buf[0], "ab", 2));
+    h_end();
+}
+
+static void t_h1_server_closes(int every, int links) {
+    char nm[96];
+    struct tr_node n = h_begin("packet-up");
+    g_h.close_after = every;
+    gl_attach(0, &n, g_key);
+    UNTIL(gl_ready(0));
+    int ok = 1;
+    for (int i = 0; i < 6; i++) ok &= gl_echo(0, "abc");
+    snprintf(nm, sizeof nm, "h1 close after %d: six messages come back", every);
+    check(nm, 1, ok);
+    snprintf(nm, sizeof nm, "h1 close after %d: connections", every);
+    check(nm, links, g_h.n);
+    h_end();
+}
+
+static void t_h1_idle_close(void) {
+    struct tr_node n = h_begin("packet-up");
+    gl_attach(0, &n, g_key);
+    UNTIL(gl_ready(0));
+    check("h1 idle close: echo", 1, gl_echo(0, "abc"));
+    turns(3);
+    h_drop(h_post_link());
+    turns(3);
+    check("h1 idle close: the flow lives", 0, gl_read(0));
+    check("h1 idle close: echo over a new link", 1, gl_echo(0, "def"));
+    check("h1 idle close: one more connection", 3, g_h.n);
+    turns(3);
+    h_drop(h_post_link());
+    turns(3);
+    g_h.hold = 1;
+    g_h.mute_from = 3;
+    transport_write(&g_t[0], (const unsigned char *)"x", 1);
+    check("h1 idle close: a link that never answers ends the flow", 1, gl_until_read(0) < 0);
+    turns(10);
+    check("h1 idle close:   and is not dialled again", 4, g_h.n);
+    h_end();
+}
+
+static void t_h1_lost_post(void) {
+    struct tr_node n = h_begin("packet-up");
+    gl_attach(0, &n, g_key);
+    UNTIL(gl_ready(0));
+    check("h1 lost post: echo", 1, gl_echo(0, "abc"));
+    g_h.hold = 1;
+    gl_post(0, "x");
+    UNTIL(g_h.posts == 2);
+    h_drop(h_post_link());
+    gl_until_read(0);
+    check("h1 lost post: the flow ends", 1, transport_write(&g_t[0], (const unsigned char *)"y", 1) != 0);
+    turns(10);
+    check("h1 lost post: it is not sent again", 2, g_h.posts);
+    check("h1 lost post:   nor is a link dialled", 2, g_h.n);
+    h_end();
+}
+
+static void t_h1_get_ends(void) {
+    struct tr_node n = h_begin("packet-up");
+    g_h.get_status = 404;
+    gl_attach(0, &n, g_key);
+    UNTIL(gl_ready(0));
+    check("h1 get: 404", H2_ESTATUS, gl_until_read(0));
+    h_end();
+    for (int cut = 0; cut < 2; cut++) {
+        n = h_begin("packet-up");
+        gl_attach(0, &n, g_key);
+        UNTIL(gl_ready(0) && g_h.n == 2 && h_get_of(g_t[0].xh.sid));
+        struct hc *c = h_get_of(g_t[0].xh.sid);
+        h_text(c, cut ? "9\r\nhello" : "5\r\nhello\r\n0\r\n\r\n");
+        c->shut = 1;
+        gl_got[0] = 0;
+        int rc = gl_until_read(0);
+        check(cut ? "h1 get: cut, the bytes first" : "h1 get: ended, the bytes first", 5, (long)gl_got[0]);
+        check(cut ? "h1 get:   then an error" : "h1 get:   then a clean end", cut ? TR_ECLOSED : H2_ERESET, rc);
+        h_end();
+    }
+}
+
+static void t_h1_closed_flow(void) {
+    for (int silent = 0; silent < 2; silent++) {
+        struct tr_node n = h_begin("packet-up");
+        g_h.hold = 1;
+        gl_attach(0, &n, g_key);
+        UNTIL(gl_ready(0));
+        gl_post(0, "bye");
+        UNTIL(g_h.posts == 1);
+        gl_close(0);
+        turns(10);
+        check("h1 closed flow: its last POST keeps the link", 1, h_open());
+        if (silent)
+            for (uint64_t t0 = g_now; g_now < t0 + 31000; g_now += 1000) turn();
+        else h_let();
+        UNTIL(!h_open());
+        check(silent ? "h1 closed flow:   for 30 s" : "h1 closed flow:   until the answer", 0, h_open());
+        h_end();
+    }
+}
+
+static void t_h1_after_the_handshake(void) {
+    struct tr_node n = h_begin("stream-one");
+    n.security = g_by_alpn;
+    n.xhx = "xmux.maxConnections=1\n";
+    g_alpn = 1;
+    for (int i = 0; i < 3; i++) check("h1 by ALPN: a flow waits", XA_WAIT, gl_attach(i, &n, g_key));
+    check("h1 by ALPN: one dial for all", 1, g_jobs);
+    UNTIL(done_rc(0) != 1 && done_rc(1) != 1 && done_rc(2) != 1);
+    check("h1 by ALPN: then one each", 4, g_jobs);
+    for (int i = 0; i < 3; i++) check("h1 by ALPN: echo", 1, gl_echo(i, "abc"));
+    check("h1 by ALPN: the shared link is gone", 3, h_open());
+    gl_attach(3, &n, g_key);
+    check("h1 by ALPN: the next dials its own at once", 1, g_jobs == 5 && g_t[3].xh.f.solo == 1);
+    UNTIL(gl_ready(3));
+    g_alpn = 0;
+    gl_attach(4, &n, g_key);
+    jobs_run();
+    tr_xmux_pass(g_now, MUXP_EARLY);
+    gl_attach(5, &n, g_key);
+    check("h1 by ALPN: HTTP/2 again, shared again", 0, g_t[5].xh.f.solo);
+    h_end();
+}
+
+static void t_h1_one_side(void) {
+    struct tr_node n = h_begin("packet-up");
+    n.dl = &g_dn;
+    g_dn = gl_node(g_p.port2, "xmux.maxConnections=1\n");
+    g_dn.security = g_by_alpn;
+    g_alpn = 0;
+    P_SET(split, 2);
+    gl_attach_dl(0, &n, g_key);
+    UNTIL(gl_ready(0) && P_NSID_AT(1) == 1);
+    transport_write(&g_t[0], (const unsigned char *)"abc", 3);
+    UNTIL(g_h.reqs == 1);
+    check("h1 main, h2 block: the POST", 0, strncmp(g_h.head, "POST /x/", 8));
+    check("h1 main, h2 block: one connection each", 1, g_h.n == 1 && P_ACC(1) == 1 && !P_ACC(0));
+    h_end();
+
+    n = h_begin("packet-up");
+    n.port = g_p.port;
+    n.security = g_by_alpn;
+    n.dl = &g_dn;
+    g_dn = gl_node(g_h.port, NULL);
+    P_SET(split, 2);
+    gl_attach_dl(0, &n, g_key);
+    UNTIL(gl_ready(0) && g_h.reqs == 1);
+    check("h2 main, h1 block: the GET", 0, strncmp(g_h.head, "GET /x/", 7));
+    check("h2 main, h1 block: a POST", 0, gl_post(0, "abc"));
+    UNTIL(P_UPN_AT(0) == 3);
+    check("h2 main, h1 block:   arrives", 3, P_UPN_AT(0));
+    check("h2 main, h1 block: one connection each", 1, g_h.n == 1 && P_ACC(0) == 1 && !P_ACC(1));
+    h_end();
+
+    n = h_begin("packet-up");
+    n.dl = &g_dn;
+    g_dn = gl_node(g_h.port, NULL);
+    gl_attach_dl(0, &n, g_key);
+    check("h1 both: one job", 1, g_jobs);
+    UNTIL(gl_ready(0));
+    check("h1 both: echo", 1, gl_echo(0, "abc"));
+    check("h1 both: two connections", 2, g_h.n);
+    h_end();
+}
+
+static void t_h1_refused_job(void) {
+    struct tr_node n = h_begin("stream-up");
+    g_full = 1;
+    check("h1 job refused: the flow waits", XA_WAIT, gl_attach(0, &n, g_key));
+    turns(3);
+    check("h1 job refused:   no error", 1, done_rc(0));
+    g_full = 0;
+    UNTIL(done_rc(0) != 1);
+    check("h1 job refused: taken later", 0, done_rc(0));
+    check("h1 job refused: echo", 1, gl_echo(0, "abc"));
+    g_full = 1;
+    gl_attach(1, &n, g_key);
+    for (uint64_t t0 = g_now; g_now < t0 + 20000 && done_rc(1) == 1; g_now += 1000) turn();
+    check("h1 job refused: out of time", TR_ECONNTIMEOUT, done_rc(1));
+    g_full = 0;
+    h_end();
+}
+
+static void t_h1_many(void) {
+    enum { MANY = 200 };
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) || rl.rlim_max < 2048) exit(2);
+    rl.rlim_cur = rl.rlim_max;
+    setrlimit(RLIMIT_NOFILE, &rl);
+    struct tr_node n = h_begin("packet-up");
+    struct transport *t = calloc(MANY, sizeof *t);
+    if (!t) exit(2);
+    g_ref.node = g_key;
+    tr_xmux_pass(g_now, MUXP_EARLY);
+    for (int i = 0; i < MANY; i++) tr_xmux_attach(&t[i], &n, g_key, NULL, (uint16_t)i, &g_ref);
+    int up = 0, ok = 0;
+    UNTIL(g_h.n == 2 * MANY);
+    turns(3);
+    for (int i = 0; i < MANY; i++) up += t[i].xh.f.down.x != NULL;
+    check("h1 many: all start", MANY, up);
+    for (int i = 0; i < MANY; i++) transport_write(&t[i], (const unsigned char *)&i, sizeof i);
+    for (uint64_t end = ms_now() + 5000; ok < MANY && ms_now() < end;) {
+        turn();
+        for (int i = 0; i < MANY; i++) {
+            int v = -1;
+            size_t got = 0;
+            ok += !transport_read(&t[i], (unsigned char *)&v, sizeof v, &got) && got == sizeof v && v == i;
+        }
+    }
+    check("h1 many: each reads its own", MANY, ok);
+    check("h1 many: two links each", 2 * MANY, g_h.n);
+    turns(3);
+    check("h1 many: no idle link is visited", XC_MAX, tr_xmux_awake());
+    for (int i = 0; i < MANY; i++) transport_close(&t[i]);
+    UNTIL(!h_open());
+    check("h1 many: all closed", 0, h_open());
+    free(t);
+    h_end();
+}
+
+static int g_h_run;
+
+static void *h_serve(void *u) {
+    (void)u;
+    while (__atomic_load_n(&g_h_run, __ATOMIC_ACQUIRE)) {
+        h_pump();
+        usleep(500);
+    }
+    return NULL;
+}
+
+static int priv_echo(struct transport *t, const char *msg) {
+    char b[64];
+    size_t n = strlen(msg), have = 0;
+    if (transport_write(t, (const unsigned char *)msg, n)) return 0;
+    for (uint64_t end = ms_now() + 3000; have < n && ms_now() < end;) {
+        size_t got = 0;
+        struct pollfd p = { .fd = transport_fd(t), .events = POLLIN };
+        if (!transport_has_data(t)) poll(&p, 1, 50);
+        if (transport_read(t, (unsigned char *)b + have, sizeof b - have, &got)) return 0;
+        have += got;
+    }
+    return have == n && !memcmp(b, msg, n);
+}
+
+static void t_h1_private(void) {
+    static const struct { const char *what, *mode, *xhx; uint32_t post_max; int by_alpn, every, hold, ok, links, posts; } P[] = {
+        { "stream-one", "stream-one", "", 0, 0, 0, 0, 1, 1, 0 },
+        { "stream-up", "stream-up", "", 0, 0, 0, 0, 1, 2, 0 },
+        { "packet-up", "packet-up", "", 0, 0, 0, 0, 1, 2, 3 },
+        { "stream-one by ALPN", "stream-one", "", 0, 1, 0, 0, 1, 1, 0 },
+        { "packet-up by ALPN", "packet-up", "", 0, 1, 0, 0, 1, 2, 3 },
+        { "closed after each POST", "packet-up", "", 0, 0, 1, 0, 1, 4, 3 },
+        { "a write of three POSTs", "packet-up", "", 2, 0, 0, 0, 1, 2, 9 },
+        { "three POSTs, closed after two", "packet-up", "", 2, 0, 2, 0, 1, 6, 9 },
+        { "no answer to a POST", "packet-up", "", 0, 0, 0, 1, 0, 2, 1 },
+    };
+    for (size_t i = 0; i < sizeof P / sizeof *P; i++) {
+        char nm[96];
+        struct tr_node n = h_begin(P[i].mode);
+        n.xhx = P[i].xhx;
+        n.post_from = n.post_to = P[i].post_max;
+        if (P[i].by_alpn) n.security = g_by_alpn;
+        g_alpn = 1;
+        g_h.close_after = P[i].every;
+        g_h.hold = P[i].hold;
+        pthread_t th;
+        __atomic_store_n(&g_h_run, 1, __ATOMIC_RELEASE);
+        if (pthread_create(&th, NULL, h_serve, NULL)) exit(2);
+        struct transport t;
+        memset(&t, 0, sizeof t);
+        int rc = transport_open(&t, &n, 1), ok = !rc;
+        for (int k = 0; k < 3 && ok; k++) ok = priv_echo(&t, "hello");
+        if (!rc) transport_close(&t);
+        __atomic_store_n(&g_h_run, 0, __ATOMIC_RELEASE);
+        pthread_join(th, NULL);
+        snprintf(nm, sizeof nm, "h1 check, %s: three echoes", P[i].what);
+        check(nm, P[i].ok, ok);
+        snprintf(nm, sizeof nm, "h1 check, %s: connections", P[i].what);
+        check(nm, P[i].links, g_h.n);
+        snprintf(nm, sizeof nm, "h1 check, %s: POSTs", P[i].what);
+        if (P[i].posts) check(nm, P[i].posts, g_h.posts);
+        h_end();
+    }
+}
+
+static void h1_all(void) {
+    t_h1_private();
+    t_h1_modes();
+    t_h1_one_post_at_a_time();
+    t_h1_server_closes(1, 7);
+    t_h1_server_closes(3, 3);
+    t_h1_idle_close();
+    t_h1_lost_post();
+    t_h1_get_ends();
+    t_h1_closed_flow();
+    t_h1_after_the_handshake();
+    t_h1_one_side();
+    t_h1_refused_job();
+    t_h1_many();
+}
+
 int main(void) {
+    xc_http1 = h2_only;
     t_draw();
     t_pend_limit_per_loop();
     t_defaults_three_then_random();

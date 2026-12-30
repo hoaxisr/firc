@@ -55,10 +55,13 @@ ALL_CASES="grpc-gun grpc-multi xhttp-auto xhttp-stream-one xhttp-stream-up xhttp
            fm-sd-ascii fm-sd-custom fm-sd-ascii-table fm-sd-pad0 fm-sd-neg fm-sd-badcfg fm-chain-sf fm-chain-fs
            fm-sd-dl-same fm-sd-dl-noinherit fm-sd-dl-own
            vis-up vis-up-tls vis-up-shapes vis-up-tls12 vis-up-ccm8 vis-plain-end vis-wait vis-reshape
-           fm-frag-vision-up fm-hc-vision-up fm-sd-vision-up"
+           fm-frag-vision-up fm-hc-vision-up fm-sd-vision-up
+           xhttp-enc-one xhttp-enc-up xhttp-enc-packet h1-one h1-up h1-packet h1-enc-one h1-enc-up h1-enc-packet
+           h1-tls-one h1-tls-up h1-tls-packet h1-nginx-up h1-nginx-packet h1-close-n h1-dl-block h1-dl-main xhttp-nginx-packet"
 VCASES="vis-up vis-up-tls vis-up-shapes vis-up-tls12 vis-up-ccm8 vis-plain-end vis-wait vis-reshape fm-frag-vision-up fm-hc-vision-up fm-sd-vision-up"
 CASES="${CASES:-$ALL_CASES}"
 XRAY="${XRAY:-$(command -v xray 2>/dev/null || true)}"
+NGINX="${NGINX:-$(command -v nginx 2>/dev/null || true)}"
 
 [ "$(id -u)" = 0 ] || { echo "run-xray: SKIPPED — needs root (ip netns). Not a failure."; exit 0; }
 command -v ip >/dev/null 2>&1 || { echo "run-xray: SKIPPED — no ip. Not a failure."; exit 0; }
@@ -115,6 +118,10 @@ for a in "$TARGET6" "$CHK6A" "$CHK6B"; do ip -n "$NSS" addr add "$a/128" dev lo 
 PRIV=$(awk '/^PrivateKey:/ {print $2}' "$W/keys.txt")
 PUB=$(awk '/PublicKey/ {print $NF}' "$W/keys.txt")
 [ -n "$PRIV" ] && [ -n "$PUB" ] || { echo "run-xray: xray x25519 gave no keys:"; cat "$W/keys.txt"; exit 1; }
+"$XRAY" vlessenc > "$W/enc.txt" 2>&1
+DECK=$(sed -n 's/.*"decryption": "\([^"]*\)".*/\1/p' "$W/enc.txt" | head -1)
+ENCK=$(sed -n 's/.*"encryption": "\([^"]*\)".*/\1/p' "$W/enc.txt" | head -1)
+[ -n "$DECK" ] && [ -n "$ENCK" ] || { echo "run-xray: xray vlessenc gave no keys:"; cat "$W/enc.txt"; exit 1; }
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
     -keyout "$W/mask.key" -out "$W/mask.pem" -subj "/CN=$MASK" -addext "subjectAltName=DNS:$MASK" >/dev/null 2>&1
 printf '%s\n' '[ca]' 'basicConstraints=critical,CA:TRUE' 'keyUsage=critical,keyCertSign,cRLSign' 'subjectKeyIdentifier=hash' \
@@ -226,6 +233,7 @@ case_cfg() {
     SEC=reality; TUN_ARGS=""; TUN_ENV=""; FP=chrome; SCERT=mask; SKEY=mask; EXPECT=ok; V6=""; NODE=v4; XMODE=""; XMUX=""; KEYLOG=""; LPORT=""; TAPCAP=1048576
     XCNET=""; FLOW=""; XALPN=h2; DL=""; DH="$S_IP2"; BP=/xp/
     CFM=""; SFM=""; BFM=""; DPORT=""; TAPLENS=""; TAP2=""; SDL=""; FMLOAD=""; DOKO=""; XCLOG=warning
+    ENC=none; DEC=none; SSEC=""; SALPN='"h2","http/1.1"'; H1TAP=""; H1SIDE=""; NGX=""; IPORT=$PORT
     XP='{"path":"/xp/"}'
     case "$1" in
     grpc-gun|grpc-multi)
@@ -317,7 +325,7 @@ case_cfg() {
     xmux-requests)           xm stream-one '{"maxConnections":1,"hMaxRequestTimes":5}' ;;
     xmux-reuse)              xm stream-one '{"cMaxReuseTimes":3}' ;;
     xmux-kill|xmux-up-parallel) xm stream-one '{"maxConnections":1}' ;;
-    xmux-ping)               SEC=none; xm stream-one '{"hKeepAlivePeriod":2}' ;;
+    xmux-ping)               SEC=tls; TUN_ARGS="--ca $W/mask.pem"; xm stream-one '{"hKeepAlivePeriod":2}' ;;
     xmux-dl)                 dl reality stream-up "" "" ;;
     h2-wire-reality|h2-credit) xm stream-one ""; KEYLOG=1 ;;
     h2-wire-tls)             SEC=tls; TUN_ARGS="--ca $W/mask.pem"; xm packet-up ""; KEYLOG=1 ;;
@@ -383,10 +391,21 @@ case_cfg() {
     fm-sd-dl-noinherit)      fmtls h2; dl tls packet-up packet-up ""; sdm "$SD"; EXPECT=fail ;;
     fm-sd-dl-own)            dl reality packet-up packet-up ""; BFM="{\"tcp\":[$SDQ]}"; LPORT=18444; DPORT=18444; TAP2=1; DOKO=1 ;;
     fm-refuse-xmc)           fmtls; fmraw; CFM='{"tcp":[{"type":"xmc","settings":{"password":"p","profiles":[{"username":"Steve_1","uuid":"00112233-4455-6677-8899-aabbccddeeff","texturesValue":"v","texturesSignature":"s"}]}}]}'; SFM=$CFM ;;
+    xhttp-enc-one)           h1mode one; enc_on ;;
+    xhttp-enc-up)            fmtls h2; h1mode up; enc_on ;;
+    xhttp-enc-packet)        fmtls h2; h1mode packet; enc_on ;;
+    h1-enc-*)                SEC=none; h1mode "${1#h1-enc-}"; enc_on; H1TAP=1 ;;
+    h1-tls-*)                fmtls; SALPN='"http/1.1"'; h1mode "${1#h1-tls-}"; KEYLOG=1 ;;
+    h1-nginx-*)              fmtls; SSEC=none; NGX=1000; h1mode "${1#h1-nginx-}"; LPORT=18445 ;;
+    xhttp-nginx-packet)         fmtls h2; SSEC=none; NGX=1000; h1mode packet; LPORT=18445; H1SIDE=2 ;;
+    h1-close-n)              fmtls; SSEC=none; NGX=3; h1mode packet; LPORT=18445 ;;
+    h1-dl-*)                 fmtls h2; dl tls packet-up packet-up ""; SSEC=none; NGX=1000; IPORT=18446; LPORT=$PORT; H1SIDE=1
+                             [ "$1" = h1-dl-main ] || H1SIDE=2 ;;
+    h1-*)                    SEC=none; h1mode "${1#h1-}"; H1TAP=1 ;;
     *) echo "run-xray: unknown case $1"; exit 2 ;;
     esac
     [ -z "$DL" ] || dl_cfg
-    case "$1" in xhttp-*|xmux-*|h2-*|ua-*|v6-carry-xhttp|node6-xhttp|fm-*xhttp|fm-*xhttp-packet|fm-dl-*|fm-sd-dl-*) NET="\"network\":\"xhttp\",\"xhttpSettings\":$XP" ;; esac
+    case "$1" in xhttp-*|xmux-*|h1-*|h2-*|ua-*|v6-carry-xhttp|node6-xhttp|fm-*xhttp|fm-*xhttp-packet|fm-dl-*|fm-sd-dl-*) NET="\"network\":\"xhttp\",\"xhttpSettings\":$XP" ;; esac
     case "$1" in
     fm-*xhttp|fm-*xhttp-packet) XCNET="$NET" ;;
     fm-dl-*|fm-sd-dl-*) XCNET="\"network\":\"xhttp\",\"xhttpSettings\":{\"path\":\"/xp/\",\"mode\":\"$XM\",\"downloadSettings\":$XBLK}" ;;
@@ -395,15 +414,17 @@ case_cfg() {
     [ -z "$CFM" ] || { Q="$Q&fm=$(enc "$CFM")"; XCNET="$XCNET,\"finalmask\":$CFM"; }
     FJ=""; [ -z "$FLOW" ] || FJ=",\"flow\":\"$FLOW\""
     KL=""; [ -z "$KEYLOG" ] || { KL=",\"masterKeyLog\":\"$W/keys.log\""; LPORT=18444; }
+    [ -z "$H1TAP" ] || LPORT=18444
     if [ "$SEC" = none ]; then
         SECJ='"security":"none"'; LSEC="security=none"
     elif [ "$SEC" = reality ]; then
         SECJ="\"security\":\"reality\",\"realitySettings\":{\"show\":false,\"dest\":\"$S_IP:8443\",\"xver\":0,\"serverNames\":[\"$MASK\"],\"privateKey\":\"$PRIV\",\"shortIds\":[\"$SID\"]$KL}"
         LSEC="security=reality&sni=$MASK&pbk=$PUB&sid=$SID&fp=$FP"
     else
-        SECJ="\"security\":\"tls\",\"tlsSettings\":{\"alpn\":[\"h2\",\"http/1.1\"],\"certificates\":[{\"certificateFile\":\"$W/$SCERT.pem\",\"keyFile\":\"$W/$SKEY.key\"}]$KL}"
+        SECJ="\"security\":\"tls\",\"tlsSettings\":{\"alpn\":[$SALPN],\"certificates\":[{\"certificateFile\":\"$W/$SCERT.pem\",\"keyFile\":\"$W/$SKEY.key\"}]$KL}"
         LSEC="security=tls&sni=$MASK&alpn=$(enc "$XALPN")&fp=$FP"
     fi
+    [ -z "$SSEC" ] || SECJ="\"security\":\"$SSEC\""
 }
 
 v6_routes_clean() {
@@ -469,11 +490,15 @@ dl_checks() {
 $(dl_delta "$D0" "$(dl_snap)")
 EOF
     echo "run-xray: TCP connections to $S_IP: $dsyn1, to $S_IP2: $dsyn2"
+    case "$H1SIDE" in
+    1) [ $((dsyn1 - dsyn2)) -ge $((DUR * 5)) ] || { echo "run-xray: FAIL — HTTP/1.1 on $S_IP must take links of its own for each flow"; r=1; } ;;
+    2) [ $((dsyn2 - dsyn1)) -ge $((DUR * 5)) ] || { echo "run-xray: FAIL — HTTP/1.1 on $S_IP2 must take links of its own for each flow"; r=1; } ;;
+    esac
     [ "$dsyn1" -gt 0 ] && [ "$dsyn2" -gt 0 ] || { echo "run-xray: FAIL — not both addresses were connected to"; r=1; }
     return $r
 }
 
-etc_writable() { mkdir -p /etc/netns 2>/dev/null && : > /etc/netns/.w 2>/dev/null && rm -f /etc/netns/.w; }
+etc_writable() { mkdir -p /etc/netns 2>/dev/null && (: > /etc/netns/.w) 2>/dev/null && rm -f /etc/netns/.w; }
 
 srv_v6() {
     for a in "$TARGET6" "$CHK6A" "$CHK6B"; do ip -n "$NSS" addr "$1" "$a/128" dev lo nodad; done
@@ -484,7 +509,71 @@ ua() { SEC=tls; TUN_ARGS="--ca $W/mask.pem"; KEYLOG=1; XMODE=packet-up
     Q="type=xhttp&path=%2Fxp%2F&mode=packet-up&extra=$(enc "{\"headers\":$1}")"
     XCNET="\"network\":\"xhttp\",\"xhttpSettings\":{\"path\":\"/xp/\",\"mode\":\"packet-up\",\"headers\":$1}"; }
 xm() { XMODE=$1; XMUX=$2; Q="type=xhttp&path=%2Fxp%2F&mode=$1${2:+&extra=$(enc "{\"xmux\":$2}")}"; }
-sub_write() { printf '%s\n' "vless://$UUID@$HOST:${LPORT:-$PORT}?encryption=none&$Q&$LSEC#$MODE" > "$W/sub.txt"; }
+h1mode() {
+    case "$1" in one|up) XMODE=stream-$1 ;; *) XMODE=packet-up ;; esac
+    XP="{\"path\":\"/xp/\",\"mode\":\"$XMODE\"}"; Q="type=xhttp&path=%2Fxp%2F&mode=$XMODE"
+}
+enc_on() { ENC=$ENCK; DEC=$DECK; }
+ngx_up() {
+    mkdir -p "$W/ngx/logs"
+    cat > "$W/ngx/n.conf" <<NGINX
+daemon off; master_process off; user root; pid $W/ngx/pid; error_log $W/ngx/error.log warn;
+events { worker_connections 1024; }
+http {
+    access_log off; client_body_temp_path $W/ngx/b; proxy_temp_path $W/ngx/p; fastcgi_temp_path $W/ngx/f;
+    uwsgi_temp_path $W/ngx/u; scgi_temp_path $W/ngx/s; client_max_body_size 0; keepalive_requests $NGX;
+    ssl_certificate $W/mask.pem; ssl_certificate_key $W/mask.key;
+    server { listen $S_IP:$LPORT ssl; http2 $([ "$H1SIDE" = 2 ] && echo on || echo off); include $W/ngx/loc; }
+    server { listen $S_IP2:$LPORT ssl; http2 $([ "$H1SIDE" = 1 ] && echo on || echo off); include $W/ngx/loc; }
+}
+NGINX
+    cat > "$W/ngx/loc" <<NGINX
+        location / {
+            proxy_pass http://$S_IP:$IPORT; proxy_http_version 1.1; proxy_set_header Host \$host;
+            proxy_read_timeout 300s;$([ "$XMODE" = packet-up ] || echo " proxy_request_buffering off; proxy_buffering off;")
+        }
+NGINX
+    ip netns exec "$NSS" "$NGINX" -p "$W/ngx" -c "$W/ngx/n.conf" > "$W/ngx-$MODE.log" 2>&1 &
+    RPID=$!; PIDS="$PIDS $RPID"
+    for _ in $(seq 40); do ip netns exec "$NSS" ss -ltn | grep -q "$S_IP:$LPORT " && return 0; sleep 0.25; done
+    echo "run-xray: FAIL — nginx did not start:"; tail -5 "$W/ngx-$MODE.log" "$W/ngx/error.log"; return 1
+}
+h1_heads() {
+    for n in $(tap_conns "$1"); do
+        [ -z "$KEYLOG" ] || h2t raw "$1" "$n" > "$1/$n.raw" 2>/dev/null || continue
+        [ -n "$KEYLOG" ] || cp "$1/$n.c2s" "$1/$n.raw"
+    done
+    python3 tests/h1heads.py "$2" /xp/ "$1"/*.raw
+}
+h1_case() {
+    [ -n "$NGX" ] || { tap_down; tap_up t || return 1; }
+    bg_in "$NSS" "$W/echo-$MODE.log" python3 tests/tcp-echo.py serve "$TARGET" 9001; EPID=$!
+    tun_up "$BIN" t || return 1
+    ip netns exec "$NSC" timeout 90 python3 tests/tcp-echo.py both "$TARGET" 9001 10000000 || XR=1
+    lrun t --dur 20 --down 2 --up 2 --rate 10 --report 10 || XR=1
+    kill "$EPID" 2>/dev/null || true
+    if grep -qE "does not answer|answers again|did not open|refused the data" "$W/tun-$MODE-t.log"; then
+        echo "run-xray: FAIL — the pool declared the node dead, a flow did not open, or data was refused:"
+        grep -E "does not answer|answers again|did not open|refused the data" "$W/tun-$MODE-t.log" | head -5; XR=1
+    fi
+    tun_down
+    [ "$H1SIDE" != 2 ] || { xc_up || return 1; lrun x --dur 20 --down 2 --up 2 --rate 10 --report 10 || XR=1; xc_down
+        want "tunvless MB up, percent of Xray's" "$(($(lres t 4) * 100 / ($(lres x 4) + 1)))" ge 80; }
+    [ -z "$NGX" ] || return $XR
+    sleep 0.5; tap_down; tap_up x || return 1
+    xc_up || return 1
+    lrun x --dur 5 --down 0 --up 1 --rate 2 --report 5 || XR=1
+    xc_down; sleep 0.5; tap_down
+    ms="GET POST"; [ "$XMODE" != stream-one ] || ms=POST
+    for me in $ms; do
+        h1_heads "$W/tap-$MODE-t" "$me" > "$W/h1-t" || { echo "run-xray: FAIL — no HTTP/1.1 $me of tunvless"; XR=1; }
+        h1_heads "$W/tap-$MODE-x" "$me" > "$W/h1-x" || { echo "run-xray: FAIL — no HTTP/1.1 $me of Xray"; XR=1; }
+        if diff "$W/h1-x" "$W/h1-t" > "$W/h1-d"; then echo "run-xray: $me head as Xray's, $(wc -l < "$W/h1-t") lines"
+        else echo "run-xray: FAIL — the $me head is not Xray's (< Xray, > tunvless):"; sed 's/^/    /' "$W/h1-d"; XR=1; fi
+    done
+    return $XR
+}
+sub_write() { printf '%s\n' "vless://$UUID@$HOST:${LPORT:-$PORT}?encryption=$ENC&$Q&$LSEC#$MODE" > "$W/sub.txt"; }
 est() { ip netns exec "$NSS" ss -Htn state established "( sport = :$PORT )" | wc -l; }
 est_samp() {
     i=0; : > "$2"
@@ -531,7 +620,7 @@ xc_up() {
     cat > "$W/xc-$MODE.json" <<JSON
 {"log":{"loglevel":"$XCLOG"},
  "inbounds":[{"listen":"127.0.0.1","port":18080,"protocol":"dokodemo-door","settings":{"address":"$TARGET","port":${XC_TPORT:-8080},"network":"tcp"}}],
- "outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"$S_IP","port":${LPORT:-$PORT},"users":[{"id":"$UUID","encryption":"none"$FJ}]}]},
+ "outbounds":[{"protocol":"vless","settings":{"address":"$S_IP","port":${LPORT:-$PORT},"id":"$UUID","encryption":"$ENC"$FJ},
    "streamSettings":{$XN,$CS}}]}
 JSON
     ip netns exec "$NSC" "$XRAY" run -c "$W/xc-$MODE.json" > "$W/xc-$MODE.log" 2>&1 &
@@ -638,10 +727,10 @@ tap_check() {
         f=$(h2t first "$1" "$n" 2>/dev/null) || f=?
         a=$(h2t afterack "$1" "$n" 2>/dev/null) || a=?
         hb=$(h2t dump "$1" "$n" 2>/dev/null | grep -o '\[hb=[0-9a-f]*' | sed 's/\[hb=//' | tr '\n' ' ') || hb=
-        u=$(h2t ramp-units "$1" "$n" 2>&1) && ru=0 || ru=$?
-        echo "run-xray: $2 connection $n: $o; $f; blocks start $hb; first after the ACK $a; ramp-units $u"
+        u=$(h2t rec-units "$1" "$n" 2>&1) && ru=0 || ru=$?
+        echo "run-xray: $2 connection $n: $o; $f; blocks start $hb; first after the ACK $a; rec-units $u"
         [ "$r" -eq 0 ] || { echo "run-xray: FAIL — $2 connection $n: h2tap check exit $r"; XR=1; }
-        [ "$ru" -eq 0 ] || { echo "run-xray: FAIL — $2 connection $n: h2tap ramp-units exit $ru"; XR=1; }
+        [ "$ru" -eq 0 ] || { echo "run-xray: FAIL — $2 connection $n: h2tap rec-units exit $ru"; XR=1; }
         [ "$a" = none ] || NA=$((NA + 1))
         [ -n "${3:-}" ] || continue
         [ "$f" = "$3" ] || { echo "run-xray: FAIL — $2 connection $n: $f, expected $3"; XR=1; }
@@ -765,9 +854,9 @@ rec_case() {
         d="$W/tap-$MODE-$c"; l=""
         if ! n=$(rec_conn "$d" $how); then echo "run-xray: FAIL — $c: no single tap connection for the drive"; XR=1
         else
-            l=$(h2t lens "$d" "$n" 10 2>&1) || { echo "run-xray: FAIL — $c connection $n: h2tap lens: $l"; XR=1; }
-            r=$(h2t ramp "$d" "$n" 2>&1) || { echo "run-xray: FAIL — $c connection $n: $r"; XR=1; }
-            echo "run-xray: $c connection $n: lens $l; ramp $r"
+            l=$(h2t lens "$d" "$n" 7 2>&1) || { echo "run-xray: FAIL — $c connection $n: h2tap lens: $l"; XR=1; }
+            r=$(h2t recs "$d" "$n" 2>&1) || { echo "run-xray: FAIL — $c connection $n: $r"; XR=1; }
+            echo "run-xray: $c connection $n: lens $l; $r"
             [ -z "$how" ] || want "$c connection $n, plaintext bytes" \
                 "$(h2t lens "$d" "$n" | tr ' ' '\n' | awk '{ t += $1 } END { print t + 0 }')" ge 49152
         fi
@@ -775,29 +864,32 @@ rec_case() {
     done
     case "$1" in
     rec-raw)
-        e="1186 2372 3558 1076 26 7116 1076 8192 8192 8192"
-        same "Xray records 0-9" "$L_x" "$e"
-        same "tunvless records 0-9" "$L_t" "$e"
+        e="8192 26 8192 8192 8192 8192 8192"
+        same "Xray records 0-6" "$L_x" "$e"
+        same "tunvless records 0-6" "$L_t" "$e"
         tap_down; tap_up u || return 1
         tun_up "$BIN" u || return 1
         up200 || { echo "run-xray: FAIL — the upload through vl"; XR=1; }
         sleep 0.5; tun_down; sleep 0.5; tap_down
         d="$W/tap-$MODE-u"
         n=$(rec_conn "$d" largest) || { echo "run-xray: FAIL — no tap connection for the TUN upload"; return 1; }
-        r=$(h2t ramp "$d" "$n" 2>&1) || { echo "run-xray: FAIL — TUN connection $n: $r"; XR=1; }
+        r=$(h2t recs "$d" "$n" 2>&1) || { echo "run-xray: FAIL — TUN connection $n: $r"; XR=1; }
         set -- $(h2t lens "$d" "$n" | tr ' ' '\n' | awk '$1 > m { m = $1 } $1 == 8192 { k++ } END { print NR, m + 0, k + 0 }')
         echo "run-xray: TUN connection $n: $r; records $1, longest $2, of 8192 B $3"
         want "longest TUN record" "$2" le 8192
         want "TUN records of 8192 B" "$3" ge 1 ;;
     rec-vision)
-        same "Xray record 0" "${L_x%% *}" 1186
-        same "tunvless record 0" "${L_t%% *}" 1186 ;;
+        for c in x t; do
+            eval "l=\$L_$c"
+            want "$c record 0, 44 + 21 + 2000 B and padding" "${l%% *}" ge 2065
+            want "$c record 0, its longest" "${l%% *}" le 2320
+        done ;;
     rec-ws)
-        e="2372 1732 4104 32 4104 4104 4104 4104 4104"
+        e="4104 4104 32 4104 4104 4104"
         for c in x t; do
             eval "l=\$L_$c"
             want "$c record 0, the upgrade" "${l%% *}" le 1186
-            same "$c records 1-9" "${l#* }" "$e"
+            same "$c records 1-6" "${l#* }" "$e"
         done ;;
     esac
     return $XR
@@ -818,10 +910,9 @@ h2_run() {
     tun_down; xc_down; sleep 0.5; tap_down
 }
 tap_fields() { for n in $(tap_conns "$1"); do h2t fields "$1" "$n" "$2" 2>/dev/null && return 0; done; return 1; }
-fl_names() { sed 's/: .*//' "$1" | sort | tr '\n' ' '; }
+fl_names() { sed 's/: .*//' "$1" | tr '\n' ' '; }
 fl_vals() { sed -n "s/^$2: //p" "$1" | sort | tr '\n' '|'; }
 ua_case() {
-    case "$1" in ua-golang) tail=3 ;; *) tail=2 ;; esac
     for me in GET POST; do
         for c in t x; do
             tap_fields "$W/tap-$MODE-$c" "$me" > "$W/f-$c-$me" || { echo "run-xray: FAIL — no $me block ($c)"; XR=1; : > "$W/f-$c-$me"; }
@@ -829,23 +920,13 @@ ua_case() {
         done
         same "$me names" "$(fl_names "$W/f-t-$me")" "$(fl_names "$W/f-x-$me")"
         [ -s "$W/f-x-$me" ] || { echo "run-xray: FAIL — empty $me block"; XR=1; }
-        if [ "$me" = POST ]; then
+        for f in user-agent accept-language priority dnt accept cache-control pragma sec-fetch-mode sec-fetch-dest sec-fetch-site sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform; do
             for c in t x; do
-                same "last names of the POST ($c)" "$(sed 's/: .*//' "$W/f-$c-POST" | tail -n "$tail" | tr '\n' ' ')" \
-                    "$(if [ "$tail" = 3 ]; then echo 'content-length accept-encoding user-agent '; else echo 'content-length accept-encoding '; fi)"
-            done
-        fi
-        for f in user-agent accept-language priority dnt accept cache-control pragma sec-fetch-mode sec-fetch-dest sec-fetch-site sec-ch-ua-mobile sec-ch-ua-platform; do
-            for c in t x; do
-                v=$(fl_vals "$W/f-$c-$me" $f); [ "$f" != user-agent ] || v=$(echo "$v" | sed 's/[0-9][0-9]*/N/g')
+                v=$(fl_vals "$W/f-$c-$me" $f | sed 's|Version/\([0-9]*\)\.[0-9]*|Version/\1.x|')
                 eval "V_$c=\$v"
             done
             same "$me $f" "$V_t" "$V_x"
         done
-        for c in t x; do
-            eval "B_$c=\$(sed -n 's/^sec-ch-ua: //p' \"$W/f-$c-$me\" | grep -o '\"Google Chrome\"\\|\"Microsoft Edge\"\\|\"Chromium\"' | sort | tr '\\n' ' ')"
-        done
-        same "$me sec-ch-ua brands" "$B_t" "$B_x"
         for c in t x; do
             u=$(fl_vals "$W/f-$c-$me" user-agent); d=$(fl_vals "$W/f-$c-$me" dnt)
             case "$1" in
@@ -1075,12 +1156,13 @@ NFT
                 pa=$((pa + $2)); l0=$((l0 + $4)); ls=$((ls + $6))
             done
             mb=$(lres "$c" 3); d=${mb:-0}; [ "$d" -gt 0 ] || d=1
-            echo "run-xray: $c: ${mb:-?} MB down, pairs $pa, lone0 $l0, lonestream $ls, pairs per MB $((pa / d))"
-            eval "pm_$c=$((pa * 1000 / d)) ls_$c=$ls"
+            echo "run-xray: $c: ${mb:-?} MB down, pairs $pa, lone0 $l0, lonestream $ls"
+            eval "c0_$c=$(((pa + l0) * 10000 / d)) cs_$c=$(((pa + ls) * 10000 / d))"
         done
-        want "tunvless pairs per 1000 MB against Xray's $pm_x (x/1.5)" "$pm_t" ge "$((pm_x * 2 / 3))"
-        want "tunvless pairs per 1000 MB against Xray's $pm_x (x*1.5)" "$pm_t" le "$((pm_x * 3 / 2))"
-        want "tunvless lone stream WINDOW_UPDATEs" "$ls_t" eq 0 ;;
+        want "tunvless connection updates per 10000 MB against Xray's $c0_x (x/1.5)" "$c0_t" ge "$((c0_x * 2 / 3))"
+        want "tunvless connection updates per 10000 MB against Xray's $c0_x (x*1.5)" "$c0_t" le "$((c0_x * 3 / 2))"
+        want "tunvless stream updates per 10000 MB against Xray's $cs_x (x/1.5)" "$cs_t" ge "$((cs_x * 2 / 3))"
+        want "tunvless stream updates per 10000 MB against Xray's $cs_x (x*1.5)" "$cs_t" le "$((cs_x * 3 / 2))" ;;
     h2-speed)
         for b in base cur; do
             bin=$BIN; [ "$b" = base ] && bin=$TUNVLESS_BASE
@@ -1332,8 +1414,8 @@ fm_warm() {
     tap_down; tap2_down
 }
 fm_refuse() {
-    kind=${MODE#fm-refuse-}; txt="link cannot be used: finalmask: $kind is not supported yet"; xo=ok
-    [ "$MODE" != fm-sd-badcfg ] || { kind=sudoku; txt="link cannot be used: finalmask: sudoku: invalid sudoku ascii mode: bogus"; xo=fail; }
+    kind=${MODE#fm-refuse-}; txt="finalmask: $kind is not supported yet"; xo=ok
+    [ "$MODE" != fm-sd-badcfg ] || { kind=sudoku; txt="finalmask: sudoku: invalid sudoku ascii mode: bogus"; xo=fail; }
     if [ -z "${FMX:-}" ]; then
         s0=$(nft_val dlcnt packets syn1)
         rm -f "$W/kin"; mkfifo "$W/kin"; : > "$W/kev"
@@ -1341,11 +1423,10 @@ fm_refuse() {
         SPID=$!; PIDS="$PIDS $SPID"
         exec 7> "$W/kin"
         cat "$W/sub.txt" >&7; echo >&7
-        i=0; while [ $i -lt 25 ] && ! grep -qF "$txt" "$W/tun-$MODE-t.log"; do sleep 0.2; i=$((i + 1)); done
         out=$(probe); echo "run-xray: probe: $out"
         sleep 2; exec 7>&-; tun_down
-        if grep -F "$txt" "$W/tun-$MODE-t.log"; then echo "run-xray: tunvless refused the link"
-        else echo "run-xray: FAIL — no '$txt' in the log:"; tail -5 "$W/tun-$MODE-t.log"; XR=1; fi
+        if printf '%s\n' "$out" | grep -F "$txt"; then echo "run-xray: tunvless refused the link"
+        else echo "run-xray: FAIL — the probe did not say '$txt'"; XR=1; fi
         ! is_ok "$out" || { echo "run-xray: FAIL — the probe passed on a refused link"; XR=1; }
         want "TCP connections from tunvless to $S_IP" "$(($(nft_val dlcnt packets syn1) - s0))" eq 0
     fi
@@ -1460,7 +1541,7 @@ vxc_up() {
     cat > "$W/xc-$MODE.json" <<JSON
 {"log":{"loglevel":"warning"},
  "inbounds":[$IN],
- "outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"$S_IP","port":$LPORT,"users":[{"id":"$UUID","encryption":"none"$FJ}]}]},
+ "outbounds":[{"protocol":"vless","settings":{"address":"$S_IP","port":$LPORT,"id":"$UUID","encryption":"$ENC"$FJ},
    "streamSettings":{$XCNET,$CS}}]}
 JSON
     ip netns exec "$NSC" "$XRAY" run -c "$W/xc-$MODE.json" > "$W/xc-$MODE-$1.log" 2>&1 &
@@ -1550,12 +1631,12 @@ vshape_check() {
     [ -n "$VOC" ] || { echo "run-xray: FAIL — $(vcn) $G: no origin capture"; XR=1; return; }
     set -- $(python3 tests/vrecs.py "$VOC") 0 0 0 0 0
     case "$G" in
-    split)  e="$(($1 + 5)) $(($2 + $3 + 10)) $(($4 + 5))"; k="0 0 2" ;;
-    joined) e="$(($1 + 5)) $(($2 + $3 + $4 + 15)) $(($5 + 5))"; k="0 0 2" ;;
-    nocss)  e="$(($1 + 5)) $(($2 + 5))"; k="0 2" ;;
+    split)  e="$(($1 + 5)) $(($2 + $3 + 10))" ;;
+    joined) e="$(($1 + 5)) $(($2 + $3 + $4 + 15))" ;;
+    nocss)  e="$(($1 + 5)) $(($2 + 5))" ;;
     esac
     echo "run-xray: $(vcn) $G: origin records $1 $2 $3 $4 ${5:-}"
-    same "$(vcn) $G commands" "$(fld "$VF" 3)" "$k"
+    same "$(vcn) $G commands" "$(fld "$VF" 3)" "0 2"
     same "$(vcn) $G contents" "$(fld "$VF" 1)" "$e"
     s=$(fsum "$VF")
     if [ "$MODE" = fm-sd-vision-up ]; then
@@ -1566,7 +1647,7 @@ vshape_check() {
     eval "SK_${C}_$G=\"\$(fld \"\$VF\" 3)\" SC_${C}_$G=\"\$(fld \"\$VF\" 1)\""
 }
 v_up_check() {
-    rx "$(vcn) commands" "$(fld "$VF" 3)" '0( 0)+ 2'
+    rx "$(vcn) commands" "$(fld "$VF" 3)" '0( 0)* 2'
     s=$(fsum "$VF")
     vtail "$s"
     [ -z "$VOC" ] || want "$(vcn) origin bytes after S" "$(($(wc -c < "$VOC") - s))" ge 3000000
@@ -1603,7 +1684,7 @@ v_case() {
             VP=8445
             vgo get sh -c 'ip netns exec "$0" env OPENSSL_CONF="$1" timeout 30 curl -sS -k -m 20 --tlsv1.3 --tls13-ciphers TLS_AES_128_CCM_8_SHA256 -o /dev/null -w "status %{http_code}\n" "$2" | tee /dev/stderr | grep -qx "status 200"' \
                 "$NSC" "$W/ccm8.cnf" "https://$(vhost):$(vport 8445)/" || return 1
-            rx "$(vcn) commands" "$(fld "$VF" 3)" '0( 0)+ 1'
+            rx "$(vcn) commands" "$(fld "$VF" 3)" '0( 0)* 1'
             want "$(vcn) frames with command 2" "$(fld "$VF" 3 | tr ' ' '\n' | grep -c '^2$')" eq 0 ;;
         vis-up-shapes)
             for m in split joined nocss; do VP=8443; vgo "$m" dshape "$m" || return 1; vshape_check; done ;;
@@ -1624,22 +1705,24 @@ v_case() {
             want "$(vcn) greet: ms to the request" "$(vreq_ms "$VL" 2222 "$(vconn)")" ge 500
             want "$(vcn) greet: ms to the request" "$(vreq_ms "$VL" 2222 "$(vconn)")" le 800
             a=$(vapp); echo "run-xray: $(vcn) greet: records after the handshake $(echo "$a" | cut -c1-60)"
-            same "$(vcn) greet: first record after the handshake" "${a%% *}" 61
-            want "$(vcn) greet: frames with content 0" "$(fld "$VF" 1 | tr ' ' '\n' | grep -c '^0$')" eq 0
+            pp=$(fld "$VF" 2 | cut -d' ' -f1)
+            same "$(vcn) greet: first record after the handshake" "${a%% *}" "$((82 + ${pp:-0}))"
+            want "$(vcn) greet: padding of the empty frame" "${pp:-0}" ge 900
+            same "$(vcn) greet: contents" "$(fld "$VF" 1)" "0 4096 4096"
             VP=8080; vgo w700 ddrive plain 8080 700 2000 || return 1
             want "$(vcn) 700: ms to the request" "$(vreq_ms "$VL" 8080 "$(vconn)")" ge 500
             want "$(vcn) 700: ms to the request" "$(vreq_ms "$VL" 8080 "$(vconn)")" le 800
             a=$(vapp); echo "run-xray: $(vcn) 700: records after the handshake $(echo "$a" | cut -c1-60)"
             set -- $a 0 0
-            pp=$(fld "$VF" 2 | cut -d' ' -f1)
-            same "$(vcn) 700: first two records after the handshake" "$1 $2" "61 $((2038 + ${pp:-0}))"
-            same "$(vcn) 700: frames" "$(printf '%s\n' "$VF" | sed 's|/[0-9]*/|/P/|g')" "2000/P/0"
+            pp=$(fld "$VF" 2)
+            same "$(vcn) 700: first two records after the handshake" "$1 $2" "$((82 + ${pp%% *})) $((2022 + ${pp##* }))"
+            same "$(vcn) 700: frames" "$(printf '%s\n' "$VF" | sed 's|/[0-9]*/|/P/|g')" "0/P/0 2000/P/0"
             vgo w300 ddrive plain 8080 300 2000 || return 1
             want "$(vcn) 300: ms to the request" "$(vreq_ms "$VL" 8080 "$(vconn)")" ge 300
             want "$(vcn) 300: ms to the request" "$(vreq_ms "$VL" 8080 "$(vconn)")" le 550
             a=$(vapp); echo "run-xray: $(vcn) 300: records after the handshake $(echo "$a" | cut -c1-60)"
             want "$(vcn) 300: records after the handshake" "$(echo "$a" | wc -w)" ge 1
-            want "$(vcn) 300: records of 61 B after the handshake" "$(echo "$a" | tr ' ' '\n' | grep -c '^61$')" eq 0 ;;
+            same "$(vcn) 300: contents" "$(fld "$VF" 1)" 2000 ;;
         vis-reshape)
             for g in "g8k greet 2222 0 8192" "p0 plain 8080 0 8192" "p150 plain 8080 150 8192" "g20k greet 2222 0 20000"; do
                 set -- $g; VP=$3
@@ -1649,13 +1732,17 @@ v_case() {
                     same "$(vcn) $1 contents in all" "$(fsum "$VF")" 20000
                     want "$(vcn) $1 frames with content of 8171 B or more" "$(fbad "$VF" cut)" eq 0
                     rx "$(vcn) $1 commands" "$(fld "$VF" 3)" '0( 0)*' ;;
-                g8k|p0|p150)
+                g8k)
+                    same "$(vcn) $1 contents" "$(fld "$VF" 1)" "0 4096 4096"
+                    same "$(vcn) $1 commands" "$(fld "$VF" 3)" "0 0 0" ;;
+                p0|p150)
                     same "$(vcn) $1 contents" "$(fld "$VF" 1)" "4096 4096"
                     same "$(vcn) $1 commands" "$(fld "$VF" 3)" "0 0" ;;
                 esac
                 case "$1" in p0|p150)
-                    a=$(vapp); set -- "$1" $a
-                    same "$(vcn) $1 first four records after the handshake" "$2 $3 $4 $5" "1203 2389 3575 1093" ;;
+                    a=$(vapp); echo "run-xray: $(vcn) $1: records after the handshake $a" | cut -c1-120; set -- "$1" $a 0 0
+                    pp=$(fld "$VF" 2)
+                    same "$(vcn) $1 first two records after the handshake" "$2 $3" "8209 $((87 + ${pp%% *} + ${pp##* }))" ;;
                 esac
                 want "$(vcn) $1 frames over 8192 B" "$(fbad "$VF" cap)" eq 0
             done ;;
@@ -1702,12 +1789,16 @@ for MODE in $CASES; do
         echo "run-xray: case $MODE — SKIPPED (no TUNVLESS_BASE binary; not passed)"
         SKIPPED="$SKIPPED $MODE"; continue
     fi
-    case "$MODE" in h2-*|rec-*|ua-*|xmux-post-size)
+    case "$MODE" in h1-tls-*|h2-*|rec-*|ua-*|xmux-post-size)
         if [ ! -x "${H2TAP:-}" ]; then
             echo "run-xray: case $MODE — SKIPPED (no H2TAP binary; not passed)"
             SKIPPED="$SKIPPED $MODE"; continue
         fi ;;
     esac
+    if [ -n "$NGX" ] && [ ! -x "$NGINX" ]; then
+        echo "run-xray: case $MODE — SKIPPED (no nginx, NGINX=/path; not passed)"
+        SKIPPED="$SKIPPED $MODE"; continue
+    fi
     if [ "$MODE" = h2-speed ] && [ ! -x "${TUNVLESS_BASE:-}" ]; then
         echo "run-xray: case $MODE — SKIPPED (no TUNVLESS_BASE binary; not passed)"
         SKIPPED="$SKIPPED $MODE"; continue
@@ -1735,7 +1826,7 @@ for MODE in $CASES; do
         fi
         mkdir -p "/etc/netns/$NSC"; printf '%s dl.test\n' "$S_IP2" > "/etc/netns/$NSC/hosts"
     fi
-    INB1="\"port\":$PORT,\"protocol\":\"vless\",\"settings\":{\"clients\":[{\"id\":\"$UUID\"$FJ}],\"decryption\":\"none\"},\"streamSettings\":{$NET,$SECJ}"
+    INB1="\"port\":$IPORT,\"protocol\":\"vless\",\"settings\":{\"clients\":[{\"id\":\"$UUID\"$FJ}],\"decryption\":\"$DEC\"},\"streamSettings\":{$NET,$SECJ}"
     case "$NODE" in
     v6|name6) INB="{\"listen\":\"$S_IP6\",$INB1}" ;;
     dual)     INB="{\"listen\":\"$S_IP\",$INB1},{\"listen\":\"$S_IP6\",$INB1}" ;;
@@ -1765,10 +1856,11 @@ for MODE in $CASES; do
 JSON
     ip netns exec "$NSS" "$XRAY" run -c "$W/xray.json" > "$W/xray-$MODE.log" 2>&1 &
     XPID=$!; PIDS="$PIDS $XPID"
-    for _ in $(seq 40); do ip netns exec "$NSS" ss -ltn 2>/dev/null | grep -q ":$PORT " && break; sleep 0.25; done
-    ip netns exec "$NSS" ss -ltn 2>/dev/null | grep -q ":$PORT " || { echo "run-xray: Xray did not start:"; tail -5 "$W/xray-$MODE.log"; exit 1; }
+    for _ in $(seq 40); do ip netns exec "$NSS" ss -ltn 2>/dev/null | grep -q ":$IPORT " && break; sleep 0.25; done
+    ip netns exec "$NSS" ss -ltn 2>/dev/null | grep -q ":$IPORT " || { echo "run-xray: Xray did not start:"; tail -5 "$W/xray-$MODE.log"; exit 1; }
     [ -z "$DL" ] || D0=$(dl_snap)
-    RPID=""; [ -z "$KEYLOG" ] || tap_up p || { FAIL=1; kill "$XPID" 2>/dev/null || true; continue; }
+    RPID=""; [ -z "$KEYLOG$H1TAP" ] || tap_up p || { FAIL=1; kill "$XPID" 2>/dev/null || true; continue; }
+    [ -z "$NGX" ] || ngx_up || { FAIL=1; kill "$XPID" 2>/dev/null || true; continue; }
 
     sub_write
     if is_v "$MODE"; then v_own; else o_own; fi
@@ -1828,6 +1920,15 @@ EOF
         continue
     fi
     [ "$warm" -eq 1 ] || { echo "run-xray: FAIL — the node did not answer the probe within a minute: $out"; FAIL=1; tap_down; kill "$XPID" 2>/dev/null || true; continue; }
+    case "$MODE" in h1-dl-*) ;; h1-*|xhttp-nginx-*)
+        SPID=""; CPID=""; LPID=""; XR=0
+        rc=0; h1_case || rc=1
+        tun_down; xc_down; tap_down
+        kill "$XPID" 2>/dev/null || true
+        sleep 0.5
+        if [ "$rc" -ne 0 ]; then FAIL=1; echo "run-xray: case $MODE — FAIL"; else echo "run-xray: case $MODE — ok"; fi
+        continue ;;
+    esac
     case "$MODE" in xmux-*|h2-*|rec-*|vis-*|ua-*|kernel6)
         SPID=""; CPID=""; LPID=""
         rc=0; xmux_case "$MODE" || rc=1
@@ -1850,7 +1951,7 @@ EOF
     echo "run-xray: node probe: ok $ok, failed $bad"
     if [ "$bad" -ne 0 ]; then
         echo "run-xray: FAIL — the probe fails on a working node: $LAST"
-        FAIL=1; kill "$XPID" 2>/dev/null || true; continue
+        FAIL=1; tap_down; kill "$XPID" 2>/dev/null || true; continue
     fi
 
     # 2-3. The tunnel and the load. The pool checks the node every 10 s instead of every minute,
@@ -1983,6 +2084,7 @@ for size in (1, 200, 1200):
         [ "$nh" -ge 1 ] || { echo "run-xray: FAIL — no handshake took the chain from the cache"; rc=1; }
     fi
     kill "$SPID" 2>/dev/null || true
+    tap_down
     sleep 0.5
     ip netns exec "$NSC" ip link delete vl 2>/dev/null || true
     kill "$XPID" 2>/dev/null || true

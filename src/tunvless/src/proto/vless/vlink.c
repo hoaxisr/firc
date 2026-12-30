@@ -122,21 +122,33 @@ static void xh_members(struct jbuf *b, int *k, const struct vless_node *n) {
         range(r, sizeof r, n->post_from, n->post_to);
         js_field(b, k, "scMaxEachPostBytes", r);
     }
-    int xk = 0, *kk = k;
+    static const char *const groups[] = { "xmux", "h2Params" };
+    const char *open = NULL;
+    int xk = 0;
     for (const char *p = x; *p;) {
         const char *e = strchr(p, '\n'), *eq = e ? memchr(p, '=', (size_t)(e - p)) : NULL;
         if (!eq) { b->bad = 1; return; }
         size_t vl = (size_t)(e - eq - 1), kl = (size_t)(eq - p);
-        if (kl > 5 && !memcmp(p, "xmux.", 5)) {
-            if (kk == k) { js_key(b, k, "xmux", 4); jb_put(b, "{", 1); kk = &xk; }
-            p += 5, kl -= 5;
+        if (kl == 12 && !memcmp(p, "h2Params.bad", 12)) { p = e + 1; continue; }
+        const char *g = NULL;
+        for (size_t i = 0; !g && i < 2; i++) {
+            size_t gl = strlen(groups[i]);
+            if (kl > gl && !memcmp(p, groups[i], gl) && p[gl] == '.') g = groups[i];
         }
-        js_key(b, kk, p, kl);
-        if (xh_bare(eq + 1, vl) || (kl == 16 && !memcmp(p, "hKeepAlivePeriod", 16))) jb_put(b, eq + 1, vl);
+        if (open && open != g) jb_put(b, "}", 1);
+        if (g && open != g) {
+            js_key(b, k, g, strlen(g));
+            jb_put(b, "{", 1);
+            xk = 0;
+        }
+        open = g;
+        if (g) p += strlen(g) + 1, kl -= strlen(g) + 1;
+        js_key(b, open ? &xk : k, p, kl);
+        if (xh_bare(eq + 1, vl) || (kl == 16 && !memcmp(p, "hKeepAlivePeriod", 16)) || open == groups[1]) jb_put(b, eq + 1, vl);
         else js_strn(b, eq + 1, vl);
         p = e + 1;
     }
-    if (kk != k) jb_put(b, "}", 1);
+    if (open) jb_put(b, "}", 1);
 }
 
 static void js_headers(struct jbuf *b, const char *h) {

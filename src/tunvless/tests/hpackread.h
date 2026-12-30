@@ -317,9 +317,10 @@ static int hr_nth_headers(const unsigned char *d, size_t n, int k, struct hr_blo
         unsigned char t = d[p + 3];
         if (t == 0x01 || (t == 0x09 && in)) {
             if (t == 0x01) bn = 0;
-            if (bn + len > sizeof blk) return -1;
-            memcpy(blk + bn, d + p + 9, len);
-            bn += len;
+            uint32_t skip = t == 0x01 && (d[p + 4] & 0x20) ? 5 : 0;
+            if (len < skip || bn + len - skip > sizeof blk) return -1;
+            memcpy(blk + bn, d + p + 9 + skip, len - skip);
+            bn += len - skip;
             in = !(d[p + 4] & 0x04);
             if (!in && hr_decode_ctx(&c, blk, bn, b)) return -1;
             if (!in && k-- == 0) return 0;

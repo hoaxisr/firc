@@ -72,6 +72,11 @@ static int vl_connect(const void *ctx, void *sess, int timeout_s) {
 
 static const char *vl_why(const void *sess, int rc) {
     const struct vl_sess *s = sess;
+    if (rc == TR_EVENC && s->t.why) {
+        static __thread char why[160];
+        snprintf(why, sizeof why, "VLESS encryption: %s", s->t.why);
+        return why;
+    }
     return rc && s->why_rc == rc ? s->why : vless_strerror(rc);
 }
 
@@ -306,10 +311,6 @@ static void xudp_sender_read(struct vl_sess *s) {
     s->snd.has = 1;
 }
 
-static int vl_fd_up(const void *sess) {
-    const struct vl_sess *s = sess;
-    return transport_up_fd(&s->t);
-}
 static int vl_sender(const void *sess, union fk_addr *a, uint8_t *v6, uint16_t *port) {
     return udp_snd_get(&((const struct vl_sess *)sess)->snd, a, v6, port);
 }
@@ -385,16 +386,11 @@ static int xudp_downstream(struct vl_sess *s, const unsigned char *d, size_t n,
     return 0;
 }
 
-/* Sends data to the node in the right form: with the VLESS header before the first data, and
- * wrapped in Vision if the node requires it. */
 static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int udp,
                    const unsigned char *data, size_t n) {
     const struct vless_node *node = ctx;
     struct vl_sess *s = sess;
     if (transport_full(&s->t, udp)) return SEND_AGAIN;
-    /* out is needed only to join the header or the Vision frames and the data into one buffer.
-     * Usually there is nothing to join (the header goes once per connection, and Vision pads
-     * only the first few writes), and the data goes straight from the packet, uncopied. */
     unsigned char out[TUNNEL_BUF];
     const unsigned char *body = data;
     size_t len = 0;
@@ -419,26 +415,14 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
         if (!len) return SEND_FATAL;
     }
 
-    /* n == 0 (the stack's call for a silent client, dialer.h): the header alone, as Xray's client
-     * flushes it after 500 ms without data. Vision starts with the first real data. */
     if (!n && !len) return SEND_OK;
 
-    /* Wrap only while Vision pads or still reads the stream: after that vision_wrap leaves the
-     * data as is, and it would be copied for nothing (tls13_write copies it once more, which
-     * it must: encryption is done in place in the record). So there are zero or one copies
-     * before encryption.
-     *
-     * The Vision state is saved before wrapping and restored if the send fails. Otherwise the
-     * first frame is lost for good on a closed HTTP/2 window: vision_wrap has marked the UUID
-     * sent and moved its padding state, while h2_write sent nothing (it sends all or nothing).
-     * The client retransmits the same packet, it goes out without the frame and the UUID, and
-     * the server closes the stream. */
     struct vision vis_before = s->vis;
     int wr = VISION_PLAIN;
-    size_t fn = 0;
-    if (node->flow[0] && n && (s->vis.is_padding || vision_filtering(&s->vis)))
+    size_t fn = 0, used = n;
+    if (node->flow[0] && (s->vis.is_padding || vision_filtering(&s->vis)))
         wr = vision_wrap(&s->vis, data, n, transport_can_tx_direct(&s->t), out + len,
-                         sizeof(out) - len, &fn);
+                         sizeof(out) - len, &fn, &used);
     if (wr == VISION_EFIT) return SEND_FATAL;
     if (!wr) {
         len += fn;
@@ -452,10 +436,8 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
         len = n;
     }
 
-    /* The transport knows the framing (tcp, grpc, xhttp), not the dialer. The header's write is
-     * at most VL_UP_WRITE, the rest follows; the room is checked for both before the first. */
     size_t first = len;
-    if (!udp && !s->header_sent && len > VL_UP_WRITE && !transport_whole_writes(&s->t)) {
+    if (!udp && !s->header_sent && len > VL_UP_WRITE) {
         long room = transport_room(&s->t);
         size_t need = len + (s->t.fr == &tr_grpc ? VL_GRPC_FRAME : 0);
         if (room >= 0 && (size_t)room < need) {
@@ -466,12 +448,7 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     }
     int rc = transport_write(&s->t, body, first);
     if (rc == H2_EWINDOW) {
-        /* The HTTP/2 window is closed: the server is not keeping up. This is not a failure,
-         * it is what flow control is for. Nothing was sent (h2_write sends all or nothing), so
-         * it is enough not to acknowledge the packet: the client retransmits it as after a
-         * loss, and by then the window has usually opened. Treating it as an error would cut
-         * uploads at a random point. */
-        s->vis = vis_before;                /* the frame did not leave: undo the wrapping */
+        s->vis = vis_before;
         return SEND_AGAIN;
     }
     if (!rc && first < len) {
@@ -479,9 +456,6 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
         if (rc == H2_EWINDOW) return SEND_FATAL;
     }
     if (rc == H2_ESTATUS) {
-        /* The xhttp server refused the upload (stream-up, packet-up): the chunk is lost, and
-         * the stream after it cannot be whole. Close as on any send failure, but name the
-         * reason: otherwise a node that refuses every chunk looks alive. */
         static struct ratelog said_refused;
         unsigned held;
         char more[48];
@@ -495,6 +469,7 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
         transport_tx_direct(&s->t);
         s->vis.tx_switch = 0;
         TR("client switched to direct copy\n");
+        if (used < n && transport_write(&s->t, data + used, n - used)) return SEND_FATAL;
     }
     if (xudp && !s->header_sent) {
         s->new_a = k->dst;
@@ -748,7 +723,6 @@ static int vl_due(void *sess, uint64_t now_ms, int *next_ms) {
 static size_t vl_up_write(const void *ctx, void *sess) {
     const struct vless_node *node = ctx;
     struct vl_sess *s = sess;
-    if (transport_whole_writes(&s->t)) return 0;
     if (s->header_sent || node->flow[0]) return VL_UP_WRITE;
     static const unsigned char ip[16];
     unsigned char h[512];
@@ -788,7 +762,7 @@ static const struct dialer_mux vless_mux = {
 
 const struct dialer_ops vless_dialer = {
     .name = "vless",
-    .caps = DC_PRECONNECT,
+    .caps = DC_PRECONNECT | DC_DUE_HOLDS,
     .sess_size = sizeof(struct vl_sess),
     .peer = vl_peer,
     .describe = vl_describe,
@@ -799,7 +773,6 @@ const struct dialer_ops vless_dialer = {
     .close = vl_close,
     .clear = vl_clear,
     .fd = vl_fd,
-    .fd_up = vl_fd_up,
     .has_data = vl_has_data,
     .pair_ready = vl_pair_ready,
     .raw_ready = vl_raw_ready,

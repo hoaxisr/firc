@@ -62,10 +62,10 @@ void sl_set_fm(struct vless_node *n, const char *json, size_t len);
 void sl_pad_range(struct vless_node *n, const char *v);
 void sl_post_range(struct vless_node *n, const char *v);
 void sl_parse_extra(struct vless_node *n, const char *extra);
-struct sl_xh { char buf[768]; size_t n; uint8_t bad; };
+struct sl_xh { char buf[1536]; size_t n; uint8_t bad; };
 void sl_xh_put(struct sl_xh *a, const char *key, const char *val, size_t vlen);
 void sl_xh_done(struct vless_node *n, const struct sl_xh *a);
-struct sl_dl { struct vless_node n; uint8_t bad, quic, alpn, notls; };
+struct sl_dl { struct vless_node n; uint8_t bad, quic, h3, notls; };
 void sl_dl_done(struct vless_node *n, struct sl_dl *d);
 
 /* ---- the whole link -------------------------------------------------------------------------- */

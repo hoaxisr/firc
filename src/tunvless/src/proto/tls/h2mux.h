@@ -21,7 +21,10 @@ struct h2mux_scratch {
 #define H2M_PAY 2u
 #define H2M_END 4u
 
-struct h2m_in { uint32_t sid; int32_t avail, unsent, wh; };
+#define H2M_ST_LIVE      0x01
+#define H2M_ST_LOCAL_END 0x02
+
+struct h2m_in { uint32_t sid; int32_t avail, unsent, wh, hold; };
 
 struct h2m_cb {
     void *ctx;
@@ -45,9 +48,12 @@ struct h2m_conf {
     uint32_t table;
     uint8_t end_data, no_ping;
     int32_t stream_max;
+    int32_t hold_conn, hold_stream;
+    uint8_t arrival, browser;
+    uint32_t frame_in;
 };
 
-extern const struct h2m_conf H2M_GO;
+extern const struct h2m_conf H2M_CHROMIUM;
 
 struct h2m_stream {
     uint32_t sid;
@@ -92,23 +98,26 @@ struct h2m {
 
     uint32_t peer_max_frame;
     uint64_t rng;
+    uint32_t day;
     uint32_t read_before_sid, resets_pending;
     uint8_t rst_ping_block, up_end;
-    uint32_t up_sid, up_left, up_frame;
+    uint32_t up_sid, up_left, up_frame, up_max;
     struct hpe enc;
     const struct h2m_conf *conf;
     struct hpd *dec;
     unsigned char *blk;
     uint32_t blk_n, blk_cap, blk_sid;
     int blk_status;
+    struct h1m *h1;
+    uint32_t answered;
 };
 
 uint32_t h2m_in_add(struct h2m_in *f, uint32_t n);
-int  h2m_start(struct h2m *m, const struct h2m_cb *cb, uint64_t seed);
 int  h2m_start_conf(struct h2m *m, const struct h2m_cb *cb, const struct h2m_conf *c, uint64_t seed);
 int  h2m_open_fields(struct h2m *m, const struct h2_field *f, size_t n, uint16_t *slot);
 int  h2m_raise(struct h2m *m, uint16_t slot, uint32_t inc);
 int  h2m_feed(struct h2m *m, const unsigned char *d, size_t n);
+int  h2m_eof(struct h2m *m);
 int  h2m_open(struct h2m *m, const struct h2_req *r, uint16_t *slot);
 long h2m_room(const struct h2m *m, uint16_t slot);
 long h2m_conn_room(const struct h2m *m);

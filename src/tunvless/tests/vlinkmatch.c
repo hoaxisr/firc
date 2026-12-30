@@ -711,6 +711,8 @@ int main(void) {
             "vless://u@h:443?type=xhttp&security=reality&pbk=K&sni=a.com&path=%2Fx&mode=packet-up&extra=%7B%22serverMaxHeaderBytes%22%3A4096%7D#x",
             "vless://u@h:443?type=xhttp&security=reality&pbk=K&sni=a.com&path=%2Fx&mode=packet-up&extra=%7B%22scMinPostsIntervalMs%22%3A%2210-50%22%7D#x",
             "vless://u@h:443?type=xhttp&security=reality&pbk=K&sni=a.com&path=%2Fx&mode=packet-up&extra=%7B%22scMinPostsIntervalMs%22%3A%22-5--1%22%7D#x",
+            "vless://u@h:443?type=xhttp&security=reality&pbk=K&sni=a.com&path=%2Fx&extra=%7B%22h2Params%22%3A%7B%22MaxDecoderHeaderTableSize%22%3A4096%2C%22MaxReadFrameSize%22%3A32768%2C%22MaxReceiveBufferPerConnection%22%3A1048576%2C%22MaxReceiveBufferPerStream%22%3A524288%2C%22SendPingTimeout%22%3A20000000000%2C%22PingTimeout%22%3A-5%2C%22WriteByteTimeout%22%3A10000000000%7D%7D#x",
+            "vless://u@h:443?type=xhttp&security=reality&pbk=K&sni=a.com&path=%2Fx&extra=%7B%22h2Params%22%3A%7B%22MaxDecoderHeaderTableSize%22%3A4096%2C%22MaxReadFrameSize%22%3A32768%2C%22MaxReceiveBufferPerConnection%22%3A1048576%2C%22MaxReceiveBufferPerStream%22%3A524288%2C%22SendPingTimeout%22%3A20000000000%2C%22PingTimeout%22%3A-5%2C%22WriteByteTimeout%22%3A10000000000%7D%2C%22xmux%22%3A%7B%22hKeepAlivePeriod%22%3A30%7D%2C%22seqKey%22%3A%22q%22%7D#x",
         };
         links("xhttp-extra", v, N(v));
     }
@@ -760,6 +762,17 @@ int main(void) {
                   !rc && m.dl && m.dl != &SL_DL_FULL && m.dl->xhx ? m.dl->xhx : "");
         check_str("xhttp-xmux: main keeps its own", "seqKey=q\nxmux.maxConnections=20-40\n", !rc && m.xhx ? m.xhx : "");
         for (size_t i = 0; i < N(v); i++) free((void *)v[i]);
+    }
+    {
+        struct vless_node n;
+        char buf[1024];
+        int rc = vless_parse_url("vless://u@h:443?type=xhttp&security=reality&pbk=K&sni=a.com&path=%2Fx#x", &n);
+        n.xhx = "xmux.maxConnections=2\nseqKey=q\nxmux.cMaxReuseTimes=3\n";
+        size_t l = rc ? 0 : vless_node_link(&n, buf, sizeof buf);
+        const char *x = l ? strstr(buf, "&extra=") : NULL;
+        check_str("xhttp-extra: a key after a group is outside it",
+                  "&extra=%7B%22xmux%22%3A%7B%22maxConnections%22%3A%222%22%7D%2C%22seqKey%22%3A%22q%22"
+                  "%2C%22xmux%22%3A%7B%22cMaxReuseTimes%22%3A%223%22%7D%7D#x", x ? x : "");
     }
     {
         static char big[2048] = "%7B%22headers%22%3A%7B";

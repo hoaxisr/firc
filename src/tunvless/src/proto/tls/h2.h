@@ -89,33 +89,6 @@ struct h2 {
     uint32_t sid;
 };
 
-/* The browser looks of request headers: xhttp (h2w_go_fields in h2wire.c) and the Upgrade
- * request of ws and httpupgrade (proto/transport/trupgrade.c). One place for both, so the
- * versions cannot differ between transports.
- *
- * THE VERSIONS ARE FIXED, NOT DERIVED FROM THE CLOCK. Xray derives them from the date
- * (common/utils/browser.go), but a router with a wrong clock (common without an RTC battery)
- * would then claim a browser from the future or from years ago, which stands out more than a
- * slightly old version. Update them with the rest of the fingerprint when the ClientHello is
- * updated. */
-#define UA_CHROME_MAJOR "157"
-#define UA_CHROME \
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " \
-    "Chrome/" UA_CHROME_MAJOR ".0.0.0 Safari/537.36"
-#define UA_CH_CHROME \
-    "\"Not-A.Brand\";v=\"99\", \"Google Chrome\";v=\"" UA_CHROME_MAJOR \
-    "\", \"Chromium\";v=\"" UA_CHROME_MAJOR "\""
-#define UA_EDGE UA_CHROME "Edg/" UA_CHROME_MAJOR ".0.0.0"
-#define UA_CH_EDGE \
-    "\"Not-A.Brand\";v=\"99\", \"Microsoft Edge\";v=\"" UA_CHROME_MAJOR \
-    "\", \"Chromium\";v=\"" UA_CHROME_MAJOR "\""
-#define UA_FIREFOX \
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0"
-#define UA_SAFARI \
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) " \
-    "Version/26.6 Safari/605.1.15"
-#define UA_CURL "curl/8.20.0"
-
 /* The room a h2_read caller must give. A TLS record carries up to 16384 bytes, all of which
  * may be DATA body, plus a carried-over header fragment. A smaller buffer would mean
  * H2_ETOOBIG on a perfectly legal frame. */
@@ -137,6 +110,7 @@ struct h2_req {
     size_t fields_n;
     int end_stream, look;
     int64_t body_len;
+    uint8_t packet;
 };
 
 /* Sends the data in DATA frames, all or nothing (H2_EWINDOW); see h2.c. */

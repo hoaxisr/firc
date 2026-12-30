@@ -8,13 +8,13 @@
 #include "scrypto.h"
 #include "hpackread.h"
 
-static const unsigned char go_preface[70] = {
+static const unsigned char want_preface[70] = {
     0x50, 0x52, 0x49, 0x20, 0x2a, 0x20, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x32, 0x2e, 0x30, 0x0d, 0x0a,
     0x0d, 0x0a, 0x53, 0x4d, 0x0d, 0x0a, 0x0d, 0x0a,
     0x00, 0x00, 0x18, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x40, 0x00, 0x00,
-    0x00, 0x05, 0x00, 0x10, 0x00, 0x00, 0x00, 0x06, 0x00, 0xa0, 0x00, 0x00,
-    0x00, 0x00, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x04, 0x00, 0x60, 0x00, 0x00, 0x00, 0x06, 0x00, 0x04, 0x00, 0x00,
+    0x00, 0x00, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0x00, 0x01,
 };
 
 struct rec { size_t off, len; };
@@ -215,10 +215,6 @@ static size_t rec_of(size_t off) {
 
 static int mid(size_t off) { return off < st_n && rv[rec_of(off)].off != off; }
 
-static int cmp_str(const void *a, const void *b) {
-    return strcmp(*(const char *const *)a, *(const char *const *)b);
-}
-
 static void block_done(size_t first, size_t last, size_t n) {
     bv = grow(bv, &bcap, bn + 1, sizeof *bv);
     struct blk *b = &bv[bn++];
@@ -232,11 +228,11 @@ static void block_done(size_t first, size_t last, size_t n) {
     }
     b->nupd = hblk.nupd;
     b->upd0 = hblk.nupd ? hblk.upd[0] : 0;
-    static const char *const want[4] = { ":authority", ":method", ":path", ":scheme" };
+    static const char *const want[4] = { ":method", ":authority", ":scheme", ":path" };
     size_t np = 0;
     int ok = 1;
     const char *nm[HR_MAX];
-    size_t tot = 1;
+    size_t tot = 16;
     for (size_t i = 0; i < hblk.n; i++) {
         nm[i] = hblk.f[i].name;
         tot += strlen(hblk.f[i].name) + 1;
@@ -247,7 +243,6 @@ static void block_done(size_t first, size_t last, size_t n) {
             snprintf(b->method, sizeof b->method, "%s", hblk.f[i].value);
     }
     b->pseudo_ok = ok && np == 4;
-    qsort(nm, hblk.n, sizeof nm[0], cmp_str);
     size_t ft = 1;
     for (size_t i = 0; i < hblk.n; i++) ft += strlen(hblk.f[i].name) + strlen(hblk.f[i].value) + 3;
     b->fields = malloc(ft);
@@ -257,9 +252,10 @@ static void block_done(size_t first, size_t last, size_t n) {
     *fp = '\0';
     b->names = malloc(tot);
     if (!b->names) { fprintf(stderr, "h2tap: out of memory\n"); exit(2); }
-    b->names[0] = '\0';
+    if (fv[first].flags & 0x20) sprintf(b->names, "weight=%u", st[fv[first].off + 9 + (fv[first].flags & 8 ? 5 : 4)]);
+    else strcpy(b->names, "weight=none");
     for (size_t i = 0; i < hblk.n; i++) {
-        if (i) strcat(b->names, " ");
+        strcat(b->names, " ");
         strcat(b->names, nm[i]);
     }
 }
@@ -271,7 +267,7 @@ static void parse_fail(const char *why) {
 
 static void parse(void) {
     if (!rn) parse_fail("no application record");
-    if (st_n < 24 || memcmp(st, go_preface, 24)) parse_fail("no h2 preface");
+    if (st_n < 24 || memcmp(st, want_preface, 24)) parse_fail("no h2 preface");
     size_t p = 24;
     while (p + 9 <= st_n) {
         uint32_t len = get24(st + p);
@@ -347,7 +343,7 @@ static const char *ukind(size_t u) {
 }
 
 static int cmd_check(void) {
-    if (rv[0].len != sizeof go_preface || memcmp(st, go_preface, sizeof go_preface)) {
+    if (rv[0].len != sizeof want_preface || memcmp(st, want_preface, sizeof want_preface)) {
         printf("FAIL rec 0: not the 70 B preface (%zu B)\n", rv[0].len);
         return 1;
     }
@@ -369,7 +365,7 @@ static int cmd_check(void) {
             return 1;
         }
         if (!bv[b].pseudo_ok) {
-            printf("FAIL rec %zu: pseudo order is not :authority :method :path :scheme (%s)\n", bv[b].rec, bv[b].names);
+            printf("FAIL rec %zu: pseudo order is not :method :authority :scheme :path (%s)\n", bv[b].rec, bv[b].names);
             return 1;
         }
         if (bv[b].nupd && bv[b].rec < ack_rec) {
@@ -483,12 +479,12 @@ static int cmd_dump(void) {
     return 0;
 }
 
-static size_t ramp_cap(size_t i) { return i < 13 ? 1186 * (i + 1) : 16384; }
+#define REC_MAX 16384
 
-static int ramp_over(void) {
+static int recs_over(void) {
     for (size_t i = 0; i < rn; i++)
-        if (rv[i].len > ramp_cap(i)) {
-            printf("FAIL rec %zu: %zu over %zu\n", i, rv[i].len, ramp_cap(i));
+        if (rv[i].len > REC_MAX) {
+            printf("FAIL rec %zu: %zu over %d\n", i, rv[i].len, REC_MAX);
             return 1;
         }
     return 0;
@@ -501,18 +497,18 @@ static int cmd_lens(size_t n) {
     return 0;
 }
 
-static int cmd_ramp(void) {
-    if (ramp_over()) return 1;
+static int cmd_recs(void) {
+    if (recs_over()) return 1;
     printf("ok records %zu\n", rn);
     return 0;
 }
 
-static int cmd_ramp_units(void) {
-    if (ramp_over()) return 1;
+static int cmd_rec_units(void) {
+    if (recs_over()) return 1;
     for (size_t u = 0; u < un; u++)
         for (size_t r = rec_of(uv[u].off); r + 1 < rn && rv[r].off + rv[r].len < uv[u].end; r++)
-            if (rv[r].len != ramp_cap(r)) {
-                printf("FAIL rec %zu: cut inside a unit at %zu, cap %zu\n", r, rv[r].len, ramp_cap(r));
+            if (rv[r].len != REC_MAX) {
+                printf("FAIL rec %zu: cut inside a unit at %zu\n", r, rv[r].len);
                 return 1;
             }
     printf("ok records %zu units %zu\n", rn, un);
@@ -538,7 +534,7 @@ static int count_arg(const char *a, size_t *out) {
 
 int main(int argc, char **argv) {
     if (argc < 5 || ((!strcmp(argv[1], "names") || !strcmp(argv[1], "has") || !strcmp(argv[1], "fields")) && argc < 6)) {
-        fprintf(stderr, "usage: h2tap dump|check|first|wu|posts|afterack|names|fields|lens|ramp|ramp-units|has KEYLOG C2S S2C [METHOD|N|TEXT]\n");
+        fprintf(stderr, "usage: h2tap dump|check|first|wu|posts|afterack|names|fields|lens|recs|rec-units|raw|has KEYLOG C2S S2C [METHOD|N|TEXT]\n");
         return 2;
     }
     size_t lens_n = 0;
@@ -552,11 +548,12 @@ int main(int argc, char **argv) {
     decrypt(argv[2], c, cn, s, sn);
     free(c);
     free(s);
+    if (!strcmp(argv[1], "raw")) return fwrite(st, 1, st_n, stdout) != st_n;
     if (!strcmp(argv[1], "lens")) return cmd_lens(lens_n);
-    if (!strcmp(argv[1], "ramp")) return cmd_ramp();
+    if (!strcmp(argv[1], "recs")) return cmd_recs();
     if (!strcmp(argv[1], "has")) return cmd_has(argv[5]);
     parse();
-    if (!strcmp(argv[1], "ramp-units")) return cmd_ramp_units();
+    if (!strcmp(argv[1], "rec-units")) return cmd_rec_units();
     if (!strcmp(argv[1], "check")) return cmd_check();
     if (!strcmp(argv[1], "first")) return cmd_first();
     if (!strcmp(argv[1], "names")) return cmd_names(argv[5]);

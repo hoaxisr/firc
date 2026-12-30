@@ -578,9 +578,9 @@ jobs:
           QC_TEST_TIME_X: 8
         run: |
           set -eu
-          tests="h2match h2muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq tungromatch tunnelmatch \
+          tests="h2match h2muxmatch h1muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq tungromatch tunnelmatch \
                  rtxmatch oooqmatch grpcmatch vlinkmatch ctlmatch nodesmatch ctlnodesmatch tunnamematch xhoptsmatch xmuxmatch tun6match vreqmatch \
-                 scryptomatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch dialmatch probematch xconnmatch \
+                 scryptomatch vencmatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch dialmatch probematch xconnmatch \
                  fmaskmatch fmlinkmatch tscratchmatch gorandmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch \
                  dsygoldenmatch dsyframematch dsyttlmatch dsyflowmatch dsyconfmatch \
                  ctlmapmatch ctlinbmatch ibhsmatch ratelogmatch addr6match tstackmatch qinitmatch dsyqplaymatch dsymemmatch dsycatmatch dsylearnmatch dsycheckmatch dsydescmatch dsyfindmatch dsypinmatch dsyusermatch urlcheckmatch optsmatch bwmemmatch svciomatch svcsharedmatch bwtestmatch"

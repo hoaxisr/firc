@@ -412,7 +412,8 @@ static int wparse(const unsigned char *o, size_t n, int uuid, struct wf *f, int 
     return k;
 }
 
-static unsigned char g_wout[20000];
+static unsigned char g_wout[70000];
+static size_t g_used;
 
 static size_t mk_ch(unsigned char *b) {
     static const unsigned char h[6] = {0x16, 0x03, 0x01, 0x05, 0xc1, 0x01};
@@ -443,7 +444,7 @@ static size_t mk_rec(unsigned char *b, unsigned claim, size_t body) {
     return 5 + body;
 }
 
-static void tls13_seq(unsigned char rb, int may, int sv, const long pads[3], int want_cmd) {
+static void tls13_seq(unsigned char rb, int may, int sv, const long pads[2], int want_cmd) {
     char what[96];
     const char *tag = sv ? (may ? "tls13" : "tls13 may 0") : "tls12";
     static unsigned char d[2048];
@@ -454,37 +455,31 @@ static void tls13_seq(unsigned char rb, int may, int sv, const long pads[3], int
     g_rb = rb;
     finit(&v);
     size_t n = mk_ch(d);
-    int r = vision_wrap(&v, d, n, may, g_wout, sizeof g_wout, &on);
+    int r = vision_wrap(&v, d, n, may, g_wout, sizeof g_wout, &on, &g_used);
     int k = wparse(g_wout, on, 1, f, 4);
     snprintf(what, sizeof what, "wrap %s %02x: CH frame", tag, rb);
     check(what, 1, r == 0 && k == 1 && on == 1478 + 21 + (size_t)pads[0] && f[0].cmd == 0 &&
                    f[0].len == 1478 && f[0].pad == (size_t)pads[0] && !memcmp(g_wout + 21, d, n));
     vision_filter(&v, hs, sh(hs, 0x1301, sv));
     n = mk_fl(d);
-    r = vision_wrap(&v, d, n, may, g_wout, sizeof g_wout, &on);
+    r = vision_wrap(&v, d, n, may, g_wout, sizeof g_wout, &on, &g_used);
     k = wparse(g_wout, on, 0, f, 4);
-    snprintf(what, sizeof what, "wrap %s %02x: Finished frame", tag, rb);
-    check(what, 1, r == 0 && k == 1 && on == 5 + 64 + (size_t)pads[1] && f[0].cmd == 0 &&
-                   f[0].len == 64 && f[0].pad == (size_t)pads[1] && !memcmp(g_wout + 5, d, n));
-    n = mk_get(d);
-    r = vision_wrap(&v, d, n, may, g_wout, sizeof g_wout, &on);
-    k = wparse(g_wout, on, 0, f, 4);
-    snprintf(what, sizeof what, "wrap %s %02x: GET frame command", tag, rb);
+    snprintf(what, sizeof what, "wrap %s %02x: Finished frame command", tag, rb);
     check(what, want_cmd, r == 0 && k == 1 ? f[0].cmd : -1);
-    snprintf(what, sizeof what, "wrap %s %02x: GET frame", tag, rb);
-    check(what, 1, on == 5 + 124 + (size_t)pads[2] && f[0].len == 124 &&
-                   f[0].pad == (size_t)pads[2] && !memcmp(g_wout + 5, d, n));
+    snprintf(what, sizeof what, "wrap %s %02x: Finished frame", tag, rb);
+    check(what, 1, on == 5 + 64 + (size_t)pads[1] && f[0].len == 64 && g_used == 64 &&
+                   f[0].pad == (size_t)pads[1] && !memcmp(g_wout + 5, d, n));
     snprintf(what, sizeof what, "wrap %s %02x: switch and padding", tag, rb);
     check(what, want_cmd == VISION_CMD_DIRECT ? 11 : 10, v.tx_switch + 10 * !v.is_padding);
-    memset(d, 'u', 100);
-    r = vision_wrap(&v, d, 100, may, g_wout, sizeof g_wout, &on);
-    snprintf(what, sizeof what, "wrap %s %02x: plain after", tag, rb);
+    n = mk_get(d);
+    r = vision_wrap(&v, d, n, may, g_wout, sizeof g_wout, &on, &g_used);
+    snprintf(what, sizeof what, "wrap %s %02x: the GET is plain", tag, rb);
     check(what, VISION_PLAIN, r);
 }
 
 /* catches: end on the first frame, direct without the ServerHello, long padding missing on the handshake */
 static void t_wrap_tls13_sequence(void) {
-    static const long p0[3] = {0, 836, 776}, pf[3] = {255, 871, 811};
+    static const long p0[2] = {0, 836}, pf[2] = {255, 871};
     tls13_seq(0x00, 1, 1, p0, VISION_CMD_DIRECT);
     tls13_seq(0xff, 1, 1, pf, VISION_CMD_DIRECT);
     tls13_seq(0x00, 0, 1, p0, VISION_CMD_END);
@@ -492,7 +487,7 @@ static void t_wrap_tls13_sequence(void) {
 
 /* catches: direct for inner TLS 1.2 */
 static void t_wrap_tls12_end(void) {
-    static const long p0[3] = {0, 836, 776};
+    static const long p0[2] = {0, 836};
     tls13_seq(0x00, 1, 0, p0, VISION_CMD_END);
 }
 
@@ -510,7 +505,7 @@ static void plain_counter(int dl, const char *want) {
     size_t w = strlen(want);
     for (size_t i = 0; i < w; i++) {
         if (dl && i == 2) vision_filter(&v, ten, sizeof ten);
-        int r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on);
+        int r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on, &g_used);
         int k = wparse(g_wout, on, i == 0, f, 2);
         if (r != 0 || k != 1 || f[0].pad != 0 || f[0].len != 100 || on != (i ? 105u : 121u) ||
             g_raw_at != on)
@@ -523,7 +518,7 @@ static void plain_counter(int dl, const char *want) {
     snprintf(what, sizeof what, "wrap plain counter%s: pad 0, 121 then 105", dl ? " with downlink" : "");
     check(what, 0, bad);
     snprintf(what, sizeof what, "wrap plain counter%s: plain after", dl ? " with downlink" : "");
-    check(what, VISION_PLAIN, vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on));
+    check(what, VISION_PLAIN, vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on, &g_used));
 }
 
 /* catches: a counter not shared with the downlink, or end one write early or late */
@@ -542,12 +537,12 @@ static void t_wrap_long_by_is_tls(void) {
     g_rb = 0;
     memset(d, 'u', sizeof d);
     finit(&v);
-    int r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on);
+    int r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on, &g_used);
     int k = wparse(g_wout, on, 1, f, 2);
     check("wrap long by is_tls: plain first frame pad 0", 0, r == 0 && k == 1 ? (long)f[0].pad : -1);
     finit(&v);
     vision_filter(&v, ch, mk_ch(ch));
-    r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on);
+    r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on, &g_used);
     k = wparse(g_wout, on, 1, f, 2);
     check("wrap long by is_tls: after a ClientHello pad 800", 800,
           r == 0 && k == 1 ? (long)f[0].pad : -1);
@@ -571,7 +566,7 @@ static void t_wrap_reshape_plain(void) {
         size_t pad = s ? 0 : 255;
         g_rb = s ? 0x00 : 0xff;
         finit(&v);
-        int r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on);
+        int r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on, &g_used);
         int ok = r == 0 && two_frames(d, sizeof d, 1, f, on, 4096, 4096) && f[0].cmd == 0 &&
                  f[1].cmd == 0 && f[0].pad == pad && f[1].pad == pad &&
                  f[1].at - 5 == 16 + 5 + 4096 + pad && on == 2 * 4096 + 26 + 2 * pad;
@@ -592,7 +587,7 @@ static void t_wrap_reshape_at_record(void) {
     vision_filter(&v, hs, sh(hs, 0x1301, 1));
     size_t n = mk_rec(d, 0x0bb3, 2995);
     n += mk_rec(d + n, 0x1443, 5187);
-    int r = vision_wrap(&v, d, n, 1, g_wout, sizeof g_wout, &on);
+    int r = vision_wrap(&v, d, n, 1, g_wout, sizeof g_wout, &on, &g_used);
     check("wrap reshape at record: 8192 B written", 8192, (long)n);
     check("wrap reshape at record: 3000 + 5192, continue then direct, pad 255", 1,
           r == 0 && two_frames(d, n, 1, f, on, 3000, 5192) && f[0].cmd == 0 &&
@@ -610,7 +605,7 @@ static void cut_case(size_t n, long at, size_t c0, size_t c1) {
     memset(d, 'u', sizeof d);
     if (at >= 0) { d[at] = 0x17; d[at + 1] = 0x03; d[at + 2] = 0x03; }
     finit(&v);
-    int r = vision_wrap(&v, d, n, 1, g_wout, sizeof g_wout, &on);
+    int r = vision_wrap(&v, d, n, 1, g_wout, sizeof g_wout, &on, &g_used);
     snprintf(what, sizeof what, "wrap cut: %zu B, record at %ld -> %zu, %zu", n, at, c0, c1);
     check(what, 1, r == 0 && two_frames(d, n, 1, f, on, c0, c1));
 }
@@ -629,7 +624,7 @@ static void t_wrap_cut_bounds(void) {
     g_rb = 0xff;
     memset(d, 'u', sizeof d);
     finit(&v);
-    int r = vision_wrap(&v, d, 8170, 1, g_wout, sizeof g_wout, &on);
+    int r = vision_wrap(&v, d, 8170, 1, g_wout, sizeof g_wout, &on, &g_used);
     int k = wparse(g_wout, on, 1, f, 2);
     check("wrap cut: 8170 B one frame, pad 1, 8192 B", 1,
           r == 0 && k == 1 && f[0].len == 8170 && f[0].pad == 1 && on == 8192 &&
@@ -648,7 +643,7 @@ static void t_wrap_end_break(void) {
     memset(ten, 'u', sizeof ten);
     finit(&v);
     for (int i = 0; i < 5; i++) vision_filter(&v, ten, sizeof ten);
-    int r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on);
+    int r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on, &g_used);
     int k = wparse(g_wout, on, 1, f, 4);
     check("wrap end break: end frame of 4096, pad 0", 1,
           r == 0 && k == 1 && f[0].cmd == VISION_CMD_END && f[0].len == 4096 && f[0].pad == 0);
@@ -657,7 +652,6 @@ static void t_wrap_end_break(void) {
     check("wrap end break: padding over", 0, v.is_padding);
 }
 
-/* catches: completeness judged per buffer after the cut (R2 alone would switch) */
 static void t_wrap_complete_before_cut(void) {
     static unsigned char d[8192];
     unsigned char hs[160], ch[1478];
@@ -670,15 +664,14 @@ static void t_wrap_complete_before_cut(void) {
     vision_filter(&v, hs, sh(hs, 0x1301, 1));
     size_t n = mk_rec(d, 0x0bb3, 2979);
     n += mk_rec(d + n, 0x1443, 5187);
-    int r = vision_wrap(&v, d, n, 1, g_wout, sizeof g_wout, &on);
+    int r = vision_wrap(&v, d, n, 1, g_wout, sizeof g_wout, &on, &g_used);
     check("wrap complete before cut: 2984 + 5192, continue twice", 1,
           n == 8176 && r == 0 && two_frames(d, n, 1, f, on, 2984, 5192) && f[0].cmd == 0 &&
               f[1].cmd == 0);
     check("wrap complete before cut: no switch, still padding", 1, !v.tx_switch && v.is_padding);
 }
 
-/* catches: long padding kept for the buffers after the switching one */
-static void t_wrap_long_reset(void) {
+static void t_wrap_long_to_the_end(void) {
     static unsigned char d[8300];
     unsigned char hs[160], ch[1478];
     struct vision v;
@@ -690,15 +683,15 @@ static void t_wrap_long_reset(void) {
     vision_filter(&v, hs, sh(hs, 0x1301, 1));
     size_t n = mk_rec(d, 0x2003, 8195);
     n += mk_rec(d + n, 0x5f, 95);
-    int r = vision_wrap(&v, d, n, 1, g_wout, sizeof g_wout, &on);
+    int r = vision_wrap(&v, d, n, 1, g_wout, sizeof g_wout, &on, &g_used);
     int k = wparse(g_wout, on, 1, f, 4);
-    check("wrap long reset: 4096, 4096, 108", 1,
+    check("wrap long to the end: 4096, 4096, 108", 1,
           n == 8300 && r == 0 && k == 3 && f[0].len == 4096 && f[1].len == 4096 &&
               f[2].len == 108 && g_raw_at == on && !memcmp(g_wout + f[0].at, d, 4096) &&
               !memcmp(g_wout + f[1].at, d + 4096, 4096) && !memcmp(g_wout + f[2].at, d + 8192, 108));
-    check("wrap long reset: continue, continue, direct", 1,
+    check("wrap long to the end: continue, continue, direct", 1,
           k == 3 && f[0].cmd == 0 && f[1].cmd == 0 && f[2].cmd == VISION_CMD_DIRECT);
-    check("wrap long reset: every pad 0", 1, k == 3 && !f[0].pad && !f[1].pad && !f[2].pad);
+    check("wrap long to the end: pads 0, 0, 792", 1, k == 3 && !f[0].pad && !f[1].pad && f[2].pad == 792);
 }
 
 /* catches: the non-TLS exit always padded short */
@@ -713,7 +706,7 @@ static void t_wrap_end_long(void) {
     finit(&v);
     vision_filter(&v, ch, mk_ch(ch));
     for (int i = 0; i < 5; i++) vision_filter(&v, ten, sizeof ten);
-    int r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on);
+    int r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on, &g_used);
     int k = wparse(g_wout, on, 1, f, 2);
     check("wrap end long: end, pad 800, 921 B", 1,
           r == 0 && k == 1 && f[0].cmd == VISION_CMD_END && f[0].len == 100 && f[0].pad == 800 &&
@@ -729,7 +722,7 @@ static void t_wrap_efit(void) {
     memset(d, 'u', sizeof d);
     finit(&v);
     memcpy(&before, &v, sizeof v);
-    int r = vision_wrap(&v, d, sizeof d, 1, g_wout, 120, &on);
+    int r = vision_wrap(&v, d, sizeof d, 1, g_wout, 120, &on, &g_used);
     check("wrap efit: VISION_EFIT", VISION_EFIT, r);
     check("wrap efit: state unchanged", 0, memcmp(&before, &v, sizeof v));
 }
@@ -743,12 +736,29 @@ static void t_wrap_filter_stops(void) {
     memset(d, 'u', sizeof d);
     sh(d, 0x1301, 1);
     finit(&v);
-    int r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on);
+    int r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on, &g_used);
     check("wrap filter stops: decided in the first slice, counter 0", 1,
           r == 0 && v.filter_left == 0 && v.enable_xtls);
 }
 
-/* catches: an empty record taken as complete */
+static void t_wrap_silent_client(void) {
+    static const unsigned char d[] = "hello";
+    struct vision v;
+    struct wf f[2];
+    size_t on = 0;
+    g_rb = 0;
+    finit(&v);
+    int left = v.filter_left;
+    int r = vision_wrap(&v, d, 0, 1, g_wout, sizeof g_wout, &on, &g_used);
+    int k = wparse(g_wout, on, 1, f, 2);
+    check("wrap silent: one empty continue frame, long padding", 1,
+          r == 0 && k == 1 && f[0].cmd == VISION_CMD_CONTINUE && !f[0].len && f[0].pad >= 900 && f[0].pad < 1400);
+    check("wrap silent: not counted by the filter", left, v.filter_left);
+    r = vision_wrap(&v, d, 5, 1, g_wout, sizeof g_wout, &on, &g_used);
+    k = wparse(g_wout, on, 0, f, 2);
+    check("wrap silent: the data after it without the UUID", 1, r == 0 && k == 1 && f[0].len == 5 && f[0].pad < 256);
+}
+
 static void t_wrap_empty_record(void) {
     static const unsigned char d[11] = {0x17, 0x03, 0x03, 0x00, 0x00,
                                         0x17, 0x03, 0x03, 0x00, 0x01, 0x41};
@@ -759,10 +769,10 @@ static void t_wrap_empty_record(void) {
     g_rb = 0;
     finit(&v);
     vision_filter(&v, hs, sh(hs, 0x1301, 1));
-    int r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on);
+    int r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on, &g_used);
     int k = wparse(g_wout, on, 1, f, 2);
-    check("wrap empty record: continue, no switch", 1,
-          r == 0 && k == 1 && f[0].cmd == VISION_CMD_CONTINUE && !v.tx_switch && v.is_padding);
+    check("wrap empty record: direct and a switch", 1,
+          r == 0 && k == 1 && f[0].cmd == VISION_CMD_DIRECT && v.tx_switch && !v.is_padding);
 }
 
 /* catches: the last record start searched short of the piece's last three bytes */
@@ -776,7 +786,7 @@ static void t_wrap_cut_tail(void) {
     d[100] = 0x17; d[101] = 0x03; d[102] = 0x03;
     d[8189] = 0x17; d[8190] = 0x03; d[8191] = 0x03;
     finit(&v);
-    int r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on);
+    int r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on, &g_used);
     check("wrap cut: records at 100 and 8189 -> 4096, 4096", 1,
           r == 0 && two_frames(d, sizeof d, 1, f, on, 4096, 4096));
 }
@@ -792,7 +802,7 @@ static void t_wrap_long_at_900(void) {
     memset(d, 'u', sizeof d);
     finit(&v);
     vision_filter(&v, ch, mk_ch(ch));
-    int r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on);
+    int r = vision_wrap(&v, d, sizeof d, 1, g_wout, sizeof g_wout, &on, &g_used);
     int k = wparse(g_wout, on, 1, f, 2);
     check("wrap long at 900: short pad 255, 1176 B", 1,
           r == 0 && k == 1 && f[0].len == 900 && f[0].pad == 255 && on == 1176);
@@ -809,7 +819,7 @@ static void efit_late(const char *what, size_t n, int filters, size_t cap) {
     finit(&v);
     for (int i = 0; i < filters; i++) vision_filter(&v, ten, sizeof ten);
     memcpy(&before, &v, sizeof v);
-    int r = vision_wrap(&v, d, n, 1, o, cap, &on);
+    int r = vision_wrap(&v, d, n, 1, o, cap, &on, &g_used);
     check(what, 1, r == VISION_EFIT && on == 0 && !memcmp(&before, &v, sizeof v));
     free(d);
     free(o);
@@ -819,6 +829,144 @@ static void efit_late(const char *what, size_t n, int filters, size_t cap) {
 static void t_wrap_efit_late(void) {
     efit_late("wrap efit: second frame one byte short (8217 of 8218)", 8192, 0, 8217);
     efit_late("wrap efit: end rest one byte short (8312 of 8313)", 8292, 5, 8312);
+}
+
+static size_t put_rec(unsigned char *b, unsigned char type, size_t body) {
+    b[0] = type; b[1] = 3; b[2] = 3;
+    b[3] = (unsigned char)(body >> 8); b[4] = (unsigned char)body;
+    memset(b + 5, 0x5a, body);
+    return 5 + body;
+}
+
+static void seen13(struct vision *v) {
+    unsigned char hs[160], ch[1478];
+    finit(v);
+    vision_filter(v, ch, mk_ch(ch));
+    vision_filter(v, hs, sh(hs, 0x1301, 1));
+    v->need_uuid = 0;
+}
+
+static void ends_at(const char *what, const unsigned char *d, size_t n, const size_t *cuts,
+                    size_t want) {
+    struct vision v;
+    size_t at = 0, content = 0, raw = 0;
+    int last = -1, bad = 0;
+    g_rb = 0;
+    seen13(&v);
+    for (int j = 0; at < n; j++) {
+        size_t take = cuts[j] ? cuts[j] : 65536, on = 0;
+        if (!cuts[j]) j--;
+        if (take > n - at) take = n - at;
+        g_used = 0;
+        int r = vision_wrap(&v, d + at, take, 1, g_wout, sizeof g_wout, &on, &g_used);
+        if (r == VISION_PLAIN) {
+            raw += take;
+        } else if (r) {
+            bad = 1;
+            break;
+        } else {
+            struct wf f[24];
+            int k = wparse(g_wout, on, 0, f, 24);
+            if (k < 1 || g_raw_at != on) { bad = 1; break; }
+            for (int i = 0; i < k; i++) {
+                if (memcmp(g_wout + f[i].at, d + content, f[i].len)) bad = 1;
+                content += f[i].len;
+                last = f[i].cmd;
+            }
+            raw += take - g_used;
+        }
+        at += take;
+    }
+    char t[128];
+    snprintf(t, sizeof t, "%s: padding ends at", what);
+    check(t, (long)want, (long)content);
+    snprintf(t, sizeof t, "%s: with direct, the rest raw", what);
+    check(t, 1, !bad && last == VISION_CMD_DIRECT && content + raw == n && v.tx_switch);
+}
+
+static void t_wrap_ends_on_the_last_record(void) {
+    static unsigned char up[64 + 8 * 16406], down[1684 + 8 * 16406];
+    size_t un = put_rec(up, 0x14, 1), dn = put_rec(down, 0x16, 1679);
+    un += put_rec(up + un, 0x17, 53);
+    for (int i = 0; i < 8; i++) {
+        un += put_rec(up + un, 0x17, 16401);
+        dn += put_rec(down + dn, 0x17, 16401);
+    }
+    ends_at("upload, 64 B first", up, un, (const size_t[]){64, 0}, 64);
+    ends_at("upload, 8 KiB first", up, un, (const size_t[]){8192, 0}, 64);
+    ends_at("upload, 100 B first", up, un, (const size_t[]){100, 0}, 64);
+    ends_at("records cut by every write", down, dn, (const size_t[]){1684, 8192, 16384, 0},
+            1684 + 16406);
+    ends_at("64 KiB writes", down, dn, (const size_t[]){1684, 0}, 1684 + 3 * 16406);
+}
+
+static void walk(const char *what, const unsigned char *d, size_t n, int32_t skip, uint8_t type,
+                 size_t end, int32_t left, uint8_t last) {
+    struct vision v;
+    size_t on = 0, got = 0;
+    struct wf f[4];
+    g_rb = 0;
+    seen13(&v);
+    v.rec_left = skip;
+    v.rec_type = type;
+    int r = vision_wrap(&v, d, n, 1, g_wout, sizeof g_wout, &on, &g_used);
+    int k = r ? -1 : wparse(g_wout, on, 0, f, 4);
+    if (k > 0 && f[k - 1].cmd == VISION_CMD_DIRECT) got = g_used;
+    char t[96];
+    snprintf(t, sizeof t, "walk, %s: end", what);
+    check(t, (long)end, (long)got);
+    snprintf(t, sizeof t, "walk, %s: left", what);
+    check(t, left, v.rec_left);
+    snprintf(t, sizeof t, "walk, %s: type", what);
+    check(t, last, v.rec_type);
+}
+
+static void t_wrap_walk(void) {
+    static unsigned char ad[210], ha[210], b[300];
+    put_rec(ad, 0x17, 100);
+    put_rec(ad + 105, 0x17, 100);
+    put_rec(ha, 0x16, 100);
+    put_rec(ha + 105, 0x17, 100);
+    walk("aligned", ad, 210, 0, 0, 210, 0, 0x17);
+    walk("cut", ad, 155, 0, 0, 105, 55, 0x17);
+    walk("carried data", ad + 60, 150, 45, 0x17, 150, 0, 0x17);
+    walk("carried data, cut", ad + 60, 95, 45, 0x17, 45, 55, 0x17);
+    walk("carried handshake", ha + 60, 150, 45, 0x16, 0, 0, 0x17);
+    walk("inside a record", ad, 50, 80, 0x17, 0, 30, 0x17);
+    walk("handshake", ha, 210, 0, 0, 0, 0, 0x17);
+    walk("cut header", ad, 108, 0, 0, 105, -1, 0);
+    memcpy(b, "GET / HTTP/1.1\r\n\r\n", 18);
+    walk("not tls", b, 18, 0, 0, 0, -1, 0);
+    memcpy(b, ad, 105);
+    memcpy(b + 105, "GET / HTTP/1.1\r\n\r\n", 18);
+    walk("garbage after a record", b, 123, 0, 0, 0, -1, 0);
+}
+
+static void t_wrap_rest_behind_end(void) {
+    static unsigned char d[9105];
+    struct vision v;
+    struct wf f[4];
+    size_t on = 0;
+    size_t n = put_rec(d, 0x17, 9000);
+    memcpy(d + n, "\x17\x03\x03\x40\x00", 5);
+    memset(d + n + 5, 'r', 95);
+    g_rb = 0;
+    seen13(&v);
+    int r = vision_wrap(&v, d, n + 100, 0, g_wout, sizeof g_wout, &on, &g_used);
+    int k = wparse(g_wout, on, 0, f, 4);
+    check("wrap rest behind end: 4096, 4096, 813, the last is end", 1,
+          r == 0 && k == 3 && f[0].len == 4096 && f[1].len == 4096 && f[2].len == 813 &&
+              f[0].cmd == 0 && f[1].cmd == 0 && f[2].cmd == VISION_CMD_END);
+    check("wrap rest behind end: 100 B unframed", 1,
+          on - g_raw_at == 100 && !memcmp(g_wout + g_raw_at, d + n, 100));
+    check("wrap rest behind end: all used, no switch", 1, g_used == n + 100 && !v.tx_switch);
+    struct vision before;
+    seen13(&v);
+    memcpy(&before, &v, sizeof v);
+    size_t full = on;
+    r = vision_wrap(&v, d, n + 100, 0, g_wout, full - 1, &on, &g_used);
+    check("wrap rest behind end: one byte short leaves the state", 1,
+          r == VISION_EFIT && !memcmp(&before, &v, sizeof v));
 }
 
 int main(void) {
@@ -844,14 +992,18 @@ int main(void) {
     t_wrap_cut_bounds();
     t_wrap_end_break();
     t_wrap_complete_before_cut();
-    t_wrap_long_reset();
+    t_wrap_long_to_the_end();
     t_wrap_end_long();
     t_wrap_efit();
     t_wrap_filter_stops();
+    t_wrap_silent_client();
     t_wrap_empty_record();
     t_wrap_cut_tail();
     t_wrap_long_at_900();
     t_wrap_efit_late();
+    t_wrap_ends_on_the_last_record();
+    t_wrap_walk();
+    t_wrap_rest_behind_end();
 
     unsigned char stream[256];
     const char *msg = "the payload of one Vision frame";

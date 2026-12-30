@@ -42,10 +42,6 @@
  * fixed list of lines, so the result matches Xray also when a node header overrides the browser
  * look.
  *
- * The Chrome version is ours (UA_CHROME in h2.h), not the 151 of the capture: Xray derives it
- * from the date with a CPU-dependent shift, so two Xray clients differ too. The sec-ch-ua line
- * is what Xray would build for our version (h2.h).
- *
  * Where Xray and sing-box differ we follow Xray: Xray-core is the reference for the bytes of
  * VLESS and its transports on the wire. In particular:
  *   - the other looks, picked by a word in the node's own User-Agent (firefox, safari, edge,
@@ -82,6 +78,7 @@
 #include "transport.h"
 #include "fmlink.h"
 #include "trpath.h"
+#include "ua.h"
 
 /* ---- helpers: randomness, base64, SHA-1 ------------------------------------------------ */
 
@@ -251,38 +248,35 @@ static void hm_set_empty(struct hmap *m, const char *k, const char *v) {
 
 enum browser { BR_CHROME, BR_EDGE, BR_FIREFOX, BR_SAFARI, BR_CURL, BR_GOLANG };
 
-/* applyMasqueradedHeaders(header, browser, "ws"), line by line. */
 static void masq_ws(struct hmap *m, enum browser b) {
+    const struct ua_set *u = ua_get(ua_day());
     switch (b) {
     case BR_CHROME:
     case BR_EDGE:
-        hm_set(m, "Sec-CH-UA", b == BR_EDGE ? UA_CH_EDGE : UA_CH_CHROME);
+        hm_set(m, "Sec-CH-UA", b == BR_EDGE ? u->ch_edge : u->ch_chrome);
         hm_set(m, "Sec-CH-UA-Mobile", "?0");
         hm_set(m, "Sec-CH-UA-Platform", "\"Windows\"");
         hm_set(m, "DNT", "1");
-        hm_set(m, "User-Agent", b == BR_EDGE ? UA_EDGE : UA_CHROME);
+        hm_set(m, "User-Agent", b == BR_EDGE ? u->edge : u->chrome);
         hm_set(m, "Accept-Language", "en-US,en;q=0.9");
         break;
     case BR_FIREFOX:
-        hm_set(m, "User-Agent", UA_FIREFOX);
+        hm_set(m, "User-Agent", u->firefox);
         hm_set(m, "DNT", "1");
         hm_set(m, "Accept-Language", "en-US,en;q=0.5");
         break;
     case BR_SAFARI:
-        hm_set(m, "User-Agent", UA_SAFARI);
+        hm_set(m, "User-Agent", u->safari);
         hm_set(m, "Accept-Language", "en-US,en;q=0.9");
         break;
     case BR_GOLANG:
-        /* "Show the net/http default": User-Agent is removed, and http.Request.Write then sets
-         * Go-http-client/1.1 itself; the variant has no headers (return in browser.go). */
         hm_del(m, "User-Agent");
         return;
     case BR_CURL:
-        hm_set(m, "User-Agent", UA_CURL);
+        hm_set(m, "User-Agent", u->curl);
         return;
     }
     hm_set(m, "Sec-Fetch-Mode", "websocket");
-    /* "Safari is NOT web-compliant here!": Safari's Sec-Fetch-Dest differs (browser.go). */
     hm_set(m, "Sec-Fetch-Dest", b == BR_SAFARI ? "websocket" : "empty");
     hm_set(m, "Sec-Fetch-Site", "same-origin");
     hm_set_empty(m, "Cache-Control", "no-cache");

@@ -580,6 +580,41 @@ static void ja4_of(const unsigned char *h, size_t n, char out[40]) {
     snprintf(out, 40, "t13%c%02zu%02zu%s_%s_%s", sni ? 'd' : 'i', cn, ecount, al, hb, hc);
 }
 
+static size_t chrome_ext_set(const struct reality_carrier *car, uint64_t seed, unsigned *t, size_t cap) {
+    unsigned char h[4096];
+    struct reality_state st;
+    size_t n = 0, k, m = 0;
+    setenv("STEER_CIPHER", "aes", 1);
+    prng = seed;
+    g_calls = 0;
+    if (reality_build_hello_carry(&CFG_PQ, &st, car, h, sizeof h, &n) != 0) return 0;
+    k = ext_types(h, n, t, cap);
+    for (size_t i = 0; i < k; i++) if (!is_grease(t[i])) t[m++] = t[i];
+    qsort(t, m, sizeof t[0], cmp_u16);
+    return m;
+}
+
+static int chrome_offers_alps_only_with_h2_or_ech(void) {
+    static const unsigned want[17] = {
+        0x0000, 0x0005, 0x000A, 0x000B, 0x000D, 0x0010, 0x0012, 0x0017, 0x001B,
+        0x0023, 0x002B, 0x002D, 0x0033, 0x44CD, 0xCA34, 0xFE0D, 0xFF01,
+    };
+    unsigned h11[16];
+    memcpy(h11, want, 13 * sizeof want[0]);
+    memcpy(h11 + 13, want + 14, 3 * sizeof want[0]);
+    struct reality_carrier one = { .alpn_http11 = 1 }, ech = { .alpn_http11 = 1, .ech = 1 };
+    int bad[3] = { 0 };
+    for (uint64_t s = 1; s <= 64; s++) {
+        unsigned t[32];
+        bad[0] += chrome_ext_set(NULL, s, t, 32) != 17 || memcmp(t, want, sizeof want);
+        bad[1] += chrome_ext_set(&one, s, t, 32) != 16 || memcmp(t, h11, sizeof h11);
+        bad[2] += chrome_ext_set(&ech, s, t, 32) != 17 || memcmp(t, want, sizeof want);
+    }
+    return verdict(!bad[0], "Chrome with h2: 17 extensions, ALPS among them") +
+           verdict(!bad[1], "Chrome with http/1.1 alone: the same without ALPS") +
+           verdict(!bad[2], "Chrome with http/1.1 alone inside ECH: ALPS stays");
+}
+
 static int chrome_ja4_is_the_references(void) {
     int bad = 0;
     for (uint64_t seed = 1; seed <= 64; seed++) {
@@ -788,6 +823,7 @@ int main(int argc, char **argv) {
     fails += fp_of_reads_firefox_in_any_case();
     fails += ff_carrier_offers_http11_alone();
     fails += ff_p256_redraws_a_refused_scalar();
+    fails += chrome_offers_alps_only_with_h2_or_ech();
     fails += chrome_offers_trust_anchors_as_captured();
     fails += chrome_sigalgs_lead_with_grease_and_mldsa();
     fails += chrome_ech_grease_sizes_as_chrome();

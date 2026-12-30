@@ -24,6 +24,7 @@
 #define STEER_TRANSPORT_H
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 #include <time.h>
 #include <sys/types.h>
 #include "tls13.h"
@@ -168,6 +169,7 @@ struct xh_side {
      * built without the node at hand, and each needs padding: the server checks it on EVERY
      * request, not only the first. */
     uint16_t pad_from, pad_to;
+    uint8_t plain;
 };
 
 struct xconn;
@@ -194,13 +196,14 @@ struct xh_flow {
     struct xm_client *cl, *cl_dl, *cl_post;
     struct xm_mgr *mgr, *mgr_dl;
     struct xconn *wait, *post_x, *hold[2];
-    struct transport *wnext, *bnext, *hnext[2];
+    struct xl *own[2];
+    struct transport *wnext, *bnext, *vnext, *hnext[2];
     struct xc_q bat;
     size_t bres, blim;
     uint64_t post_at, bw_at, wait_until, feed_seq;
     uint32_t feed;
     int end;
-    uint8_t wait_n, shared, post_dec, post_wait, blisted, bstarved, wrote, again, get_wait, redo_n;
+    uint8_t wait_n, shared, post_dec, post_wait, blisted, bstarved, wrote, again, get_wait, redo_n, venc, solo;
     uint16_t owner;
 };
 
@@ -211,7 +214,6 @@ struct xh_state {
     struct xconn *priv[2];
     int err;
     int wait_ms;
-    int loop;
     int (*stop)(void *u);
     void *stop_u;
     uint64_t until_ms;
@@ -338,7 +340,6 @@ struct transport_ops {
      * larger than that fails with H2_EWINDOW. NULL: no limit (tcp, ws, httpupgrade: the socket
      * buffer). */
     long (*room)(struct transport *t);
-    int  (*due)(struct transport *t, uint64_t now_ms, int *next_ms);
 };
 
 /* Security, the link's security= field. The kinds differ only in the handshake (see the head). */
@@ -371,8 +372,15 @@ struct transport {
 
 /* VLESS encryption (trvenc.c): a handshake over the open transport, then AEAD records in place of
  * its transport_write/read. transport_open calls it when the node has encryption set. */
+static inline int tr_plain(const char *security) { return !security || !strcmp(security, "none"); }
+
 struct venc;
+#define VENC_NEEDS_DATA (-1)
+#define VENC_NEEDS_ROOM (-2)
 int tr_venc_open(struct transport *t, const struct tr_node *n, int timeout_s);
+int tr_venc_start(struct transport *t, const struct tr_node *n);
+int tr_venc_step(struct transport *t, uint64_t now_ms, int *next_ms);
+int tr_venc_timeout(struct transport *t);
 int tr_venc_write(struct transport *t, const unsigned char *d, size_t n);
 int tr_venc_read(struct transport *t, unsigned char *d, size_t cap, size_t *got);
 int tr_venc_pending(const struct transport *t);
@@ -393,8 +401,6 @@ int transport_read(struct transport *t, unsigned char *d, size_t cap, size_t *go
  * gives the client by it, so the client sends what the node can take instead of finding out by
  * retransmission timeouts (see dialer_ops.room). */
 long transport_room(struct transport *t);
-
-int transport_whole_writes(const struct transport *t);
 
 /* Read WITHOUT AN EXTRA COPY where the transport allows it (transport_ops.zc).
  *
@@ -578,7 +584,6 @@ static inline uint64_t tr_mono_ms(void) {
 }
 void transport_set_loop(struct transport *t);
 int transport_full(const struct transport *t, int udp);
-int transport_up_fd(const struct transport *t);
 int transport_due(struct transport *t, uint64_t now_ms, int *next_ms);
 long transport_mask_room(struct transport *t);
 

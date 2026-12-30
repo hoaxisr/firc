@@ -97,14 +97,8 @@ int reality_build_hello(const struct reality_cfg *cfg, struct reality_state *st,
  * The Hello with car == NULL is pinned byte for byte by tests/hellofreeze.c; a field left at
  * zero does not change it. */
 struct reality_carrier {
-    /* Offer ONLY http/1.1 in ALPN instead of the usual "h2, http/1.1"; used by ws and
-     * httpupgrade, as Xray does (its UConn.WebsocketHandshakeContext over uTLS).
-     *
-     * With h2 offered first, a WebSocket endpoint (e.g. behind Cloudflare) picks h2, and our
-     * HTTP/1.1 Upgrade is garbage to it: the node sent an HTTP/2 preface before our request and
-     * closed the connection. WebSocket over HTTP/2 exists (RFC 8441), but it is a separate
-     * protocol for the same result. */
     int alpn_http11;
+    int ech;
     int alpn_h3;
     int empty_session_id;
     const unsigned char *quic_tp;

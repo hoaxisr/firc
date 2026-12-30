@@ -12,7 +12,9 @@
 
 #include "xconn.h"
 #include "fmlink.h"
+#include "h1mux.h"
 #include "osrand.h"
+#include "sockmark.h"
 #include "tscratch.h"
 
 #define XC_NONE    UINT16_MAX
@@ -21,7 +23,7 @@
 #define XC_REC_OVER 22
 #define XC_REFUSED_STREAM 7
 
-_Static_assert(TLS13_MAX_PLAIN <= XC_CHUNK, "a TLS record's plaintext fits one chunk");
+_Static_assert(TLS13_MAX_PLAIN == XC_CHUNK, "a full chunk is a full TLS record");
 
 struct xc_chunk {
     struct xc_chunk *next;
@@ -37,8 +39,8 @@ static __thread struct xc_host g_host;
 
 static __thread uint32_t g_pend_max = XC_PEND_MAX;
 static __thread int64_t g_held;
-static __thread uint32_t g_soft = XC_RX_BUDGET, g_hard = XC_RX_HARD, g_resume = XC_RX_RESUME;
-static __thread unsigned g_wh_n, g_paused_n;
+static __thread uint32_t g_soft = XC_RX_BUDGET, g_hard = XC_RX_HARD, g_resume = XC_RX_RESUME(XC_RX_HARD);
+static __thread unsigned g_wh_n, g_paused_n, g_starved_n;
 static __thread uint64_t g_since_ms, g_try_ms, g_now_ms;
 static __thread size_t g_queued, g_pend;
 static __thread struct xc_chunk *g_free;
@@ -209,15 +211,33 @@ static void wake(struct xconn *x, struct xc_st *e, unsigned what, int rc) {
 
 static void held_add(struct xconn *x, int64_t n) {
     x->held_n += n;
-    if (x->shared) g_held += n;
+    if (x->shared && !x->h2.h1) g_held += n;
 }
 
-static int bounded(const struct xconn *x) { return x->shared && !x->discard; }
+static void hot(struct xconn *x) {
+    if (x->ud && g_host.hot) g_host.hot(x->ud);
+}
+
+static int bounded(const struct xconn *x) { return x->shared && !x->discard && !x->h2.h1; }
 
 static void wh_drop(struct xc_st *e) {
     if (!e->withheld) return;
     e->withheld = 0;
     g_wh_n--;
+}
+
+static void starve(struct xconn *x, struct xc_st *e) {
+    if (e->starved) return;
+    e->starved = 1;
+    x->starved_n++;
+    g_starved_n++;
+}
+
+static void unstarve(struct xconn *x, struct xc_st *e) {
+    if (!e->starved) return;
+    e->starved = 0;
+    x->starved_n--;
+    g_starved_n--;
 }
 
 static struct xc_st *ent(const struct xs *s) {
@@ -353,6 +373,7 @@ static void ent_free(struct xconn *x, struct xc_st *e) {
     pend_drop(x, e);
     rx_drop(x, e);
     wh_drop(e);
+    unstarve(x, e);
     unmap(x, e);
     memset(e, 0, sizeof *e);
     e->h2slot = XC_NONE;
@@ -414,7 +435,7 @@ static int x_emit(void *arg, const unsigned char *d, size_t n, int64_t gap) {
     c->gap = gap;
     c->pay = XC_PIECE_COST;
     x->q_pay += XC_PIECE_COST;
-    if (x->counted) g_queued += XC_PIECE_COST;
+    if (x->shared) g_queued += XC_PIECE_COST;
     q_link(&x->out, c);
     return 0;
 }
@@ -432,7 +453,7 @@ static int masked(struct xconn *x, const unsigned char *d, size_t n, uint32_t pt
     }
     size_t over = x->out.n - had > n ? x->out.n - had - n : 0;
     x->q_pay += over;
-    if (x->counted) g_queued += over;
+    if (x->shared) g_queued += over;
     x->out.tail->pt += pt;
     x->out.tail->pay += x->stage_pay + over;
     x->out.tail->ctl += x->stage_ctl;
@@ -496,18 +517,12 @@ static int x_out(void *ctx, const unsigned char *d, size_t n, unsigned flags) {
     while (n) {
         if (!x->stage && !(x->stage = chunk_get())) return H2_EIO;
         struct xc_chunk *c = x->stage;
-        size_t lim = x->link.plain ? XC_CHUNK : tls13_plain_cap(&x->link.tls);
-        if (c->len >= lim) {
-            int rc = seal(x);
-            if (rc) return rc;
-            continue;
-        }
-        size_t k = lim - c->len < n ? lim - c->len : n;
+        size_t k = XC_CHUNK - c->len < n ? XC_CHUNK - c->len : n;
         memcpy(c->d + c->len, d, k);
         c->len += (uint32_t)k;
         d += k;
         n -= k;
-        if (c->len == lim) {
+        if (c->len == XC_CHUNK) {
             int rc = seal(x);
             if (rc) return rc;
         }
@@ -522,7 +537,7 @@ static int x_out(void *ctx, const unsigned char *d, size_t n, unsigned flags) {
     x->q_pay += p;
     x->q_ctl += cn;
     if (x->q_ctl >= XC_CTL_HOLD) h2m_hold(&x->h2, 1);
-    if (x->counted) g_queued += p;
+    if (x->shared) g_queued += p;
     return (flags & H2M_END) && !x->link.plain ? seal(x) : 0;
 }
 
@@ -689,6 +704,7 @@ static void pause_link(struct xconn *x) {
 
 static void unpause(struct xconn *x) {
     if (!x->paused) return;
+    hot(x);
     x->paused = 0;
     g_paused_n--;
     x->last_rx_ms = x->now_ms;
@@ -711,6 +727,7 @@ static void budget(void) {
             struct xc_st *e = &y->st[i];
             if (!e->used || !e->withheld) continue;
             wh_drop(e);
+            hot(y);
             if (y->state != XC_LIVE || y->h2.dead) continue;
             h2m_stream_flush(&y->h2, e->h2slot != XC_NONE ? e->h2slot : UINT16_MAX, e->in.sid ? &e->in : NULL);
         }
@@ -719,7 +736,7 @@ static void budget(void) {
 }
 
 struct xconn *xconn_new(const struct tr_node *n, int64_t keepalive_s, int shared) {
-    return xconn_new_conf(n, keepalive_s, shared, &H2M_GO);
+    return xconn_new_conf(n, keepalive_s, shared, &H2M_CHROMIUM);
 }
 
 struct xconn *xconn_new_conf(const struct tr_node *n, int64_t keepalive_s, int shared, const struct h2m_conf *c) {
@@ -730,14 +747,66 @@ struct xconn *xconn_new_conf(const struct tr_node *n, int64_t keepalive_s, int s
     x->node = *n;
     x->link.fd = -1;
     x->state = XC_DIALING;
-    x->shared = x->counted = shared ? 1 : 0;
+    x->shared = shared ? 1 : 0;
     x->keepalive_ms = keepalive_s == 0 ? XC_KEEPALIVE_MS : keepalive_s < 0 ? -1 : keepalive_s * 1000;
+    x->ping_wait_ms = XC_PING_TIMEOUT_MS;
     for (unsigned i = 0; i < H2M_STREAMS; i++) x->map[i] = XC_NONE;
     if (x->shared) g_links++;
     return x;
 }
 
+void h2m_conf_of(const struct xh_h2 *p, struct h2m_conf_own *o) {
+    uint32_t table = (uint32_t)p->table, frame = (uint32_t)p->frame;
+    int32_t conn = (int32_t)p->conn, stream = (int32_t)p->stream;
+    o->c = H2M_CHROMIUM;
+    int32_t conn_max = 65535 + (int32_t)o->c.conn_inc;
+    if (!frame) frame = o->c.frame_in;
+    else if (frame < o->c.frame_in || frame > 16777215) frame = 1048576;
+    if (stream >= 1 && stream < o->c.stream_win) {
+        o->c.stream_win = stream;
+        o->c.hold_stream = stream / 2 - stream / 64;
+    }
+    if (conn >= 65535) {
+        o->c.conn_inc = (uint32_t)((conn < conn_max ? conn : conn_max) - 65535);
+        o->c.hold_conn = 0;
+        o->c.arrival = 0;
+    }
+    uint8_t n = 0;
+    for (uint8_t i = 0; i < H2M_CHROMIUM.set_n; i++) {
+        o->id[n] = H2M_CHROMIUM.set_id[i];
+        o->val[n] = H2M_CHROMIUM.set_val[i];
+        if (o->id[n] == 1 && table) o->val[n] = table;
+        if (o->id[n] == 4) o->val[n] = (uint32_t)o->c.stream_win;
+        n++;
+        if (o->id[n - 1] != 4 || frame == o->c.frame_in) continue;
+        o->id[n] = 5;
+        o->val[n++] = frame;
+    }
+    o->c.frame_in = frame;
+    o->c.set_id = o->id;
+    o->c.set_val = o->val;
+    o->c.set_n = n;
+}
+
+static int64_t ms_of(int64_t ns) { return ns < 1000000000 ? 1000 : ns / 1000000; }
+
+void xconn_params(struct xconn *x, const struct xh_h2 *p) {
+    h2m_conf_of(p, &x->h2own);
+    x->h2c = &x->h2own.c;
+    if (p->ping_ns > 0) x->keepalive_ms = ms_of(p->ping_ns);
+    if (p->ping_wait_ns > 0) x->ping_wait_ms = ms_of(p->ping_wait_ns);
+    if (p->write_ns > 0) x->write_ms = ms_of(p->write_ns);
+}
+
 void xconn_discard(struct xconn *x) { x->discard = 1; }
+
+static int http1(const char *security, const char *alpn) {
+    if (tr_plain(security)) return 1;
+    if (!strcmp(security, "reality") || !alpn) return 0;
+    return !strcmp(alpn, "h2") ? 0 : !*alpn || !strcmp(alpn, "http/1.1") ? 1 : TR_ENOH2;
+}
+
+int (*xc_http1)(const char *security, const char *alpn) = http1;
 
 int xconn_start(struct xconn *x) {
     if (x->state != XC_DIALING || x->link.fd < 0) return H2_EPROTO;
@@ -751,9 +820,10 @@ int xconn_start(struct xconn *x) {
         if (os_rand_seed(sb, sizeof sb)) memset(sb, 0x5a, sizeof sb);
         uint64_t seed = 0;
         for (size_t i = 0; i < sizeof sb; i++) seed = seed << 8 | sb[i];
-        rc = h2m_start_conf(&x->h2, &cb, x->h2c, seed);
+        int h1 = x->h2c->browser ? xc_http1(x->node.security, x->link.tls.alpn) : 0;
+        rc = h1 < 0 ? h1 : h1 ? h1m_start(&x->h2, &cb, x->h2c) : h2m_start_conf(&x->h2, &cb, x->h2c, seed);
         x->in_dial = 0;
-        if (!rc) rc = tr_link_write(&x->link, x->pre, x->pre_n);
+        if (!rc && x->pre_n) rc = tr_link_write(&x->link, x->pre, x->pre_n);
         if (rc) {
             h2m_free(&x->h2);
             tr_link_close(&x->link);
@@ -806,6 +876,8 @@ int xconn_adopt(struct xconn *x, uint64_t now_ms) {
     }
     if (x->shared) setsockopt(x->link.fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &(int){ XC_NOTSENT }, sizeof(int));
     x->state = XC_LIVE;
+    if (x->shared && x->h2.h1)
+        sock_silence(x->link.fd, g_host.silence_s > 0 ? g_host.silence_s : (int)(x->keepalive_ms / 1000));
     x->now_ms = x->last_rx_ms = x->idle_since_ms = g_now_ms = now_ms;
     list_add(x);
     return 0;
@@ -817,6 +889,7 @@ static void pend_kick(void);
 static void fail_in(struct xconn *x, int err) {
     if (x->state == XC_DEAD) return;
     if (!err) err = TR_EIO;
+    if (err == TR_ECLOSED && x->state == XC_LIVE) h2m_eof(&x->h2);
     for (uint16_t i = 0; i < x->st_cap; i++) {
         struct xc_st *e = &x->st[i];
         if (!e->used) continue;
@@ -837,7 +910,7 @@ static void fail_in(struct xconn *x, int err) {
         x->stage = NULL;
     }
     q_clear(&x->out);
-    if (x->counted) g_queued -= x->q_pay;
+    if (x->shared) g_queued -= x->q_pay;
     x->q_pay = x->stage_pay = 0;
     x->q_ctl = x->stage_ctl = 0;
     if (x->paused) {
@@ -846,7 +919,7 @@ static void fail_in(struct xconn *x, int err) {
     }
     x->state = XC_DEAD;
     x->rc = err;
-    if (x->counted) {
+    if (x->shared) {
         low_water();
         pend_kick();
     }
@@ -880,8 +953,10 @@ static int buffered(const struct xconn *x) {
     return (!x->link.plain && tls13_has_record(&x->link.tls)) || fm_pending(x->link.tls.fm);
 }
 
+static int h1_full(const struct xconn *x) { return x->h2.h1 && x->held_n >= XC_H1_HOLD && !buffered(x); }
+
 static int at_ceiling(const struct xconn *x) {
-    return bounded(x) && g_held >= (int64_t)g_hard && !buffered(x);
+    return h1_full(x) || (bounded(x) && g_held >= (int64_t)g_hard && !buffered(x));
 }
 
 static int read_pass(struct xconn *x, uint64_t now) {
@@ -924,6 +999,7 @@ static int read_pass(struct xconn *x, uint64_t now) {
 }
 
 static int read_shared(struct xconn *x, uint64_t now) {
+    if (h1_full(x)) return 0;
     if (bounded(x) && g_held >= (int64_t)g_hard) {
         pause_link(x);
         return 0;
@@ -949,17 +1025,18 @@ static int read_one(struct xconn *x) {
     return n ? feed(x, body, n) : 0;
 }
 
-static void low_water(void) {
-    for (struct xconn *y = g_list; y; y = y->next) {
-        if (y->q_pay >= XC_OUT_LOW) continue;
-        for (uint16_t i = 0; i < y->st_cap; i++) {
-            struct xc_st *e = &y->st[i];
-            if (e->used && e->starved && !e->ended) {
-                e->starved = 0;
-                wake(y, e, XW_ROOM, 0);
-            }
-        }
+static void low_one(struct xconn *y) {
+    if (y->q_pay >= XC_OUT_LOW) return;
+    for (uint16_t i = 0; y->starved_n && i < y->st_cap; i++) {
+        struct xc_st *e = &y->st[i];
+        if (!e->used || !e->starved) continue;
+        unstarve(y, e);
+        if (!e->ended) wake(y, e, XW_ROOM, 0);
     }
+}
+
+static void low_water(void) {
+    for (struct xconn *y = g_list; y && g_starved_n; y = y->next) low_one(y);
 }
 
 static void release(struct xconn *x) {
@@ -978,7 +1055,7 @@ static void pend_kick(void) {
     if (!g_pend || g_kicking) return;
     g_kicking = 1;
     for (struct xconn *y = g_list; y; y = y->next) {
-        if (y->state != XC_LIVE || !pend_flush(y) || y->state != XC_LIVE) continue;
+        if (y->state != XC_LIVE || !y->pend_n || !pend_flush(y) || y->state != XC_LIVE) continue;
         int rc = seal(y);
         if (rc) fail_in(y, rc);
         else flush_in(y);
@@ -1017,6 +1094,7 @@ static int flush_in(struct xconn *x) {
             }
             h->off += (uint32_t)w;
             x->out.n -= (size_t)w;
+            x->wr_ms = 0;
             if (h->off < h->len) continue;
         }
         x->out.head = h->next;
@@ -1025,7 +1103,7 @@ static int flush_in(struct xconn *x) {
         x->q_pay -= h->pay;
         x->out_n += h->pay;
         x->q_ctl -= h->ctl;
-        if (x->counted) g_queued -= h->pay;
+        if (x->shared) g_queued -= h->pay;
         if (h->gap > 0) {
             if (!now) now = tr_mono_ms();
             x->out_due = now + (uint64_t)h->gap;
@@ -1043,7 +1121,8 @@ static int flush_in(struct xconn *x) {
     if ((rc = check_dead(x, 0))) return rc;
     if (done) pend_kick();
     if (x->state != XC_LIVE) return x->state == XC_DEAD ? x->rc : 0;
-    if (x->counted) low_water();
+    if (done && x->shared) low_water();
+    else if (x->shared) low_one(x);
     return 0;
 }
 
@@ -1071,7 +1150,7 @@ int xconn_due(struct xconn *x, uint64_t now_ms) {
     return w > INT32_MAX ? INT32_MAX : (int)w;
 }
 
-int xconn_wants_in(const struct xconn *x) { return x->state == XC_LIVE && !x->paused; }
+int xconn_wants_in(const struct xconn *x) { return x->state == XC_LIVE && !x->paused && !h1_full(x); }
 
 int xconn_wants_out(const struct xconn *x) {
     return x->state == XC_LIVE && has_out(x) && (!x->out_due || tr_mono_ms() >= x->out_due);
@@ -1080,9 +1159,10 @@ int xconn_wants_out(const struct xconn *x) {
 int xconn_io(struct xconn *x, uint32_t ev, uint64_t now_ms) {
     if (x->state == XC_DEAD) return x->rc;
     if (x->state != XC_LIVE) return H2_EPROTO;
+    hot(x);
     x->now_ms = g_now_ms = now_ms;
     int rc = 0;
-    if (x->paused && (ev & (EPOLLHUP | EPOLLERR))) {
+    if ((x->paused || h1_full(x)) && (ev & (EPOLLHUP | EPOLLERR))) {
         rc = TR_EIO;
         fail_in(x, rc);
     } else if (!x->paused && (ev & (EPOLLIN | EPOLLHUP | EPOLLERR))) {
@@ -1123,6 +1203,7 @@ static int stall_reset(uint64_t now) {
             be = e;
         }
     if (!be) return 0;
+    hot(bx);
     if (bx->state == XC_LIVE && be->h2slot != XC_NONE) {
         h2m_reset(&bx->h2, be->h2slot, XC_CANCEL);
         unmap(bx, be);
@@ -1142,12 +1223,19 @@ int xconn_tick(struct xconn *x, uint64_t now_ms) {
     if (x->state == XC_DEAD) return x->rc;
     if (x->state != XC_LIVE) return 0;
     x->now_ms = g_now_ms = now_ms;
+    if (x->write_ms && !x->h2.h1 && has_out(x)) {
+        if (!x->wr_ms) x->wr_ms = now_ms;
+        if (now_ms >= x->wr_ms + (uint64_t)x->write_ms) {
+            xconn_fail(x, TR_EIO);
+            return TR_EIO;
+        }
+    }
     if (x->h2.ping_out && !x->paused) {
-        if (now_ms >= x->ping_at_ms + XC_PING_TIMEOUT_MS) {
+        if (now_ms >= x->ping_at_ms + (uint64_t)x->ping_wait_ms) {
             xconn_fail(x, XC_EPING);
             return XC_EPING;
         }
-    } else if (!x->h2.ping_out && !x->paused && x->keepalive_ms >= 0 &&
+    } else if (!x->h2.h1 && !x->h2.ping_out && !x->paused && x->keepalive_ms >= 0 &&
                now_ms >= x->last_rx_ms + (uint64_t)x->keepalive_ms) {
         unsigned char op[8];
         if (os_rand_seed(op, sizeof op)) memset(op, 0x5a, sizeof op);
@@ -1177,6 +1265,7 @@ void xconn_free(struct xconn *x) {
         q_clear(&e->rx);
         held_add(x, -(int64_t)n);
         wh_drop(e);
+        unstarve(x, e);
     }
     if (x->paused) {
         x->paused = 0;
@@ -1185,13 +1274,13 @@ void xconn_free(struct xconn *x) {
     free(x->st);
     if (x->stage) chunk_put(x->stage);
     q_clear(&x->out);
-    if (x->counted) g_queued -= x->q_pay;
+    if (x->shared) g_queued -= x->q_pay;
     h2m_free(&x->h2);
     tr_link_close(&x->link);
-    int shared = x->shared, counted = x->counted;
+    int shared = x->shared;
     free(x);
     if (shared && g_links && !--g_links) free_list_drop();
-    if (counted) {
+    if (shared) {
         low_water();
         pend_kick();
         budget();
@@ -1206,7 +1295,7 @@ static int ent_new(struct xconn *x, uint16_t *idx) {
             return 0;
         }
     if (x->st_cap >= XC_ENTRIES) return H2_EFULL;
-    uint16_t cap = x->st_cap ? (uint16_t)(x->st_cap * 2) : XC_ST_FIRST;
+    uint16_t cap = x->st_cap ? (uint16_t)(x->st_cap * 2) : x->h2.h1 ? 2 : XC_ST_FIRST;
     struct xc_st *st = realloc(x->st, cap * sizeof *st);
     if (!st) return H2_EFULL;
     memset(st + x->st_cap, 0, (size_t)(cap - x->st_cap) * sizeof *st);
@@ -1229,6 +1318,7 @@ static int open_any(struct xconn *x, const struct h2_req *r, const struct h2_fie
     uint16_t hs = XC_NONE;
     rc = r ? h2m_open(&x->h2, r, &hs) : h2m_open_fields(&x->h2, f, n, &hs);
     if (rc) return check_dead(x, rc);
+    hot(x);
     struct xc_st *e = &x->st[idx];
     memset(e, 0, sizeof *e);
     e->used = 1;
@@ -1285,14 +1375,14 @@ static long q_free(const struct xconn *x) {
     return q < XC_OUT_HIGH ? (XC_OUT_HIGH - q) / (long)fm_grow(x->link.tls.fm) : 0;
 }
 
-static long admit(const struct xconn *x, uint16_t owner, struct xc_st *e) {
+static long admit(struct xconn *x, uint16_t owner, struct xc_st *e) {
     long free_q = q_free(x);
     long c = h2m_conn_room(&x->h2) - (long)x->pend_n;
     if (c < 0) c = 0;
     long a = (c < free_q ? c : free_q) / (long)uploaders(x, owner);
     if (a >= XC_MSS) return a;
     if (free_q < c) {
-        e->starved = 1;
+        starve(x, e);
         return fm_grow(x->link.tls.fm) > 1 ? 0 : XC_MSS;
     }
     e->win_wait = 1;
@@ -1317,7 +1407,7 @@ long xs_room(const struct xs *s) {
     if (x->q_pay >= XC_OUT_HIGH || g_queued >= XC_LOOP_CAP) {
         if (!e->pend.n && e->mark <= x->out_n && x->q_pay < XC_OUT_HIGH + XC_OUT_LOW && w >= XC_MSS)
             return XC_MSS;
-        e->starved = 1;
+        starve(x, e);
         return 0;
     }
     long a = admit(x, e->owner, e), u = (long)uploaders(x, e->owner);
@@ -1342,22 +1432,12 @@ int xc_lets_in(const struct xconn *x) {
     return (int64_t)h2m_conn_room(&x->h2) * XC_SHARE >= (XC_SHARE + 1) * XC_MSS;
 }
 
-void xconn_count(struct xconn *x) {
-    if (x->counted) return;
-    x->counted = 1;
-    g_queued += x->q_pay;
-}
-
 size_t xc_pend_free(void) { return g_pend < g_pend_max ? g_pend_max - g_pend : 0; }
 
 long xc_post_room(const struct xconn *x, size_t n) {
     if (x->state != XC_LIVE || x->retired || x->h2.goaway || h2m_open_n(&x->h2) >= h2m_cap(&x->h2)) return 0;
-    long iw = x->h2.peer_init_win;
     long c = h2m_conn_room(&x->h2) - (long)x->pend_n;
-    long g = iw < c ? iw : c;
-    long need = n < XC_CHUNK ? (long)n : XC_CHUNK;
-    if (!n || g < need) return 0;
-    return (long)n < iw ? (long)n : iw;
+    return c < (n < XC_CHUNK ? (long)n : XC_CHUNK) ? 0 : (long)n;
 }
 
 static int send_src(const struct xs *s, const unsigned char *d, struct xc_q *q, size_t n, int end) {
@@ -1368,6 +1448,7 @@ static int send_src(const struct xs *s, const unsigned char *d, struct xc_q *q, 
     if (x->state != XC_LIVE) return H2_EPROTO;
     if (e->ended || e->h2slot == XC_NONE) return e->code ? e->code : H2_ERESET;
     if (e->pend_end || (q && n > q->n)) return H2_EPROTO;
+    hot(x);
     long w = x_win(x, e, 0);
     size_t k = n;
     int behind = x->shared && e->pend.n;
@@ -1421,6 +1502,7 @@ int xs_read(const struct xs *s, unsigned char *out, size_t cap, size_t *got) {
         if (x->state == XC_LIVE) flush_in(x);
     }
     if (e->rx.n) {
+        hot(x);
         size_t k = q_pop(&e->rx, out, cap);
         *got = k;
         held_add(x, -(int64_t)k);
@@ -1502,6 +1584,7 @@ void xs_close_code(struct xs *s, uint32_t code) {
     struct xconn *x = s->x;
     s->x = NULL;
     if (!e) return;
+    hot(x);
     int keep = 0;
     if (x->state == XC_LIVE && e->h2slot != XC_NONE) {
         if (e->post && e->local_end && !e->seen) {
@@ -1533,7 +1616,7 @@ static int room_open(const struct xs *s) {
 int xconn_wait_io(struct xconn *x, int wait_ms) {
     if (!x || x->state != XC_LIVE || x->link.fd < 0) return -1;
     if (buffered(x)) return xconn_io(x, EPOLLIN, tr_mono_ms()) ? -1 : 0;
-    struct pollfd p = { .fd = x->link.fd, .events = (short)(POLLIN | (xconn_wants_out(x) ? POLLOUT : 0)) };
+    struct pollfd p = { .fd = x->link.fd, .events = (short)((h1_full(x) ? 0 : POLLIN) | (xconn_wants_out(x) ? POLLOUT : 0)) };
     int gap = xconn_due(x, tr_mono_ms());
     if (gap > 0 && gap < wait_ms) wait_ms = gap;
     int pr = poll(&p, 1, wait_ms > 0 ? wait_ms : 1);

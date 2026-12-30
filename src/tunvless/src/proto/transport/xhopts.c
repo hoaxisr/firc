@@ -8,7 +8,7 @@ struct xh_val { const char *p; size_t n; };
 struct xh_raw {
     struct xh_val sess_id_place, sess_place, sess_id_key, sess_key, table, id_len, seq_place, seq_key,
         data_place, data_key, chunk, method, obfs, pad_key, pad_header, pad_place, pad_method, posts, no_grpc, max_hdr,
-        interval, xm_conc, xm_conns, xm_reuse, xm_reqs, xm_secs, xm_keep;
+        interval, xm_conc, xm_conns, xm_reuse, xm_reqs, xm_secs, xm_keep, h2[7], h2_bad;
 };
 
 static const struct { const char *name; size_t off; } xh_keys[] = {
@@ -39,6 +39,14 @@ static const struct { const char *name; size_t off; } xh_keys[] = {
     { "xmux.hMaxRequestTimes", offsetof(struct xh_raw, xm_reqs) },
     { "xmux.hMaxReusableSecs", offsetof(struct xh_raw, xm_secs) },
     { "xmux.hKeepAlivePeriod", offsetof(struct xh_raw, xm_keep) },
+    { "h2Params.MaxDecoderHeaderTableSize", offsetof(struct xh_raw, h2[0]) },
+    { "h2Params.MaxReadFrameSize", offsetof(struct xh_raw, h2[1]) },
+    { "h2Params.MaxReceiveBufferPerConnection", offsetof(struct xh_raw, h2[2]) },
+    { "h2Params.MaxReceiveBufferPerStream", offsetof(struct xh_raw, h2[3]) },
+    { "h2Params.SendPingTimeout", offsetof(struct xh_raw, h2[4]) },
+    { "h2Params.PingTimeout", offsetof(struct xh_raw, h2[5]) },
+    { "h2Params.WriteByteTimeout", offsetof(struct xh_raw, h2[6]) },
+    { "h2Params.bad", offsetof(struct xh_raw, h2_bad) },
 };
 
 static const struct { const char *name, *alphabet; } xh_tables[] = {
@@ -64,7 +72,7 @@ static int is(struct xh_val v, const char *s) {
 
 static int put(char *dst, size_t cap, struct xh_val v) {
     if (v.n >= cap) return -1;
-    memcpy(dst, v.p, v.n);
+    if (v.n) memcpy(dst, v.p, v.n);
     dst[v.n] = '\0';
     return 0;
 }
@@ -146,6 +154,15 @@ static int xmux(const struct xh_raw *r, struct xm_cfg *x, char *why, size_t why_
         return -1;
     }
     return 0;
+}
+
+static int h2_params(const struct xh_raw *r, struct xh_opts *o, char *why, size_t why_n) {
+    int64_t *dst[7] = { &o->h2.table, &o->h2.frame, &o->h2.conn, &o->h2.stream,
+                        &o->h2.ping_ns, &o->h2.ping_wait_ns, &o->h2.write_ns };
+    for (size_t i = 0; i < 7; i++)
+        if (r->h2[i].n && sint(r->h2[i].p, r->h2[i].n, INT64_MAX, dst[i]))
+            return unsupported(why, why_n, "h2Params", r->h2[i]);
+    return put(o->h2_bad, sizeof o->h2_bad, r->h2_bad) ? unsupported(why, why_n, "h2Params", r->h2_bad) : 0;
 }
 
 static int xm_zero(struct xm_range r) {
@@ -251,7 +268,7 @@ int xh_opts_parse(const char *xhx, const char *mode, uint16_t pad_to, struct xh_
     if (r.interval.n && xm_range(r.interval, &o->interval))
         return unsupported(why, why_n, "scMinPostsIntervalMs", r.interval);
     if (!o->interval.to) o->interval = (struct xm_range){ 30, 30 };
-    if (xmux(&r, &o->xmux, why, why_n)) return -1;
+    if (xmux(&r, &o->xmux, why, why_n) || h2_params(&r, o, why, why_n)) return -1;
 
     struct xh_val sp = r.sess_id_place.n ? r.sess_id_place : r.sess_place;
     const char *sp_name = r.sess_id_place.n ? "sessionIDPlacement" : "sessionPlacement";

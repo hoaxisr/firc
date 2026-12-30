@@ -8,6 +8,7 @@
  * usually shared, and "26 nodes in it, 17 used" must be explained by numbers, not guessed.
  */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -357,12 +358,13 @@ static int xh_token(struct sj *j, char *buf, size_t cap) {
     return i ? 0 : -1;
 }
 
-static int xh_digits(const char *s) {
-    if (!*s) return 0;
-    for (; *s; s++)
-        if (*s < '0' || *s > '9') return 0;
-    return 1;
+static int xh_digits_n(const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (s[i] < '0' || s[i] > '9') return 0;
+    return n > 0;
 }
+
+static int xh_digits(const char *s) { return xh_digits_n(s, strlen(s)); }
 
 static int xh_range_obj(struct sj *j, char *buf, size_t cap) {
     int f = 1, r;
@@ -431,6 +433,69 @@ static int xh_xmux(struct sj *j, struct sl_xh *a) {
     return r == 1 ? 0 : -1;
 }
 
+static const struct { const char *name; char kind; } xh_h2_keys[] = {
+    { "MaxDecoderHeaderTableSize", 'i' }, { "MaxReadFrameSize", 'i' }, { "MaxReceiveBufferPerConnection", 'i' },
+    { "MaxReceiveBufferPerStream", 'i' }, { "SendPingTimeout", 'i' }, { "PingTimeout", 'i' },
+    { "WriteByteTimeout", 'i' }, { "MaxConcurrentStreams", 'n' }, { "MaxEncoderHeaderTableSize", 'n' },
+    { "StrictMaxConcurrentRequests", 'b' }, { "PermitProhibitedCipherSuites", 'b' }, { "CountError", 'f' },
+};
+#define XH_H2_KEYS (sizeof xh_h2_keys / sizeof *xh_h2_keys)
+
+static int json_int(const char *b, size_t n, long long *out) {
+    char v[24], *e;
+    if (!n || n >= sizeof v || !xh_digits_n(b + (*b == '-'), n - (size_t)(*b == '-'))) return -1;
+    memcpy(v, b, n);
+    v[n] = '\0';
+    errno = 0;
+    *out = strtoll(v, &e, 10);
+    return errno ? -1 : 0;
+}
+
+static int xh_h2_params(struct sj *j, struct sl_xh *a) {
+    int f = 1, r;
+    int bad = -1;
+    char k[64], name[80];
+    const char *b = j->p;
+    for (size_t i = 0; i < XH_H2_KEYS; i++) {
+        snprintf(name, sizeof name, "h2Params.%s", xh_h2_keys[i].name);
+        sl_xh_put(a, name, "", 0);
+    }
+    sl_xh_put(a, "h2Params.bad", "", 0);
+    if (!strncmp(j->p, "null", 4)) { j->p += 4; return 0; }
+    if (*j->p != '{') {
+        sj_skip(j);
+        if (j->p == b) return -1;
+        sl_xh_put(a, "h2Params.bad", "h2Params", 8);
+        return 0;
+    }
+    while ((r = sj_obj_key(j, &f, k, sizeof k)) == 0) {
+        size_t i = 0;
+        while (i < XH_H2_KEYS && strcasecmp(k, xh_h2_keys[i].name)) i++;
+        sj_ws(j);
+        b = j->p;
+        sj_skip(j);
+        size_t n = (size_t)(j->p - b);
+        if (!n) return -1;
+        while (n && strchr(" \t\r\n", b[n - 1])) n--;
+        if (i == XH_H2_KEYS || (n == 4 && !memcmp(b, "null", 4))) continue;
+        snprintf(name, sizeof name, "h2Params.%s", xh_h2_keys[i].name);
+        long long v = 0;
+        char num[24] = "";
+        int ok = xh_h2_keys[i].kind == 'f' ? 0
+               : xh_h2_keys[i].kind == 'b' ? (n == 4 && !memcmp(b, "true", 4)) || (n == 5 && !memcmp(b, "false", 5))
+                                           : !json_int(b, n, &v);
+        if (!ok && bad < 0) bad = (int)i;
+        if (!ok || xh_h2_keys[i].kind != 'i') continue;
+        if (v) snprintf(num, sizeof num, "%lld", v);
+        sl_xh_put(a, name, num, strlen(num));
+    }
+    if (bad >= 0) {
+        snprintf(name, sizeof name, "h2Params.%s", xh_h2_keys[bad].name);
+        sl_xh_put(a, "h2Params.bad", name, strlen(name));
+    }
+    return r == 1 ? 0 : -1;
+}
+
 static int xh_dl(struct sj *j, struct xh_set *s, int dl_ok) {
     const char *b = j->p;
     if (!dl_ok) { sj_skip(j); return j->p == b ? -1 : 0; }
@@ -454,6 +519,7 @@ static int xh_obj(struct sj *j, struct xh_set *s, struct xh_set *ex, int *ex_on,
         else if (ex && !strcasecmp(k, "host")) { if (sj_str(j, s->n.http_host, sizeof s->n.http_host)) return -1; }
         else if (!strcasecmp(k, "downloadSettings")) { if (xh_dl(j, s, dl_ok)) return -1; }
         else if (!strcasecmp(k, "xmux")) { if (xh_xmux(j, &s->a)) return -1; }
+        else if (!strcasecmp(k, "h2Params")) { if (xh_h2_params(j, &s->a)) return -1; }
         else if (!strcasecmp(k, "xPaddingBytes") || !strcasecmp(k, "scMaxEachPostBytes")) {
             if (*j->p == '{' ? xh_range_obj(j, v, sizeof v) < 0 : xh_token(j, v, sizeof v)) return -1;
             if (!strcasecmp(k, "xPaddingBytes")) sl_pad_range(&s->n, v); else sl_post_range(&s->n, v);
@@ -544,16 +610,14 @@ static int xray_present(struct sj *j) {
     return 1;
 }
 
-static uint8_t alpn_of(const char *v) {
-    return !strcmp(v, "h3") ? 1 : !strcmp(v, "http/1.1") ? 2 : 0;
-}
+static uint8_t only_h3(const char *v) { return !strcmp(v, "h3"); }
 
 static void xray_alpn(struct sj *j, struct sl_dl *d) {
     char v[64] = "";
     sj_ws(j);
     if (*j->p == '"') {
         sj_str(j, v, sizeof v);
-        d->alpn = alpn_of(v);
+        d->h3 = only_h3(v);
         return;
     }
     if (*j->p != '[') { sj_skip(j); return; }
@@ -565,7 +629,7 @@ static void xray_alpn(struct sj *j, struct sl_dl *d) {
         if (*j->p != '"') { sj_skip(j); d->bad = 1; continue; }
         if (sj_str(j, v, sizeof v)) break;
     }
-    d->alpn = cnt == 1 ? alpn_of(v) : 0;
+    d->h3 = cnt == 1 ? only_h3(v) : 0;
 }
 
 
@@ -2015,14 +2079,14 @@ static int ds_has(const struct yflat *f, const char *k) {
     return 0;
 }
 
-static int clash_alpn(const struct yflat *f, const char *key, uint8_t *code) {
+static int clash_alpn(const struct yflat *f, const char *key, uint8_t *h3) {
     char p[96];
     if (yf_get(f, key)) return -1;
     snprintf(p, sizeof p, "%s.0", key);
     const char *v0 = yf_get(f, p);
     if (!v0) return 0;
     snprintf(p, sizeof p, "%s.1", key);
-    *code = yf_get(f, p) ? 0 : alpn_of(v0);
+    *h3 = yf_get(f, p) ? 0 : only_h3(v0);
     return 1;
 }
 
@@ -2088,7 +2152,7 @@ static void clash_dl(const struct yflat *f, const struct vless_node *main, struc
     int tls = clash_tls((v = ds_get(f, "tls")) ? v : yf_get(f, "tls"));
     if (b->pbk[0] && !tls) d->notls = 1;
     snprintf(b->security, sizeof b->security, "%s", b->pbk[0] ? "reality" : tls ? "tls" : "none");
-    if (clash_alpn(f, DS "alpn", &d->alpn) < 0) d->bad = 1;
+    if (clash_alpn(f, DS "alpn", &d->h3) < 0) d->bad = 1;
     if ((v = ds_get(f, "path"))) sl_set_field(b->path, sizeof b->path, v, strlen(v));
     else memcpy(b->path, main->path, sizeof b->path);
     if ((v = ds_get(f, "host"))) sl_set_field(b->http_host, sizeof b->http_host, v, strlen(v));

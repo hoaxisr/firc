@@ -34,12 +34,8 @@
 
 #define H2_PREFACE_LEN (24 + 9 + 12 + 9 + 4)
 
-#define H2W_GO_PREFACE_LEN 70
-#define H2M_STREAM_WIN  4194304
-#define H2M_CONN_INC    1073741824
 #define H2M_MIN_REFRESH 4096
 #define H2M_FRAME_IN    1048576
-#define H2M_HDR_LIST    10485760
 
 static inline void put32(unsigned char *p, uint32_t v) {
     p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16);
@@ -102,16 +98,16 @@ struct h2w_list {
 struct h2wire_scratch {
     struct h2w_list l;
     struct h2_field rest[H2W_FIELDS_MAX];
-    uint16_t unit[H2W_FIELDS_MAX], first[H2W_FIELDS_MAX], perm[H2W_FIELDS_MAX];
+    uint8_t rank[H2W_FIELDS_MAX];
 };
 
 uint64_t h2w_rng(uint64_t *state);
-int h2w_go_fields(const struct h2_req *r, uint64_t *rng, struct h2w_list *out);
+int h2w_fields(const struct h2_req *r, uint32_t day, struct h2w_list *out);
 size_t h2w_headers(unsigned char *out, size_t cap, const struct h2_req *r);
-size_t h2w_list_size(const struct h2_req *r, int browser);
+uint8_t h2w_weight(const char *priority);
+size_t h2w_list_size(const struct h2_req *r, uint32_t day);
 int h2w_status(const unsigned char *block, size_t n);
 size_t h2w_preface(unsigned char *out, size_t cap, int conn_update);
-size_t h2w_go_preface(unsigned char *out, size_t cap);
 size_t h2w_settings_preface(unsigned char *out, size_t cap, const uint16_t *id, const uint32_t *val, size_t n,
                              uint32_t inc);
 

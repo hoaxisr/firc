@@ -10,6 +10,8 @@ enum xh_place { XHP_PATH, XHP_QUERY, XHP_HEADER, XHP_COOKIE, XHP_BODY, XHP_AUTO,
 struct xm_range { int32_t from, to; };
 struct xm_cfg { struct xm_range max_conc, max_conns, c_reuse, h_reqs, h_secs; int64_t keepalive_s; uint8_t set; };
 
+struct xh_h2 { int64_t table, frame, conn, stream, ping_ns, ping_wait_ns, write_ns; };
+
 struct xh_opts {
     enum xh_place sess_place, seq_place, data_place, pad_place;
     char sess_key[64], seq_key[64], data_key[64], pad_key[64], pad_header[64];
@@ -21,6 +23,8 @@ struct xh_opts {
     uint32_t posts, max_hdr;
     struct xm_cfg xmux;
     struct xm_range interval;
+    struct xh_h2 h2;
+    char h2_bad[40];
 };
 
 int xh_opts_parse(const char *xhx, const char *mode, uint16_t pad_to, struct xh_opts *o, char *why,

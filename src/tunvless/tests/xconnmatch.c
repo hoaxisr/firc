@@ -72,7 +72,9 @@ static void rec_wake(void *arg, uint16_t owner, unsigned what, int rc) {
     if (g_wk_n < (int)(sizeof g_wk / sizeof g_wk[0])) g_wk[g_wk_n++] = (struct wk){ owner, what, rc };
 }
 
-static const struct xc_host HOST = { rec_wake, NULL };
+static void rec_hot(void *ud) { ++*(int *)ud; }
+
+static const struct xc_host HOST = { rec_wake, NULL, 0, rec_hot };
 
 static int wakes(uint16_t owner, unsigned what) {
     int k = 0;
@@ -271,6 +273,22 @@ static void close_plain(struct pl *p) {
     p->pfd = -1;
 }
 
+static int wu_is(int k, int i, uint32_t sid, uint32_t v) {
+    return i < k && g_fv[i].type == FR_WINDOW_UPDATE && g_fv[i].sid == sid && be32(g_fv[i].p) == v;
+}
+
+static int rst_is(int k, int i, uint32_t sid) {
+    return i < k && g_fv[i].type == FR_RST_STREAM && g_fv[i].sid == sid && be32(g_fv[i].p) == 8;
+}
+
+static void low_hold(struct xconn *x, int32_t hold) {
+    static struct h2m_conf c;
+    c = H2M_CHROMIUM;
+    c.hold_conn = c.hold_stream = hold;
+    x->h2.conf = &c;
+    x->h2.in_conn.hold = hold;
+}
+
 static int io_in(struct xconn *x, uint64_t now) {
     struct pollfd p = { .fd = x->link.fd, .events = POLLIN };
     poll(&p, 1, 200);
@@ -465,7 +483,7 @@ static void *rw_run(void *a) {
     return NULL;
 }
 
-static int ramp_open(struct tp *p, struct tr_link *l, const char *what) {
+static int recs_open(struct tp *p, struct tr_link *l, const char *what) {
     char nm[64];
     snprintf(nm, sizeof nm, "%s: peer starts", what);
     check(nm, 0, tp_start(p, "h2"));
@@ -479,7 +497,7 @@ static int ramp_open(struct tp *p, struct tr_link *l, const char *what) {
     return rc;
 }
 
-static void ramp_expect(const char *what, struct tp *p, const size_t *want, int n) {
+static void recs_expect(const char *what, struct tp *p, const size_t *want, int n) {
     size_t got[128];
     int k = peer_lens(p, got, 128, n);
     check(what, n, k);
@@ -492,112 +510,54 @@ static void ramp_expect(const char *what, struct tp *p, const size_t *want, int 
     }
 }
 
-static void t_ramp_small_records(void) {
+static void t_recs_full(void) {
     struct tp p;
     struct tr_link l;
-    if (ramp_open(&p, &l, "ramp small")) {
+    if (recs_open(&p, &l, "recs full")) {
         tr_link_close(&l);
         tp_free(&p);
         return;
     }
-    unsigned char one = 7;
-    for (int i = 0; i < 13; i++) check("ramp small: 1 B write", 0, tls13_write(&l.tls, &one, 1));
     struct rw w = { .l = &l, .n = 40000 };
     int started = pthread_create(&w.th, NULL, rw_run, &w);
-    check("ramp small: writer starts", 0, started);
-    size_t want[16];
-    for (int i = 0; i < 13; i++) want[i] = 1;
-    want[13] = 16384; want[14] = 16384; want[15] = 7232;
-    ramp_expect("ramp small: lengths", &p, want, 16);
+    check("recs full: writer starts", 0, started);
+    static const size_t want[3] = { 16384, 16384, 7232 };
+    recs_expect("recs full: lengths", &p, want, 3);
     shutdown(l.fd, SHUT_RDWR);
     if (!started) pthread_join(w.th, NULL);
-    check("ramp small: big write", 0, started ? -1 : w.rc);
+    check("recs full: write", 0, started ? -1 : w.rc);
     tr_link_close(&l);
     tp_free(&p);
 }
 
-static void t_ramp_one_write(void) {
+static void t_recs_per_write(void) {
     struct tp p;
     struct tr_link l;
-    if (ramp_open(&p, &l, "ramp one")) {
-        tr_link_close(&l);
-        tp_free(&p);
-        return;
-    }
-    struct rw w = { .l = &l, .n = 1048576 };
-    int started = pthread_create(&w.th, NULL, rw_run, &w);
-    check("ramp one: writer starts", 0, started);
-    size_t want[71] = { 1186, 2372, 3558, 4744, 5930, 7116, 8302, 9488, 10674, 11860, 13046, 14232, 15418 };
-    for (int i = 13; i < 70; i++) want[i] = 16384;
-    want[70] = 6762;
-    ramp_expect("ramp one: lengths", &p, want, 71);
-    shutdown(l.fd, SHUT_RDWR);
-    if (!started) pthread_join(w.th, NULL);
-    check("ramp one: write", 0, started ? -1 : w.rc);
-    tr_link_close(&l);
-    tp_free(&p);
-}
-
-static void t_ramp_across_writes(void) {
-    struct tp p;
-    struct tr_link l;
-    if (ramp_open(&p, &l, "ramp across")) {
+    if (recs_open(&p, &l, "recs per write")) {
         tr_link_close(&l);
         tp_free(&p);
         return;
     }
     unsigned char *buf = calloc(1, 8192);
-    for (int i = 0; i < 7; i++) check("ramp across: write", 0, tls13_write(&l.tls, buf, 8192));
+    check("recs per write: empty write", 0, tls13_write(&l.tls, NULL, 0));
+    check("recs per write: 1 B", 0, tls13_write(&l.tls, buf, 1));
+    check("recs per write: 8192 B", 0, tls13_write(&l.tls, buf, 8192));
+    check("recs per write: 2000 B", 0, tls13_write(&l.tls, buf, 2000));
     free(buf);
-    size_t want[11] = { 1186, 2372, 3558, 1076, 5930, 2262, 8192, 8192, 8192, 8192, 8192 };
-    ramp_expect("ramp across: lengths", &p, want, 11);
-    tr_link_close(&l);
-    tp_free(&p);
-}
-
-static void t_ramp_zero_write(void) {
-    struct tp p;
-    struct tr_link l;
-    if (ramp_open(&p, &l, "ramp zero")) {
-        tr_link_close(&l);
-        tp_free(&p);
-        return;
-    }
-    unsigned char *buf = calloc(1, 2000);
-    check("ramp zero: empty write", 0, tls13_write(&l.tls, NULL, 0));
-    check("ramp zero: write", 0, tls13_write(&l.tls, buf, 2000));
-    free(buf);
-    size_t want[2] = { 1186, 814 };
-    ramp_expect("ramp zero: lengths", &p, want, 2);
+    static const size_t want[3] = { 1, 8192, 2000 };
+    recs_expect("recs per write: lengths", &p, want, 3);
     size_t extra[1];
     struct timeval tv = { .tv_usec = 200000 };
     setsockopt(p.s.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    check("ramp zero: no third record", 0, peer_lens(&p, extra, 1, 1));
+    check("recs per write: no fourth record", 0, peer_lens(&p, extra, 1, 1));
     tr_link_close(&l);
     tp_free(&p);
 }
 
-static void t_ramp_after_handshake(void) {
+static void t_seal_room(void) {
     struct tp p;
     struct tr_link l;
-    if (ramp_open(&p, &l, "ramp fresh")) {
-        tr_link_close(&l);
-        tp_free(&p);
-        return;
-    }
-    unsigned char *buf = calloc(1, 2000);
-    check("ramp fresh: write", 0, tls13_write(&l.tls, buf, 2000));
-    free(buf);
-    size_t want[2] = { 1186, 814 };
-    ramp_expect("ramp fresh: lengths", &p, want, 2);
-    tr_link_close(&l);
-    tp_free(&p);
-}
-
-static void t_seal_room_ramp(void) {
-    struct tp p;
-    struct tr_link l;
-    if (ramp_open(&p, &l, "room ramp")) {
+    if (recs_open(&p, &l, "seal room")) {
         tr_link_close(&l);
         tp_free(&p);
         return;
@@ -609,20 +569,20 @@ static void t_seal_room_ramp(void) {
     b->wr.key_n = l.tls.wr.key_n;
     memcpy(b->wr.key, l.tls.wr.key, sizeof b->wr.key);
     memcpy(b->wr.iv, l.tls.wr.iv, sizeof b->wr.iv);
-    check("room ramp: copy keyed", 0, tls13_keys_setup(&b->wr));
+    check("seal room: copy keyed", 0, tls13_keys_setup(&b->wr));
     static unsigned char msg[20000], out[20100];
     size_t on = 0;
     b->wr_seq = 0;
-    check("room ramp: 5065 refused", TLS13_ETOOBIG, tls13_seal(b, msg, 5000, out, 5065, &on));
-    check("room ramp: refusal keeps wr_seq", 0, (long)b->wr_seq);
-    check("room ramp: 5066 fits", 0, tls13_seal(b, msg, 5000, out, 5066, &on));
-    check("room ramp: 5066 bytes", 5066, (long)on);
-    check("room ramp: three records", 3, (long)b->wr_seq);
-    b->wr_seq = 13;
-    check("room ramp: late ramp fits", 0, tls13_seal(b, msg, 20000, out, 20044, &on));
-    check("room ramp: late ramp bytes", 20044, (long)on);
-    check("room ramp: two records", 15, (long)b->wr_seq);
-    check("room ramp: first late record", 16384 + 22, (long)(((out[3] << 8) | out[4]) + 5));
+    check("seal room: 5021 refused", TLS13_ETOOBIG, tls13_seal(b, msg, 5000, out, 5021, &on));
+    check("seal room: refusal keeps wr_seq", 0, (long)b->wr_seq);
+    check("seal room: 5022 fits", 0, tls13_seal(b, msg, 5000, out, 5022, &on));
+    check("seal room: 5022 bytes", 5022, (long)on);
+    check("seal room: one record", 1, (long)b->wr_seq);
+    check("seal room: 20043 refused", TLS13_ETOOBIG, tls13_seal(b, msg, 20000, out, 20043, &on));
+    check("seal room: 20044 fits", 0, tls13_seal(b, msg, 20000, out, 20044, &on));
+    check("seal room: 20044 bytes", 20044, (long)on);
+    check("seal room: two more records", 3, (long)b->wr_seq);
+    check("seal room: the first one full", 16384 + 22, (long)(((out[3] << 8) | out[4]) + 5));
     tls13_keys_free(&b->wr);
     free(b);
     tr_link_close(&l);
@@ -633,12 +593,12 @@ static const unsigned char PREFACE70[70] = {
     0x50, 0x52, 0x49, 0x20, 0x2a, 0x20, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x32, 0x2e, 0x30, 0x0d, 0x0a, 0x0d, 0x0a,
     0x53, 0x4d, 0x0d, 0x0a, 0x0d, 0x0a,
     0x00, 0x00, 0x18, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
     0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x04, 0x00, 0x40, 0x00, 0x00,
-    0x00, 0x05, 0x00, 0x10, 0x00, 0x00,
-    0x00, 0x06, 0x00, 0xa0, 0x00, 0x00,
+    0x00, 0x04, 0x00, 0x60, 0x00, 0x00,
+    0x00, 0x06, 0x00, 0x04, 0x00, 0x00,
     0x00, 0x00, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x40, 0x00, 0x00, 0x00,
+    0x00, 0xef, 0x00, 0x01,
 };
 
 static size_t dial_on(struct xconn *x, int l, int *pfd) {
@@ -664,14 +624,14 @@ static void t_dial_preface(void) {
     unsigned char b[256];
     size_t got = peer_drain(pfd, b, sizeof b, 30);
     check("dial: 70 preface bytes", 70, (long)got);
-    check("dial: Go's preface", 0, got == 70 ? memcmp(b, PREFACE70, 70) : -1);
+    check("dial: Chromium's preface", 0, got == 70 ? memcmp(b, PREFACE70, 70) : -1);
     xconn_free(x);
     check("dial: nothing after the preface", 0, (long)peer_drain(pfd, b, sizeof b, 30));
     close(pfd);
     l = listen_lo(0);
     n = plain_node(g_port);
     x = xconn_new(&n, 0, 1);
-    check("dial: shared link, Go's 70 B preface", 70, (long)dial_on(x, l, &pfd));
+    check("dial: shared link, the 70 B preface", 70, (long)dial_on(x, l, &pfd));
     xconn_free(x);
     close(pfd);
     check("dial: descriptors back to the start", fd0, fd_count());
@@ -690,7 +650,7 @@ static void t_alpn_any(void) {
     unsigned char inner = 0;
     check("alpn any: preface record opens", 0, rec_open(p.cd, p.s.fd, g_rec, sizeof g_rec, &got, &inner));
     check("alpn any: 70 B preface", 70, (long)got);
-    check("alpn any: Go's preface", 0, got == 70 ? memcmp(g_rec, PREFACE70, 70) : -1);
+    check("alpn any: Chromium's preface", 0, got == 70 ? memcmp(g_rec, PREFACE70, 70) : -1);
     xconn_free(x);
     tp_free(&p);
     check("alpn any: descriptors back to the start", fd0, fd_count());
@@ -782,11 +742,10 @@ static void t_post_room_no_share(void) {
     peer_drain(p.pfd, g_pb, sizeof g_pb, 10);
     pw_u32(p.pfd, FR_WINDOW_UPDATE, 0, 3);
     io_in(p.x, 0);
-    /* catches: the queue share, the uploaders split or the connection room kept in a new POST's size */
-    check("post room: the stream window, 65535 + 983041 - 3 + 3", 1048576, xc_post_room(p.x, 2000000));
+    check("post room: past the stream window", 2000000, xc_post_room(p.x, 2000000));
     check("post room: 200000 queued unflushed", 0, xs_send(&s[0], g_big, 200000, 0));
     check("post room: connection room 848576 left", 848576, h2m_conn_room(&p.x->h2) - (long)p.x->pend_n);
-    check("post room: the connection room only guards", 1048576, xc_post_room(p.x, 2000000));
+    check("post room: the connection room only guards", 2000000, xc_post_room(p.x, 2000000));
     close_plain(&p);
 }
 
@@ -1057,9 +1016,8 @@ static void t_low_water_per_link(void) {
 
 static void t_loop_cap_leaves_held_bytes_a_way(void) {
     struct pl a, b;
-    open_plain(&a, 0, 0, 0, 0);
+    open_plain(&a, 1, 0, 0, 0);
     open_plain(&b, 1, 0, 0, 0);
-    xconn_count(a.x);
     fill_windows(&a);
     struct xs sa, sb;
     xs_open(a.x, &RQ_POST, 33, &sa);
@@ -1081,7 +1039,7 @@ static void t_loop_cap_leaves_held_bytes_a_way(void) {
     close_plain(&b);
 }
 
-static void t_count_of_a_filled_link(void) {
+static void t_own_link_is_not_counted(void) {
     struct pl p;
     struct xs s;
     open_plain(&p, 0, 0, 4096, 0);
@@ -1089,18 +1047,13 @@ static void t_count_of_a_filled_link(void) {
     fill_windows(&p);
     xs_open(p.x, &RQ_POST, 35, &s);
     fill_link(&p, &s);
-    check("count: a link nobody counts", 1, p.x->q_pay >= XC_OUT_HIGH && !xc_queued());
-    xconn_count(p.x);
-    xconn_count(p.x);
-    check("count: with what it holds, once", (long)p.x->q_pay, (long)xc_queued());
+    check("count: a link of its own flow is not counted", 1, p.x->q_pay >= XC_OUT_HIGH && !xc_queued());
     close_plain(&p);
-    check("count: nothing left", 0, (long)xc_queued());
 }
 
-static void link_end_wakes(int how, int shared) {
+static void link_end_wakes(int how) {
     struct pl a, b;
-    open_plain(&a, shared, 0, 0, 0);
-    if (!shared) xconn_count(a.x);
+    open_plain(&a, 1, 0, 0, 0);
     open_plain(&b, 1, 0, 0, 0);
     fill_windows(&a);
     fill_windows(&b);
@@ -1132,10 +1085,7 @@ static void link_end_wakes(int how, int shared) {
 }
 
 static void t_link_end_wakes_starved(void) {
-    for (int how = 0; how < 3; how++) {
-        link_end_wakes(how, 1);
-        link_end_wakes(how, 0);
-    }
+    for (int how = 0; how < 3; how++) link_end_wakes(how);
 }
 
 static void t_control_ignores_high_water(void) {
@@ -1219,6 +1169,7 @@ static void t_control_flood_closes(void) {
 static void t_coalesced_credit_over_ceiling(void) {
     struct pl p;
     open_plain(&p, 1, 0, 0, 0);
+    low_hold(p.x, 4095);
     xconn_discard(p.x);
     struct xs u;
     xs_open(p.x, &RQ_POST, 1, &u);
@@ -1416,126 +1367,29 @@ static void get_flushed(struct tp *p, struct xconn *x, const char *what) {
     check(nm, 2, rec_lens(p, lens, NULL, 2));
 }
 
-static void t_ramp_units(void) {
+static void t_units_in_records(void) {
     struct tp p;
     struct xconn *x;
-    check("ramp units: tls link", 0, tls_link(&p, &x));
+    check("units: tls link", 0, tls_link(&p, &x));
     xconn_adopt(x, 0);
-    get_flushed(&p, x, "ramp units");
+    get_flushed(&p, x, "units");
     struct xs u;
-    check("ramp units: POST opened", 0, xs_open(x, &RQ_POST, 2, &u));
-    check("ramp units: 40000 B sent", 0, xs_send(&u, g_big, 40000, 0));
+    check("units: POST opened", 0, xs_open(x, &RQ_POST, 2, &u));
+    check("units: 40000 B sent", 0, xs_send(&u, g_big, 40000, 0));
     xconn_flush(x);
-    size_t got[7] = { 0 };
-    unsigned char head[7][9];
-    check("ramp units: POST HEADERS record", 1, rec_lens(&p, got, NULL, 1));
-    check("ramp units: six DATA records", 6, rec_lens(&p, got, head, 6));
-    static const size_t want[6] = { 4744, 5930, 5719, 8302, 8091, 7241 };
-    lens_expect("ramp units: 4744 5930 5719 / 8302 8091 / 7241", got, want, 6);
-    check("ramp units: unit 1 opens record 4", 1, is_data_head(head[0], 16384, u.sid));
-    check("ramp units: unit 2 opens record 7", 1, is_data_head(head[3], 16384, u.sid));
-    check("ramp units: unit 3 opens record 9", 1, is_data_head(head[5], 7232, u.sid));
+    size_t got[3] = { 0 };
+    unsigned char head[3][9];
+    check("units: POST HEADERS record", 1, rec_lens(&p, got, NULL, 1));
+    check("units: three DATA records", 3, rec_lens(&p, got, head, 3));
+    static const size_t want[3] = { 16384, 16384, 7259 };
+    lens_expect("units: 16384 / 16384 / 7259", got, want, 3);
+    check("units: DATA 16375 fills record 1", 1, is_data_head(head[0], 16375, u.sid));
+    check("units: DATA 16375 fills record 2", 1, is_data_head(head[1], 16375, u.sid));
+    check("units: DATA 7250 in record 3", 1, is_data_head(head[2], 7250, u.sid));
     usleep(20000);
-    check("ramp units: nothing more", 0, fd_pending(p.s.fd));
+    check("units: nothing more", 0, fd_pending(p.s.fd));
     xconn_free(x);
     tp_free(&p);
-}
-
-static void t_ramp_counts_control(void) {
-    struct tp p;
-    struct xconn *x;
-    check("ramp control: tls link", 0, tls_link(&p, &x));
-    xconn_adopt(x, 0);
-    get_flushed(&p, x, "ramp control");
-    static const unsigned char op[8] = { 1, 1, 2, 3, 5, 8, 13, 21 };
-    unsigned char msg[64];
-    size_t m = frame(msg, 0, FR_SETTINGS, 0, 0, NULL);
-    m += frame(msg + m, 8, FR_PING, 0, 0, op);
-    check("ramp control: peer writes SETTINGS and PING", 0, tp_seal(p.sd, p.s.fd, msg, m));
-    io_in(x, 0);
-    xconn_flush(x);
-    size_t got[6] = { 0 };
-    check("ramp control: SETTINGS ACK and PING ACK records", 2, rec_lens(&p, got, NULL, 2));
-    check("ramp control: SETTINGS ACK 9 B", 9, (long)got[0]);
-    check("ramp control: PING ACK 17 B", 17, (long)got[1]);
-    struct xs u;
-    check("ramp control: POST opened", 0, xs_open(x, &RQ_POST, 2, &u));
-    check("ramp control: 16384 B sent", 0, xs_send(&u, g_big, 16384, 0));
-    xconn_flush(x);
-    check("ramp control: POST HEADERS record", 1, rec_lens(&p, got, NULL, 1));
-    check("ramp control: three DATA records", 3, rec_lens(&p, got, NULL, 3));
-    static const size_t want[3] = { 7116, 8302, 975 };
-    lens_expect("ramp control: 7116 8302 975", got, want, 3);
-    xconn_free(x);
-    tp_free(&p);
-}
-
-static void t_stage_over_limit(void) {
-    struct tp p;
-    struct xconn *x;
-    check("stage over limit: tls link", 0, tls_link(&p, &x));
-    xconn_adopt(x, 0);
-    get_flushed(&p, x, "stage over limit");
-    check("stage over limit: nothing queued", 0, (long)x->out.n);
-    uint64_t seq = x->link.tls.wr_seq;
-    x->link.tls.wr_seq = 20;
-    check("stage over limit: 5000 B staged", 0, x->h2.cb.out(x->h2.cb.ctx, g_big, 5000, H2M_PAY));
-    check("stage over limit: still nothing queued", 0, (long)x->out.n);
-    x->link.tls.wr_seq = 0;
-    check("stage over limit: 100 B more", 0, x->h2.cb.out(x->h2.cb.ctx, g_big, 100, H2M_PAY));
-    check("stage over limit: the 5000 B chunk sealed alone, as 1186 2372 1442", 5000 + 3 * 22, (long)x->out.n);
-    check("stage over limit: three records", 3, (long)x->link.tls.wr_seq);
-    x->link.tls.wr_seq = seq;
-    xconn_free(x);
-    tp_free(&p);
-}
-
-static void t_ramp_once_per_link(void) {
-    struct tp pa, pb;
-    struct xconn *xa, *xb;
-    size_t got[4] = { 0 };
-    check("ramp link: link A", 0, tls_link(&pa, &xa));
-    xconn_adopt(xa, 0);
-    get_flushed(&pa, xa, "ramp link A");
-    unsigned char msg[32];
-    for (int i = 0; i < 11; i++) {
-        unsigned char op[8] = { (unsigned char)i, 2, 3, 4, 5, 6, 7, 8 };
-        size_t m = frame(msg, 8, FR_PING, 0, 0, op);
-        check("ramp link: peer PING", 0, tp_seal(pa.sd, pa.s.fd, msg, m));
-        io_in(xa, 0);
-        xconn_flush(xa);
-        check("ramp link: PING ACK record", 1, rec_lens(&pa, got, NULL, 1));
-        check("ramp link: PING ACK 17 B", 17, (long)got[0]);
-    }
-    struct xs u;
-    check("ramp link: POST on A", 0, xs_open(xa, &RQ_POST, 2, &u));
-    check("ramp link: 16384 B on A", 0, xs_send(&u, g_big, 16384, 0));
-    xconn_flush(xa);
-    check("ramp link: POST HEADERS on A", 1, rec_lens(&pa, got, NULL, 1));
-    check("ramp link: two DATA records on A", 2, rec_lens(&pa, got, NULL, 2));
-    static const size_t want_a[2] = { 16384, 9 };
-    lens_expect("ramp link: A at k15 cuts 16384 9", got, want_a, 2);
-    check("ramp link: link B", 0, tls_link(&pb, &xb));
-    xconn_adopt(xb, 0);
-    struct xs v;
-    check("ramp link: POST on B", 0, xs_open(xb, &RQ_POST, 2, &v));
-    xconn_flush(xb);
-    check("ramp link: preface and POST HEADERS on B", 2, rec_lens(&pb, got, NULL, 2));
-    check("ramp link: 2000 B on B", 0, xs_send(&v, g_big, 2000, 0));
-    xconn_flush(xb);
-    check("ramp link: one DATA record on B", 1, rec_lens(&pb, got, NULL, 1));
-    check("ramp link: B at k3 holds 2009 B", 2009, (long)got[0]);
-    check("ramp link: 16384 B on B", 0, xs_send(&v, g_big, 16384, 0));
-    xconn_flush(xb);
-    check("ramp link: three DATA records on B", 3, rec_lens(&pb, got, NULL, 3));
-    static const size_t want_b[3] = { 4744, 5930, 5719 };
-    lens_expect("ramp link: B at k4 cuts 4744 5930 5719", got, want_b, 3);
-    usleep(20000);
-    check("ramp link: nothing more on B", 0, fd_pending(pb.s.fd));
-    xconn_free(xb);
-    tp_free(&pb);
-    xconn_free(xa);
-    tp_free(&pa);
 }
 
 static void t_flush_keeps_unit(void) {
@@ -1575,7 +1429,7 @@ static void t_slow_stream_does_not_stop_fast(void) {
     xs_open(p.x, &RQ_GET, 2, &b);
     xconn_flush(p.x);
     peer_drain(p.pfd, g_pb, sizeof g_pb, 10);
-    unsigned char *buf = malloc(768 * (9 + 16384) + 64);
+    unsigned char *buf = malloc(896 * (9 + 16384) + 64);
     size_t m = 0;
     m += frame(buf + m, 1, FR_HEADERS, FLAG_END_HEADERS, 1, ST200);
     m += frame(buf + m, 1, FR_HEADERS, FLAG_END_HEADERS, 3, ST200);
@@ -1583,7 +1437,7 @@ static void t_slow_stream_does_not_stop_fast(void) {
     memset(fa, 'a', sizeof fa);
     memset(fb, 'b', sizeof fb);
     for (int i = 0; i < 512; i++) {
-        if (i < 256) m += frame(buf + m, 16384, FR_DATA, 0, 1, fa);
+        if (i < 384) m += frame(buf + m, 16384, FR_DATA, 0, 1, fa);
         m += frame(buf + m, 16384, FR_DATA, 0, 3, fb);
     }
     struct bg g;
@@ -1612,9 +1466,9 @@ static void t_slow_stream_does_not_stop_fast(void) {
     check("slow: B read all 8 MiB", 8388608, (long)bgot);
     check("slow: B bytes are B's", 0, bad);
     check("slow: the socket was read to empty", 0, fd_pending(p.x->link.fd));
-    check("slow: A held its whole 4 MiB window", 4194304, (long)p.x->held_n);
+    check("slow: A held its whole 6 MiB window", 6291456, (long)p.x->held_n);
     int end;
-    check("slow: A held all 4194304", 4194304, (long)read_all_of(&a, NULL, 0, &end));
+    check("slow: A held all 6291456", 6291456, (long)read_all_of(&a, NULL, 0, &end));
     free(buf);
     close_plain(&p);
 }
@@ -1622,6 +1476,7 @@ static void t_slow_stream_does_not_stop_fast(void) {
 static void t_stream_credit_on_consumption(void) {
     struct pl p;
     open_plain(&p, 1, 0, 0, 0);
+    low_hold(p.x, 4095);
     struct xs a;
     xs_open(p.x, &RQ_GET, 1, &a);
     xconn_flush(p.x);
@@ -1637,7 +1492,8 @@ static void t_stream_credit_on_consumption(void) {
     }
     xconn_flush(p.x);
     int k = peer_frames(p.pfd, 20);
-    check("consumption: no credit on arrival", 0, count_type(k, FR_WINDOW_UPDATE, -1));
+    check("consumption: connection credit 40000 on arrival", 40000, wu_sum(k, 0, NULL, NULL));
+    check("consumption: no stream credit on arrival", 0, wu_sum(k, 1, NULL, NULL));
     size_t got = 0;
     xs_read(&a, g_big, sizeof g_big, &got);
     check("consumption: 40000 read", 40000, (long)got);
@@ -1648,20 +1504,20 @@ static void t_stream_credit_on_consumption(void) {
     check("consumption: stream credit 40000", 40000, wu_sum(k, 1, &nf, &mn));
     check("consumption: in five reads of at most 8192", 5, nf);
     check("consumption: the last slice 7232", 7232, (long)mn);
-    check("consumption: connection credit 40000", 40000, wu_sum(k, 0, NULL, NULL));
-    check("consumption: connection first in each pair", 0, k >= 2 ? (long)g_fv[0].sid : -1);
+    check("consumption: no connection credit on reading", 0, count_type(k, FR_WINDOW_UPDATE, 0));
     close_plain(&p);
 }
 
-static void t_credit_go_reads(void) {
+static void t_credit_read_units(void) {
     struct tp p;
     struct xconn *x;
     struct fv f[8];
     size_t n = 0;
-    check("go reads: tls link", 0, tls_link(&p, &x));
+    check("read units: tls link", 0, tls_link(&p, &x));
     xconn_adopt(x, 0);
+    low_hold(x, 4095);
     struct xs g;
-    check("go reads: GET opened", 0, xs_open(x, &RQ_GET, 1, &g));
+    check("read units: GET opened", 0, xs_open(x, &RQ_GET, 1, &g));
     xconn_flush(x);
     unsigned char inner = 0;
     rec_open(p.cd, p.s.fd, g_rec, sizeof g_rec, &n, &inner);
@@ -1674,32 +1530,31 @@ static void t_credit_go_reads(void) {
     tp_seal(p.sd, p.s.fd, msg, m);
     for (int i = 0; i < 10 && xs_status(&g) != 200; i++) io_in(x, 0);
     for (int i = 0; i < 10 && x->held_n < 20000; i++) io_in(x, 0);
-    check("go reads: 20000 held", 20000, (long)x->held_n);
-    size_t got = 0;
-    check("go reads: one read of 20000", 0, xs_read(&g, g_big, 20000, &got));
-    check("go reads: got 20000", 20000, (long)got);
+    check("read units: 20000 held", 20000, (long)x->held_n);
     xconn_flush(x);
     int k = next_rec(&p, f, 8, &n);
-    check("go reads: first record a pair", 2, k);
-    check("go reads: WU(0, 8192)", 1, k == 2 && f[0].sid == 0 && be32(f[0].p) == 8192);
-    check("go reads: WU(1, 8192)", 1, k == 2 && f[1].sid == 1 && be32(f[1].p) == 8192);
+    check("read units: WU(0, 10000) on arrival", 1, k == 1 && f[0].sid == 0 && be32(f[0].p) == 10000);
     k = next_rec(&p, f, 8, &n);
-    check("go reads: second record a pair", 2, k);
-    check("go reads: WU(0, 8192) again", 1, k == 2 && f[0].sid == 0 && be32(f[0].p) == 8192);
-    check("go reads: WU(1, 8192) again", 1, k == 2 && f[1].sid == 1 && be32(f[1].p) == 8192);
+    check("read units: and for the second frame", 1, k == 1 && f[0].sid == 0 && be32(f[0].p) == 10000);
+    size_t got = 0;
+    check("read units: one read of 20000", 0, xs_read(&g, g_big, 20000, &got));
+    check("read units: got 20000", 20000, (long)got);
+    xconn_flush(x);
+    k = next_rec(&p, f, 8, &n);
+    check("read units: WU(1, 8192) alone", 1, k == 1 && f[0].sid == 1 && be32(f[0].p) == 8192);
+    k = next_rec(&p, f, 8, &n);
+    check("read units: WU(1, 8192) again", 1, k == 1 && f[0].sid == 1 && be32(f[0].p) == 8192);
     usleep(20000);
-    check("go reads: 3616 kept", 0, fd_pending(p.s.fd));
+    check("read units: 3616 kept", 0, fd_pending(p.s.fd));
     m = frame(msg, 1000, FR_DATA, 0, 1, NULL);
     tp_seal(p.sd, p.s.fd, msg, m);
     for (int i = 0; i < 10 && !x->held_n; i++) io_in(x, 0);
-    check("go reads: 1000 read", 0, xs_read(&g, g_big, 1000, &got));
+    check("read units: 1000 read", 0, xs_read(&g, g_big, 1000, &got));
     xconn_flush(x);
     k = next_rec(&p, f, 8, &n);
-    check("go reads: third record a pair", 2, k);
-    check("go reads: WU(0, 4616)", 1, k == 2 && f[0].sid == 0 && be32(f[0].p) == 4616);
-    check("go reads: WU(1, 4616)", 1, k == 2 && f[1].sid == 1 && be32(f[1].p) == 4616);
+    check("read units: WU(1, 4616) alone", 1, k == 1 && f[0].sid == 1 && be32(f[0].p) == 4616);
     usleep(20000);
-    check("go reads: nothing more", 0, fd_pending(p.s.fd));
+    check("read units: nothing more", 0, fd_pending(p.s.fd));
     xs_close(&g);
     xconn_free(x);
     tp_free(&p);
@@ -1708,6 +1563,7 @@ static void t_credit_go_reads(void) {
 static void t_nowner_credit(void) {
     struct pl p;
     open_plain(&p, 1, 0, 0, 0);
+    low_hold(p.x, 4095);
     struct xs u;
     xs_open(p.x, &RQ_POST, 1, &u);
     xs_send(&u, g_big, 10, 1);
@@ -1727,8 +1583,8 @@ static void t_nowner_credit(void) {
     xconn_flush(p.x);
     int k = peer_frames(p.pfd, 20);
     check("nowner: three frames", 3, k);
-    check("nowner: the PING ACK of the same read first", 1, k == 3 && g_fv[0].type == FR_PING);
-    check("nowner: then WU(0, 8192)", 1, k == 3 && g_fv[1].sid == 0 && be32(g_fv[1].p) == 8192);
+    check("nowner: WU(0, 8192) first, on arrival", 1, k == 3 && wu_is(k, 0, 0, 8192));
+    check("nowner: then the PING ACK of the same read", 1, k == 3 && g_fv[1].type == FR_PING);
     check("nowner: then WU(1, 8192)", 1, k == 3 && g_fv[2].sid == 1 && be32(g_fv[2].p) == 8192);
     check("nowner: nothing held", 0, (long)p.x->held_n);
     pw(p.pfd, FR_DATA, FLAG_END_STREAM, 1, NULL, 8192);
@@ -1752,6 +1608,7 @@ static void answer_20000(int fd, unsigned end) {
 static void t_close_refund_open(void) {
     struct pl p;
     open_plain(&p, 1, 0, 0, 0);
+    low_hold(p.x, 4095);
     struct xs g;
     xs_open(p.x, &RQ_GET, 1, &g);
     xconn_flush(p.x);
@@ -1760,15 +1617,13 @@ static void t_close_refund_open(void) {
     for (int i = 0; i < 10 && p.x->held_n < 20000; i++) io_in(p.x, 0);
     check("refund open: 20000 held", 20000, (long)p.x->held_n);
     xconn_flush(p.x);
-    check("refund open: nothing sent on arrival", 0, (long)peer_drain(p.pfd, g_pb, sizeof g_pb, 10));
+    int k = peer_frames(p.pfd, 20);
+    check("refund open: WU(0, 16384) alone on arrival", 1, k == 1 && wu_is(k, 0, 0, 16384));
     xs_close(&g);
     xconn_flush(p.x);
-    int k = peer_frames(p.pfd, 20);
-    check("refund open: two frames", 2, k);
-    check("refund open: RST_STREAM(1, CANCEL) first", 1,
-          k == 2 && g_fv[0].type == FR_RST_STREAM && g_fv[0].sid == 1 && be32(g_fv[0].p) == 8);
-    check("refund open: then WU(0, 20000) alone", 1,
-          k == 2 && g_fv[1].type == FR_WINDOW_UPDATE && g_fv[1].sid == 0 && be32(g_fv[1].p) == 20000);
+    k = peer_frames(p.pfd, 20);
+    check("refund open: RST_STREAM(1, CANCEL) alone", 1, k == 1 && rst_is(k, 0, 1));
+    check("refund open: the unread bytes not credited again", 3616, p.x->h2.in_conn.unsent);
     check("refund open: nothing held", 0, (long)p.x->held_n);
     close_plain(&p);
 }
@@ -1776,6 +1631,7 @@ static void t_close_refund_open(void) {
 static void t_close_refund_ended(void) {
     struct pl p;
     open_plain(&p, 1, 0, 0, 0);
+    low_hold(p.x, 4095);
     struct xs g;
     xs_open(p.x, &RQ_GET, 1, &g);
     xconn_flush(p.x);
@@ -1788,9 +1644,8 @@ static void t_close_refund_ended(void) {
     xs_close(&g);
     xconn_flush(p.x);
     int k = peer_frames(p.pfd, 20);
-    check("refund ended: one frame", 1, k);
-    check("refund ended: WU(0, 20000) alone, no RST", 1,
-          k == 1 && g_fv[0].type == FR_WINDOW_UPDATE && g_fv[0].sid == 0 && be32(g_fv[0].p) == 20000);
+    check("refund ended: WU(0, 16384) of the arrival alone, no RST", 1, k == 1 && wu_is(k, 0, 0, 16384));
+    check("refund ended: the unread bytes not credited again", 3616, p.x->h2.in_conn.unsent);
     check("refund ended: nothing held", 0, (long)p.x->held_n);
     check("refund ended: no stream left", 0, (long)xconn_streams(p.x));
     close_plain(&p);
@@ -1799,6 +1654,7 @@ static void t_close_refund_ended(void) {
 static void t_close_refund_nowner(void) {
     struct pl p;
     open_plain(&p, 1, 0, 0, 0);
+    low_hold(p.x, 4095);
     struct xs u;
     xs_open(p.x, &RQ_POST, 1, &u);
     xs_send(&u, g_big, 10, 1);
@@ -1811,9 +1667,7 @@ static void t_close_refund_nowner(void) {
     check("refund nowner: handed off", 1, (long)xconn_streams(p.x));
     xconn_flush(p.x);
     int k = peer_frames(p.pfd, 20);
-    check("refund nowner: one frame", 1, k);
-    check("refund nowner: WU(0, 5000) alone, no RST", 1,
-          k == 1 && g_fv[0].type == FR_WINDOW_UPDATE && g_fv[0].sid == 0 && be32(g_fv[0].p) == 5000);
+    check("refund nowner: WU(0, 5000) of the arrival alone, no RST", 1, k == 1 && wu_is(k, 0, 0, 5000));
     check("refund nowner: nothing held", 0, (long)p.x->held_n);
     pw(p.pfd, FR_HEADERS, FLAG_END_HEADERS, 1, ST200, 1);
     pw(p.pfd, FR_DATA, 0, 1, NULL, 8192);
@@ -1876,6 +1730,7 @@ static void t_nowner_freed_on_fail(void) {
 static void t_discard_close_credit(void) {
     struct pl p;
     open_plain(&p, 1, 0, 0, 0);
+    low_hold(p.x, 4095);
     xconn_discard(p.x);
     struct xs u;
     xs_open(p.x, &RQ_POST, 1, &u);
@@ -1891,16 +1746,17 @@ static void t_discard_close_credit(void) {
     xconn_flush(p.x);
     int k = peer_frames(p.pfd, 20);
     check("discard close: four frames", 4, k);
-    check("discard close: WU(0, 5000) for the first", 1, k == 4 && g_fv[0].sid == 0 && be32(g_fv[0].p) == 5000);
-    check("discard close: WU(1, 5000) with it", 1, k == 4 && g_fv[1].sid == 1 && be32(g_fv[1].p) == 5000);
-    check("discard close: RST_STREAM(1, CANCEL)", 1, k == 4 && g_fv[2].type == FR_RST_STREAM && be32(g_fv[2].p) == 8);
-    check("discard close: the waiting 5000 on the connection", 1, k == 4 && g_fv[3].type == FR_WINDOW_UPDATE && g_fv[3].sid == 0 && be32(g_fv[3].p) == 5000);
+    check("discard close: WU(1, 5000) for the first", 1, wu_is(k, 0, 1, 5000));
+    check("discard close: WU(0, 5000) of its arrival", 1, wu_is(k, 1, 0, 5000));
+    check("discard close: WU(0, 5000) of the second", 1, wu_is(k, 2, 0, 5000));
+    check("discard close: RST_STREAM(1, CANCEL), the waiting 5000 dropped", 1, rst_is(k, 3, 1));
     close_plain(&p);
 }
 
 static void t_nowner_discard_gate(void) {
     struct pl p;
     open_plain(&p, 1, 0, 0, 0);
+    low_hold(p.x, 4095);
     xconn_discard(p.x);
     struct xs u;
     xs_open(p.x, &RQ_POST, 1, &u);
@@ -1915,7 +1771,7 @@ static void t_nowner_discard_gate(void) {
     check("nowner gate: one pair queued", 26, (long)(p.x->pt_q - p.x->pt_s));
     pw(p.pfd, FR_DATA, FLAG_END_STREAM, 1, NULL, 5000);
     for (int i = 0; i < 10 && !p.x->st[idx].ended; i++) io_in(p.x, 0);
-    check("nowner gate: still one pair queued", 26, (long)(p.x->pt_q - p.x->pt_s));
+    check("nowner gate: and the second arrival, no stream credit", 39, (long)(p.x->pt_q - p.x->pt_s));
     check("nowner gate: 5000 wait for it", 5000, (long)p.x->st[idx].disc);
     check("nowner gate: the ended entry kept for its credit", 1, (long)xconn_streams(p.x));
     xconn_flush(p.x);
@@ -1935,6 +1791,7 @@ static void t_credit_held_while_blocked(void) {
     size_t n = 0;
     check("blocked: tls link", 0, tls_link_rcv(&p, &x, 4096));
     xconn_adopt(x, 0);
+    low_hold(x, 1);
     struct xs s[16];
     for (int i = 0; i < 16; i++) xs_open(x, &RQ_GET, (uint16_t)i, &s[i]);
     xconn_flush(x);
@@ -1947,12 +1804,12 @@ static void t_credit_held_while_blocked(void) {
     for (int i = 0; i < 16; i++) m += frame(msg + m, 1, FR_HEADERS, FLAG_END_HEADERS, (uint32_t)(2 * i + 1), ST200);
     tp_seal(p.sd, p.s.fd, msg, m);
     long left[16], peak = 0, got = 0;
-    for (int i = 0; i < 16; i++) left[i] = 4194304;
+    for (int i = 0; i < 16; i++) left[i] = 983040;
     for (int more = 1; more && x->state == XC_LIVE;) {
         more = 0;
         for (int i = 0; i < 16 && x->state == XC_LIVE; i++) {
             if (!left[i]) continue;
-            uint32_t k = left[i] < 16375 ? (uint32_t)left[i] : 16375;
+            uint32_t k = left[i] < 1024 ? (uint32_t)left[i] : 1024;
             left[i] -= k;
             more = 1;
             m = frame(msg, k, FR_DATA, left[i] ? 0 : FLAG_END_STREAM, (uint32_t)(2 * i + 1), NULL);
@@ -1965,7 +1822,7 @@ static void t_credit_held_while_blocked(void) {
             if ((long)x->q_ctl > peak) peak = (long)x->q_ctl;
         }
     }
-    for (int i = 0; i < 20 && got < 16L * 4194304; i++) {
+    for (int i = 0; i < 20 && got < 15728640; i++) {
         io_in(x, 0);
         for (int j = 0; j < 16; j++) {
             size_t r = 0;
@@ -1974,15 +1831,15 @@ static void t_credit_held_while_blocked(void) {
     }
     check("blocked: no link error", 0, x->rc);
     check("blocked: the link lives", XC_LIVE, x->state);
-    check("blocked: all 64 MiB read", 16L * 4194304, got);
+    check("blocked: the whole 15 MiB window read", 15728640, got);
     check("blocked: the socket was blocked", 1, xconn_wants_out(x));
-    check("blocked: control stayed under the ceiling", 1, peak <= XC_CTL_MAX);
+    check("blocked: control reached the hold, not the ceiling", 1, peak >= XC_CTL_HOLD && peak <= XC_CTL_MAX);
     long sum[17] = { 0 };
     uint64_t dl = mono_us() + 20000000;
     while (mono_us() < dl && x->state == XC_LIVE) {
         xconn_flush(x);
-        int all = sum[0] >= 16L * 4194304 - 4095;
-        for (int i = 1; i <= 16; i++) all &= sum[i] >= 4194304 - 4095;
+        int all = sum[0] >= 15728640;
+        for (int i = 1; i <= 16; i++) all &= sum[i] >= 983040;
         if (all) break;
         struct pollfd q = { .fd = p.s.fd, .events = POLLIN };
         if (poll(&q, 1, 50) <= 0) continue;
@@ -1992,9 +1849,9 @@ static void t_credit_held_while_blocked(void) {
             if (f[i].type == FR_WINDOW_UPDATE && f[i].len == 4 && f[i].sid <= 31 && f[i].sid % 2 == (f[i].sid ? 1 : 0))
                 sum[f[i].sid ? (f[i].sid + 1) / 2 : 0] += be32(f[i].p);
     }
-    check("blocked: connection credit once drained", 1, sum[0] >= 16L * 4194304 - 4095 && sum[0] <= 16L * 4194304);
+    check("blocked: connection credit once drained", 15728640, sum[0]);
     int ok = 1;
-    for (int i = 1; i <= 16; i++) ok &= sum[i] >= 4194304 - 4095 && sum[i] <= 4194304;
+    for (int i = 1; i <= 16; i++) ok &= sum[i] == 983040;
     check("blocked: every stream's credit once drained", 1, ok);
     for (int i = 0; i < 16; i++) xs_close(&s[i]);
     xconn_free(x);
@@ -2080,6 +1937,106 @@ static void t_keepalive(void) {
     n = pings(peer_frames(p.pfd, 10), NULL);
     check("keepalive off: no PING in 10 min", 0, n);
     check("keepalive off: no tick error", 0, bad);
+    xs_close(&s);
+    close_plain(&p);
+}
+
+static void t_h2_params_conf(void) {
+    static const uint32_t T = 65536, S = 6291456;
+    static const struct { const char *what; struct xh_h2 p; uint32_t table, frame, stream, inc; int32_t hold_s, hold_c; uint8_t arrival; } r[] = {
+        { "none", { 0 }, T, 16384, S, 15663105, 3047424, 7618560, 1 },
+        { "table 4096", { .table = 4096 }, 4096, 16384, S, 15663105, 3047424, 7618560, 1 },
+        { "table 2^32", { .table = 4294967296 }, T, 16384, S, 15663105, 3047424, 7618560, 1 },
+        { "frame 32768", { .frame = 32768 }, T, 32768, S, 15663105, 3047424, 7618560, 1 },
+        { "frame 16384", { .frame = 16384 }, T, 16384, S, 15663105, 3047424, 7618560, 1 },
+        { "frame 16383", { .frame = 16383 }, T, 1048576, S, 15663105, 3047424, 7618560, 1 },
+        { "frame -1", { .frame = -1 }, T, 1048576, S, 15663105, 3047424, 7618560, 1 },
+        { "frame 2^24", { .frame = 16777216 }, T, 1048576, S, 15663105, 3047424, 7618560, 1 },
+        { "stream 1 MiB", { .stream = 1048576 }, T, 16384, 1048576, 15663105, 507904, 7618560, 1 },
+        { "stream -1", { .stream = -1 }, T, 16384, S, 15663105, 3047424, 7618560, 1 },
+        { "stream 16 MiB, cut to 6", { .stream = 16777216 }, T, 16384, S, 15663105, 3047424, 7618560, 1 },
+        { "conn 1 MiB", { .conn = 1048576 }, T, 16384, S, 983041, 3047424, 0, 0 },
+        { "conn 65535", { .conn = 65535 }, T, 16384, S, 0, 3047424, 0, 0 },
+        { "conn 65534", { .conn = 65534 }, T, 16384, S, 15663105, 3047424, 7618560, 1 },
+        { "conn 1 GiB, cut to 15 MiB", { .conn = 1073741824 }, T, 16384, S, 15663105, 3047424, 0, 0 },
+        { "conn 2^31", { .conn = 2147483648 }, T, 16384, S, 15663105, 3047424, 7618560, 1 },
+    };
+    char what[96];
+    for (size_t i = 0; i < sizeof r / sizeof *r; i++) {
+        struct h2m_conf_own o;
+        h2m_conf_of(&r[i].p, &o);
+        int f5 = r[i].frame != 16384;
+        const uint32_t *v = o.c.set_val;
+        snprintf(what, sizeof what, "h2 conf %s: settings", r[i].what);
+        check(what, 1, o.c.set_n == 4 + f5 && o.c.set_id[0] == 1 && v[0] == r[i].table && o.c.set_id[1] == 2 && !v[1] &&
+              o.c.set_id[2] == 4 && v[2] == r[i].stream && (!f5 || (o.c.set_id[3] == 5 && v[3] == r[i].frame)) &&
+              o.c.set_id[3 + f5] == 6 && v[3 + f5] == 262144);
+        snprintf(what, sizeof what, "h2 conf %s: windows and limits", r[i].what);
+        check(what, 1, o.c.conn_inc == r[i].inc && (uint32_t)o.c.stream_win == r[i].stream && o.c.hold_stream == r[i].hold_s &&
+              o.c.hold_conn == r[i].hold_c && o.c.arrival == r[i].arrival && o.c.frame_in == r[i].frame && o.c.browser == 1);
+    }
+}
+
+static void t_h2_params_times(void) {
+    struct pl p;
+    int rc;
+    struct xs s;
+    static const struct xh_h2 pings = { .ping_ns = 20000000000, .ping_wait_ns = 1500000000 };
+    open_plain(&p, 1, 45, 0, 0);
+    xconn_params(p.x, &pings);
+    xs_open(p.x, &RQ_GET, 5, &s);
+    answered(&p, 1);
+    check("h2 times: no PING at 19999", 0, tick_pings(&p, 19999, &rc));
+    check("h2 times: SendPingTimeout over the keepalive of 45", 1, tick_pings(&p, 20000, &rc));
+    check("h2 times: 21499 still waits", 0, xconn_tick(p.x, 21499));
+    check("h2 times: PingTimeout 1.5 s", XC_EPING, xconn_tick(p.x, 21500));
+    xs_close(&s);
+    close_plain(&p);
+
+    static const struct xh_h2 low = { .ping_ns = 5, .ping_wait_ns = -1 };
+    open_plain(&p, 1, 0, 0, 0);
+    xconn_params(p.x, &low);
+    xs_open(p.x, &RQ_GET, 5, &s);
+    answered(&p, 1);
+    check("h2 times low: no PING at 999", 0, tick_pings(&p, 999, &rc));
+    check("h2 times low: at least 1 s", 1, tick_pings(&p, 1000, &rc));
+    check("h2 times low: a negative wait is 15 s", 0, xconn_tick(p.x, 15999));
+    check("h2 times low: gone at 16000", XC_EPING, xconn_tick(p.x, 16000));
+    xs_close(&s);
+    close_plain(&p);
+
+    static const struct xh_h2 off = { .ping_ns = -20000000000 };
+    open_plain(&p, 1, 0, 0, 0);
+    xconn_params(p.x, &off);
+    xs_open(p.x, &RQ_GET, 5, &s);
+    answered(&p, 1);
+    check("h2 times negative: the default 45 s stays", 0, tick_pings(&p, 44999, &rc));
+    check("h2 times negative: PING at 45000", 1, tick_pings(&p, 45000, &rc));
+    xs_close(&s);
+    close_plain(&p);
+}
+
+static void t_h2_params_write_timeout(void) {
+    static const struct xh_h2 w = { .write_ns = 2000000000 };
+    struct pl p;
+    struct xs s;
+    open_plain(&p, 1, 0, 4096, 0);
+    xconn_params(p.x, &w);
+    small_sndbuf(p.x);
+    fill_windows(&p);
+    xs_open(p.x, &RQ_POST, 1, &s);
+    check("write timeout: idle for long, no error", 0, xconn_tick(p.x, 9000));
+    for (int i = 0; i < 16; i++) xs_send(&s, g_big, 16384, 0);
+    xconn_flush(p.x);
+    check("write timeout: the socket is blocked", 1, xconn_wants_out(p.x));
+    check("write timeout: counted from the first tick", 0, xconn_tick(p.x, 10000));
+    check("write timeout: 1999 ms", 0, xconn_tick(p.x, 11999));
+    peer_drain(p.pfd, g_pb, 65536, 20);
+    xconn_flush(p.x);
+    check("write timeout: more is still queued", 1, xconn_wants_out(p.x));
+    check("write timeout: progress starts it again", 0, xconn_tick(p.x, 12000));
+    check("write timeout: 1999 ms after it", 0, xconn_tick(p.x, 13999));
+    check("write timeout: 2 s without a byte", TR_EIO, xconn_tick(p.x, 14000));
     xs_close(&s);
     close_plain(&p);
 }
@@ -2318,6 +2275,7 @@ static void t_private_reads_on_demand(void) {
     struct xconn *x = xconn_new(&n, 0, 0);
     check("private: dial", 0, xconn_dial(x, 3));
     check("private: peer", 0, tp_finish(&p));
+    low_hold(x, 4095);
     size_t rn;
     unsigned char inner;
     rec_open(p.cd, p.s.fd, g_rec, sizeof g_rec, &rn, &inner);
@@ -2353,9 +2311,9 @@ static void t_private_reads_on_demand(void) {
                 if (f[i].sid == 1) sum1 += be32(f[i].p);
             }
     }
-    check("private: connection credit on consumption, 8192 + 12000 + 12000", 32192, sum0);
-    check("private: stream credit on consumption, the same", 32192, sum1);
-    check("private: one record per credited slice", 3, recs);
+    check("private: connection credit on arrival", 36000, sum0);
+    check("private: stream credit on consumption, 8192 + 12000 + 12000", 32192, sum1);
+    check("private: one record per credit", 6, recs);
     xs_close(&s);
     xconn_free(x);
     tp_free(&p);
@@ -3114,14 +3072,6 @@ static void held_ok(const char *what) {
     check(what, (long)s, (long)xc_held());
 }
 
-static int wu_is(int k, int i, uint32_t sid, uint32_t v) {
-    return i < k && g_fv[i].type == FR_WINDOW_UPDATE && g_fv[i].sid == sid && be32(g_fv[i].p) == v;
-}
-
-static int rst_is(int k, int i, uint32_t sid) {
-    return i < k && g_fv[i].type == FR_RST_STREAM && g_fv[i].sid == sid && be32(g_fv[i].p) == 8;
-}
-
 static unsigned char g_pour[4][12 * (9 + 16384) + 64];
 
 static size_t pour_frames(unsigned char *b, uint32_t sid, int n16k, uint32_t tail) {
@@ -3132,7 +3082,7 @@ static size_t pour_frames(unsigned char *b, uint32_t sid, int n16k, uint32_t tai
 }
 
 static void budget_off(void) {
-    xc_budget_set(XC_RX_BUDGET, XC_RX_HARD, XC_RX_RESUME);
+    xc_budget_set(XC_RX_BUDGET, XC_RX_HARD, XC_RX_RESUME(XC_RX_HARD));
     memset(g_bx, 0, sizeof g_bx);
 }
 
@@ -3151,6 +3101,7 @@ static void wait_pending(int fd) {
 static void soft3(struct pl *p, struct xs *a, struct xs *b, struct xs *c) {
     xc_budget_set(65536, 1048576, 917504);
     open_plain(p, 1, 0, 0, 0);
+    low_hold(p->x, 4095);
     g_bx[0] = p->x;
     xs_open(p->x, &RQ_GET, 1, a);
     xs_open(p->x, &RQ_GET, 2, b);
@@ -3183,22 +3134,22 @@ static void t_soft_withholds_holders(void) {
     xs_read(&c, g_big, 8192, &got);
     xconn_flush(p.x);
     int k = peer_frames(p.pfd, 20);
-    check("soft: C read all it held, credited", 1, k == 2 && wu_is(k, 0, 0, 8192) && wu_is(k, 1, 5, 8192));
+    check("soft: C read all it held, credited", 1, k == 1 && wu_is(k, 0, 5, 8192));
     held_ok("soft: sum after C");
     xs_read(&b, g_big, 4096, &got);
     xconn_flush(p.x);
     k = peer_frames(p.pfd, 20);
-    check("soft: B still holds, WU(0, 4096) alone", 1, k == 1 && wu_is(k, 0, 0, 4096));
+    check("soft: B still holds, nothing sent", 0, k);
     held_ok("soft: sum after B");
     xs_read(&b, g_big, 4096, &got);
     xconn_flush(p.x);
     k = peer_frames(p.pfd, 20);
-    check("soft: B emptied, WU(0, 4096) + WU(3, 8192)", 1, k == 2 && wu_is(k, 0, 0, 4096) && wu_is(k, 1, 3, 8192));
+    check("soft: B emptied, WU(3, 8192)", 1, k == 1 && wu_is(k, 0, 3, 8192));
     xs_read(&a, g_big, 8192, &got);
     xconn_flush(p.x);
     k = peer_frames(p.pfd, 20);
-    check("soft: under the budget A credited", 1, k == 2 && wu_is(k, 0, 0, 8192) && wu_is(k, 1, 1, 8192));
-    check("soft: four sends", 4, g_send_ok - s0);
+    check("soft: under the budget A credited", 1, k == 1 && wu_is(k, 0, 1, 8192));
+    check("soft: three sends", 3, g_send_ok - s0);
     held_ok("soft: sum at the end");
     close_plain(&p);
     budget_off();
@@ -3216,10 +3167,9 @@ static void t_release_on_close(void) {
     xs_close(&a);
     xconn_flush(p.x);
     int k = peer_frames(p.pfd, 20);
-    check("release: three frames", 3, k);
+    check("release: two frames", 2, k);
     check("release: RST_STREAM(1, CANCEL)", 1, rst_is(k, 0, 1));
-    check("release: WU(0, 70000) alone", 1, wu_is(k, 1, 0, 70000));
-    check("release: WU(3, 4096) alone", 1, wu_is(k, 2, 3, 4096));
+    check("release: WU(3, 4096) alone", 1, wu_is(k, 1, 3, 4096));
     check("release: B holds its 4096", 4096, (long)p.x->held_n);
     held_ok("release: sum");
     close_plain(&p);
@@ -3243,6 +3193,12 @@ static void pour_bg(struct pl *p, int slot, struct bg *g, uint32_t sid, int n16k
     bg_start(g, p->pfd, q, m);
 }
 
+static void t_hard_share_of_a_loop(void) {
+    static const unsigned mib[4][2] = { { 1, 32 }, { 2, 16 }, { 4, 12 }, { 8, 12 } };
+    for (int i = 0; i < 4; i++)
+        check("share: a loop's hard ceiling, never under two windows", (long)mib[i][1] << 20, (long)xc_rx_hard(mib[i][0]));
+}
+
 static void t_hard_ceiling_pauses(void) {
     xc_budget_set(65536, 131072, 122880);
     struct pl p1, p2;
@@ -3264,12 +3220,15 @@ static void t_hard_ceiling_pauses(void) {
     check("ceiling: L2 read nothing", 0, (long)p2.x->held_n);
     check("ceiling: L2's socket untouched", pend, fd_pending(p2.x->link.fd));
     check("ceiling: L2 paused", 0, xconn_wants_in(p2.x));
+    int hot = 0;
+    p2.x->ud = &hot;
     size_t got = 0;
     xs_read(&a, g_big, 30000, &got);
     check("ceiling: 30000 read", 30000, (long)got);
     check("ceiling: held under resume", 1, xc_held() >= 101072 && xc_held() < 117456);
     check("ceiling: L1 resumed", 1, xconn_wants_in(p1.x));
     check("ceiling: L2 resumed", 1, xconn_wants_in(p2.x));
+    check("ceiling: L2 has work again", 1, hot);
     held_ok("ceiling: sum after the read");
     xconn_io(p2.x, EPOLLIN, 0);
     check("ceiling: L2 delivers 1000", 1000, (long)p2.x->held_n);
@@ -3363,7 +3322,6 @@ static void t_ceiling_stall_reset(void) {
     struct xs a, b;
     ab_link(&p, &a, &b);
     check("stall: L1 paused", 0, xconn_wants_in(p.x));
-    int64_t ha = p.x->held_n - 2000;
     check("stall: A crossed the ceiling", 1, p.x->held_n >= 131072);
     g_wk_n = 0;
     xconn_tick(p.x, 20000);
@@ -3377,9 +3335,8 @@ static void t_ceiling_stall_reset(void) {
     check("stall: 30000 ticks clean", 0, xconn_tick(p.x, 30000));
     xconn_flush(p.x);
     int k = peer_frames(p.pfd, 20);
-    check("stall: two frames", 2, k);
+    check("stall: one frame", 1, k);
     check("stall: RST_STREAM(1, CANCEL)", 1, rst_is(k, 0, 1));
-    check("stall: WU(0, A's bytes + B's 1000) alone", 1, wu_is(k, 1, 0, (uint32_t)(ha + 1000)));
     check("stall: A's owner woken", 1, wakes(1, XW_READ));
     check("stall: with H2_ERESET", H2_ERESET, wake_rc(1, XW_READ));
     check("stall: A reads the reset", H2_ERESET, xs_read(&a, g_big, 100, &got));
@@ -3952,7 +3909,7 @@ static void x55_plain(int shared, const char *sd) {
     if (shared) xconn_adopt(x, 0);
     unsigned char b[256];
     size_t got = peer_drain(pfd, b, sizeof b, 100);
-    snprintf(what, sizeof what, "%s: Go's preface through the chain", nm);
+    snprintf(what, sizeof what, "%s: Chromium's preface through the chain", nm);
     check(what, 1, got == 70 && !memcmp(b, PREFACE70, 70));
     struct xs g, u;
     snprintf(what, sizeof what, "%s: GET opened", nm);
@@ -4040,7 +3997,7 @@ static void x55_tls(int shared, const char *sd) {
     unsigned char inner = 0;
     snprintf(what, sizeof what, "%s: preface record opens", nm);
     check(what, 0, rec_open(p.cd, p.s.fd, g_rec, sizeof g_rec, &rn, &inner));
-    snprintf(what, sizeof what, "%s: Go's preface", nm);
+    snprintf(what, sizeof what, "%s: Chromium's preface", nm);
     check(what, 1, rn == 70 && !memcmp(g_rec, PREFACE70, 70));
     struct xs g, u;
     snprintf(what, sizeof what, "%s: GET opened", nm);
@@ -4119,12 +4076,13 @@ static void t_ccs_fin_one_write(void) {
     unsigned char buf[3000];
     memset(buf, 0x2a, sizeof buf);
     check("ccs+fin: 3000 B written", 0, tls13_write(&l.tls, buf, sizeof buf));
+    check("ccs+fin: 100 B written", 0, tls13_write(&l.tls, buf, 100));
     check("ccs+fin: one write per record, two records", 4, (long)g_fmt_rec_k);
-    check("ccs+fin: 1186 + 22 then 1814 + 22", 1, g_fmt_rec_n[2] == 1208 && g_fmt_rec_n[3] == 1836);
+    check("ccs+fin: 3000 + 22 then 100 + 22", 1, g_fmt_rec_n[2] == 3022 && g_fmt_rec_n[3] == 122);
     check("ccs+fin: application records counted alone", 2, (long)l.tls.wr_seq);
     size_t lens[2];
     check("ccs+fin: the peer opens both", 2, peer_lens(&p, lens, 2, 2));
-    check("ccs+fin: plaintext 1186 and 1814", 1, lens[0] == 1186 && lens[1] == 1814);
+    check("ccs+fin: plaintext 3000 and 100", 1, lens[0] == 3000 && lens[1] == 100);
     tr_link_close(&l);
     tp_free(&p);
 }
@@ -4187,6 +4145,7 @@ static void t_frag_ccs_count(void) {
     unsigned char buf[3000];
     memset(buf, 0x2a, sizeof buf);
     check("frag ccs: 3000 B written", 0, tls13_write(&l.tls, buf, sizeof buf));
+    check("frag ccs: 100 B written", 0, tls13_write(&l.tls, buf, 100));
     size_t at = 0, hello = 5 + ((size_t)g_fcc_h[3] << 8 | g_fcc_h[4]);
     check("frag ccs: the first piece is a hello header", 1, g_fcc_h[0] == 0x16 && hello > 5);
     size_t hk = fcc_cut(&at, hello);
@@ -4194,11 +4153,11 @@ static void t_frag_ccs_count(void) {
     size_t ck = at;
     check("frag ccs: CCS + Finished as 12 x 5 + 4", 13, (long)fcc_cut(&at, 64));
     check("frag ccs: its last piece 4 B", 4, (long)g_fcc_n[ck + 12]);
-    check("frag ccs: the first record in 5 B pieces, 241 x 5 + 3", 242, (long)fcc_cut(&at, 1208));
-    check("frag ccs: the fourth write whole", 1, at + 1 == g_fcc_k && g_fcc_n[at] == 1836);
+    check("frag ccs: the first record in 5 B pieces, 604 x 5 + 2", 605, (long)fcc_cut(&at, 3022));
+    check("frag ccs: the fourth write whole", 1, at + 1 == g_fcc_k && g_fcc_n[at] == 122);
     size_t lens[2];
     check("frag ccs: the peer opens both", 2, peer_lens(&p, lens, 2, 2));
-    check("frag ccs: plaintext 1186 and 1814", 1, lens[0] == 1186 && lens[1] == 1814);
+    check("frag ccs: plaintext 3000 and 100", 1, lens[0] == 3000 && lens[1] == 100);
     tr_link_close(&l);
     tp_free(&p);
 }
@@ -4442,36 +4401,6 @@ static void t_transport_due(void) {
     check("transport due: room back to 65536", 65536, transport_mask_room(&t));
     tr_link_close(&t.link);
     close(sp[1]);
-    int pfd;
-    struct xconn *x = gap_dial(&FMT_GAP, &pfd);
-    if (!x) {
-        check("transport due xhttp: dial", 0, 1);
-        return;
-    }
-    memset(&t, 0, sizeof t);
-    t.fr = &tr_xhttp;
-    t.xh.wait_ms = 1000;
-    t.xh.priv[1] = x;
-    struct xs u;
-    t0 = tb = gap_ms();
-    check("transport due xhttp: POST opened", 0, xs_open(x, &RQ_POST, 2, &u));
-    ta = gap_ms();
-    check("transport due xhttp: 250 B sent", 0, xs_send(&u, g_big, 250, 1));
-    check("transport due xhttp: ok", 0, transport_due(&t, tb, &next));
-    check("transport due xhttp: the private link's gap reported", 1,
-          next >= 30 && (uint64_t)next <= 30 + (ta - tb));
-    int last = -1;
-    uint64_t body_at = 0;
-    while (gap_ms() < t0 + 500 && !body_at) {
-        if (!transport_due(&t, gap_ms(), &next) && next > 0) usleep(1000);
-        gap_drain(pfd);
-        if (gap_body(u.sid, &last) == 250) body_at = gap_ms();
-    }
-    check("transport due xhttp: the body leaves through due alone", 250, gap_body(u.sid, &last));
-    check("transport due xhttp: after the gaps", 1, body_at >= t0 + 60);
-    xs_close(&u);
-    xconn_free(x);
-    close(pfd);
 }
 
 static void t_xconn_piece_cost(void) {
@@ -4511,7 +4440,7 @@ static int gs_watch(unsigned idx, int fd, unsigned ev) {
     return 0;
 }
 
-static const struct mux_host GS_HOST = { gs_submit, gs_watch, rec_wake, NULL, 1, 8000, 0, NULL, NULL, NULL };
+static const struct mux_host GS_HOST = { gs_submit, gs_watch, rec_wake, NULL, 1, 8000, 0, NULL, NULL, NULL, 0 };
 
 static void t_xconn_gap_shared(void) {
     static struct transport t;
@@ -4986,12 +4915,11 @@ static void t_count_of_a_masked_link(void) {
     struct pl p;
     struct sdp q;
     struct xs s;
-    if (open_sd(&p, &q, 0, SD_C100, 0)) {
+    if (open_sd(&p, &q, 1, SD_C100, 0)) {
         check("masked count: link", 0, 1);
         sd_close(&p, &q);
         return;
     }
-    xconn_count(p.x);
     small_sndbuf(p.x);
     sdp_open_windows(&q);
     io_in(p.x, 0);
@@ -5214,8 +5142,11 @@ static void t_private_send_delivers_wakes(void) {
     int32_t win = B.x->h2.send_win_conn;
     for (int round = 0; round < 2; round++) {
         B.x->h2.send_win_conn = 0;
+        size_t q = B.x->q_pay;
         int rc = xs_send(&sb, g_big, 4096, 0);
-        B.x->st[sb.slot].starved = 1;
+        B.x->q_pay = XC_OUT_HIGH;
+        xs_room(&sb);
+        B.x->q_pay = q;
         B.x->h2.send_win_conn = win;
         check(round ? "private wakes: send: pend held, queue empty" : "private wakes: open: pend held, queue empty", 1,
               rc == 0 && B.x->pend_n == 4096 && !xc_queued());
@@ -5258,7 +5189,10 @@ static void t_sd_window_floor(void) {
 
 static const uint16_t TT_XID[5] = { 0x1, 0x2, 0x3, 0x4, 0x5 };
 static const uint32_t TT_XVAL[5] = { 65536, 0, 1000, 131072, 16384 };
-static const struct h2m_conf TT_X = { TT_XID, TT_XVAL, 5, 8388608 - 65535, 131072, 65536, 1, 1, 4194304 };
+static const struct h2m_conf TT_X = {
+    .set_id = TT_XID, .set_val = TT_XVAL, .set_n = 5, .conn_inc = 8388608 - 65535, .stream_win = 131072,
+    .table = 65536, .end_data = 1, .no_ping = 1, .stream_max = 4194304,
+};
 static const struct h2_field TT_XREQ[2] = { { ":method", "CONNECT" }, { ":authority", "example.com:443" } };
 
 static int open_tt(struct pl *p, unsigned char *pre) {
@@ -5440,7 +5374,7 @@ static void ttd_seen(const struct xc_ref *r, int rc, uint64_t started) {
     g_ttseen_rc = rc;
 }
 
-static const struct mux_host TTH = { ttd_submit, ttd_watch, rec_wake, NULL, 1, 2000, 0, ttd_seen, NULL, NULL };
+static const struct mux_host TTH = { ttd_submit, ttd_watch, rec_wake, NULL, 1, 2000, 0, ttd_seen, NULL, NULL, 0 };
 
 struct ttd { struct vless_node n; int lfd, pfd; uint64_t now; unsigned char pre[128]; size_t pre_n; };
 static struct tt_sess g_tts[128];
@@ -6874,13 +6808,167 @@ static void t_ttd_dropped(void) {
     ttd_done(&t);
 }
 
+static int (*g_http1)(const char *security, const char *alpn);
+
+static void h1_text(int fd, const char *s) { wr_all(fd, (const unsigned char *)s, strlen(s)); }
+
+static const char *h1_take(int fd) {
+    static char b[65536];
+    size_t n = peer_drain(fd, (unsigned char *)b, sizeof b - 1, 30);
+    b[n] = '\0';
+    return b;
+}
+
+static int opt_of(int fd, int name) {
+    int v = -1;
+    socklen_t l = sizeof v;
+    getsockopt(fd, IPPROTO_TCP, name, &v, &l);
+    return v;
+}
+
+static void t_h1_version(void) {
+    static const struct { const char *name, *security, *alpn; int want; } V[] = {
+        { "h1 version: no security", "none", NULL, 1 }, { "h1 version: nor named", NULL, "", 1 },
+        { "h1 version: REALITY", "reality", "http/1.1", 0 }, { "h1 version: TLS before its handshake", "tls", NULL, 0 },
+        { "h1 version: TLS, h2", "tls", "h2", 0 }, { "h1 version: TLS, no ALPN", "tls", "", 1 },
+        { "h1 version: TLS, http/1.1", "tls", "http/1.1", 1 }, { "h1 version: TLS, something else", "tls", "h3", TR_ENOH2 },
+    };
+    for (size_t i = 0; i < sizeof V / sizeof *V; i++) check(V[i].name, V[i].want, g_http1(V[i].security, V[i].alpn));
+}
+
+static void t_h1_requests(void) {
+    struct pl p;
+    check("h1: link", 0, open_plain(&p, 1, 0, 0, 0));
+    check("h1: nothing before the request", 0, (long)p.pre_n);
+    struct xs s, t;
+    check("h1: GET", 0, xs_open(p.x, &RQ_GET, 1, &s));
+    check("h1: one request at a time", H2_EFULL, xs_open(p.x, &RQ_GET, 2, &t));
+    xconn_flush(p.x);
+    check("h1: its first line", 0, strncmp(h1_take(p.pfd), "GET /d HTTP/1.1\r\nHost: a.example\r\n", 34));
+    h1_text(p.pfd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+    g_wk_n = 0;
+    check("h1: answer", 0, io_in(p.x, 0));
+    check("h1: the owner is told", 1, wakes(1, XW_READ) > 0);
+    unsigned char b[16];
+    int end;
+    check("h1: body", 5, (long)read_all_of(&s, b, sizeof b, &end));
+    check("h1: a clean end", H2_ERESET, end);
+    check("h1:   not a failure", 0, xs_failed(&s));
+    xs_close(&s);
+    check("h1: the link serves on", 0, p.x->retired);
+    check("h1: a second GET", 0, xs_open(p.x, &RQ_GET, 1, &s));
+    h1_text(p.pfd, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    check("h1: answer with close", 0, io_in(p.x, 0));
+    check("h1: the link is retired", 1, p.x->retired);
+    xs_close(&s);
+    check("h1: idle and retired, it goes", XC_IDLE, xconn_tick(p.x, 1));
+    close_plain(&p);
+}
+
+static void t_h1_ends(void) {
+    static const struct { const char *name, *body; int end; } E[] = {
+        { "h1 end: chunks cut", "Transfer-Encoding: chunked\r\n\r\n9\r\nhello", TR_ECLOSED },
+        { "h1 end: length cut", "Content-Length: 9\r\n\r\nhello", TR_ECLOSED },
+        { "h1 end: until close", "\r\nhello", H2_ERESET },
+    };
+    for (size_t i = 0; i < sizeof E / sizeof *E; i++) {
+        struct pl p;
+        open_plain(&p, 1, 0, 0, 0);
+        struct xs s;
+        xs_open(p.x, &RQ_GET, 1, &s);
+        xconn_flush(p.x);
+        h1_take(p.pfd);
+        h1_text(p.pfd, "HTTP/1.1 200 OK\r\n");
+        h1_text(p.pfd, E[i].body);
+        shutdown(p.pfd, SHUT_WR);
+        for (int k = 0; k < 20 && p.x->state == XC_LIVE; k++) io_in(p.x, 0);
+        unsigned char b[16];
+        int end;
+        check(E[i].name, 5, (long)read_all_of(&s, b, sizeof b, &end));
+        check(E[i].name, E[i].end, end);
+        check(E[i].name, E[i].end != H2_ERESET, xs_failed(&s));
+        xs_close(&s);
+        close_plain(&p);
+    }
+}
+
+static void t_h1_hold(void) {
+    struct pl p;
+    open_plain(&p, 1, 0, 0, 0);
+    struct xs s;
+    xs_open(p.x, &RQ_GET, 1, &s);
+    xconn_flush(p.x);
+    h1_take(p.pfd);
+    h1_text(p.pfd, "HTTP/1.1 200 OK\r\n\r\n");
+    struct bg g;
+    bg_start(&g, p.pfd, g_big, sizeof g_big);
+    for (int k = 0; k < 200 && xconn_wants_in(p.x); k++) io_in(p.x, 0);
+    long held = (long)p.x->held_n;
+    check("h1 hold: stops at 64 KiB", 1, held >= 65536 && held < 65536 + 16384);
+    check("h1 hold: outside the budget of HTTP/2", 0, (long)xc_held());
+    check("h1 hold: no event reads on", 0, xconn_io(p.x, EPOLLIN, 0));
+    check("h1 hold:   held as before", held, (long)p.x->held_n);
+    size_t got = 0;
+    xs_read(&s, g_pb, 20000, &got);
+    check("h1 hold: a read lets it on", 1, xconn_wants_in(p.x));
+    size_t tot = got;
+    for (int k = 0; k < 2000 && tot < sizeof g_big; k++) {
+        io_in(p.x, 0);
+        int end;
+        tot += read_all_of(&s, NULL, 0, &end);
+    }
+    check("h1 hold: every byte arrives", (long)sizeof g_big, (long)tot);
+    pthread_join(g.th, NULL);
+    bg_start(&g, p.pfd, g_big, 200000);
+    for (int k = 0; k < 200 && xconn_wants_in(p.x); k++) io_in(p.x, 0);
+    held = (long)p.x->held_n;
+    check("h1 hold: a dead peer ends the link", TR_EIO, xconn_io(p.x, EPOLLHUP | EPOLLERR, 0));
+    int end;
+    check("h1 hold:   what was held is read", held, (long)read_all_of(&s, NULL, 0, &end));
+    check("h1 hold:   then the error", TR_EIO, end);
+    pthread_join(g.th, NULL);
+    xs_close(&s);
+    close_plain(&p);
+}
+
+static void t_h1_silence(void) {
+    struct pl p;
+    open_plain(&p, 1, 0, 0, 0);
+    check("h1 silence: no threshold, the link's own period", 45 / 4, opt_of(p.x->link.fd, TCP_KEEPINTVL));
+    check("h1 silence:   unacknowledged data too", 45000, opt_of(p.x->link.fd, TCP_USER_TIMEOUT));
+    check("h1 silence: no PING of HTTP/2", 0, xconn_tick(p.x, 46000));
+    check("h1 silence:   nothing to send", 0, xconn_wants_out(p.x));
+    check("h1 silence:   nor is it missed", 0, xconn_tick(p.x, 90000));
+    close_plain(&p);
+    struct xc_host h = HOST;
+    h.silence_s = 20;
+    xc_set_host(&h);
+    open_plain(&p, 1, 0, 0, 0);
+    check("h1 silence: the loop's threshold", 20, opt_of(p.x->link.fd, TCP_KEEPIDLE));
+    close_plain(&p);
+    xc_set_host(&HOST);
+}
+
+static void t_h1(void) {
+    xc_http1 = g_http1;
+    t_h1_version();
+    t_h1_requests();
+    t_h1_ends();
+    t_h1_hold();
+    t_h1_silence();
+    xc_http1 = h2_only;
+}
+
 int main(void) {
+    g_http1 = xc_http1;
+    xc_http1 = h2_only;
     signal(SIGPIPE, SIG_IGN);
     setvbuf(stdout, NULL, _IOLBF, 0);
     xc_set_host(&HOST);
     if (xc_x25519_keypair(g_rs_priv, g_rs_pub) != 0) return 1;
     b64url(g_rs_pub, 32, g_pbk);
 
+    t_h1();
     t_tt_link();
     t_tt_end_behind_queue();
     t_tt_reset_before_status();
@@ -6909,12 +6997,9 @@ int main(void) {
     t_ttd_check();
     t_a_live_probe_of_a_fresh_tt_node_dials();
     t_seal_is_write();
-    t_ramp_small_records();
-    t_ramp_one_write();
-    t_ramp_across_writes();
-    t_ramp_zero_write();
-    t_ramp_after_handshake();
-    t_seal_room_ramp();
+    t_recs_full();
+    t_recs_per_write();
+    t_seal_room();
     t_dial_preface();
     t_alpn_any();
     t_pend_one_frame();
@@ -6939,14 +7024,11 @@ int main(void) {
     t_control_ceiling_counts_records();
     t_staging_per_link();
     t_records_alone();
-    t_ramp_units();
-    t_ramp_counts_control();
-    t_ramp_once_per_link();
-    t_stage_over_limit();
+    t_units_in_records();
     t_flush_keeps_unit();
     t_slow_stream_does_not_stop_fast();
     t_stream_credit_on_consumption();
-    t_credit_go_reads();
+    t_credit_read_units();
     t_nowner_credit();
     t_nowner_freed_on_fail();
     t_close_refund_open();
@@ -6957,6 +7039,9 @@ int main(void) {
     t_nowner_discard_gate();
     t_credit_held_while_blocked();
     t_keepalive();
+    t_h2_params_conf();
+    t_h2_params_times();
+    t_h2_params_write_timeout();
     t_idle_close();
     t_orphan_post_times_out();
     t_orphan_answered_open();
@@ -6973,7 +7058,7 @@ int main(void) {
     t_share_beside_a_wide_stream_window();
     t_share_of_a_window_grown_since();
     t_share_too_small_for_a_flow();
-    t_count_of_a_filled_link();
+    t_own_link_is_not_counted();
     t_loop_cap_leaves_held_bytes_a_way();
     t_private_writes_at_once();
     t_private_thread_keeps_no_chunks();
@@ -6992,6 +7077,7 @@ int main(void) {
     t_fail_drops_held();
     t_soft_withholds_holders();
     t_release_on_close();
+    t_hard_share_of_a_loop();
     t_hard_ceiling_pauses();
     t_ceiling_reader_paused();
     t_resume_with_stalled_holders();

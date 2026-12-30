@@ -182,26 +182,18 @@ int transport_open(struct transport *t, const struct tr_node *n, int timeout_s) 
 }
 
 void transport_set_loop(struct transport *t) {
-    if (own_links(t)) {
-        t->xh.loop = 1;
-        return;
-    }
+    if (own_links(t)) return;
     if (!t->link.tls.fm && !(t->link.tls.fm = fm_link_tail())) return;
     fm_set_loop(t->link.tls.fm, 1);
 }
 
 int transport_full(const struct transport *t, int udp) {
-    if (!own_links(t)) return fm_full(t->link.tls.fm, udp);
-    const struct xconn *x = t->xh.loop ? t->xh.priv[0] : NULL;
-    return x && x->q_pay >= XC_OUT_LOW && (udp || xc_queued() >= 2 * XC_LOOP_CAP);
+    return !own_links(t) && fm_full(t->link.tls.fm, udp);
 }
-
-int transport_up_fd(const struct transport *t) { return own_links(t) && t->xh.priv[1] ? t->xh.priv[0]->link.fd : -1; }
 
 int transport_due(struct transport *t, uint64_t now_ms, int *next_ms) {
     *next_ms = -1;
     if (!t->fr) return 0;
-    if (t->fr->due) return t->fr->due(t, now_ms, next_ms);
     if (own_links(t) || !t->link.tls.fm) return 0;
     return fm_kick(t->link.tls.fm, t->link.fd, now_ms, next_ms);
 }

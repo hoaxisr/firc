@@ -41,7 +41,10 @@ enum { S_NONE, S_OPEN, S_WAIT, S_STREAM, S_END };
 
 static const uint16_t TT_ID[5] = { 0x1, 0x2, 0x3, 0x4, 0x5 };
 static const uint32_t TT_VAL[5] = { 65536, 0, 1000, 131072, 16384 };
-static const struct h2m_conf TT_H2 = { TT_ID, TT_VAL, 5, 8388608 - 65535, 131072, 65536, 1, 1, 4194304 };
+static const struct h2m_conf TT_H2 = {
+    .set_id = TT_ID, .set_val = TT_VAL, .set_n = 5, .conn_inc = 8388608 - 65535, .stream_win = 131072,
+    .table = 65536, .end_data = 1, .no_ping = 1, .stream_max = 4194304,
+};
 
 struct tt_dg { struct tt_dg *next; uint16_t n; struct udp_snd from; unsigned char d[]; };
 

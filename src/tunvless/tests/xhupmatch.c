@@ -25,6 +25,7 @@
 #include "reality.h"
 #include "hpackread.h"
 #include "fmrelay.h"
+#include "wrapday.h"
 
 /* ---- TLS and Reality stubs: the test link is plain, they are never reached --------- */
 
@@ -293,28 +294,6 @@ static void t_packet_up_order(void) {
     transport_close(&c);
 }
 
-static void t_whole_writes(void) {
-    /* catches: private packet-up cut, or a stream mode, shared packet-up or another transport kept whole */
-    static const struct transport_ops other = { .name = "other" };
-    static struct transport t;
-    memset(&t, 0, sizeof t);
-    t.fr = &tr_xhttp;
-    t.xh.mode = XH_PACKET_UP;
-    int priv = transport_whole_writes(&t);
-    t.xh.f.shared = 1;
-    int shared = transport_whole_writes(&t);
-    t.xh.f.shared = 0;
-    t.xh.mode = XH_STREAM_UP;
-    int up = transport_whole_writes(&t);
-    t.xh.mode = XH_STREAM_ONE;
-    int one = transport_whole_writes(&t);
-    t.xh.mode = XH_PACKET_UP;
-    t.fr = &other;
-    int oth = transport_whole_writes(&t);
-    check(priv == 1 && shared == 0 && up == 0 && one == 0 && oth == 0,
-          "whole writes: private packet-up only");
-}
-
 static unsigned char g_down[1 << 20];
 static size_t g_down_n;
 static int g_dsrv = -1;
@@ -370,204 +349,6 @@ static int xopen(struct transport *c, const struct tr_node *n, int *fds) {
     return rc;
 }
 
-static uint64_t up_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
-}
-
-static size_t data_bytes(const unsigned char *b, size_t n, size_t *bad) {
-    size_t sum = 0, at = 24;
-    while (at + 9 <= n) {
-        size_t len = (size_t)b[at] << 16 | (size_t)b[at + 1] << 8 | b[at + 2];
-        if (b[at + 3] == 0 && at + 9 + len <= n) {
-            for (size_t i = 0; i < len; i++) *bad += b[at + 9 + i] != (unsigned char)((sum + i) % 251);
-            sum += len;
-        }
-        at += 9 + len;
-    }
-    return sum;
-}
-
-static void t_loop_never_waits(void) {
-    static struct transport c;
-    static unsigned char d[16384], got[4 << 20];
-    int fds[2], next = 7;
-    struct tr_node n = xnode("stream-up", NULL, NULL);
-    if (xopen(&c, &n, fds)) { check(0, "loop upload: opened"); return; }
-    transport_set_loop(&c);
-    srv_headers(1, 0x88, 0);
-    struct xconn *x = c.xh.priv[0];
-    x->h2.send_win_conn = 1 << 30;
-    for (unsigned i = 0; i < x->h2.st_cap; i++) x->h2.st[i].send_win = 1 << 30;
-    size_t sent = 0, over = 0;
-    int rc = 0;
-    uint64_t t0 = up_ms();
-    while (!rc && transport_room(&c) > 0 && sent < sizeof got / 2) {
-        for (size_t i = 0; i < sizeof d; i++) d[i] = (unsigned char)((sent + i) % 251);
-        rc = transport_write(&c, d, sizeof d);
-        if (!rc) sent += sizeof d;
-    }
-    check(!rc && up_ms() - t0 < 900, "loop upload: a full socket does not hold the write");
-    check(transport_room(&c) == 0 && x->q_pay >= XC_OUT_HIGH && x->q_pay < XC_OUT_HIGH + 2 * sizeof d,
-          "loop upload: 256 KiB held, then no room");
-    check(!transport_due(&c, up_ms(), &next) && next == 5, "loop upload: the POST link is not watched, ask in 5 ms");
-    c.xh.priv[0] = NULL;
-    c.xh.priv[1] = x;
-    struct xconn *rd = c.xh.f.down.x;
-    c.xh.f.down.x = x;
-    check(!transport_due(&c, up_ms(), &next) && next == 0, "loop upload: the watched link waits for writability");
-    c.xh.priv[1] = c.xh.f.down.x = rd;
-    c.xh.priv[0] = x;
-    while (send(fds[0], d, sizeof d, MSG_DONTWAIT) > 0) {}
-    while (send(fds[0], d, 1, MSG_DONTWAIT) > 0) {}
-    static const unsigned char ping[17] = { 0, 0, 8, 6 };
-    unsigned char b[64];
-    size_t rn;
-    int rr = write(g_dsrv, ping, sizeof ping) == sizeof ping ? transport_read(&c, b, sizeof b, &rn) : -1;
-    check(!rr && xconn_wants_out(rd), "loop upload: the download link has a PONG stuck too");
-    check(!transport_due(&c, up_ms(), &next) && next == 5, "loop upload: the POST link is still asked in 5 ms");
-    while (recv(g_dsrv, got, sizeof got, MSG_DONTWAIT) > 0) {}
-    size_t k = g_seen_n;
-    memcpy(got, g_seen, k);
-    for (int i = 0; i < 100000 && next >= 0 && !rc; i++) {
-        ssize_t r = recv(g_srv, got + k, sizeof got - k, MSG_DONTWAIT);
-        if (r > 0) k += (size_t)r;
-        rc = transport_due(&c, up_ms(), &next);
-    }
-    for (ssize_t r; (r = recv(g_srv, got + k, sizeof got - k, MSG_DONTWAIT)) > 0;) k += (size_t)r;
-    check(!rc && next == -1 && transport_room(&c) > 0, "loop upload: drained, there is room again");
-    check(data_bytes(got, k, &over) == sent && !over, "loop upload: every byte arrives in order");
-    xclose(fds);
-}
-
-static struct xconn *loop_open(struct transport *c, int *srv) {
-    int fds[2];
-    struct tr_node n = xnode("stream-up", NULL, NULL);
-    if (xopen(c, &n, fds)) return NULL;
-    transport_set_loop(c);
-    struct xconn *x = c->xh.priv[0];
-    x->h2.send_win_conn = 1 << 30;
-    for (unsigned i = 0; i < x->h2.st_cap; i++) x->h2.st[i].send_win = 1 << 30;
-    srv[0] = g_srv;
-    srv[1] = g_dsrv;
-    g_srv = g_dsrv = -1;
-    return x;
-}
-
-static void loop_fill(struct transport *c) {
-    static unsigned char d[16384];
-    for (int i = 0; i < 200 && transport_room(c) > 0; i++)
-        if (transport_write(c, d, sizeof d)) return;
-}
-
-static int loop_drain(struct transport *c, int srv, size_t down_to) {
-    static unsigned char b[65536];
-    int next = 0, rc = 0;
-    for (int i = 0; i < 100000 && !rc && c->xh.priv[0]->q_pay > down_to; i++) {
-        if (recv(srv, b, sizeof b, MSG_DONTWAIT) < 0 && errno != EAGAIN) return -1;
-        rc = transport_due(c, up_ms(), &next);
-    }
-    return rc;
-}
-
-#define LOOP_FLOWS 18
-
-static void t_loop_cap_counts_own_links(void) {
-    static struct transport c[LOOP_FLOWS];
-    int srv[LOOP_FLOWS][2];
-    size_t base = xc_queued(), sum = 0, held = 0;
-    for (int i = 0; i < LOOP_FLOWS; i++)
-        if (!loop_open(&c[i], srv[i])) { check(0, "loop cap: opened"); return; }
-    for (int i = 0; i < 16; i++) {
-        loop_fill(&c[i]);
-        sum += c[i].xh.priv[0]->q_pay;
-    }
-    check(base == 0 && sum >= XC_LOOP_CAP && xc_queued() == sum, "loop cap: the queues of own links are counted");
-    size_t *q = &c[16].xh.priv[0]->q_pay;
-    check(transport_room(&c[16]) == XC_CHUNK, "loop cap: at the cap an empty flow still gets 16 KiB");
-    loop_fill(&c[16]);
-    held = *q;
-    check(held > 0 && held <= XC_CHUNK, "loop cap: and stops at the first bytes its socket leaves");
-    check(!loop_drain(&c[16], srv[16][0], 0) && transport_room(&c[16]) == XC_CHUNK,
-          "loop cap: goes on once those left, the loop still at its cap");
-    size_t at = c[0].xh.priv[0]->q_pay;
-    check(transport_room(&c[0]) == 0 && !loop_drain(&c[0], srv[0][0], XC_OUT_HIGH / 2) && xc_queued() < XC_LOOP_CAP &&
-              transport_room(&c[0]) > 0 && c[0].xh.priv[0]->q_pay > 0,
-          "loop cap: under it a flow with bytes queued has room");
-    sum -= at - c[0].xh.priv[0]->q_pay;
-    check(xc_queued() == sum, "loop cap: what left is not counted");
-    xconn_fail(c[1].xh.priv[0], TR_EIO);
-    for (int i = 0; i < LOOP_FLOWS; i++) {
-        transport_close(&c[i]);
-        close(srv[i][0]);
-        close(srv[i][1]);
-    }
-    check(xc_queued() == 0, "loop cap: nothing counted once they are closed or failed");
-}
-
-static void t_loop_full(void) {
-    static struct transport c, big;
-    static unsigned char d[16384];
-    int srv[2], bsrv[2], rc = 0;
-    struct xconn *x = loop_open(&c, srv);
-    if (!x || !loop_open(&big, bsrv)) { check(0, "loop full: opened"); return; }
-    for (int i = 0; i < 2000 && !rc && !transport_full(&c, 1); i++) rc = transport_write(&c, d, 1000);
-    check(!rc && x->q_pay >= 65536 && x->q_pay < 65536 + 1000, "loop full: datagrams stop at 64 KiB held");
-    check(!transport_full(&c, 0), "loop full: a stream does not");
-    for (int i = 0; i < 1000 && !rc && xc_queued() < 2 * XC_LOOP_CAP; i++) rc = transport_write(&big, d, sizeof d);
-    check(!rc && transport_full(&c, 0), "loop full: at twice the loop cap it does");
-    rc = loop_drain(&c, srv[0], 65535);
-    check(!rc && !transport_full(&c, 0) && !transport_full(&c, 1), "loop full: under 64 KiB neither does");
-    transport_close(&big);
-    transport_close(&c);
-    for (int i = 0; i < 2; i++) {
-        close(srv[i]);
-        close(bsrv[i]);
-    }
-    struct transport sh = { .fr = &tr_xhttp };
-    check(!transport_full(&sh, 1), "loop full: a flow of a shared link is not asked");
-}
-
-static void t_dead_post_link_ends(void) {
-    static struct transport c;
-    int srv[2], next, l = socket(AF_INET, SOCK_STREAM, 0), s = socket(AF_INET, SOCK_STREAM, 0);
-    struct xconn *x = loop_open(&c, srv);
-    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
-    socklen_t n = sizeof a;
-    int small = 4096;
-    setsockopt(l, SOL_SOCKET, SO_RCVBUF, &small, sizeof small);
-    setsockopt(s, SOL_SOCKET, SO_SNDBUF, &small, sizeof small);
-    if (!x || bind(l, (struct sockaddr *)&a, n) || listen(l, 1) || getsockname(l, (struct sockaddr *)&a, &n) ||
-        connect(s, (struct sockaddr *)&a, n)) {
-        check(0, "dead POST link: opened");
-        return;
-    }
-    int p = accept(l, NULL, NULL);
-    close(x->link.fd);
-    x->link.fd = s;
-    check(transport_up_fd(&c) == s && transport_fd(&c) != s, "dead POST link: its descriptor is told apart");
-    unsigned ms = 1000;
-    setsockopt(transport_up_fd(&c), IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, sizeof ms);
-    int rc = 0;
-    loop_fill(&c);
-    size_t held = x->q_pay;
-    uint64_t t0 = up_ms();
-    while (!(rc = transport_due(&c, up_ms(), &next)) && up_ms() - t0 < 15000) poll(NULL, 0, 5);
-    check(held && rc, "dead POST link: its silence ends the flow, the GET link alive");
-    transport_close(&c);
-    close(p);
-    close(l);
-    close(srv[0]);
-    close(srv[1]);
-    int fd;
-    if (new_pair(&fd)) return;
-    conn_init(&c, XH_STREAM_UP, fd);
-    struct transport t = { .fr = &tr_tcp, .link.fd = 7 };
-    check(transport_up_fd(&c) == -1 && transport_up_fd(&t) == -1, "dead POST link: a flow of one link has no other");
-    transport_close(&c);
-}
-
 static void xclose(int *fds) {
     (void)fds;
     transport_close(g_xc);
@@ -594,11 +375,16 @@ static void t_referer_without_session(void) {
     char want[200];
     snprintf(want, sizeof want, "/xp/%s", c.xh.sid);
     const char *ref = down_block(&g_hb) ? NULL : fval(&g_hb, "referer");
-    const char *pre = "https://a/xp/?x_padding=";
+    const char *pre = "http://a/xp/?x_padding=";
     check(rc == 0 && strlen(c.xh.sid) == 36 && fval(&g_hb, ":path") &&
           !strcmp(fval(&g_hb, ":path"), want), "default: the download GET goes to /xp/<uuid>");
     check(ref && !strncmp(ref, pre, strlen(pre)) && all_x(ref + strlen(pre), 100, 1000),
-          "default: referer is https://a/xp/?x_padding=X... without the session");
+          "default: referer is http://a/xp/?x_padding=X... without the session");
+    c.xh.main_side.plain = 0;
+    transport_write(&c, (const unsigned char *)"a", 1);
+    srv_drain();
+    ref = up_block(0, &g_hb) ? NULL : fval(&g_hb, "referer");
+    check(ref && !strncmp(ref, "https://a/xp/?x_padding=X", 25), "default: the referer of a side with TLS is https");
     xclose(fds);
 }
 
@@ -675,7 +461,7 @@ static void t_obfs_query_in_header_default(void) {
     int rc = xopen(&c, &n, fds);
     down_block(&g_hb);
     const char *v = fval(&g_hb, "x-padding");
-    const char *pre = "https://a/xp/?x_padding=";
+    const char *pre = "http://a/xp/?x_padding=";
     check(rc == 0 && v && !strncmp(v, pre, strlen(pre)) && all_x(v + strlen(pre), 100, 1000) &&
           hr_find(&g_hb, "referer") < 0, "obfs default: x-padding carries the URL, no referer");
     xclose(fds);
@@ -1104,7 +890,7 @@ static void t_first_ua_line_decides(void) {
     int rc = xopen(&c, &n, fds);
     down_block(&g_hb);
     const char *ua = fval(&g_hb, "user-agent");
-    check(rc == 0 && ua && !strcmp(ua, UA_CHROME) && named_n(&g_hb, "user-agent") == 1 &&
+    check(rc == 0 && ua && !strcmp(ua, ua_get(T_DAY)->chrome) && named_n(&g_hb, "user-agent") == 1 &&
           hr_find(&g_hb, "sec-ch-ua") >= 0, "chrome then Foo: the Chrome look, one user-agent");
     xclose(fds);
     n = xnode("packet-up", NULL, "User-Agent: Foo\nUser-Agent: chrome\n");
@@ -1120,12 +906,12 @@ static void t_first_ua_line_decides(void) {
 static void t_ua_word_picks_look(void) {
     static const struct { const char *hdr, *ua; int n, dnt, fetch, chua; const char *what; } W[] = {
         { "User-Agent: edge\n", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-          "Chrome/157.0.0.0 Safari/537.36Edg/157.0.0.0", 1, 1, 3, 1, "User-Agent edge: Edge's look" },
-        { "User-Agent: firefox\n", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0",
+          "Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0", 1, 1, 3, 1, "User-Agent edge: Edge's look" },
+        { "User-Agent: firefox\n", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0",
           1, 1, 3, 0, "User-Agent firefox: Firefox's look" },
         { "User-Agent: safari\n", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
-          "(KHTML, like Gecko) Version/26.6 Safari/605.1.15", 1, 0, 3, 0, "User-Agent safari: Safari's look" },
-        { "User-Agent: curl\n", "curl/8.20.0", 1, 0, 0, 0, "User-Agent curl: curl's user-agent only" },
+          "(KHTML, like Gecko) Version/27.1 Safari/605.1.15", 1, 0, 3, 0, "User-Agent safari: Safari's look" },
+        { "User-Agent: curl\n", "curl/8.22.0", 1, 0, 0, 0, "User-Agent curl: curl's user-agent only" },
         { "User-Agent: Firefox\n", "Firefox", 1, 0, 0, 0, "User-Agent Firefox: a literal, no look" },
     };
     /* catches: a word matched without case, or a look not reaching the request */
@@ -1150,7 +936,7 @@ static void t_chrome_ua_keeps_look(void) {
     int rc = xopen(&c, &n, fds);
     down_block(&g_hb);
     const char *ua = fval(&g_hb, "user-agent");
-    check(rc == 0 && ua && !strcmp(ua, UA_CHROME) && hr_find(&g_hb, "sec-ch-ua") >= 0 &&
+    check(rc == 0 && ua && !strcmp(ua, ua_get(T_DAY)->chrome) && hr_find(&g_hb, "sec-ch-ua") >= 0 &&
           hr_find_from(&g_hb, "user-agent", hr_find(&g_hb, "user-agent") + 1) < 0,
           "User-Agent chrome: the look's user-agent, once");
     xclose(fds);
@@ -1209,7 +995,7 @@ static void t_tokenish_without_obfs_is_repeat_x(void) {
     int rc = xopen(&c, &n, fds);
     down_block(&g_hb);
     const char *ref = fval(&g_hb, "referer");
-    const char *pre = "https://a/xp/?x_padding=";
+    const char *pre = "http://a/xp/?x_padding=";
     check(rc == 0 && ref && !strncmp(ref, pre, strlen(pre)) && all_x(ref + strlen(pre), 100, 1000),
           "tokenish without obfs: the referer padding is all X");
     xclose(fds);
@@ -1510,7 +1296,7 @@ static void t_dl_get_from_download_side(void) {
     snprintf(want, sizeof want, "/xp/0?x_session=%s", c.xh.sid);
     a = fval(&g_hb, ":authority");
     p = fval(&g_hb, ":path");
-    const char *ref = fval(&g_hb, "referer"), *pre = "https://a/xp/?x_padding=";
+    const char *ref = fval(&g_hb, "referer"), *pre = "http://a/xp/?x_padding=";
     check(wr == 0 && ub == 0 && a && !strcmp(a, "a") && p && !strcmp(p, want),
           "dl: the first POST goes to :authority a, :path /xp/0?x_session=<id>");
     check(ref && !strncmp(ref, pre, strlen(pre)) && all_x(ref + strlen(pre), 100, 1000) &&
@@ -2100,8 +1886,14 @@ static void t_sd_up_room_low(void) {
     transport_close(&c);
 }
 
+static int h2_only(const char *security, const char *alpn) {
+    (void)security;
+    (void)alpn;
+    return 0;
+}
+
 int main(void) {
-    t_whole_writes();
+    xc_http1 = h2_only;
     t_post_reset_fails_flow();
     t_close_keeps_the_flow_bytes();
     t_direct_keeps_the_flow();
@@ -2163,10 +1955,6 @@ int main(void) {
     t_stream_up(0x8C, 1, "stream-up: 400 to the upload fails the write, naming 400");
     t_stream_up(0x88, 0, "stream-up: 200 to the upload is read and is not a refusal");
     t_sd_up_room_low();
-    t_loop_never_waits();
-    t_loop_cap_counts_own_links();
-    t_loop_full();
-    t_dead_post_link_ends();
     printf(g_fail ? "\nxhupmatch: FAILED\n" : "\nall checks passed\n");
     return g_fail;
 }

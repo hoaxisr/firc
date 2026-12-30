@@ -52,6 +52,7 @@
 #include "reality.h"
 #include "vencp.h"
 #include "tscratch.h"
+#include "xconn.h"
 
 #define REC_MAX_DATA 8192              /* data per sent record (Xray: no extra copy at the peer) */
 #define REC_MAX_LEN  16640             /* max record body length accepted on receive */
@@ -62,13 +63,10 @@
 
 static const unsigned char MAX_NONCE[12] = { 255,255,255,255,255,255,255,255,255,255,255,255 };
 
-/* The reason of the last failure as text (per thread), like tls13_verify_reason: one code covers
- * a class, but the user needs words ("server answered with noise" and "wrong relay key" call for
- * different fixes). */
-static __thread char g_reason[128];
+static __thread const char *g_reason = "";
 const char *tr_venc_reason(void) { return g_reason; }
 static int fail(int rc, const char *why) {
-    snprintf(g_reason, sizeof g_reason, "%s", why);
+    g_reason = why;
     return rc;
 }
 
@@ -224,7 +222,29 @@ struct venc {
     /* Send. */
     unsigned char *prewrite;               /* 0-RTT: iv ‖ relay ‖ ticket, sent with record 1 */
     size_t prewrite_n;
+    struct venc_hs *hs;
 };
+
+enum { HS_HELLO, HS_ANSWER, HS_TICKET, HS_PADLEN };
+
+struct venc_hs {
+    uint8_t stage, zero_rtt;
+    unsigned char *hello;
+    size_t hello_n, off, lens[VENC_MAX_PAD], nl, ng, i;
+    unsigned gaps[VENC_MAX_PAD];
+    uint64_t at_ms;
+    struct v_aead nfs_a;
+    unsigned char iv[16], nfs[32], xpriv[32], pfs_key[64], ticket[16];
+    unsigned char pfs_pub[1184 + 32], mlk_dk[SC_MLKEM768_DK];
+};
+
+static void hs_free(struct venc_hs *h) {
+    if (!h) return;
+    va_free(&h->nfs_a);
+    free(h->hello);
+    sc_wipe(h, sizeof *h);
+    free(h);
+}
 
 static void enc_free(struct venc *e) {
     if (!e) return;
@@ -236,6 +256,7 @@ static void enc_free(struct venc *e) {
     free(e->rbuf);
     free(e->padbuf);
     free(e->prewrite);
+    hs_free(e->hs);
     free(e);
 }
 
@@ -247,29 +268,14 @@ static void out_mask_next(struct venc *e) {
 
 /* ---- raw transport I/O ---------------------------------------------------------------------- */
 
-static int64_t now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
-/* Read raw input into rbuf until it holds need bytes. block != 0 (handshake): wait with poll up
- * to deadline. Otherwise 0 means "not enough yet" (e->rlen < need); negative: transport failure. */
-static int raw_fill(struct transport *t, struct venc *e, size_t need, int block, int64_t deadline) {
+static int raw_fill(struct transport *t, struct venc *e, size_t need) {
     while (e->rlen < need) {
-        if (e->rcap - e->rlen < TRANSPORT_MIN_READ_CAP) return TR_EVENC;   /* need too big: a bug */
+        if (e->rcap - e->rlen < TRANSPORT_MIN_READ_CAP) return TR_EVENC;
         size_t got = 0;
         int rc = t->fr->read(t, e->rbuf + e->rlen, e->rcap - e->rlen, &got);
         if (rc) return rc;
+        if (!got) return 0;
         e->rlen += got;
-        if (got) continue;
-        if (!block) return 0;
-        if (transport_has_data(t)) continue;
-        int64_t left = deadline - now_ms();
-        if (left <= 0) return fail(TR_EVENC, "the server did not answer the handshake");
-        struct pollfd p = { .fd = transport_fd(t), .events = POLLIN };
-        int pr = poll(&p, 1, left > 1000 ? 1000 : (int)left);
-        if (pr < 0 && errno != EINTR) return TR_EIO;
     }
     return 0;
 }
@@ -289,12 +295,6 @@ static void rb_drop(struct venc *e, size_t n) {
     if (n >= e->rlen) { e->rlen = 0; return; }
     memmove(e->rbuf, e->rbuf + n, e->rlen - n);
     e->rlen -= n;
-}
-
-static void sleep_ms(unsigned ms) {
-    if (!ms) return;
-    struct timespec ts = { .tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L };
-    nanosleep(&ts, NULL);
 }
 
 /* crypto.RandBetween(from, to): [from, to); a difference of 0 or 1 gives from. */
@@ -344,216 +344,287 @@ static int b64url_key(const char *s, size_t n, unsigned char *out, size_t cap) {
     return xc_b64url_decode(tmp, out, cap);
 }
 
-int tr_venc_open(struct transport *t, const struct tr_node *node, int timeout_s) {
-    struct venc_cfg c;
-    const char *why = "";
-    if (vencp_parse(node->encryption, &c, &why) != 0) return fail(TR_EVENC, why);
-
-    struct venc *e = calloc(1, sizeof(*e));
-    unsigned char (*keys)[1184] = malloc(sizeof(unsigned char[VENC_MAX_KEYS][1184]));
-    unsigned char *hello = NULL;
-    int rc = TR_EVENC;
-    unsigned char nfs[32], iv[16];
-    struct v_aead nfs_a;
-    memset(&nfs_a, 0, sizeof nfs_a);
-    unsigned char mlk_dk[SC_MLKEM768_DK], xpriv[32], xpub[32];
-    struct sc_aesctr tmpctr, last;
-    int have_tmp = 0, have_last = 0;
-    memset(&tmpctr, 0, sizeof tmpctr);
+static int relays(struct venc_hs *h, const struct venc_cfg *c, unsigned char *rel, unsigned char (*keys)[1184],
+                  const size_t *klen, unsigned char (*h32)[32]) {
+    struct sc_aesctr last;
+    int have = 0, rc = 0;
     memset(&last, 0, sizeof last);
-    if (!e || !keys) { rc = TR_EIO; goto out; }
-    e->rcap = RBUF_CAP;
-    e->rbuf = malloc(e->rcap);
-    if (!e->rbuf) { rc = TR_EIO; goto out; }
-    e->use_aes = xc_cpu_has_aes();
-    e->xor2 = c.xor_mode == 2;
-    int64_t deadline = now_ms() + (timeout_s > 0 ? timeout_s : 10) * 1000;
-
-    /* Relay keys and their hashes. */
-    size_t klen[VENC_MAX_KEYS], relays_len = 0;
-    unsigned char h32[VENC_MAX_KEYS][32];
-    for (unsigned j = 0; j < c.nkeys; j++) {
-        int kl = b64url_key(c.key[j], c.key_len[j], keys[j], 1184);
-        if (kl != 32 && kl != 1184) { rc = fail(TR_EVENC, "a key in the encryption string does not parse"); goto out; }
-        klen[j] = (size_t)kl;
-        sc_blake3_hash(h32[j], keys[j], klen[j]);
-        relays_len += kl == 32 ? 32 + 32 : 1088 + 32;
-    }
-    relays_len -= 32;
-    const size_t head_n = 16 + relays_len;
-
-    tk_id_of(node, e->tk_id);
-    unsigned char t_pfs[64], t_tk[16] = {0};
-    const int zrtt = c.zero_rtt && tk_get(e->tk_id, t_pfs, t_tk);
-    if (getenv("STEER_VENC_TRACE"))
-        fprintf(stderr, "tunvless[debug] venc: %s, mode %s, %u keys, cipher %s\n",
-                zrtt ? "0-RTT with ticket" : "full handshake",
-                c.xor_mode == 2 ? "random" : c.xor_mode == 1 ? "xorpub" : "native", c.nkeys,
-                e->use_aes ? "AES-256-GCM" : "ChaCha20-Poly1305");
-
-    const size_t pfs_n = 18 + 1184 + 32 + 16;              /* 1250 */
-    size_t plens[VENC_MAX_PAD], nl = 0, ng = 0;
-    unsigned pgaps[VENC_MAX_PAD];
-    size_t pad_n = 0;
-    if (!zrtt) pad_n = make_padding(&c, plens, pgaps, &nl, &ng);
-    size_t hello_n = head_n + (zrtt ? 18 + 32 : pfs_n + pad_n);
-    hello = calloc(1, hello_n + 1);
-    if (!hello) { rc = TR_EIO; goto out; }
-
-    if (xc_random(iv, 16) != 0) { rc = TR_EIO; goto out; }
-    memcpy(hello, iv, 16);
-    unsigned char *rel = hello + 16;
-    for (unsigned j = 0; j < c.nkeys; j++) {
+    for (unsigned j = 0; j < c->nkeys; j++) {
         size_t index = 32;
         if (klen[j] == 32) {
-            if (xc_x25519_keypair(xpriv, xpub) != 0) { rc = TR_EIO; goto out; }
-            memcpy(rel, xpub, 32);
-            if (x25519_shared_ext(xpriv, keys[j], nfs) != 0) { rc = fail(TR_EVENC, "invalid X25519 relay key"); goto out; }
+            unsigned char pub[32];
+            if (xc_x25519_keypair(h->xpriv, pub) != 0) { rc = TR_EIO; break; }
+            memcpy(rel, pub, 32);
+            if (x25519_shared_ext(h->xpriv, keys[j], h->nfs) != 0) { rc = fail(TR_EVENC, "invalid X25519 relay key"); break; }
         } else {
             unsigned char rnd[SC_MLKEM768_RND];
-            if (xc_random(rnd, sizeof rnd) != 0) { rc = TR_EIO; goto out; }
-            if (sc_mlkem768_encaps(rel, nfs, keys[j], rnd) != 0) { rc = fail(TR_EVENC, "invalid ML-KEM relay key"); goto out; }
+            if (xc_random(rnd, sizeof rnd) != 0) { rc = TR_EIO; break; }
+            if (sc_mlkem768_encaps(rel, h->nfs, keys[j], rnd) != 0) { rc = fail(TR_EVENC, "invalid ML-KEM relay key"); break; }
             index = 1088;
         }
-        if (c.xor_mode > 0) {           /* mask with a relay key keystream: looks random */
-            if (ctr_new(&tmpctr, keys[j], klen[j], iv) != 0) { rc = TR_EIO; goto out; }
-            have_tmp = 1;
-            sc_aesctr_xor(&tmpctr, rel, rel, index);
-            sc_aesctr_free(&tmpctr);
-            have_tmp = 0;
+        if (c->xor_mode > 0) {
+            struct sc_aesctr mask;
+            if (ctr_new(&mask, keys[j], klen[j], h->iv) != 0) { rc = TR_EIO; break; }
+            sc_aesctr_xor(&mask, rel, rel, index);
+            sc_aesctr_free(&mask);
         }
-        if (have_last) sc_aesctr_xor(&last, rel, rel, 32);       /* "so relays cannot be swapped" */
-        if (j == (unsigned)c.nkeys - 1u) { if (have_last) { sc_aesctr_free(&last); have_last = 0; } break; }
-        if (have_last) sc_aesctr_free(&last);
-        if (ctr_new(&last, nfs, 32, iv) != 0) { have_last = 0; rc = TR_EIO; goto out; }
-        have_last = 1;
+        if (have) {
+            sc_aesctr_xor(&last, rel, rel, 32);
+            sc_aesctr_free(&last);
+            have = 0;
+        }
+        if (j + 1u == c->nkeys) break;
+        if (ctr_new(&last, h->nfs, 32, h->iv) != 0) { rc = TR_EIO; break; }
+        have = 1;
         memcpy(rel + index, h32[j + 1], 32);
         sc_aesctr_xor(&last, rel + index, rel + index, 32);
         rel += index + 32;
     }
-    if (va_init(&nfs_a, iv, 16, nfs, 32, e->use_aes) != 0) { rc = TR_EIO; goto out; }
+    if (have) sc_aesctr_free(&last);
+    return rc;
+}
 
-    if (zrtt) {
-        /* Resume with the ticket: united = the ticket's pfsKey ‖ nfsKey (per connection). */
-        memcpy(e->united, t_pfs, 64);
-        memcpy(e->united + 64, nfs, 32);
-        unsigned char *p = hello + head_n;
-        p[0] = 0; p[1] = 32;
-        va_seal(&nfs_a, NULL, NULL, 0, p, 2, p + 2);
-        memcpy(p + 18, t_tk, 16);
-        va_seal(&nfs_a, NULL, NULL, 0, p + 18, 16, p + 34);
-        e->prewrite_n = head_n + 18 + 32;
-        e->prewrite = malloc(e->prewrite_n);
-        if (!e->prewrite) { rc = TR_EIO; goto out; }
-        memcpy(e->prewrite, hello, e->prewrite_n);
-        if (va_init(&e->wr, p + 18, 32, e->united, 96, e->use_aes) != 0) { rc = TR_EIO; goto out; }
-        e->rs = RS_RAND;
-        e->first_rec = 1;
-        e->zero_rtt_try = 1;
-        memcpy(e->tk_pfs, t_pfs, 64);
-        if (e->xor2) {
-            if (ctr_new(&e->out_ctr, e->united, 96, iv) != 0) { rc = TR_EIO; goto out; }
-            e->have_out_ctr = 1;
-            out_mask_next(e);
-        }
-        rc = 0;
-        goto out;
-    }
+static int resume(struct venc *e, struct venc_hs *h, size_t head_n, const unsigned char pfs[64],
+                  const unsigned char ticket[16]) {
+    memcpy(e->united, pfs, 64);
+    memcpy(e->united + 64, h->nfs, 32);
+    unsigned char *p = h->hello + head_n;
+    p[0] = 0;
+    p[1] = 32;
+    va_seal(&h->nfs_a, NULL, NULL, 0, p, 2, p + 2);
+    memcpy(p + 18, ticket, 16);
+    va_seal(&h->nfs_a, NULL, NULL, 0, p + 18, 16, p + 34);
+    e->prewrite_n = head_n + 18 + 32;
+    e->prewrite = malloc(e->prewrite_n);
+    if (!e->prewrite) return TR_EIO;
+    memcpy(e->prewrite, h->hello, e->prewrite_n);
+    if (va_init(&e->wr, p + 18, 32, e->united, 96, e->use_aes) != 0) return TR_EIO;
+    e->rs = RS_RAND;
+    e->first_rec = 1;
+    e->zero_rtt_try = 1;
+    memcpy(e->tk_pfs, pfs, 64);
+    if (!e->xor2) return 0;
+    if (ctr_new(&e->out_ctr, e->united, 96, h->iv) != 0) return TR_EIO;
+    e->have_out_ctr = 1;
+    out_mask_next(e);
+    return 0;
+}
 
-    /* Full handshake. */
-    unsigned char *pfs = hello + head_n;
-    pfs[0] = (unsigned char)((pfs_n - 18) >> 8); pfs[1] = (unsigned char)(pfs_n - 18);
-    va_seal(&nfs_a, NULL, NULL, 0, pfs, 2, pfs + 2);
+#define PFS_N (18 + 1184 + 32 + 16)
+
+static int full(struct venc_hs *h, size_t head_n, size_t pad_n) {
+    unsigned char *pfs = h->hello + head_n;
+    pfs[0] = (unsigned char)((PFS_N - 18) >> 8);
+    pfs[1] = (unsigned char)(PFS_N - 18);
+    va_seal(&h->nfs_a, NULL, NULL, 0, pfs, 2, pfs + 2);
     unsigned char seed[SC_MLKEM768_SEED];
-    if (xc_random(seed, sizeof seed) != 0 || xc_x25519_keypair(xpriv, xpub) != 0) { rc = TR_EIO; goto out; }
-    unsigned char pfs_pub[1184 + 32];
-    if (sc_mlkem768_keygen(pfs_pub, mlk_dk, seed) != 0) { rc = TR_EIO; goto out; }
-    memcpy(pfs_pub + 1184, xpub, 32);
-    memcpy(pfs + 18, pfs_pub, sizeof pfs_pub);
-    va_seal(&nfs_a, NULL, NULL, 0, pfs + 18, sizeof pfs_pub, pfs + 18 + sizeof pfs_pub);
-
-    unsigned char *pad = hello + head_n + pfs_n;
+    if (xc_random(seed, sizeof seed) != 0 || xc_x25519_keypair(h->xpriv, h->pfs_pub + 1184) != 0 ||
+        sc_mlkem768_keygen(h->pfs_pub, h->mlk_dk, seed) != 0)
+        return TR_EIO;
+    sc_wipe(seed, sizeof seed);
+    memcpy(pfs + 18, h->pfs_pub, sizeof h->pfs_pub);
+    va_seal(&h->nfs_a, NULL, NULL, 0, pfs + 18, sizeof h->pfs_pub, pfs + 18 + sizeof h->pfs_pub);
+    unsigned char *pad = pfs + PFS_N;
     if (pad_n) {
-        pad[0] = (unsigned char)((pad_n - 18) >> 8); pad[1] = (unsigned char)(pad_n - 18);
-        va_seal(&nfs_a, NULL, NULL, 0, pad, 2, pad + 2);
-        va_seal(&nfs_a, NULL, NULL, 0, pad + 18, pad_n - 34, pad + pad_n - 16);
+        pad[0] = (unsigned char)((pad_n - 18) >> 8);
+        pad[1] = (unsigned char)(pad_n - 18);
+        va_seal(&h->nfs_a, NULL, NULL, 0, pad, 2, pad + 2);
+        va_seal(&h->nfs_a, NULL, NULL, 0, pad + 18, pad_n - 34, pad + pad_n - 16);
     }
+    h->lens[0] += head_n + PFS_N;
+    return 0;
+}
 
-    /* Send in chunks with pauses: a varying traffic pattern until VLESS takes over. */
-    {
-        size_t off = 0;
-        size_t first = head_n + pfs_n + (nl ? plens[0] : 0);
-        for (size_t i = 0; i < nl; i++) {
-            size_t l = i == 0 ? first : plens[i];
-            if (l) {
-                if (off + l > hello_n) { rc = TR_EVENC; goto out; }
-                int wr = t->fr->write(t, hello + off, l);
-                if (wr) { rc = wr; goto out; }
-                off += l;
-            }
-            if (i < ng) sleep_ms(pgaps[i]);
+static int prepare(struct venc *e, struct venc_hs *h, const struct venc_cfg *c, const struct tr_node *node) {
+    unsigned char (*keys)[1184] = malloc(sizeof(unsigned char[VENC_MAX_KEYS][1184]));
+    if (!keys) return TR_EIO;
+    int rc = 0;
+    size_t klen[VENC_MAX_KEYS], head_n = 16;
+    unsigned char h32[VENC_MAX_KEYS][32], pfs[64], ticket[16];
+    for (unsigned j = 0; j < c->nkeys && !rc; j++) {
+        int kl = b64url_key(c->key[j], c->key_len[j], keys[j], 1184);
+        if (kl != 32 && kl != 1184) {
+            rc = fail(TR_EVENC, "a key in the encryption string does not parse");
+            break;
         }
-        if (off != hello_n) { rc = fail(TR_EVENC, "padding chunks do not add up"); goto out; }
+        klen[j] = (size_t)kl;
+        sc_blake3_hash(h32[j], keys[j], klen[j]);
+        head_n += (kl == 32 ? 32 : 1088) + (j ? 32 : 0);
     }
+    tk_id_of(node, e->tk_id);
+    const int zrtt = !rc && c->zero_rtt && tk_get(e->tk_id, pfs, ticket);
+    if (!rc && getenv("STEER_VENC_TRACE"))
+        fprintf(stderr, "tunvless[debug] venc: %s, mode %s, %u keys, cipher %s\n",
+                zrtt ? "0-RTT with ticket" : "full handshake",
+                c->xor_mode == 2 ? "random" : c->xor_mode == 1 ? "xorpub" : "native", c->nkeys,
+                e->use_aes ? "AES-256-GCM" : "ChaCha20-Poly1305");
+    size_t pad_n = rc || zrtt ? 0 : make_padding(c, h->lens, h->gaps, &h->nl, &h->ng);
+    if (!rc) {
+        h->hello_n = head_n + (zrtt ? 18 + 32 : PFS_N + pad_n);
+        h->hello = calloc(1, h->hello_n + 1);
+        if (!h->hello || xc_random(h->iv, 16) != 0) rc = TR_EIO;
+    }
+    if (!rc) {
+        memcpy(h->hello, h->iv, 16);
+        rc = relays(h, c, h->hello + 16, keys, klen, h32);
+    }
+    if (!rc && va_init(&h->nfs_a, h->iv, 16, h->nfs, 32, e->use_aes) != 0) rc = TR_EIO;
+    if (!rc) rc = zrtt ? resume(e, h, head_n, pfs, ticket) : full(h, head_n, pad_n);
+    free(keys);
+    return rc ? rc : !zrtt;
+}
 
-    /* Server answer: AEAD(ML-KEM ct ‖ X25519 pub) under the relay key; the record keys derive
-     * from pfs + nfs. */
-    if ((rc = raw_fill(t, e, 1088 + 32 + 16, 1, deadline)) != 0) goto out;
-    if (va_open(&nfs_a, MAX_NONCE, NULL, 0, e->rbuf, 1088 + 32, e->rbuf + 1088 + 32) != 0) {
-        rc = fail(TR_EVENC, "cannot decrypt the server answer (wrong relay key?)");
-        goto out;
+int tr_venc_start(struct transport *t, const struct tr_node *node) {
+    struct venc_cfg c;
+    const char *why = "";
+    if (vencp_parse(node->encryption, &c, &why) != 0) return fail(TR_EVENC, why);
+    struct venc *e = calloc(1, sizeof *e);
+    if (!e) return TR_EIO;
+    e->rcap = RBUF_CAP;
+    e->rbuf = malloc(e->rcap);
+    e->hs = calloc(1, sizeof *e->hs);
+    e->use_aes = xc_cpu_has_aes();
+    e->xor2 = c.xor_mode == 2;
+    int rc = TR_EIO;
+    if (e->rbuf && e->hs) {
+        e->hs->zero_rtt = c.zero_rtt;
+        rc = prepare(e, e->hs, &c, node);
     }
-    unsigned char pfs_key[64], srv_pub[1120];
-    memcpy(srv_pub, e->rbuf, 1120);
-    if (sc_mlkem768_decaps(pfs_key, mlk_dk, srv_pub) != 0 || x25519_shared_ext(xpriv, srv_pub + 1088, pfs_key + 32) != 0) {
-        rc = fail(TR_EVENC, "key exchange failed");
-        goto out;
+    if (rc < 0) {
+        enc_free(e);
+        return rc;
     }
+    if (!rc) {
+        hs_free(e->hs);
+        e->hs = NULL;
+    }
+    t->enc = e;
+    return rc;
+}
+
+static int hs_hello(struct transport *t, struct venc_hs *h, uint64_t now, int *next_ms) {
+    while (h->i < h->nl) {
+        if (now < h->at_ms) {
+            *next_ms = (int)(h->at_ms - now);
+            return 1;
+        }
+        size_t l = h->lens[h->i];
+        if (l > h->hello_n - h->off) return fail(TR_EVENC, "padding chunks do not add up");
+        int rc = l ? t->fr->write(t, h->hello + h->off, l) : 0;
+        if (rc == H2_EWINDOW) {
+            *next_ms = VENC_NEEDS_ROOM;
+            return 1;
+        }
+        if (rc) return rc;
+        h->off += l;
+        h->at_ms = now + (h->i < h->ng ? h->gaps[h->i] : 0);
+        h->i++;
+    }
+    return h->off == h->hello_n ? 0 : fail(TR_EVENC, "padding chunks do not add up");
+}
+
+static int hs_answer(struct venc *e) {
+    struct venc_hs *h = e->hs;
+    if (va_open(&h->nfs_a, MAX_NONCE, NULL, 0, e->rbuf, 1088 + 32, e->rbuf + 1088 + 32) != 0)
+        return fail(TR_EVENC, "cannot decrypt the server answer (wrong relay key?)");
+    if (sc_mlkem768_decaps(h->pfs_key, h->mlk_dk, e->rbuf) != 0 ||
+        x25519_shared_ext(h->xpriv, e->rbuf + 1088, h->pfs_key + 32) != 0)
+        return fail(TR_EVENC, "key exchange failed");
+    memcpy(e->united, h->pfs_key, 64);
+    memcpy(e->united + 64, h->nfs, 32);
+    if (va_init(&e->wr, h->pfs_pub, sizeof h->pfs_pub, e->united, 96, e->use_aes) != 0 ||
+        va_init(&e->rd, e->rbuf, 1088 + 32, e->united, 96, e->use_aes) != 0)
+        return TR_EIO;
     rb_drop(e, 1088 + 32 + 16);
-    memcpy(e->united, pfs_key, 64);
-    memcpy(e->united + 64, nfs, 32);
-    if (va_init(&e->wr, pfs_pub, sizeof pfs_pub, e->united, 96, e->use_aes) != 0 ||
-        va_init(&e->rd, srv_pub, sizeof srv_pub, e->united, 96, e->use_aes) != 0) { rc = TR_EIO; goto out; }
+    return 0;
+}
 
-    /* Ticket: 16 bytes under AEAD, the first two its lifetime in seconds (0: no ticket). */
-    if ((rc = raw_fill(t, e, 32, 1, deadline)) != 0) goto out;
-    unsigned char tkt[16];
-    memcpy(tkt, e->rbuf, 16);
-    if (va_open(&e->rd, NULL, NULL, 0, tkt, 16, e->rbuf + 16) != 0) { rc = fail(TR_EVENCAUTH, "server ticket failed authentication"); goto out; }
+static int hs_ticket(struct venc *e) {
+    struct venc_hs *h = e->hs;
+    memcpy(h->ticket, e->rbuf, 16);
+    if (va_open(&e->rd, NULL, NULL, 0, h->ticket, 16, e->rbuf + 16) != 0)
+        return fail(TR_EVENCAUTH, "server ticket failed authentication");
     rb_drop(e, 32);
-    unsigned secs = ((unsigned)tkt[0] << 8) | tkt[1];
-    if (c.zero_rtt && secs > 0) tk_put(e->tk_id, pfs_key, tkt, secs);
+    unsigned secs = ((unsigned)h->ticket[0] << 8) | h->ticket[1];
+    if (h->zero_rtt && secs > 0) tk_put(e->tk_id, h->pfs_key, h->ticket, secs);
+    return 0;
+}
 
-    /* The server's padding length; the padding itself is read on the first read (the server
-     * sends it without hurry, and our request may go out meanwhile). */
-    if ((rc = raw_fill(t, e, 18, 1, deadline)) != 0) goto out;
+static int hs_padlen(struct venc *e) {
+    struct venc_hs *h = e->hs;
     unsigned char lb[2];
     memcpy(lb, e->rbuf, 2);
-    if (va_open(&e->rd, NULL, NULL, 0, lb, 2, e->rbuf + 2) != 0) { rc = fail(TR_EVENCAUTH, "server padding length failed authentication"); goto out; }
+    if (va_open(&e->rd, NULL, NULL, 0, lb, 2, e->rbuf + 2) != 0)
+        return fail(TR_EVENCAUTH, "server padding length failed authentication");
     rb_drop(e, 18);
     e->peer_pad = ((size_t)lb[0] << 8) | lb[1];
-    if (e->peer_pad < 16) { rc = fail(TR_EVENC, "server padding is shorter than the AEAD tag"); goto out; }
+    if (e->peer_pad < 16) return fail(TR_EVENC, "server padding is shorter than the AEAD tag");
     e->rs = RS_PAD;
-    if (e->xor2) {
-        if (ctr_new(&e->out_ctr, e->united, 96, iv) != 0) { rc = TR_EIO; goto out; }
-        e->have_out_ctr = 1;
-        if (ctr_new(&e->in_ctr, e->united, 96, tkt) != 0) { rc = TR_EIO; goto out; }
-        e->have_in_ctr = 1;
-        out_mask_next(e);
-    }
-    rc = 0;
+    if (!e->xor2) return 0;
+    if (ctr_new(&e->out_ctr, e->united, 96, h->iv) != 0) return TR_EIO;
+    e->have_out_ctr = 1;
+    if (ctr_new(&e->in_ctr, e->united, 96, h->ticket) != 0) return TR_EIO;
+    e->have_in_ctr = 1;
+    out_mask_next(e);
+    return 0;
+}
 
-out:
-    if (have_tmp) sc_aesctr_free(&tmpctr);
-    if (have_last) sc_aesctr_free(&last);
-    memset(mlk_dk, 0, sizeof mlk_dk);
-    memset(xpriv, 0, sizeof xpriv);
-    memset(nfs, 0, sizeof nfs);
-    va_free(&nfs_a);
-    free(keys);
-    free(hello);
-    if (rc == 0) { t->enc = e; return 0; }
-    enc_free(e);
+int tr_venc_step(struct transport *t, uint64_t now_ms, int *next_ms) {
+    static const size_t need[] = { [HS_ANSWER] = 1088 + 32 + 16, [HS_TICKET] = 32, [HS_PADLEN] = 18 };
+    static int (*const run[])(struct venc *) = { [HS_ANSWER] = hs_answer, [HS_TICKET] = hs_ticket, [HS_PADLEN] = hs_padlen };
+    struct venc *e = t->enc;
+    struct venc_hs *h = e->hs;
+    int rc = 0;
+    *next_ms = VENC_NEEDS_DATA;
+    if (h->stage == HS_HELLO) {
+        rc = hs_hello(t, h, now_ms, next_ms);
+        if (rc > 0) return rc;
+        h->stage = HS_ANSWER;
+    }
+    while (!rc && h->stage <= HS_PADLEN) {
+        rc = raw_fill(t, e, need[h->stage]);
+        if (!rc && e->rlen < need[h->stage]) return 1;
+        if (!rc) rc = run[h->stage++](e);
+    }
+    if (rc) {
+        tr_venc_close(t);
+        return rc;
+    }
+    hs_free(h);
+    e->hs = NULL;
+    return 0;
+}
+
+int tr_venc_timeout(struct transport *t) {
+    tr_venc_close(t);
+    return fail(TR_EVENC, "the server did not answer the handshake");
+}
+
+int tr_venc_open(struct transport *t, const struct tr_node *node, int timeout_s) {
+    const uint64_t end = tr_mono_ms() + (uint64_t)(timeout_s > 0 ? timeout_s : 10) * 1000;
+    int next, rc = tr_venc_start(t, node);
+    while (rc > 0) {
+        uint64_t now = tr_mono_ms();
+        rc = tr_venc_step(t, now, &next);
+        if (rc <= 0) break;
+        if (now >= end) return tr_venc_timeout(t);
+        int left = end - now < 1000 ? (int)(end - now) : 1000;
+        if (next >= 0) {
+            poll(NULL, 0, next < left ? next : left);
+        } else if (next == VENC_NEEDS_ROOM) {
+            rc = t->fr == &tr_xhttp ? 1 : H2_EWINDOW;
+            if (rc < 0 || xconn_wait_io(t->xh.priv[0], left)) {
+                tr_venc_close(t);
+                return rc < 0 ? rc : TR_EIO;
+            }
+        } else if (!transport_has_data(t)) {
+            struct pollfd p = { .fd = transport_fd(t), .events = POLLIN };
+            if (poll(&p, 1, left) < 0 && errno != EINTR) {
+                tr_venc_close(t);
+                return TR_EIO;
+            }
+        }
+    }
     return rc;
 }
 
@@ -642,7 +713,7 @@ int tr_venc_read(struct transport *t, unsigned char *d, size_t cap, size_t *got)
         }
         /* 2. Preambles: the server's random 16 bytes (0-RTT) or its padding (1-RTT). */
         if (e->rs == RS_RAND) {
-            int rc = raw_fill(t, e, 16, 0, 0);
+            int rc = raw_fill(t, e, 16);
             if (rc) return rc;
             if (e->rlen < 16) return 0;
             if (va_init(&e->rd, e->rbuf, 16, e->united, 96, e->use_aes) != 0) return TR_EIO;
@@ -658,7 +729,7 @@ int tr_venc_read(struct transport *t, unsigned char *d, size_t cap, size_t *got)
             if (!e->padbuf) { e->padbuf = malloc(e->peer_pad); e->padbuf_n = 0; if (!e->padbuf) return TR_EIO; }
             while (e->padbuf_n < e->peer_pad) {
                 if (!e->rlen) {
-                    int rc = raw_fill(t, e, 1, 0, 0);
+                    int rc = raw_fill(t, e, 1);
                     if (rc) return rc;
                     if (!e->rlen) return 0;
                 }
@@ -676,7 +747,7 @@ int tr_venc_read(struct transport *t, unsigned char *d, size_t cap, size_t *got)
             continue;
         }
         /* 3. A record: header, body, decryption. */
-        int rc = raw_fill(t, e, 5, 0, 0);
+        int rc = raw_fill(t, e, 5);
         if (rc) return rc;
         if (e->rlen < 5) return 0;
         hdr_prepare(e);
@@ -688,7 +759,7 @@ int tr_venc_read(struct transport *t, unsigned char *d, size_t cap, size_t *got)
             }
             return fail(TR_EVENC, "invalid record header");
         }
-        rc = raw_fill(t, e, 5 + (size_t)l, 0, 0);
+        rc = raw_fill(t, e, 5 + (size_t)l);
         if (rc) return rc;
         if (e->rlen < 5 + (size_t)l) return 0;
         unsigned char hdr[5];

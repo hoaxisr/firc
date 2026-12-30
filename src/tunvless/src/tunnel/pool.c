@@ -2851,11 +2851,6 @@ static int pl_fd(const void *sess) {
     const struct pl_sess *s = sess;
     return g_pl.in[PL_K(s)]->fd(CINNER(s));
 }
-static int pl_fd_up(const void *sess) {
-    const struct pl_sess *s = sess;
-    const struct dialer_ops *o = g_pl.in[PL_K(s)];
-    return o->fd_up ? o->fd_up(CINNER(s)) : -1;
-}
 static int pl_has_data(const void *sess) {
     const struct pl_sess *s = sess;
     return g_pl.in[PL_K(s)]->has_data(CINNER(s));
@@ -3131,7 +3126,7 @@ static void pl_mux_host(const struct mux_host *h) {
 
 static int pl_mux_event(unsigned idx, uint32_t ev) {
     for (unsigned k = POOL_KINDS; k-- > 0;) {
-        if (idx < g_mux_base[k]) continue;
+        if (idx < g_mux_base[k] || (k && idx >= MUX_IDX_MAX)) continue;
         const struct dialer_mux *m = pl_mux_of(k);
         return m ? m->event(idx - g_mux_base[k], ev) : 0;
     }
@@ -3437,7 +3432,6 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     g_pl_ops.close = pl_close;
     g_pl_ops.clear = pl_clear;
     g_pl_ops.fd = pl_fd;
-    g_pl_ops.fd_up = pl_fd_up;
     g_pl_ops.has_data = pl_has_data;
     g_pl_ops.pair_ready = pl_pair_ready;
     g_pl_ops.raw_ready = pl_raw_ready;

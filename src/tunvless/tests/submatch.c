@@ -150,12 +150,12 @@ static void t_xhx_link_keeps_supported_keys_in_order_and_pad_from_extra(void) {
 }
 
 static void t_xhx_settings_over_the_buffer_are_refused(void) {
-    static char ex[1024];
+    static char ex[2048];
     struct vless_node n;
     size_t o = (size_t)snprintf(ex, sizeof ex, "{\"sessionIDTable\":\"");
-    for (int i = 0; i < 400; i++) ex[o++] = 'a';
+    for (int i = 0; i < 800; i++) ex[o++] = 'a';
     o += (size_t)snprintf(ex + o, sizeof ex - o, "\",\"xPaddingKey\":\"");
-    for (int i = 0; i < 400; i++) ex[o++] = 'b';
+    for (int i = 0; i < 800; i++) ex[o++] = 'b';
     snprintf(ex + o, sizeof ex - o, "\"}");
     check_n("xhx overflow: skipped", 1, xhx_link("", ex, &n));
     check("xhx overflow: reason", "xhttp: invalid extra value", n.skip_reason);
@@ -309,15 +309,15 @@ static void xhx_long_value(char *ex, size_t cap, size_t len) {
 }
 
 static void t_xhx_line_that_fills_the_buffer_exactly_is_refused(void) {
-    static char ex[1024];
+    static char ex[2048];
     struct vless_node n;
-    xhx_long_value(ex, sizeof ex, 752);
+    xhx_long_value(ex, sizeof ex, 1520);
     xhx_link("", ex, &n);
     check("xhx exact capacity: refused", "xhttp: invalid extra value", n.skip_reason);
-    xhx_long_value(ex, sizeof ex, 751);
+    xhx_long_value(ex, sizeof ex, 1519);
     xhx_link("", ex, &n);
     const char *x = xhx_of(&n);
-    check_n("xhx one byte shorter: stored whole", 767, (long)strlen(x));
+    check_n("xhx one byte shorter: stored whole", 1535, (long)strlen(x));
     check_n("xhx one byte shorter: last line terminated", '\n', x[strlen(x) - 1]);
 }
 
@@ -596,6 +596,64 @@ static void t_dl_no_grpc_header_in_the_block(void) {
     check("dl noGRPCHeader x: reason", "downloadSettings: xhttp: unsupported noGRPCHeader: x", n.skip_reason);
 }
 
+static void t_h2_params_read_as_xray_reads_them(void) {
+    struct vless_node n, out[4];
+    struct vless_sub_stats st;
+    check_n("h2 params: usable", 0,
+            dl_link_json("{\"h2Params\":{\"maxreadframesize\":32768,\"WriteByteTimeout\":10000000000,\"MaxDecoderHeaderTableSize\":4096,"
+                         "\"MaxReceiveBufferPerConnection\":1048576,\"MaxReceiveBufferPerStream\":524288,"
+                         "\"SendPingTimeout\":20000000000 , \"PingTimeout\":-5,\"MaxConcurrentStreams\":7,"
+                         "\"MaxEncoderHeaderTableSize\":0,\"StrictMaxConcurrentRequests\":true,"
+                         "\"PermitProhibitedCipherSuites\":false,\"CountError\":null,\"Foo\":{\"a\":[1]}},"
+                         "\"xmux\":{\"hKeepAlivePeriod\":30}}", &n));
+    check("h2 params: seven kept, after xmux",
+          "xmux.hKeepAlivePeriod=30\nh2Params.MaxDecoderHeaderTableSize=4096\nh2Params.MaxReadFrameSize=32768\n"
+          "h2Params.MaxReceiveBufferPerConnection=1048576\nh2Params.MaxReceiveBufferPerStream=524288\n"
+          "h2Params.SendPingTimeout=20000000000\nh2Params.PingTimeout=-5\nh2Params.WriteByteTimeout=10000000000\n", xhx_of(&n));
+    dl_link_json("{\"h2Params\":null}", &n);
+    check("h2 params null: absent", "(null)", xhx_of(&n));
+    dl_link_json("{\"h2Params\":{}}", &n);
+    check("h2 params {}: absent", "(null)", xhx_of(&n));
+    dl_link_json("{\"h2Params\":{\"PingTimeout\":5},\"H2PARAMS\":{\"SendPingTimeout\":-1,\"sendpingtimeout\":7,\"SendPingTimeout\":null}}", &n);
+    check("h2 params twice: the last object, its last number", "h2Params.SendPingTimeout=7\n", xhx_of(&n));
+    dl_link_json("{\"h2Params\":{\"PingTimeout\":5,\"PingTimeout\":0}}", &n);
+    check("h2 params: 0 is absent", "(null)", xhx_of(&n));
+    dl_link_json("{\"h2Params\":{\"PingTimeout\":\"5s\"},\"h2Params\":{}}", &n);
+    check("h2 params: a bad object replaced by a good one", "(null)", xhx_of(&n));
+    size_t got = xhx_xray("{\"path\":\"/x\",\"h2Params\":{\"PingTimeout\":9223372036854775807}}", out, &st);
+    check("h2 params xray: int64", "h2Params.PingTimeout=9223372036854775807\n", got ? xhx_of(&out[0]) : xhx_reason(got, &st));
+}
+
+static void t_h2_params_of_a_wrong_type(void) {
+    static const struct { const char *js, *why; } r[] = {
+        { "[1]", "h2Params: not a value Xray takes" },
+        { "\"x\"", "h2Params: not a value Xray takes" },
+        { "{\"MaxReadFrameSize\":\"32768\"}", "h2Params.MaxReadFrameSize: not a value Xray takes" },
+        { "{\"maxreadframesize\":32768.5}", "h2Params.MaxReadFrameSize: not a value Xray takes" },
+        { "{\"PingTimeout\":1E9}", "h2Params.PingTimeout: not a value Xray takes" },
+        { "{\"PingTimeout\":9223372036854775808}", "h2Params.PingTimeout: not a value Xray takes" },
+        { "{\"PingTimeout\":99999999999999999999999999}", "h2Params.PingTimeout: not a value Xray takes" },
+        { "{\"MaxConcurrentStreams\":{}}", "h2Params.MaxConcurrentStreams: not a value Xray takes" },
+        { "{\"StrictMaxConcurrentRequests\":1}", "h2Params.StrictMaxConcurrentRequests: not a value Xray takes" },
+        { "{\"CountError\":0}", "h2Params.CountError: not a value Xray takes" },
+        { "{\"PingTimeout\":true,\"CountError\":0,\"PingTimeout\":5}", "h2Params.PingTimeout: not a value Xray takes" },
+    };
+    struct vless_node n;
+    char js[256], what[96];
+    for (size_t i = 0; i < sizeof r / sizeof *r; i++) {
+        snprintf(js, sizeof js, "{\"h2Params\":%s}", r[i].js);
+        snprintf(what, sizeof what, "h2 params bad %zu: tls skipped", i);
+        check_n(what, 1, dl_link_json(js, &n));
+        check(what, r[i].why, n.skip_reason);
+        snprintf(what, sizeof what, "h2 params bad %zu: usable without tls", i);
+        check_n(what, 0, xhx_link("", js, &n));
+    }
+    dl_link(DL_TLS("},\"xhttpSettings\":{\"h2Params\":{\"PingTimeout\":\"x\"}"), &n);
+    check("h2 params bad in the block: reason", "downloadSettings: h2Params.PingTimeout: not a value Xray takes", n.skip_reason);
+    dl_link(DL_TLS("},\"xhttpSettings\":{\"h2Params\":{\"MaxReceiveBufferPerConnection\":70000}"), &n);
+    check("h2 params in the block", "h2Params.MaxReceiveBufferPerConnection=70000\n", xhx_of(dl_of(&n)));
+}
+
 static void t_dl_link_extra(void) {
     struct vless_node n;
     int rc = dl_link(DL_D, &n);
@@ -699,9 +757,7 @@ static void t_dl_refusals(void) {
         { "{\"address\":\"d.example\",\"port\":443,\"network\":\"xhttp\",\"quicParams\":{}}",
           "downloadSettings: quicParams is not supported" },
         { DL_TLS(",\"alpn\":[\"h3\"]"), "downloadSettings: alpn h3 is not supported" },
-        { DL_TLS(",\"alpn\":[\"http/1.1\"]"), "downloadSettings: alpn http/1.1 is not supported" },
         { DL_TLS(",\"alpn\":\"h3\""), "downloadSettings: alpn h3 is not supported" },
-        { DL_TLS(",\"alpn\":\"http/1.1\""), "downloadSettings: alpn http/1.1 is not supported" },
         { DL_TLS(",\"alpn\":[\"h3\",1]"), "downloadSettings: does not parse" },
         { "\"x\"", "downloadSettings: does not parse" },
         { DL_TLS(",\"allowInsecure\":true"), "downloadSettings: allowInsecure: needs --insecure" },
@@ -730,6 +786,8 @@ static void t_dl_accepted(void) {
         DL_X("{\"mode\":\"stream-down\"}"),
         DL_X("{\"downloadSettings\":{\"address\":\"x.example\"}}"),
         "{\"address\":\"d.example\",\"port\":443,\"network\":\"xhttp\",\"sockopt\":{\"mark\":5},\"xhttpSettings\":{\"xmux\":{}}}",
+        DL_TLS(",\"alpn\":[\"http/1.1\"]"),
+        DL_TLS(",\"alpn\":\"http/1.1\""),
     };
     struct vless_node n;
     char name[80];
@@ -1007,7 +1065,6 @@ static void t_dl_clash_refusals(void) {
         { DLC_MAIN, " x\n", "downloadSettings: does not parse" },
         { DLC_MAIN, "\n        server: 0.0.0.0\n", "downloadSettings: 0.0.0.0: nobody to answer" },
         { DLC_MAIN, DLC_B0 "        alpn:\n          - h3\n", "downloadSettings: alpn h3 is not supported" },
-        { DLC_MAIN, DLC_B0 "        alpn: [http/1.1]\n", "downloadSettings: alpn http/1.1 is not supported" },
         { DLC_MAIN, DLC_B0 "        skip-cert-verify: true\n", "downloadSettings: allowInsecure: needs --insecure" },
     };
     char name[80];
@@ -1019,6 +1076,7 @@ static void t_dl_clash_refusals(void) {
     }
     static const char *const ok[] = {
         DLC_B0 "        alpn: [h3, h2]\n",
+        DLC_B0 "        alpn: [http/1.1]\n",
         DLC_B0 "        network: ws\n",
         DLC_B0 "        uplink-data-placement: header\n        mode: stream-one\n",
         "\n        port: 8443\n",
@@ -1074,6 +1132,8 @@ static void t_tr_nodes(void) {
 static void t_dl_all(void) {
     t_intern_node_hook();
     t_dl_link_extra();
+    t_h2_params_read_as_xray_reads_them();
+    t_h2_params_of_a_wrong_type();
     t_dl_no_grpc_header_in_the_block();
     t_dl_xray_json();
     t_dl_extra_wins();

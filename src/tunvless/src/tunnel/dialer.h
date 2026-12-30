@@ -85,6 +85,7 @@ enum dialer_cap {
     DC_REACH = 1 << 3,
     DC_NO_UDP6 = 1 << 4,
     DC_NO_UDP_NAME = 1 << 5,
+    DC_DUE_HOLDS = 1 << 6,
 };
 
 /* Hand the stack payload: a piece of the TCP stream or a whole UDP datagram. Returns 0 when taken;
@@ -106,6 +107,8 @@ enum { MUXP_EARLY = 0, MUXP_LATE = 1, MUXP_EXIT = 2 };
 #define MUX_HY2_LINKS 32
 #define MUX_TT_LINKS 32
 #define MUX_IDX_MAX (XC_MAX + MUX_HY2_LINKS + MUX_TT_LINKS)
+#define XC_SOLO_MAX (2 * MAX_CONNS)
+#define MUX_TOK_MAX (MUX_IDX_MAX + XC_SOLO_MAX)
 #define DIAL_NOSPARE 1
 
 struct xc_ref { const void *node; int slot; unsigned gen; };
@@ -123,6 +126,7 @@ struct mux_host {
     void (*seen)(const struct xc_ref *r, int rc, uint64_t started_ms);
     int (*stale)(const struct xc_ref *r);
     void (*fd_extra)(int delta);
+    int silence_s;
 };
 
 struct dialer_mux {
@@ -170,7 +174,6 @@ struct dialer_ops {
      * session, not all of it (why: see conn_drop in stack.c). */
     void (*clear)(void *sess);
     int  (*fd)(const void *sess);
-    int  (*fd_up)(const void *sess);
     /* Whether the session holds data already read, which epoll will not report. */
     int  (*has_data)(const void *sess);
     int (*pair_ready)(const void *ctx, const void *sess, const unsigned char *data, size_t n);
@@ -183,7 +186,7 @@ struct dialer_ops {
     /* Client bytes to the node; for UDP, one datagram framed by dgram_frame per call. Returns
      * SEND_*. For TCP, n == 0 before any data means "the client is silent, the server may speak
      * first" (SSH, SMTP, FTP): send whatever the node needs to open the flow now (for VLESS the
-     * request header alone). The stack makes that call once, SERVER_FIRST_MS after the later of
+     * request header, with Vision an empty padded frame after it). The stack makes that call once, SERVER_FIRST_MS after the later of
      * the client's handshake and the ready link. */
     int  (*send)(const void *ctx, void *sess, const struct flow_key *k, int udp,
                  const unsigned char *d, size_t n);

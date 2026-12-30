@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include "stack.h"
 #include "vldial.h"
@@ -56,8 +58,50 @@ static void t_why_from_connector(void) {
     check("another code gets its own text", 1, !strcmp(vless_dialer.why(&s, TR_ECLOSED), "server closed the connection"));
 }
 
+static void t_rest_after_the_switch(void) {
+    printf("\n== the bytes after the last record go raw behind the direct frame ==\n");
+    static struct vless_node n;
+    static struct vl_sess s;
+    static const unsigned char uuid[16] = {1, 2, 3};
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) { check("rest: a socket pair", 0, -1); return; }
+    memset(&n, 0, sizeof n);
+    memset(&s, 0, sizeof s);
+    snprintf(n.flow, sizeof n.flow, "%s", "xtls-rprx-vision");
+    s.header_sent = 1;
+    vision_init(&s.vis, uuid);
+    s.vis.need_uuid = 0;
+    s.vis.filter_left = 0;
+    s.vis.is_tls = s.vis.tls12_or_above = s.vis.enable_xtls = 1;
+    s.t.fr = &tr_tcp;
+    s.t.link.fd = s.t.link.tls.fd = sv[0];
+    s.t.link.tls.ready = 1;
+    s.t.link.tls.wr.aead = TLS13_AEAD_AES128;
+    s.t.link.tls.wr.key_n = 16;
+    check("rest: keys", 0, tls13_keys_setup(&s.t.link.tls.wr));
+    unsigned char d[95], in[4096];
+    memset(d, 0x5a, sizeof d);
+    memcpy(d, "\x17\x03\x03\x00\x32", 5);
+    memcpy(d + 55, "\x17\x03\x03\x01\x00", 5);
+    for (size_t i = 60; i < sizeof d; i++) d[i] = (unsigned char)i;
+    struct flow_key k;
+    memset(&k, 0, sizeof k);
+    check("rest: the write is taken", SEND_OK, vless_dialer.send(&n, &s, &k, 0, d, sizeof d));
+    check("rest: the link is direct", 1, s.t.link.tx_direct && !s.vis.tx_switch);
+    shutdown(sv[0], SHUT_WR);
+    size_t got = 0;
+    for (ssize_t r; got < sizeof in && (r = read(sv[1], in + got, sizeof in - got)) > 0;) got += (size_t)r;
+    size_t rec = got > 5 ? 5 + ((size_t)in[3] << 8 | in[4]) : 0;
+    check("rest: one record, then 40 raw bytes", (long)rec + 40, (long)got);
+    check("rest: the raw bytes are the rest", 1, rec && got == rec + 40 && !memcmp(in + rec, d + 55, 40));
+    tls13_keys_free(&s.t.link.tls.wr);
+    close(sv[0]);
+    close(sv[1]);
+}
+
 int main(void) {
     t_why_from_connector();
+    t_rest_after_the_switch();
     /* Taking a spare copies the link from the pool slot into the connection's session (memcpy),
      * and the transport fixes its self-pointer (grpc_moved): h2.io.ctx. Left unfixed, it points
      * into the abandoned slot, which the next spare reuses at once, and one connection's data
@@ -120,11 +164,6 @@ int main(void) {
         vless_dialer.clear(&sess);
         /* catches: a cleared xhttp session's state overwritten by the main link's descriptor */
         check("xhttp: clearing the session leaves its mode", XH_PACKET_UP, sess.t.xh.mode);
-
-        struct xconn post = { .link.fd = 41 }, get = { .link.fd = 42 };
-        sess.t.xh.priv[0] = &post;
-        sess.t.xh.priv[1] = &get;
-        check("xhttp: a split download names the link of its POSTs", 41, vless_dialer.fd_up(&sess));
     }
 
     printf(fails ? "\nFAILED: %d\n" : "\nall checks passed\n", fails);

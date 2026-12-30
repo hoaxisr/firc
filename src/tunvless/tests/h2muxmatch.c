@@ -8,6 +8,8 @@
 #include "unit.h"
 #include "hpackread.h"
 #include "h2mux.h"
+#include "ua.h"
+#include "wrapday.h"
 
 void *__real_calloc(size_t k, size_t n);
 static size_t g_cfail;
@@ -128,12 +130,20 @@ static void r_clear(struct rec *r) {
     memset(r->body_n, 0, sizeof r->body_n);
 }
 
-static int start(struct h2m *m, struct rec *r) {
+static const uint16_t READ_ID[4] = { 0x02, 0x04, 0x05, 0x06 };
+static const uint32_t READ_VAL[4] = { 0, 4194304, 1048576, 10485760 };
+static const struct h2m_conf READ_CONF = {
+    .set_id = READ_ID, .set_val = READ_VAL, .set_n = 4, .conn_inc = 1073741824, .stream_win = 4194304,
+};
+
+static int start_as(struct h2m *m, struct rec *r, const struct h2m_conf *c) {
     memset(r, 0, sizeof *r);
     r->m = m;
     struct h2m_cb cb = { r, r_out, r_data, r_status, r_end, r_goaway, r_ping_ack, r_room, NULL };
-    return h2m_start(m, &cb, 1);
+    return h2m_start_conf(m, &cb, c, 1);
 }
+
+static int start(struct h2m *m, struct rec *r) { return start_as(m, r, &READ_CONF); }
 
 static const struct h2_req REQ_POST = { .authority = "a.example", .path = "/up", .method = "POST" };
 static const struct h2_req REQ_GET = { .authority = "a.example", .path = "/down", .method = "GET",
@@ -243,32 +253,133 @@ static void check_splits(const char *what, setup_fn setup, const unsigned char *
     check(what, 0, bad);
 }
 
-static const unsigned char GO_PREFACE[70] = {
-    0x50, 0x52, 0x49, 0x20, 0x2a, 0x20, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x32, 0x2e, 0x30, 0x0d, 0x0a, 0x0d, 0x0a,
-    0x53, 0x4d, 0x0d, 0x0a, 0x0d, 0x0a,
-    0x00, 0x00, 0x18, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x04, 0x00, 0x40, 0x00, 0x00,
-    0x00, 0x05, 0x00, 0x10, 0x00, 0x00,
-    0x00, 0x06, 0x00, 0xa0, 0x00, 0x00,
-    0x00, 0x00, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x40, 0x00, 0x00, 0x00,
-};
-
-static void t_preface_go(void) {
-    unsigned char out[80];
-    /* catches: tunvless's 58/45 B preface, or SETTINGS out of Go's order */
-    check("go preface: started", 0, start(&g_m, &g_r));
-    check_str("go preface: one call, 70 B, END", "70:4 ", g_r.calls);
-    check_mem("go preface: bytes", GO_PREFACE, g_r.sent, 70);
-    check("go preface: connection inflow 1<<30 + 65535", 1073807359, (long)g_m.in_conn.avail);
-    check("go preface: nothing unsent", 0, (long)g_m.in_conn.unsent);
+static void t_chromium_preface(void) {
+    static const unsigned char want[70] = {
+        0x50, 0x52, 0x49, 0x20, 0x2a, 0x20, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x32, 0x2e, 0x30, 0x0d, 0x0a, 0x0d, 0x0a,
+        0x53, 0x4d, 0x0d, 0x0a, 0x0d, 0x0a,
+        0x00, 0x00, 0x18, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x04, 0x00, 0x60, 0x00, 0x00,
+        0x00, 0x06, 0x00, 0x04, 0x00, 0x00,
+        0x00, 0x00, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0xef, 0x00, 0x01,
+    };
+    check("chromium preface: started", 0, start_as(&g_m, &g_r, &H2M_CHROMIUM));
+    check_str("chromium preface: one call, 70 B, END", "70:4 ", g_r.calls);
+    check_mem("chromium preface: bytes", want, g_r.sent, 70);
+    check("chromium preface: connection inflow 15 MiB", 15728640, (long)g_m.in_conn.avail);
     uint16_t a = open1(&g_m, &REQ_GET);
-    check("go preface: stream inflow 4 MiB", 4194304, (long)g_m.st[a].in.avail);
-    check("go preface: stream inflow carries its id", 1, (long)g_m.st[a].in.sid);
-    check("h2w_go_preface: 70", 70, (long)h2w_go_preface(out, sizeof out));
-    check_mem("h2w_go_preface: bytes", GO_PREFACE, out, 70);
-    check("h2w_go_preface past cap: 0", 0, (long)h2w_go_preface(out, 69));
+    check("chromium preface: stream inflow 6 MiB", 6291456, (long)g_m.st[a].in.avail);
+    check("chromium preface: stream inflow carries its id", 1, (long)g_m.st[a].in.sid);
+    h2m_free(&g_m);
+}
+
+static void t_no_window_update_at_0(void) {
+    unsigned char out[80];
+    check("no increment: 57 B", 57, (long)h2w_settings_preface(out, 57, READ_ID, READ_VAL, 4, 0));
+    check("no increment: 56 B refused", 0, (long)h2w_settings_preface(out, 56, READ_ID, READ_VAL, 4, 0));
+}
+
+static void check_sent(const char *what, uint32_t c, uint32_t sid, uint32_t s);
+
+static uint32_t prio_at(size_t at) { return get32(g_r.sent + at + 9); }
+
+static void t_chromium_priority(void) {
+    static const struct h2_field nav = { "Priority", "u=0, i" };
+    struct h2_req bare = REQ_GET, top = REQ_POST;
+    bare.look = H2L_NONE;
+    top.fields = &nav;
+    top.fields_n = 1;
+    start_as(&g_m, &g_r, &H2M_CHROMIUM);
+    r_clear(&g_r);
+    uint16_t a = open1(&g_m, &bare);
+    check("priority: END_STREAM, END_HEADERS, PRIORITY", 0x25, g_r.sent[4]);
+    check("priority: alone it is exclusive on 0", 1, prio_at(0) == 0x80000000u);
+    check("priority: none given is u=1", 219, g_r.sent[13]);
+    check("priority: the length counts it", (long)g_r.sent_n - 9, (long)h2w_frame_len(g_r.sent));
+    r_clear(&g_r);
+    uint16_t b = open1(&g_m, &top);
+    check("priority: END_HEADERS, PRIORITY", 0x24, g_r.sent[4]);
+    check("priority: beside another not exclusive", 1, prio_at(0) == 0);
+    check("priority: the request's u=0", 255, g_r.sent[13]);
+    h2m_reset(&g_m, a, 8);
+    h2m_reset(&g_m, b, 8);
+    r_clear(&g_r);
+    open1(&g_m, &REQ_POST);
+    check("priority: alone again", 1, prio_at(0) == 0x80000000u && g_r.sent[13] == 219);
+    h2m_free(&g_m);
+}
+
+static size_t data_to(uint32_t sid, size_t n) {
+    static unsigned char in[9 + 16384];
+    int rc = 0;
+    while (n && !rc) {
+        uint32_t k = n < 16384 ? (uint32_t)n : 16384;
+        rc = feed(&g_m, in, fr(in, k, 0x00, 0, sid, NULL));
+        n -= k;
+    }
+    return n + (size_t)(rc != 0);
+}
+
+static void t_chromium_credit(void) {
+    start_as(&g_m, &g_r, &H2M_CHROMIUM);
+    uint16_t a = open1(&g_m, &REQ_GET);
+    open1(&g_m, &REQ_GET);
+    r_clear(&g_r);
+    check("chromium credit: 3,047,425 B to A", 0, (long)data_to(1, 3047425));
+    h2m_consumed(&g_m, a, NULL, 3047424, 1);
+    check("chromium credit: 3,047,424 read, nothing", 0, (long)g_r.sent_n);
+    h2m_consumed(&g_m, a, NULL, 1, 1);
+    check_sent("chromium credit: one more, WU(1, 3047425) alone", 0, 1, 3047425);
+    check("chromium credit: A's window whole again", 6291456, (long)g_m.st[a].in.avail);
+    r_clear(&g_r);
+    h2m_conn_refund(&g_m, 7000000);
+    check("chromium credit: 7,618,560 arrived in all, nothing", 0, (long)data_to(3, 7618560 - 3047425));
+    check("chromium credit: nothing sent", 0, (long)g_r.sent_n);
+    check("chromium credit: one more byte, nobody reads", 0, (long)data_to(3, 1));
+    check_sent("chromium credit: WU(0, 7618561) alone", 7618561, 0, 0);
+    check("chromium credit: the connection whole again", 15728640, (long)g_m.in_conn.avail);
+    h2m_free(&g_m);
+}
+
+static void t_chromium_credit_once_per_frame(void) {
+    static unsigned char in[3 * (9 + 16384)];
+    start_as(&g_m, &g_r, &H2M_CHROMIUM);
+    open1(&g_m, &REQ_POST);
+    uint16_t b = open1(&g_m, &REQ_GET);
+    g_r.reset_on_data = 1;
+    size_t n = fr(in, 16384, 0x00, 0, 1, NULL);
+    check("credit once: a byte, then our reset", 0, feed(&g_m, in, 10));
+    check("credit once: nothing before the frame's end", 0, (long)g_m.in_conn.unsent);
+    check("credit once: the rest", 0, feed(&g_m, in + 10, n - 10));
+    check("credit once: the frame's 16384", 16384, (long)g_m.in_conn.unsent);
+    n = fr(in, 1000, 0x00, 0, 9, NULL);
+    check("credit once: a stream nobody has", 0, feed(&g_m, in, n));
+    check("credit once: and its 1000", 17384, (long)g_m.in_conn.unsent);
+    n = fr(in, 1000, 0x00, 0x08, 3, NULL);
+    in[9] = 99;
+    check("credit once: 900 B and 100 of padding", 0, feed(&g_m, in, n));
+    check("credit once: the padded frame whole", 18384, (long)g_m.in_conn.unsent);
+    check("credit once: the stream has its padding back", 100, (long)g_m.st[b].in.unsent);
+    h2m_hold(&g_m, 1);
+    check("credit once: held", 0, (long)data_to(3, 5000));
+    check("credit once: held credit counted", 23384, (long)g_m.in_conn.unsent);
+    r_clear(&g_r);
+    h2m_hold(&g_m, 0);
+    check("credit once: under the hold nothing at release", 0, (long)g_r.sent_n);
+    h2m_free(&g_m);
+}
+
+static void t_chromium_frame_in(void) {
+    static unsigned char in[9 + 16384];
+    start_as(&g_m, &g_r, &H2M_CHROMIUM);
+    open1(&g_m, &REQ_GET);
+    check("chromium frame in: 16384 taken", 0, feed(&g_m, in, fr(in, 16384, 0x00, 0, 1, NULL)));
+    fr(in, 0, 0x00, 0, 1, NULL);
+    in[1] = 0x40;
+    in[2] = 0x01;
+    check("chromium frame in: 16385 refused", H2_EPROTO, feed(&g_m, in, 9));
     h2m_free(&g_m);
 }
 
@@ -292,7 +403,7 @@ static void t_preface_bytes(void) {
 }
 
 static void t_inflow_rule(void) {
-    struct h2m_in f = { 1, 5000, 0, 0 };
+    struct h2m_in f = { 1, 5000, 0, 0, 0 };
     /* catches: the remainder rule missing, or a 32 KiB threshold */
     f.avail -= 3000;
     check("inflow: 2500 reaches the remainder 2000", 2500, (long)h2m_in_add(&f, 2500));
@@ -336,10 +447,35 @@ static void t_ids(void) {
     i = hr_find(&blk, ":authority");
     check_str("ids: authority", "a.example", i >= 0 ? blk.f[i].value : "");
     i = hr_find(&blk, "user-agent");
-    check_str("ids: browser look", UA_CHROME, i >= 0 ? blk.f[i].value : "");
+    check_str("ids: browser look", ua_get(T_DAY)->chrome, i >= 0 ? blk.f[i].value : "");
     check("ids: three open", 3, h2m_open_n(&g_m));
     check("ids: HEADERS not control", 0, g_r.last_control);
     h2m_free(&g_m);
+}
+
+static const char *nth_ua(const struct rec *r, int k, struct hr_block *b) {
+    int i = hr_nth_headers(r->sent, r->sent_n, k, b) ? -1 : hr_find(b, "user-agent");
+    return i >= 0 ? b->f[i].value : "";
+}
+
+static void t_day_is_read_once_per_connection(void) {
+    static struct h2m old, young;
+    static struct rec ro, ry;
+    static struct hr_block b;
+    static const char v159[] = "Chrome/159.0.0.0 ", v160[] = "Chrome/160.0.0.0 ";
+    g_day = 20832;
+    start(&old, &ro);
+    open1(&old, &REQ_GET);
+    g_day = 20833;
+    start(&young, &ry);
+    open1(&young, &REQ_GET);
+    open1(&old, &REQ_GET);
+    check("day: the old connection says 159", 1, strstr(nth_ua(&ro, 0, &b), v159) != NULL);
+    check("day: the one opened after midnight 160", 1, strstr(nth_ua(&ry, 0, &b), v160) != NULL);
+    check("day: the old one still 159 after midnight", 1, strstr(nth_ua(&ro, 1, &b), v159) != NULL);
+    g_day = T_DAY;
+    h2m_free(&old);
+    h2m_free(&young);
 }
 
 static void setup_two(struct h2m *m, struct rec *r) {
@@ -1321,15 +1457,14 @@ static const struct h2_req G1 = { .authority = "a.example", .path = "/xp/1", .me
                                   .end_stream = 1, .look = H2L_NONE };
 static const struct h2_req G2 = { .authority = "a.example", .path = "/xp/2", .method = "GET",
                                   .end_stream = 1, .look = H2L_NONE };
-#define G1_BLOCK "41 87 1a e5 f2 3a 6b a0 bf 82 45 84 63 cd 6c 07 87 50 83 9b d9 ab " \
+#define G1_BLOCK "82 41 87 1a e5 f2 3a 6b a0 bf 87 45 84 63 cd 6c 07 50 83 9b d9 ab " \
     "7a 8d c4 75 a7 4a 6b 58 94 18 b5 25 81 2e 0f"
-#define G2_BLOCK "c1 82 45 84 63 cd 6c 0b 87 c0 bf"
+#define G2_BLOCK "82 c1 87 45 84 63 cd 6c 0b c0 bf"
 
 static void t_go_blocks(void) {
     static unsigned char in[64];
     struct h2_req put = G2;
     put.method = "PUT";
-    /* catches: pseudo order m,s,p,a, no indexing, no size update after SETTINGS, or content-length missing */
     start(&g_m, &g_r);
     r_clear(&g_r);
     open1(&g_m, &G1);
@@ -1341,7 +1476,7 @@ static void t_go_blocks(void) {
     check_block("go blocks: second GET after the update", "3f e1 1f " G2_BLOCK);
     r_clear(&g_r);
     open1(&g_m, &put);
-    check_block("go blocks: PUT with content-length 0", "c2 43 03 50 55 54 bf 87 5c 01 30 c2 c1");
+    check_block("go blocks: PUT with content-length 0", "43 03 50 55 54 c3 87 bf 5c 01 30 c2 c1");
     check("go blocks: PUT END_STREAM|END_HEADERS", 0x05, g_r.sent[4]);
     h2m_free(&g_m);
 }
@@ -1386,7 +1521,7 @@ static void t_continuation_one_block(void) {
     size_t bn = sent_block(&g_r);
     check("continuation: joined block decodes", 0, hr_decode_ctx(&hc, g_blk_out, bn, &hb));
     check("continuation: seven fields", 7, (long)hb.n);
-    check_str("continuation: :path", "/xp/1", hb.n == 7 ? hb.f[2].value : "");
+    check_str("continuation: :path", "/xp/1", hb.n == 7 ? hb.f[3].value : "");
     check_str("continuation: x-big", "x-big", hb.n == 7 ? hb.f[4].name : "");
     check("continuation: x-big value", 1, hb.n == 7 && strcmp(hb.f[4].value, g_huge) == 0);
     check_str("continuation: accept-encoding sixth", "gzip", hb.n == 7 ? hb.f[5].value : "");
@@ -1399,6 +1534,14 @@ static void t_continuation_one_block(void) {
     bn = sent_block(&g_r);
     check("continuation: second block decodes on the same table", 0, hr_decode_ctx(&hc, g_blk_out, bn, &hb));
     check("continuation: second x-big value", 1, hb.n == 7 && strcmp(hb.f[4].value, g_huge) == 0);
+    h2m_free(&g_m);
+    start_as(&g_m, &g_r, &H2M_CHROMIUM);
+    r_clear(&g_r);
+    check("continuation chromium: opened", 0, h2m_open(&g_m, &r, &(uint16_t){0}));
+    check_str("continuation chromium: the priority within 16384", "14:0 16379:0 9:0 3668:4 ", g_r.calls);
+    check("continuation chromium: HEADERS 16384", 16384, (long)h2w_frame_len(g_r.sent));
+    check("continuation chromium: END_STREAM, PRIORITY", 0x21, g_r.sent[4]);
+    check("continuation chromium: CONTINUATION, END_HEADERS alone", 0x04, g_r.sent[9 + 16384 + 4]);
     h2m_free(&g_m);
 }
 
@@ -1491,12 +1634,12 @@ static int b_out(void *ctx, const unsigned char *d, size_t n, unsigned flags) {
 
 static struct big g_b;
 
-static void big_start(int mfs) {
+static void big_start(int mfs, const struct h2m_conf *c) {
     static unsigned char in[64];
     memset(&g_b, 0, sizeof g_b);
     g_b.r.m = &g_m;
     struct h2m_cb cb = { &g_b, b_out, r_data, r_status, r_end, r_goaway, r_ping_ack, r_room, NULL };
-    h2m_start(&g_m, &cb, 1);
+    h2m_start_conf(&g_m, &cb, c, 1);
     g_b.hn = g_b.left = g_b.torn = 0;
     unsigned char st[12] = { 0x00, 0x05, 0x00, 0x10, 0x00, 0x00, 0x00, 0x04, 0x7f, 0xff, 0xff, 0xff };
     size_t n = mfs ? fr(in, 12, 0x04, 0, 0, st) : fr(in, 6, 0x04, 0, 0, st + 6);
@@ -1509,7 +1652,7 @@ static void t_upload_frames(void) {
     static unsigned char buf[700000];
     memset(buf, 'u', sizeof buf);
     /* catches: 16 KiB frames under a 1 MiB server, or frames past Go's 512 KiB scratch */
-    big_start(1);
+    big_start(1, &READ_CONF);
     uint16_t a = open1(&g_m, &REQ_POST);
     g_b.nf = g_b.units = g_b.data_units = 0;
     check("upload frames: 700,000 B sent", 0, h2m_send(&g_m, a, buf, sizeof buf, 0));
@@ -1520,7 +1663,7 @@ static void t_upload_frames(void) {
     check("upload frames: two units", 2, (long)g_b.units);
     check("upload frames: each unit ends a frame", 0, (long)g_b.torn);
     h2m_free(&g_m);
-    big_start(0);
+    big_start(0, &READ_CONF);
     a = open1(&g_m, &REQ_POST);
     g_b.nf = g_b.units = g_b.data_units = 0;
     check("upload frames default: 700,000 B sent", 0, h2m_send(&g_m, a, buf, sizeof buf, 1));
@@ -1533,6 +1676,32 @@ static void t_upload_frames(void) {
     check("upload frames default: 43 units", 43, (long)g_b.units);
     check("upload frames default: each unit ends a frame", 0, (long)g_b.torn);
     h2m_free(&g_m);
+}
+
+static void cut(const char *what, int mfs, int64_t body_len, unsigned frames, uint32_t each, uint32_t last) {
+    static unsigned char buf[400000];
+    char t[96];
+    struct h2_req r = REQ_POST;
+    r.body_len = body_len;
+    big_start(mfs, &H2M_CHROMIUM);
+    uint16_t a = open1(&g_m, &r);
+    g_b.nf = g_b.units = g_b.data_units = 0;
+    int rc = h2m_send(&g_m, a, buf, sizeof buf, 1);
+    snprintf(t, sizeof t, "chromium cut, %s: %u frames", what, frames);
+    check(t, frames, rc ? rc : (long)g_b.nf);
+    long full = 0;
+    for (unsigned i = 0; i + 1 < frames && i < g_b.nf; i++) full += g_b.fl[i] == each && !g_b.ff[i];
+    snprintf(t, sizeof t, "chromium cut, %s: all but the last of %u", what, (unsigned)each);
+    check(t, frames - 1, full);
+    snprintf(t, sizeof t, "chromium cut, %s: the last %u ends the stream", what, (unsigned)last);
+    check(t, last, g_b.nf == frames && g_b.ff[frames - 1] == 1 ? (long)g_b.fl[frames - 1] : -1);
+    h2m_free(&g_m);
+}
+
+static void t_chromium_cut(void) {
+    cut("known length, 1 MiB frames", 1, 400000, 4, 131063, 6811);
+    cut("streamed, 1 MiB frames", 1, -1, 25, 16375, 7000);
+    cut("known length, 16 KiB frames", 0, 400000, 25, 16375, 7000);
 }
 
 static void t_send_begin_put(void) {
@@ -1710,7 +1879,7 @@ static void tw_op(int k, int i, unsigned char op[8]) {
 static void *tw_run(void *a) {
     struct tw *w = a;
     struct h2m_cb cb = { w, tw_out, tw_data, tw_status, tw_end, tw_goaway, tw_ping_ack, tw_room, NULL };
-    w->rc = h2m_start(&w->m, &cb, (uint64_t)w->k + 7);
+    w->rc = h2m_start_conf(&w->m, &cb, &READ_CONF, (uint64_t)w->k + 7);
     for (int i = 0; i < TW_N && !w->rc; i++) {
         char path[24];
         snprintf(path, sizeof path, "/%d/%d", w->k, i);
@@ -1860,7 +2029,10 @@ static void t_h2mux_start_no_scratch(void) {
 
 static const uint16_t TT_ID[5] = { 0x1, 0x2, 0x3, 0x4, 0x5 };
 static const uint32_t TT_VAL[5] = { 65536, 0, 1000, 131072, 16384 };
-static const struct h2m_conf TT_CONF = { TT_ID, TT_VAL, 5, 8388608 - 65535, 131072, 65536, 1, 1, 0 };
+static const struct h2m_conf TT_CONF = {
+    .set_id = TT_ID, .set_val = TT_VAL, .set_n = 5, .conn_inc = 8388608 - 65535, .stream_win = 131072,
+    .table = 65536, .end_data = 1, .no_ping = 1,
+};
 
 static char g_tf[256];
 static size_t g_tf_n;
@@ -2028,7 +2200,14 @@ static void t_tt_block_errors(void) {
 }
 
 int main(void) {
-    t_preface_go();
+    t_day_is_read_once_per_connection();
+    t_chromium_preface();
+    t_no_window_update_at_0();
+    t_chromium_priority();
+    t_chromium_credit();
+    t_chromium_credit_once_per_frame();
+    t_chromium_frame_in();
+    t_chromium_cut();
     t_preface_bytes();
     t_inflow_rule();
     t_ids();

@@ -501,6 +501,20 @@ static void t_xmux_keepalive_one_number(void) {
     check("xmux keepalive 45: kept", 45, (long)o.xmux.keepalive_s);
 }
 
+static void t_h2_params(void) {
+    struct xh_opts o;
+    check("h2 params: parse", 0,
+          parse("h2Params.MaxDecoderHeaderTableSize=1\nh2Params.MaxReadFrameSize=2\nh2Params.MaxReceiveBufferPerConnection=3\n"
+                "h2Params.MaxReceiveBufferPerStream=4\nh2Params.SendPingTimeout=5\nh2Params.PingTimeout=-6\n"
+                "h2Params.WriteByteTimeout=9223372036854775807\n", "", 0, &o));
+    check("h2 params: each in its field", 1, o.h2.table == 1 && o.h2.frame == 2 && o.h2.conn == 3 && o.h2.stream == 4 &&
+          o.h2.ping_ns == 5 && o.h2.ping_wait_ns == -6 && o.h2.write_ns == INT64_MAX);
+    check_str("h2 params: none bad", "", o.h2_bad);
+    check("h2 params bad: parse", 0, parse("h2Params.bad=h2Params.StrictMaxConcurrentRequests\n", "", 0, &o));
+    check_str("h2 params bad: the name", "h2Params.StrictMaxConcurrentRequests", o.h2_bad);
+    check("h2 params absent: 0", 0, (long)(o.h2.table | o.h2.frame | o.h2.conn | o.h2.stream | o.h2.write_ns));
+}
+
 static void t_xmux_defaults(void) {
     struct xh_opts o;
     struct xm_cfg e;
@@ -568,6 +582,7 @@ int main(void) {
     t_xmux_both_refused();
     t_xmux_cap();
     t_xmux_keepalive_one_number();
+    t_h2_params();
     t_xmux_defaults();
     return unit_done("xhoptsmatch");
 }

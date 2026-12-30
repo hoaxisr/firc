@@ -5,7 +5,7 @@
 #include "dialer.h"
 #include "transport.h"
 
-#define XM_MGRS 16
+#define XM_MGRS 64
 
 int  tr_xmux_shares(const struct tr_node *n);
 int  tr_xmux_attach(struct transport *t, const struct tr_node *n, const void *key, const void *dl_key,

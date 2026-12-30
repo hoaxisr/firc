@@ -43,6 +43,7 @@
 #include "oooq.h"
 #include "rawrelay.h"
 #include "dialer.h"
+#include "sockmark.h"
 #include "stack.h"
 #include "ifcfg.h"
 #include "../control.h"
@@ -565,40 +566,7 @@ void stack_nodes_changed(void) { __atomic_add_fetch(&g_nodes_epoch, 1, __ATOMIC_
  * connection may be in another queue (see worker_count), and RST would kill a live one. */
 static int g_one_worker = 1;
 
-/* NODE SILENCE THRESHOLD (struct dialer, silence_s), set on the link's socket once the link is
- * given to a connection.
- *
- * The kernel measures it, not us, and that avoids false alarms. At application level "sent and
- * waiting" cannot be told from a long poll: the request went out, the answer comes in a minute,
- * and that is normal. At TCP level it can: a live node ACKNOWLEDGES what it got at once, even
- * with no answer yet. Hence two kernel rules:
- *   - TCP_USER_TIMEOUT: data sent to the node unacknowledged longer than the threshold — the link
- *     is cut (the node died under an upload or a call, or DPI cuts the flow after N KB);
- *   - SO_KEEPALIVE with TCP_KEEPIDLE = threshold: nothing from the node longer than the threshold
- *     — a keepalive probe, and without an answer the link is cut a quarter threshold later (with
- *     TCP_USER_TIMEOUT the kernel cuts by time, not by probe count). This covers a download whose
- *     node died: the client sends nothing, so nothing is unacknowledged. A long poll or an idle
- *     connection answers the probe — the node's kernel does, without the application — and is
- *     left alone.
- * The cost is one empty TCP probe (52 bytes) per connection per idle threshold, only while the
- * connection lives (idle ones go after IDLE_EVICT_S).
- *
- * If the socket is not TCP, the first setsockopt fails and nothing more is tried. */
-static void node_sock_silence(int fd) {
-    int t = g_dl->silence_s;
-    if (t <= 0 || fd < 0) return;
-    unsigned ms = (unsigned)t * 1000u;
-    if (setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, sizeof ms) != 0) return;
-    int one = 1, idle = t, intvl = t / 4 ? t / 4 : 1;
-    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
-}
-
-static void link_silence(const struct conn *c) {
-    node_sock_silence(c->fd);
-    if (g_dl->ops->fd_up) node_sock_silence(g_dl->ops->fd_up(SESS(c)));
-}
+static void link_silence(const struct conn *c) { sock_silence(c->fd, g_dl->silence_s); }
 
 /* The link was cut, not closed: the TCP socket is in CLOSE — the kernel cut it by time (the
  * silence threshold above) or the node sent RST. A close by the node (FIN) leaves CLOSE_WAIT and
@@ -1625,7 +1593,7 @@ static long conn_room(const struct conn *c) {
 }
 
 static int conn_holds(const struct conn *c) {
-    return c->fm_wait == 2 || (c->fm_wait && g_dl->ops->fd_up);
+    return c->fm_wait == 2 || (c->fm_wait && (g_dl->ops->caps & DC_DUE_HOLDS));
 }
 
 static int conn_due(struct conn *c, uint64_t now_ms, int *next_ms) {
@@ -3421,7 +3389,7 @@ struct worker {
 #define IB_TOKEN_END (IB_UDP_BASE + (uint32_t)IB_ASSOC_MAX)
 #define XC_BASE IB_TOKEN_END
 #define EVS_MAX (2 * MAX_CONNS + 6 + 144 + MUX_IDX_MAX)
-_Static_assert(XC_BASE + MUX_IDX_MAX < UINT32_MAX, "shared link tokens fit");
+_Static_assert(XC_BASE + MUX_TOK_MAX < UINT32_MAX, "shared link tokens fit");
 _Static_assert(CFD_BASE > IBW_TOKEN && IBW_TOKEN > STOP_TOKEN, "socket slots start after the fixed tokens");
 _Static_assert(IB_LST_BASE >= CFD_BASE + MAX_CONNS && IB_HS_BASE >= IB_LST_BASE + IB_MAX &&
                    IB_CTL_BASE >= IB_HS_BASE + IB_HS_MAX && IB_UDP_BASE >= IB_CTL_BASE + IB_ASSOC_MAX &&
@@ -3434,7 +3402,8 @@ _Static_assert(IB_LST_BASE >= CFD_BASE + MAX_CONNS && IB_HS_BASE >= IB_LST_BASE 
 #define PARK_MS 300
 #define IB_FDS (IB_MAX + IB_HS_MAX + 2 * IB_ASSOC_MAX)
 #define FD_FIXED (SPARE_MAX + CONNECTORS * CONNECTOR_FDS + 32 + IB_FDS)
-#define FD_LOOP(cap) (2 * (rlim_t)(cap) + MUX_IDX_MAX)
+#define FD_SLOT 3
+#define FD_LOOP(cap) (FD_SLOT * (rlim_t)(cap) + MUX_IDX_MAX)
 #define FD_RESERVE (FD_FIXED + FD_LOOP(MAX_CONNS))
 #define PARK_MIN 64
 #define MISS_WINDOW_NS 60000000000ull
@@ -4012,7 +3981,7 @@ static rlim_t fd_need(unsigned loops) { return (rlim_t)FD_FIXED + FD_LOOP(MAX_CO
 
 static int conn_cap_for(rlim_t lim, unsigned loops) {
     rlim_t floor = (rlim_t)FD_FIXED + PARK_MIN + (rlim_t)MUX_IDX_MAX * loops;
-    rlim_t cap = lim > floor ? (lim - floor) / (2 * (rlim_t)loops) : 0;
+    rlim_t cap = lim > floor ? (lim - floor) / (FD_SLOT * (rlim_t)loops) : 0;
     return cap >= MAX_CONNS ? MAX_CONNS : cap < 1 ? 1 : (int)cap;
 }
 
@@ -4039,7 +4008,7 @@ static void fd_limits_init(void) {
         else if (rl.rlim_cur < rl.rlim_max && setrlimit(RLIMIT_NOFILE, &top) == 0) rl = top;
     }
     while (g_tcp_n > 1 && rl.rlim_cur <= FD_FIXED + PARK_MIN + (rlim_t)MUX_IDX_MAX * g_loops +
-                                            (rlim_t)(g_tcp_n - 1) * (MUX_IDX_MAX + TCP_FD_FIXED + 2))
+                                            (rlim_t)(g_tcp_n - 1) * (MUX_IDX_MAX + TCP_FD_FIXED + FD_SLOT))
         g_tcp_n--;
     rlim_t budget = rl.rlim_cur - (rlim_t)(g_tcp_n - 1) * TCP_FD_FIXED;
     int fair = conn_cap_for(budget, g_loops + (unsigned)(g_tcp_n - 1));
@@ -4596,7 +4565,7 @@ static __thread struct loop *g_loop;
 static __thread unsigned g_mux_woke;
 
 static int mux_watch(unsigned idx, int fd, unsigned ev) {
-    if (!g_loop || idx >= MUX_IDX_MAX) return -1;
+    if (!g_loop || idx >= MUX_TOK_MAX) return -1;
     if (!ev) return epoll_ctl(g_loop->ep, EPOLL_CTL_DEL, fd, NULL) == 0 || errno == ENOENT ? 0 : -1;
     struct epoll_event e = { .events = ev, .data = { .u32 = XC_BASE + idx } };
     if (epoll_ctl(g_loop->ep, EPOLL_CTL_MOD, fd, &e) == 0) return 0;
@@ -4785,7 +4754,8 @@ static void loop_mux(struct loop *L) {
     if (!mx) return;
     L->mh = (struct mux_host){ .submit = mux_submit, .watch = mux_watch, .wake = mux_wake, .arg = L,
                               .loops = mux_loops(),
-                              .wait_ms = CONNECT_TIMEOUT_S * 1000, .fd_extra = mux_fd_extra };
+                              .wait_ms = CONNECT_TIMEOUT_S * 1000, .fd_extra = mux_fd_extra,
+                              .silence_s = g_dl->silence_s };
     mx->host(&L->mh);
 }
 
@@ -5112,7 +5082,7 @@ static int loop_turn(struct loop *L, int max_ms) {
             ib_udp_event(L, &g_assoc[t - IB_UDP_BASE]);
             continue;
         }
-        if (t >= XC_BASE && t < XC_BASE + MUX_IDX_MAX) {
+        if (t >= XC_BASE && t < XC_BASE + MUX_TOK_MAX) {
             if (g_dl->ops->mux) g_dl->ops->mux->event(t - XC_BASE, L->evs[i].events);
             continue;
         }

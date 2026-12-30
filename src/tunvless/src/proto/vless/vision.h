@@ -56,11 +56,13 @@ struct vision {
     uint8_t is_tls, tls12_or_above, enable_xtls;
     uint8_t is_padding;
     uint8_t tx_switch;
+    uint8_t rec_type;
+    int32_t rec_left;
 };
 
 void vision_init(struct vision *v, const unsigned char uuid[16]);
 int vision_wrap(struct vision *v, const unsigned char *d, size_t n, int may_direct,
-                unsigned char *out, size_t cap, size_t *out_n);
+                unsigned char *out, size_t cap, size_t *out_n, size_t *used);
 int vision_unwrap(struct vision *v, const unsigned char *in, size_t n,
                   size_t *consumed, const unsigned char **payload, size_t *payload_n);
 int vision_filter(struct vision *v, const unsigned char *b, size_t n);

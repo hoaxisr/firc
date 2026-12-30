@@ -69,9 +69,7 @@
 #include "../src/proto/tls/roots.c"
 #include "../src/proto/transport/trsec.c"
 #include "../src/proto/tls/certverify.c"
-#define now_ms venc_now_ms
 #include "../src/proto/transport/trvenc.c"
-#undef now_ms
 #include "fmrelay.h"
 #include "client.h"
 
@@ -2036,7 +2034,7 @@ static int fm_data(const struct plan *pl, struct vless_node *n, int how) {
     }
     if (!rc && memcmp(g_fmx_in, g_fmx_up, sizeof g_fmx_up)) rc = -105;
     if (!rc && how == FM_TX_DIRECT) {
-        if (recs != 2) rc = -120;
+        if (recs != 1) rc = -120;
         for (size_t i = 0; i < sizeof g_fmx_raw; i++) g_fmx_raw[i] = (unsigned char)(i * 7 + 1);
         if (!rc && g_relay.on) fmrelay_off(&g_relay, 0);
         if (!rc) transport_tx_direct(&c);
@@ -2962,9 +2960,9 @@ static int sdt_frames(struct dir *cd, int fd, struct sdt *o) {
 
 static int sdt_send(struct transport *c, struct vision *v, const unsigned char *d, size_t n) {
     static unsigned char out[4096];
-    size_t on = 0;
-    if (vision_wrap(v, d, n, transport_can_tx_direct(c), out, sizeof out, &on)) return -150;
-    return transport_write(c, out, on);
+    size_t on = 0, used = 0;
+    if (vision_wrap(v, d, n, transport_can_tx_direct(c), out, sizeof out, &on, &used)) return -150;
+    return used == n ? transport_write(c, out, on) : -151;
 }
 
 static void sdt_run(const char *fm, int loop, struct sdt *o) {
@@ -3170,7 +3168,14 @@ static void t_fm_sd_vision_full(void) {
     check("sd vision: nothing left on the heap", 0, LEAK_CHECK());
 }
 
+static int h2_only(const char *security, const char *alpn) {
+    (void)security;
+    (void)alpn;
+    return 0;
+}
+
 int main(void) {
+    xc_http1 = h2_only;
     /* The server half writes to a socket the client has already closed: on a failed check the
      * client closes without reading to the end. Without this the test would die of SIGPIPE
      * instead of reporting the result. */

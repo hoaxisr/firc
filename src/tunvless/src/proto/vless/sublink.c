@@ -376,6 +376,9 @@ static const char *const xh_names[] = {
     "xPaddingPlacement", "xPaddingMethod", "scMaxBufferedPosts", "noGRPCHeader",
     "serverMaxHeaderBytes", "scMinPostsIntervalMs", "xmux.maxConcurrency", "xmux.maxConnections",
     "xmux.cMaxReuseTimes", "xmux.hMaxRequestTimes", "xmux.hMaxReusableSecs", "xmux.hKeepAlivePeriod",
+    "h2Params.MaxDecoderHeaderTableSize", "h2Params.MaxReadFrameSize", "h2Params.MaxReceiveBufferPerConnection",
+    "h2Params.MaxReceiveBufferPerStream", "h2Params.SendPingTimeout", "h2Params.PingTimeout",
+    "h2Params.WriteByteTimeout", "h2Params.bad",
 };
 #define XH_NAMES (sizeof xh_names / sizeof *xh_names)
 
@@ -897,6 +900,10 @@ int sl_link_usable_pre(struct vless_node *n) {
         }
         if (xh_opts_parse(n->xhx, n->mode, n->pad_to, &o, n->skip_reason, sizeof(n->skip_reason)))
             return 1;
+        if (o.h2_bad[0] && (!strcmp(n->security, "tls") || !strcmp(n->security, "reality"))) {
+            snprintf(n->skip_reason, sizeof(n->skip_reason), "%s: not a value Xray takes", o.h2_bad);
+            return 1;
+        }
     }
     if (n->encryption == SL_FULL || n->pqv == SL_FULL || n->pcs == SL_FULL || n->pks == SL_FULL ||
         n->vcn == SL_FULL || n->fm == SL_FULL) {
@@ -1022,7 +1029,7 @@ static int dl_refused(struct sl_dl *d) {
     }
     if (!why) why = d->notls ? "reality requires tls" :
                     d->quic ? "quicParams is not supported" :
-                    d->alpn == 1 ? "alpn h3 is not supported" : d->alpn == 2 ? "alpn http/1.1 is not supported" : NULL;
+                    d->h3 ? "alpn h3 is not supported" : NULL;
     if (why) snprintf(b->skip_reason, sizeof(b->skip_reason), "%s", why);
     return why != NULL;
 }
@@ -1030,7 +1037,7 @@ static int dl_refused(struct sl_dl *d) {
 static void dl_drop_id(struct vless_node *b) {
     if (!b->xhx || b->xhx == SL_BAD_XHX || b->xhx == SL_BAD_XHX_JSON || b->xhx == SL_FULL) return;
     struct sl_xh a = { .n = 0 };
-    char key[32];
+    char key[64];
     for (const char *l = b->xhx, *e; (e = strchr(l, '\n')); l = e + 1) {
         const char *eq = memchr(l, '=', (size_t)(e - l));
         if (!eq) continue;

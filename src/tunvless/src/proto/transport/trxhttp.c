@@ -25,6 +25,7 @@
 #include "fmlink.h"
 #include "xhreq.h"
 #include "trxmux.h"
+#include "ua.h"
 
 /* The node's xhttp mode. Empty and "auto" resolve as in Xray's client (splithttp/dialer.go):
  * with reality stream-one, or stream-up when the download goes to its own endpoint; packet-up
@@ -320,7 +321,7 @@ static int rq_build(struct transport *t, enum xh_kind k, const char *seq, int wo
     const char *pad;
     if (!o->obfs || o->pad_place == XHP_QUERY_IN_HEADER) {
         const char *key = o->obfs ? o->pad_key : "x_padding";
-        snprintf(prefix, sizeof prefix, "https://%s%s?%s=", x->authority, x->base_path, key);
+        snprintf(prefix, sizeof prefix, "%s://%s%s?%s=", x->plain ? "http" : "https", x->authority, x->base_path, key);
         pad = rq_pad(q, x, prefix, worst);
         rq_field(q, o->obfs ? o->pad_header : "Referer", pad);
     } else {
@@ -345,6 +346,7 @@ static int rq_build(struct transport *t, enum xh_kind k, const char *seq, int wo
     q->r.method = k == XK_DOWN ? "GET" : o->method;
     q->r.content_type = (k == XK_ONE || k == XK_UP) && !o->no_grpc ? "application/grpc" : NULL;
     q->r.end_stream = k == XK_DOWN;
+    q->r.packet = k == XK_PACKET;
     q->r.body_len = k == XK_ONE || k == XK_UP ? -1 : 0;
     rq_join(q, 0);
     return 0;
@@ -390,6 +392,11 @@ static struct xconn *x_post(const struct transport *t) {
     return t->xh.f.shared ? t->xh.f.post_x : t->xh.priv[0];
 }
 
+static uint32_t post_day(const struct transport *t) {
+    const struct xconn *m = x_post(t);
+    return m ? m->h2.day : ua_day();
+}
+
 static size_t meta_budget(const struct transport *t) {
     const struct xconn *m = x_post(t);
     uint32_t b = m ? h2m_header_budget(&m->h2, t->xh.main_side.opts.max_hdr) : 8192;
@@ -400,7 +407,7 @@ static size_t packet_cap(struct transport *t) {
     struct xh_state *x = &t->xh;
     if (!x->worst_base) {
         if (rq_build(t, XK_PACKET, XH_SEQ_WORST, 1)) return 0;
-        size_t s = h2w_list_size(&rq_held()->q.r, 1);
+        size_t s = h2w_list_size(&rq_held()->q.r, post_day(t));
         if (s == SIZE_MAX) return 0;
         x->worst_base = s;
     }
@@ -427,7 +434,7 @@ static int rq_data(struct transport *t, const unsigned char *d, size_t n, size_t
     if (os_getrandom(r, sizeof r, 0) != (ssize_t)sizeof r) memset(r, 0, sizeof r);
     for (size_t i = 0; i < XH_PIECES; i++) cs[i] = o->chunk_from + (span ? r[i] % span : 0);
     size_t hi = x->post_max && x->post_max < n ? x->post_max : n;
-    size_t m = data_fit(o, h2w_list_size(&q->r, 1), meta_budget(t), hi, cs);
+    size_t m = data_fit(o, h2w_list_size(&q->r, post_day(t)), meta_budget(t), hi, cs);
     if (!m) {
         t->why = "xhttp: the server's header limit leaves no room for data";
         return TR_EIO;
@@ -484,6 +491,7 @@ static int side_init(struct xh_side *s, const struct tr_node *n, const char *mod
     s->headers = n->headers;
     s->pad_from = n->pad_from;
     s->pad_to = n->pad_to;
+    s->plain = (uint8_t)tr_plain(n->security);
     return 0;
 }
 
@@ -515,16 +523,17 @@ static struct xconn *x_rdconn(const struct transport *t) {
     return s->x ? s->x : t->xh.priv[0];
 }
 
+static int until_slice(const struct transport *t, uint64_t until_ms) {
+    if (t->xh.stop && t->xh.stop(t->xh.stop_u)) return 0;
+    uint64_t now = tr_mono_ms();
+    return now >= until_ms ? 0 : until_ms - now < 200 ? (int)(until_ms - now) : 200;
+}
+
 static int out_wait(struct transport *t, struct xconn *x) {
-    if (x->shared || t->xh.loop) return x->state == XC_DEAD ? x->rc : 0;
+    if (x->shared) return x->state == XC_DEAD ? x->rc : 0;
     while (xconn_wants_out(x)) {
         int wait_ms = t->xh.wait_ms;
-        if (t->xh.until_ms) {
-            if (t->xh.stop && t->xh.stop(t->xh.stop_u)) return TR_EIO;
-            uint64_t now = tr_mono_ms();
-            if (now >= t->xh.until_ms) return TR_EIO;
-            wait_ms = t->xh.until_ms - now < 200 ? (int)(t->xh.until_ms - now) : 200;
-        }
+        if (t->xh.until_ms && (wait_ms = until_slice(t, t->xh.until_ms)) <= 0) return TR_EIO;
         struct pollfd p = { .fd = x->link.fd, .events = POLLOUT };
         int pr = poll(&p, 1, wait_ms);
         if (pr < 0 && errno == EINTR) continue;
@@ -668,10 +677,10 @@ int xh_attach(struct transport *t, const struct tr_node *n, uint16_t owner) {
 }
 
 static int xhttp_open(struct transport *t, const struct tr_node *n, int timeout_s) {
+    (void)n;
     (void)timeout_s;
-    int rc = xh_init(t, n);
     struct xconn *m = t->xh.priv[0];
-    return rc ? rc : xh_flow_start(t, m, t->xh.priv[1] ? t->xh.priv[1] : m, 0);
+    return xh_flow_start(t, m, t->xh.priv[1] ? t->xh.priv[1] : m, 0);
 }
 
 /* packet-up: how far ahead of the oldest unanswered chunk a new one may go, in chunks. The
@@ -725,13 +734,38 @@ static long packet_conn_room(const struct transport *t) {
     return m ? h2m_conn_room(&m->h2) : 0;
 }
 
+static int post_alone(struct transport *t) {
+    struct xh_state *x = &t->xh;
+    struct xconn *m = x->priv[0];
+    if (!m->h2.h1) return 0;
+    uint64_t until = x->until_ms ? x->until_ms : tr_mono_ms() + (uint64_t)x->wait_ms;
+    while (x->f.post_n) {
+        int ms = until_slice(t, until);
+        if (ms <= 0) return TR_EIO;
+        xs_wait(&x->f.post[0].s, ms);
+        int rc = post_reap(t);
+        if (rc) return rc;
+    }
+    if (xc_slot_free(m)) return 0;
+    if (!m->h2.answered) return m->rc ? m->rc : TR_EIO;
+    struct xconn *y = xconn_new(&m->node, 0, 0);
+    if (!y) return TR_EIO;
+    xconn_params(y, &x->main_side.opts.h2);
+    xconn_free(m);
+    x->priv[0] = y;
+    uint64_t now = tr_mono_ms();
+    return xconn_dial(y, until > now ? (int)((until - now + 999) / 1000) : 1);
+}
+
 static int post_open(struct transport *t, const unsigned char *d, size_t n, int meta, size_t *took) {
     struct xh_state *x = &t->xh;
     struct xh_flow *f = &x->f;
+    int rc = post_alone(t);
+    if (rc) return rc;
     if (f->post_n >= XH_POST_MAX) return H2_EWINDOW;
     char seq[24];
     snprintf(seq, sizeof seq, "%llu", (unsigned long long)x->seq);
-    int rc = rq_build(t, XK_PACKET, seq, 0);
+    rc = rq_build(t, XK_PACKET, seq, 0);
     if (!rc && meta) rc = rq_data(t, d, n, took);
     struct xh_post *p = &f->post[f->post_n];
     if (!rc && !meta) rq_held()->q.r.body_len = (int64_t)n;
@@ -744,9 +778,14 @@ static int post_open(struct transport *t, const unsigned char *d, size_t n, int 
     return sent(xs_send(&p->s, d, n, 1), &p->s);
 }
 
+static int post_ready(struct transport *t) {
+    int rc = post_pull(t);
+    return rc ? rc : post_alone(t);
+}
+
 static int packet_meta_write(struct transport *t, const unsigned char *d, size_t n) {
     struct xh_state *x = &t->xh;
-    int rc = post_pull(t);
+    int rc = post_ready(t);
     if (rc) return rc;
     size_t w = packet_cap(t);
     if (!w) {
@@ -831,9 +870,8 @@ int xh_post_flush(struct transport *t) {
     } else {
         size_t cap = x->post_max ? x->post_max : 1000000;
         if (n > cap) n = cap;
-        long r = xc_post_room(m, n);
-        if (r <= 0) return 0;
-        n = (size_t)r;
+        if (keep && n > 65535) n = 65535;
+        if (!xc_post_room(m, n)) return 0;
     }
     char seq[24];
     snprintf(seq, sizeof seq, "%llu", (unsigned long long)x->seq);
@@ -870,8 +908,9 @@ int xh_post_feed(struct transport *t) {
     if (!f->feed) return 1;
     struct xh_post *p = NULL;
     for (unsigned i = 0; !p && i < f->post_n; i++)
-        if (f->post[i].seq == f->feed_seq && !f->post[i].redo) p = &f->post[i];
-    if (!p) {
+        if (f->post[i].seq == f->feed_seq) p = &f->post[i];
+    if (!p) return TR_EIO;
+    if (p->redo) {
         xc_q_skip(&f->bat, f->feed);
         f->feed = 0;
         return 1;
@@ -880,7 +919,7 @@ int xh_post_feed(struct transport *t) {
     size_t k = r > 0 ? ((size_t)r < f->feed ? (size_t)r : f->feed) : 0;
     if (!k) return 0;
     rc = sent(tr_xh_send_q(&p->s, &f->bat, k, k == f->feed), &p->s);
-    if (rc) return rc;
+    if (rc) return rc == H2_EWINDOW ? 0 : rc;
     f->feed -= (uint32_t)k;
     return !f->feed;
 }
@@ -890,7 +929,6 @@ static int xhttp_write_mode(struct transport *t, const unsigned char *d, size_t 
 static int xhttp_write(struct transport *t, const unsigned char *d, size_t n) {
     struct xh_flow *f = &t->xh.f;
     if (f->shared && f->again && f->wait) return H2_EWINDOW;
-    if (t->xh.loop) xconn_count(t->xh.priv[0]);
     int rc = xhttp_write_mode(t, d, n);
     if (!rc && n && f->shared) f->wrote = 1;
     return rc;
@@ -917,19 +955,8 @@ static int xhttp_write_mode(struct transport *t, const unsigned char *d, size_t 
                 return rc ? rc : tr_xmux_batch(t, d, n);
             }
             if (data_meta(&x->main_side.opts)) return packet_meta_write(t, d, n);
-            /* A chunk is a request of its own: open, write with END_STREAM. */
-            int rc = post_pull(t);
+            int rc = post_ready(t);
             if (rc) return rc;
-            /* A chunk the windows cannot take now must not open its request: the send would be
-             * refused after the HEADERS went out, leaving a stream without END_STREAM, and the
-             * retry would open another one for the same seq.
-             *
-             * The server refuses a POST body over its scMaxEachPostBytes with 413: a write larger
-             * than post_max goes as several chunks. All or nothing still holds (Vision above relies
-             * on it): the windows are checked for the whole write before the first chunk opens,
-             * the connection window for the sum and each new stream's window for one chunk. The
-             * chunks this write needs must fit among the unanswered ones; a write that needs more
-             * than the whole window alone (a tiny scMaxEachPostBytes) waits for none. */
             size_t piece = x->post_max && x->post_max < n ? x->post_max : n;
             long pieces = (long)((n + piece - 1) / piece);
             if ((long)piece > packet_room(t) || (long)n > packet_conn_room(t) ||
@@ -979,36 +1006,37 @@ static int xhttp_pending(const struct transport *t) {
     return (!x->link.plain && tls13_has_record(&x->link.tls)) || fm_pending(x->link.tls.fm);
 }
 
-static int xhttp_due(struct transport *t, uint64_t now_ms, int *next_ms) {
-    *next_ms = -1;
-    for (int i = 0; i < 2; i++) {
-        struct xconn *x = t->xh.priv[i];
-        if (!x) continue;
-        if (xconn_wants_out(x)) {
-            int rc = xconn_flush(x);
-            if (rc) return rc;
-        }
-        int d = xconn_due(x, now_ms);
-        if (d <= 0 && xconn_wants_out(x)) d = x == x_rdconn(t) ? 0 : 5;
-        if (d >= 0 && (*next_ms <= 0 || (d && d < *next_ms))) *next_ms = d;
-    }
-    return 0;
-}
-
 static int xhttp_fd(const struct transport *t) {
     if (t->xh.f.shared) return -1;
     const struct xconn *x = x_rdconn(t);
     return x ? x->link.fd : -1;
 }
 
+static struct xconn *priv_new(const struct tr_node *n, const struct xh_side *side) {
+    struct xconn *x = xconn_new(n, 0, 0);
+    if (x) xconn_params(x, &side->opts.h2);
+    return x;
+}
+
 static int xhttp_dial(struct transport *t, const struct tr_node *n, int timeout_s) {
     struct xh_state *x = &t->xh;
+    const uint64_t end = tr_mono_ms() + (uint64_t)(timeout_s > 0 ? timeout_s : 1) * 1000;
+    const struct tr_node *d = n->dl;
+    int rc = xh_init(t, n);
+    if (rc) return rc;
+    if (!d && x->mode != XH_STREAM_ONE && xc_http1(n->security, NULL) > 0) d = n;
     x->wait_ms = timeout_s > 0 ? timeout_s * 1000 : 1000;
-    x->priv[0] = xconn_new(n, 0, 0);
-    if (n->dl) x->priv[1] = xconn_new(n->dl, 0, 0);
-    int rc = !x->priv[0] || (n->dl && !x->priv[1]) ? TR_EIO
-           : n->dl ? xconn_dial2(x->priv[1], x->priv[0], timeout_s)
+    x->priv[0] = priv_new(n, &x->main_side);
+    if (d) x->priv[1] = priv_new(d, &x->down_side);
+    rc = !x->priv[0] || (d && !x->priv[1]) ? TR_EIO
+           : d ? xconn_dial2(x->priv[1], x->priv[0], timeout_s)
            : xconn_dial(x->priv[0], timeout_s);
+    if (!rc && !d && x->priv[0]->h2.h1 && x->mode != XH_STREAM_ONE) {
+        uint64_t now = tr_mono_ms();
+        x->priv[1] = priv_new(n, &x->down_side);
+        rc = !x->priv[1] ? TR_EIO : now >= end ? TR_ECONNTIMEOUT
+           : xconn_dial(x->priv[1], (int)((end - now + 999) / 1000));
+    }
     if (rc) xhttp_close(t);
     return rc;
 }
@@ -1023,7 +1051,7 @@ static void xhttp_close(struct transport *t) {
 }
 
 #define UP_ROOM_LOW 65536
-static long mode_room(struct transport *t) {
+static long xhttp_room(struct transport *t) {
     struct xh_state *x = &t->xh;
     switch (x->mode) {
         case XH_STREAM_ONE: return xs_room(&x->f.one);
@@ -1036,6 +1064,7 @@ static long mode_room(struct transport *t) {
                 post_reap(t);
                 return tr_xmux_bat_room(t);
             }
+            if (x->priv[0]->h2.h1) return UP_ROOM_LOW;
             if (data_meta(&x->main_side.opts)) {
                 if (packet_slots(t) <= packet_win(t) / 2) post_pull(t);
                 long slots = packet_slots(t);
@@ -1064,20 +1093,8 @@ static long mode_room(struct transport *t) {
     return 0;
 }
 
-static long xhttp_room(struct transport *t) {
-    const struct xconn *x = t->xh.loop ? t->xh.priv[0] : NULL;
-    int cap = x && xc_queued() >= XC_LOOP_CAP;
-    if (x && x->q_pay && (cap || x->q_pay >= XC_OUT_HIGH)) return 0;
-    long r = mode_room(t);
-    return cap && r > XC_CHUNK ? XC_CHUNK : r;
-}
-
 const struct transport_ops tr_xhttp = {
     .name = "xhttp", .alpn = "h2", .zc = 0,
     .open = xhttp_open, .write = xhttp_write, .read = xhttp_read, .dial = xhttp_dial, .fd = xhttp_fd,
-    .close = xhttp_close, .pending = xhttp_pending, .room = xhttp_room, .due = xhttp_due,
+    .close = xhttp_close, .pending = xhttp_pending, .room = xhttp_room,
 };
-
-int transport_whole_writes(const struct transport *t) {
-    return t->fr == &tr_xhttp && t->xh.mode == XH_PACKET_UP && !t->xh.f.shared;
-}

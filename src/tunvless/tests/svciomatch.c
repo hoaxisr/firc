@@ -17,6 +17,7 @@
 #include <wolfssl/ssl.h>
 
 #include "unit.h"
+#include "xconn.h"
 #include "certgen.h"
 #include "ckcode.h"
 #include "h2wire.h"
@@ -1574,7 +1575,14 @@ static void t_a_vless_read_is_cancelled_within_a_slice(void) {
     read_cancel("xhttp", "stream-one", silent_h2_main);
 }
 
+static int h2_only(const char *security, const char *alpn) {
+    (void)security;
+    (void)alpn;
+    return 0;
+}
+
 int main(void) {
+    xc_http1 = h2_only;
     signal(SIGPIPE, SIG_IGN);
     const char *tx = getenv("QC_TEST_TIME_X");
     if (tx && atoi(tx) > 0) {

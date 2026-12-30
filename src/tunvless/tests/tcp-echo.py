@@ -9,7 +9,7 @@ def echo(c):
 
 
 def serve(addr, port):
-    s = socket.create_server((addr, port), family=socket.AF_INET6)
+    s = socket.create_server((addr, port), family=socket.AF_INET6 if ":" in addr else socket.AF_INET)
     while True:
         threading.Thread(target=echo, args=(s.accept()[0],), daemon=True).start()
 
@@ -19,7 +19,7 @@ def fail(what):
     sys.exit(1)
 
 
-def client(addr, port, n, held):
+def both(addr, port, n):
     data = os.urandom(n)
     s = socket.create_connection((addr, port), 5)
     s.settimeout(30)
@@ -30,7 +30,11 @@ def client(addr, port, n, held):
         got += d
     if got != data:
         fail("sent %d bytes, got %d back, the same: %s" % (n, len(got), data.startswith(got)))
-    print("run-xray: %d bytes each way through the IPv6 redirect, equal" % n, flush=True)
+    print("run-xray: %d bytes each way, equal" % n, flush=True)
+
+
+def client(addr, port, n, held):
+    both(addr, port, n)
     s = socket.create_connection((addr, port), 5)
     s.sendall(b"held")
     s.settimeout(30)
@@ -59,5 +63,7 @@ def client(addr, port, n, held):
 
 if sys.argv[1] == "serve":
     serve(sys.argv[2], int(sys.argv[3]))
+elif sys.argv[1] == "both":
+    both(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
 else:
     client(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5])
