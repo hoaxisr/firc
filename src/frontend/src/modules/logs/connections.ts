@@ -182,8 +182,8 @@ export function siteOf(domain: string): string {
 }
 
 function wayOf(c: Conn, t: T): [string, string] {
-  if (!c.group && c.fake) return ["gone", t("through firc, its group is gone")];
-  if (!c.group) return ["past", t("past firc")];
+  if (!c.group && c.fake) return ["gone", t("its group is gone")];
+  if (!c.group) return ["past", t("usual route")];
   const tun = c.tunnel;
   if (tun?.node) return [`n:${tun.id}:${tun.node.key}`, tun.node.name || tun.node.key];
   if (tun?.strategy === "none") return ["s:none", t("Without a strategy")];

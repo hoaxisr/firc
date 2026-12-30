@@ -157,7 +157,7 @@ test("a rule that no longer matches says so", async ({ page }) => {
   );
 });
 
-test("a row past firc asks no rule and marks its name as a guess", async ({ page }) => {
+test("a row without a group asks no rule and marks its name as a guess", async ({ page }) => {
   const past = conn(2, {
     name: "ya.ru",
     group: undefined,
@@ -171,7 +171,8 @@ test("a row past firc asks no rule and marks its name as a guess", async ({ page
   await expect(details.locator(".name")).toHaveText("ya.ru");
   await expect(details.locator(".soft", { hasText: "probably" })).toBeVisible();
   await expect(details.locator(".rule")).toHaveCount(0);
-  await expect(rowOf(page, "ya.ru").locator(".way")).toHaveText("past firc");
+  await expect(rowOf(page, "ya.ru").locator(".way")).toHaveText("usual route");
+  await expect(rowOf(page, "ya.ru").locator(".grp")).toHaveText("no group");
   expect(daemon.rules).toHaveLength(0);
 });
 
@@ -268,7 +269,7 @@ test("a repeated answer keeps the speed it had", async ({ page }) => {
   await page.clock.runFor(2000);
   await expect(speed).toHaveText("↓ 1 Mbit/s");
   await page.clock.runFor(2000);
-  await expect(page.locator(".sum")).toContainText("past firc: 1");
+  await expect(page.locator(".sum")).toContainText("no group: 1");
   await expect(speed).toHaveText("↓ 1 Mbit/s");
 });
 
@@ -366,7 +367,7 @@ test("choosing the chosen scope again keeps the rows", async ({ page }) => {
   const daemon = await setup(page, () => answer([conn(1)]));
   await expect(rowOf(page, "rr1.googlevideo.com")).toBeVisible();
   const before = daemon.polls.length;
-  await page.getByRole("button", { name: "Only through firc" }).click();
+  await page.getByRole("button", { name: "Only in groups" }).click();
   await expect(rowOf(page, "rr1.googlevideo.com")).toBeVisible();
   await expect(page.locator(".empty")).toHaveCount(0);
   expect(daemon.polls.length).toBe(before);

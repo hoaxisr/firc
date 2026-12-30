@@ -156,8 +156,8 @@ describe("toRows", () => {
     assert.strictEqual(way({ ...tun, tunnel: { id: "t1", fallback: true } }).way, "Fallback");
     assert.strictEqual(way({ ...tun, tunnel: { id: "t1" } }).way, "tun0");
     assert.strictEqual(way({ group: VIDEO, interface: "nwg0" }).way, "nwg0");
-    assert.strictEqual(way({}).way, "past firc");
-    assert.strictEqual(way({ fake: "198.18.0.9" }).way, "through firc, its group is gone");
+    assert.strictEqual(way({}).way, "usual route");
+    assert.strictEqual(way({ fake: "198.18.0.9" }).way, "its group is gone");
   });
 
   it("takes the name, else the real address, else the fake", () => {
@@ -554,7 +554,7 @@ describe("ruleQuery", () => {
     );
   });
 
-  it("asks nothing for a row past firc or without a name", () => {
+  it("asks nothing for a row without a group or a name", () => {
     assert.strictEqual(ruleQuery(conn(1, { name: "ya.ru" })), null);
     assert.strictEqual(ruleQuery(conn(1, { group: VIDEO, interface: "tun0" })), null);
   });
