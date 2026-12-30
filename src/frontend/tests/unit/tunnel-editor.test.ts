@@ -1440,3 +1440,14 @@ describe("nodeSpeedView", () => {
     }
   });
 });
+
+describe("OpkgTun node health", () => {
+  it("keeps an explicit false and only sends it for an OpkgTun", () => {
+    const tunnel = normalizeTunnel({ device: "opkgtun2", opkgHealth: false });
+    assert.strictEqual(plain([tunnel])[0].opkgHealth, false);
+    tunnel.device = "tunvless2";
+    assert(!("opkgHealth" in plain([tunnel])[0]));
+    tunnel.device = "opkgtun2";
+    assert.strictEqual(plain([tunnel])[0].opkgHealth, false);
+  });
+});

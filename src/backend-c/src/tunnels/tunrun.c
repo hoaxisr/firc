@@ -43,6 +43,8 @@
 
 typedef struct {
     bool named;
+    bool no_nodes;
+    bool recovering; /* ignore pre-outage route reads until the guard settles */
     bool removing;
     bool gone;
     firc_opkgtun_want_t w;
@@ -1364,6 +1366,8 @@ static void settled(void *ud)
 }
 
 static void svc_event(firc_tunrun_t *t, const firc_tun_state_t *st, const firc_tev_t *ev);
+static bool opkg_health(firc_tunrun_t *t, const firc_tunnel_t *tun, bool down);
+static void send_wants(firc_tunrun_t *t);
 
 static void on_event(const firc_tun_state_t *st, const firc_tev_t *ev, void *ud)
 {
@@ -1375,6 +1379,12 @@ static void on_event(const firc_tun_state_t *st, const firc_tev_t *ev, void *ud)
     track_nodes(t, st, ev);
     ktcp_event(t, st, ev);
     ssize_t at = find(&t->cur, st->id);
+    bool down = st->status == FIRC_TUN_ST_NO_NODE || st->status == FIRC_TUN_ST_BACKOFF ||
+                st->status == FIRC_TUN_ST_BAD_CONFIG;
+    if (at >= 0 && (down || (st->status == FIRC_TUN_ST_UP && st->n_active > 0)) &&
+        strcmp(t->cur.t[at].device, st->device) == 0 && opkg_health(t, &t->cur.t[at], down)) {
+        send_wants(t);
+    }
     firc_logrep_t *no_node = at >= 0 && t->ext != NULL ? &t->ext[at].no_node : NULL;
     char line[FIRC_EVENT_TEXT];
     firc_log_level_t level = FIRC_LOG_INFO;
@@ -1904,6 +1914,13 @@ static int opkg_n(const char *device)
     return n >= 0 && n < OPKG_N ? n : -1;
 }
 
+/* Only the router record follows node health. The tunnel stays enabled so
+ * tunvless keeps checking its nodes and can bring the record back. */
+static bool health_down(const orec_t *o)
+{
+    return o->no_nodes && !o->w.up;
+}
+
 static void send_wants(firc_tunrun_t *t)
 {
     if (!t->has_router) {
@@ -1916,7 +1933,8 @@ static void send_wants(firc_tunrun_t *t)
         if (o->named) {
             w[k] = o->w;
             w[k].route = o->route_ok;
-            w[k].keep = !(o->have_seen && o->seen.route_reads > 0) && o->w.policies;
+            w[k].health_down = health_down(o);
+            w[k].keep = !(o->have_seen && o->seen.route_reads > 0) && o->w.policies && !o->recovering;
             w[k].checked = o->checked;
             k++;
         } else if (o->removing && firc_tunsup_holds_device(t->sup, o->w.device)) {
@@ -1930,6 +1948,39 @@ static void send_wants(firc_tunrun_t *t)
         }
     }
     t->router.want(w, k, t->router.ud);
+}
+
+static bool record_up(const firc_tunnel_t *tun, const orec_t *o)
+{
+    return tun->enable && !(tun->router_policies && tun->opkg_health && o->no_nodes);
+}
+
+/* Return whether the change needs to be sent to the router. */
+static bool opkg_health(firc_tunrun_t *t, const firc_tunnel_t *tun, bool down)
+{
+    int n = opkg_n(tun->device);
+    if (n < 0 || !t->orec[n].named || !tun->enable || tun->desync) {
+        return false;
+    }
+    orec_t *o = &t->orec[n];
+    /* Remember the observation even when disabled: switching the option on
+     * mid-outage must not require another event or a child restart. */
+    if (o->no_nodes == down) {
+        return false;
+    }
+    o->no_nodes = down;
+    bool up = record_up(tun, o);
+    if (o->w.up == up) {
+        return false;
+    }
+    o->w.up = up;
+    o->w.turn = ++o->turn;
+    o->recovering = true;
+    o->route_ok = false;
+    o->live = false;
+    o->clean = false;
+    o->other = false;
+    return true;
 }
 
 static void on_reap(const char *id, const char *device, pid_t pid, void *ud)
@@ -2020,13 +2071,12 @@ static int record_index(const char *name)
     return opkg_n(dev);
 }
 
-static bool route_wanted(const firc_tunrun_t *t, const orec_t *o, int64_t now)
+static bool route_wanted(const orec_t *o, int64_t now)
 {
-    const firc_tunnel_t *tun = firc_tunnels_by_device(&t->cur, o->w.device);
-    bool may = tun != NULL && tun->enable && o->w.policies && !o->latched && !o->tripped;
+    bool may = o->w.up && o->w.policies && !o->latched && !o->tripped;
     bool settled = o->live && now - o->live_since >= GUARD_CLEAN_MS;
     bool unchecked = o->have_seen && o->seen.route && o->seen.route_adds != o->checked;
-    bool kept = o->route_ok || (o->have_seen && o->seen.route);
+    bool kept = !o->recovering && (o->route_ok || (o->have_seen && o->seen.route));
     return may && (settled || (kept && !unchecked));
 }
 
@@ -2064,13 +2114,17 @@ static void router_switch(firc_tunrun_t *t, orec_t *o)
     memcpy(device, o->w.device, sizeof device);
     bool up = o->seen.router_up;
     const char *word = up ? "on" : "off";
-    const char *why = take_switch(t, device, up);
-    if (why == NULL) {
-        firc_log_from(FIRC_LOG_INFO, device, "switched %s in the router", word);
-        return;
+    /* A manual ON during an outage cannot enable an already enabled
+     * tunnel. Reassert the temporary router state without rewriting YAML. */
+    if (!up || !health_down(o)) {
+        const char *why = take_switch(t, device, up);
+        if (why == NULL) {
+            firc_log_from(FIRC_LOG_INFO, device, "switched %s in the router", word);
+            return;
+        }
+        firc_log_from(FIRC_LOG_WARN, device, "switched %s in the router, but %s; switched back %s", word, why,
+                      up ? "off" : "on");
     }
-    firc_log_from(FIRC_LOG_WARN, device, "switched %s in the router, but %s; switched back %s", word, why,
-                  up ? "off" : "on");
     o->w.turn = ++o->turn;
     o->w.recheck = ++o->recheck;
     send_wants(t);
@@ -2102,7 +2156,7 @@ static void on_router(firc_loop_t *loop, int fd, uint32_t events, void *ud)
         o->seen = v[i];
         o->have_seen = true;
         if (first_read && o->named && o->w.policies && !v[i].removing) {
-            o->route_ok = route_wanted(t, o, t->now());
+            o->route_ok = route_wanted(o, t->now());
             resend = true;
         }
         if (v[i].removing) {
@@ -2202,7 +2256,7 @@ static bool guard_one(firc_tunrun_t *t, orec_t *o, const int *oifs, size_t n_oif
     firc_link_info_t li;
     bool found = false;
     bool carrier = firc_rtnl_link_by_name(t->r, o->w.device, &li, &found) == FIRC_OK && found && li.carrier;
-    bool live = tun != NULL && tun->enable && carrier && firc_tunsup_ready(t->sup, tun->id);
+    bool live = tun != NULL && o->w.up && carrier && firc_tunsup_ready(t->sup, tun->id);
     if (live && !o->live) {
         o->live_since = now;
     }
@@ -2264,7 +2318,10 @@ static bool guard_one(firc_tunrun_t *t, orec_t *o, const int *oifs, size_t n_oif
     } else {
         o->clean = false;
     }
-    bool want = route_wanted(t, o, now);
+    bool want = route_wanted(o, now);
+    if (want) {
+        o->recovering = false;
+    }
     if (want != o->route_ok) {
         o->route_ok = want;
         changed = true;
@@ -2601,11 +2658,17 @@ static firc_err_t push(firc_tunrun_t *t, bool want)
     uint32_t *marks = calloc(n + 1, sizeof *marks);
     uint32_t *dfb_marks = calloc(n + 1, sizeof *dfb_marks);
     if (run == NULL || marks == NULL || dfb_marks == NULL) {
+        if (want) {
+            send_wants(t);
+        }
         free(run);
         free(marks);
         free(dfb_marks);
         return FIRC_ERR_NOMEM;
     }
+    /* Send the planned records only after checking for empty node lists:
+     * there is no supervisor event for a child we never start. */
+    bool notify = want;
     if (want && t->subs != NULL) {
         want_subs(t);
     }
@@ -2613,10 +2676,13 @@ static firc_err_t push(firc_tunrun_t *t, bool want)
     const firc_tun_body_t *bodies = firc_tunsubs_bodies(t->subs, &n_bodies);
     size_t k = 0;
     for (size_t i = 0; i < n; i++) {
+        const firc_tunnel_t *tun = &t->cur.t[i];
         if (!t->ok[i]) {
+            if (opkg_health(t, tun, true)) {
+                notify = true;
+            }
             continue;
         }
-        const firc_tunnel_t *tun = &t->cur.t[i];
         uint32_t mark = t->up[i].mark;
         sent_t fresh = {0};
         firc_err_t err = sendable(tun, mark, bodies, n_bodies, t->list_max, &fresh);
@@ -2631,6 +2697,9 @@ static firc_err_t push(firc_tunrun_t *t, bool want)
             prune(&t->ext[i].v6s, &t->sent[i]);
         }
         if (tun->enable && !tun->desync && t->sent[i].n == 0) {
+            if (opkg_health(t, tun, true)) {
+                notify = true;
+            }
             if (!t->waiting[i]) {
                 firc_log_from(FIRC_LOG_INFO, tun->device, "no nodes to use yet");
                 t->waiting[i] = true;
@@ -2644,6 +2713,9 @@ static firc_err_t push(firc_tunrun_t *t, bool want)
         marks[k] = mark;
         dfb_marks[k] = t->dfb[i].mark;
         k++;
+    }
+    if (notify) {
+        send_wants(t);
     }
     firc_tunnels_t sel = {.t = run, .n = k};
     t->pushing = true;
@@ -2788,15 +2860,30 @@ static void record_wants(firc_tunrun_t *t, const firc_opkgtun_want_t w[OPKG_N], 
         }
         if (named[n]) {
             const firc_tunnel_t *tun = firc_tunnels_by_device(&t->cur, w[n].device);
-            if (!o->named || o->w.up != w[n].up) {
+            if (!o->named || !w[n].up || tun == NULL || tun->desync || strcmp(o->w.mark, w[n].mark) != 0) {
+                o->no_nodes = false;
+                o->recovering = false;
+            }
+            bool up = tun != NULL && record_up(tun, o);
+            if (!o->named || o->w.up != up) {
                 o->turn++;
             }
             o->w = w[n];
+            o->w.up = up;
             o->w.recheck = o->recheck;
             o->w.turn = o->turn;
             o->named = true;
             o->removing = false;
-            o->route_ok = o->route_ok && w[n].policies && tun != NULL && tun->enable;
+            o->route_ok = o->route_ok && w[n].policies && up;
+            if (tun == NULL || !tun->opkg_health || !w[n].policies) {
+                o->recovering = false;
+            }
+            if (health_down(o)) {
+                o->recovering = true;
+                o->live = false;
+                o->clean = false;
+                o->other = false;
+            }
             if (edited[n]) {
                 o->latched = false;
                 o->n_flaps = 0;
@@ -2812,6 +2899,7 @@ static void record_wants(firc_tunrun_t *t, const firc_opkgtun_want_t w[OPKG_N], 
             }
             o->removing = o->removing || o->named;
             o->named = false;
+            o->no_nodes = false;
             o->route_ok = false;
             o->checked = 0;
             o->live = false;
@@ -2819,7 +2907,6 @@ static void record_wants(firc_tunrun_t *t, const firc_opkgtun_want_t w[OPKG_N], 
             o->cut = false;
         }
     }
-    send_wants(t);
 }
 
 firc_err_t firc_tunrun_apply(firc_tunrun_t *t, firc_tunnels_t *want)

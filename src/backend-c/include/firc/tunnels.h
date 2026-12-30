@@ -73,6 +73,8 @@ typedef struct {
     char description[FIRC_TUN_DESCRIPTION_MAX + 1];
     bool enable;
     bool router_policies;
+    bool opkg_health;
+    bool opkg_health_set;
     firc_uplink_kind_t uplink;
     char uplink_ref[16];
     firc_tun_src_t *src;
@@ -126,6 +128,9 @@ firc_err_t firc_tunnels_load_buffer(firc_tunnels_t *out, const char *buf, size_t
 
 /* Like load_buffer from a file; a missing file is FIRC_OK with no tunnels. Records the sha256 of what it read. */
 firc_err_t firc_tunnels_load_file(firc_tunnels_t *out, const char *path, firc_tun_err_t *err);
+
+/* An omitted field keeps the existing tunnel's choice. Only a new OpkgTun takes the default. */
+void firc_tunnels_resolve_opkg_health(firc_tunnels_t *t, const firc_tunnels_t *current, bool enabled);
 
 /* Writes the file atomically with mode 0600 (links are secrets); records the sha256 of what it wrote. */
 firc_err_t firc_tunnels_save_file(firc_tunnels_t *in, const char *path);

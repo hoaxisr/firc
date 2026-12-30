@@ -26,6 +26,7 @@ const { fieldRefusal, normalizeSource, probeRefusal } =
   await import("../../src/modules/tunnels/tunnels-data");
 const { withStrategy } = await import("../../src/modules/tunnels/speed-choice");
 const { HttpError } = await import("../../src/utils/fetcher");
+const { settings } = await import("../../src/modules/settings/settings.svelte");
 
 type Handler = unknown | ((init?: any) => unknown);
 
@@ -1087,5 +1088,33 @@ describe("TunnelsStore subscription headers", () => {
     store.data[0].bandwidth!.url = "http://cdn.test/a";
     await store.saveChanges();
     assert.strictEqual(puts, 1);
+  });
+});
+
+describe("TunnelsStore OpkgTunnel health default", () => {
+  it("copies the global default only when the draft first becomes an OpkgTun", async () => {
+    const loaded = settings.loaded;
+    const previous = settings.saved["app.check.opkgHealth"];
+    try {
+      settings.loaded = true;
+      settings.saved["app.check.opkgHealth"] = false;
+      const store = new TunnelsStore();
+      store.loaded = true;
+      store.addTunnel();
+      assert.strictEqual(store.data[0].opkgHealth, undefined);
+      await store.initOpkgHealth(store.data[0]);
+      assert.strictEqual(store.data[0].opkgHealth, false);
+
+      settings.saved["app.check.opkgHealth"] = true;
+      await store.initOpkgHealth(store.data[0]);
+      assert.strictEqual(store.data[0].opkgHealth, false);
+      store.addDesyncTunnel();
+      await store.initOpkgHealth(store.data[1]);
+      assert.strictEqual(store.data[1].opkgHealth, true);
+    } finally {
+      settings.loaded = loaded;
+      if (previous === undefined) delete settings.saved["app.check.opkgHealth"];
+      else settings.saved["app.check.opkgHealth"] = previous;
+    }
   });
 });

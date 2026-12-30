@@ -1006,6 +1006,48 @@ TEST router_policies_default_off_and_round_trip(void) {
     PASS();
 }
 
+/* catches: opkgHealth missing from the tunnel shape, lost on save, or coerced from a non-bool */
+TEST opkg_health_loads_saves_and_refuses_a_non_bool(void) {
+    static const char off[] = "tunnels:\n  - id: a1\n    device: opkgtun3\n    opkgHealth: false\n    sources:\n" LINK;
+    static const char on[] = "tunnels:\n  - id: a1\n    device: opkgtun3\n    opkgHealth: true\n    sources:\n" LINK;
+    firc_tunnels_t b = {0};
+    char file[4096];
+    ASSERT(save_and_reload(off, &b, file, sizeof file));
+    ASSERT(strstr(file, "\n  opkgHealth: false\n") != NULL);
+    firc_tunnels_free(&b);
+    ASSERT(save_and_reload(on, &b, file, sizeof file));
+    ASSERT(strstr(file, "\n  opkgHealth: true\n") != NULL);
+    firc_tunnels_free(&b);
+    ASSERT(with_extra("    opkgHealth: yes\n", "tunnels[0].opkgHealth", "true or false"));
+    PASS();
+}
+
+/* catches: a global default overwriting an explicit per-tunnel choice */
+TEST opkg_health_default_only_fills_missing(void) {
+    static const char missing[] = "tunnels:\n  - id: a1\n    device: opkgtun3\n    sources:\n" LINK;
+    static const char off[] = "tunnels:\n  - id: a1\n    device: opkgtun3\n    opkgHealth: false\n    sources:\n" LINK;
+    firc_tunnels_t t = {0};
+    firc_tun_err_t e = {0};
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&t, missing, sizeof missing - 1, &e));
+    firc_tunnels_resolve_opkg_health(&t, NULL, false);
+    ASSERT(!t.t[0].opkg_health);
+    /* A legacy file is an existing configuration, not a new PUT. */
+    firc_tunnels_t legacy = {0};
+    char file[4096];
+    ASSERT(save_and_reload(missing, &legacy, file, sizeof file));
+    ASSERT(legacy.t[0].opkg_health_set && legacy.t[0].opkg_health);
+    firc_tunnels_resolve_opkg_health(&legacy, NULL, false);
+    ASSERT(legacy.t[0].opkg_health);
+    firc_tunnels_free(&legacy);
+    ASSERT(t.t[0].opkg_health_set);
+    firc_tunnels_free(&t);
+    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&t, off, sizeof off - 1, &e));
+    firc_tunnels_resolve_opkg_health(&t, NULL, true);
+    ASSERT(!t.t[0].opkg_health);
+    firc_tunnels_free(&t);
+    PASS();
+}
+
 /* catches: a flip of the switch read as an argv change, which would restart the child */
 TEST router_policies_do_not_change_the_argv(void) {
     static const char base[] = "tunnels:\n  - id: x1\n    device: opkgtun3\n    active: 1\n    sources:\n" LINK;
@@ -2410,6 +2452,8 @@ int main(int argc, char **argv) {
     RUN_TEST(inbounds_change_nothing_sent_and_no_restart);
     RUN_TEST(router_policies_need_an_opkg_device);
     RUN_TEST(router_policies_default_off_and_round_trip);
+    RUN_TEST(opkg_health_loads_saves_and_refuses_a_non_bool);
+    RUN_TEST(opkg_health_default_only_fills_missing);
     RUN_TEST(router_policies_do_not_change_the_argv);
     RUN_TEST(node_selection_defaults_and_round_trip);
     RUN_TEST(node_selection_validation_and_desync_refusals);

@@ -10,6 +10,7 @@
   import { persistedState } from "../../../utils/persisted-state.svelte";
   import type { TunnelsStore } from "../tunnels.svelte";
   import AdvancedSection from "./AdvancedSection.svelte";
+  import OpkgHealthRow from "./OpkgHealthRow.svelte";
   import RouterPoliciesRow from "./RouterPoliciesRow.svelte";
   import SpeedSection from "./SpeedSection.svelte";
   import UplinkSelect from "./UplinkSelect.svelte";
@@ -223,6 +224,7 @@
       </div>
     </div>
     <RouterPoliciesRow {store} bind:tunnel />
+    <OpkgHealthRow bind:tunnel />
     <Collapsible.Root bind:open={more}>
       <Collapsible.Trigger class="more">
         {#if more}<GroupCollapse size={15} />{:else}<ChevronRight size={15} />{/if}

@@ -1,6 +1,6 @@
 import { fetchInterfaces, interfaces } from "../../data/interfaces.svelte";
 import { t } from "../../data/locale.svelte";
-import { settings } from "../settings/settings.svelte";
+import { loadSettings, settings } from "../settings/settings.svelte";
 import { loadStrategies, strategiesFresh } from "./strategies.svelte";
 
 import { changes } from "../../data/changes";
@@ -92,6 +92,19 @@ export class TunnelsStore {
     return Array.isArray(link) ? (link as string[]) : [];
   }
 
+  // The settings tab may never have been opened. Only a new OpkgTun
+  // needs the default, and switching prefixes back must keep its draft.
+  async initOpkgHealth(tunnel: ClientTunnel): Promise<boolean> {
+    if (tunnel.opkgHealth !== undefined) return true;
+    if (!settings.loaded && !(await loadSettings())) {
+      toast.error(t("Request failed"));
+      return false;
+    }
+    const value = settings.saved["app.check.opkgHealth"];
+    tunnel.opkgHealth = typeof value === "boolean" ? value : true;
+    return true;
+  }
+
   get deviceBlocked() {
     return this.data.some((tn) => this.deviceProblemOf(tn) !== null);
   }
@@ -120,7 +133,7 @@ export class TunnelsStore {
 
   #adopt(tunnels: Tunnel[]) {
     const normalized = tunnels.map(normalizeTunnel);
-    this.#baseline = JSON.stringify(normalized);
+    this.#baseline = JSON.stringify(plain(normalized));
     const keys = new Map(this.data.map((tn) => [tn.id, tn.key]));
     this.data = normalized.map((tn) => {
       const key = keys.get(tn.id);

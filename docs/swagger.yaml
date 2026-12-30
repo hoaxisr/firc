@@ -338,7 +338,10 @@ definitions:
           interfaces of a list and, through each node, the nodes of a
           tunnel, which restart when it changes. app.check.serviceInterval
           (live, seconds, 300 to 86400, 300 by default) is how often a
-          group's check URL is asked. app.dnsProxy.groupTimeout (live,
+          group's check URL is asked. app.check.opkgHealth (live, boolean,
+          true by default) sets the initial opkgHealth for new OpkgTun
+          tunnels. Changing it does not reconfigure running tunnels or
+          their checks. app.dnsProxy.groupTimeout (live,
           milliseconds, 300 to 5000, 1000 by default) is the most a group's
           DNS is waited for; a save that carries app.dnsProxy.timeout or
           app.dnsProxy.groupTimeout is a 400 with field app.dnsProxy.timeout
@@ -361,6 +364,7 @@ definitions:
           app.check.interval: 30
           app.check.timeout: 5
           app.check.serviceInterval: 300
+          app.check.opkgHealth: true
           app.autolist.enabled: false
           app.autolist.group: ""
           app.autolist.mode: candidates
@@ -2429,6 +2433,15 @@ definitions:
         items:
           type: string
         type: array
+      opkgHealth:
+        description: 'opkgtun<N> only (400 otherwise). With routerPolicies on, mark OpkgTun unavailable and
+          withdraw its default route when no nodes are available, the uplink cannot be set up, or the child is
+          in backoff or has a bad configuration. An active node restores availability. This does not disable the
+          tunnel or change its checks. Ignored for desync and while routerPolicies is off. If omitted on PUT,
+          keep the value for the same tunnel id or use app.check.opkgHealth for a new OpkgTun. Null is not a
+          valid value. Existing tunnels in YAML without this key use true, independent of the creation default.'
+        example: true
+        type: boolean
       routerPolicies:
         description: 'opkgtun<N> only (refused with 400 otherwise): firc gives OpkgTun<N> ip global (auto, the lowest
           priority; a priority set in the router is kept, and one that makes it the main route turns this off). Once

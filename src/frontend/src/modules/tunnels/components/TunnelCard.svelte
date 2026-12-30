@@ -79,7 +79,8 @@
       : (live.why ?? ""),
   );
 
-  function setPrefix(prefix: string) {
+  async function setPrefix(prefix: string) {
+    if (prefix === "opkgtun" && !(await store.initOpkgHealth(tunnel))) return;
     tunnel.device =
       freeDevice(store.othersOf(tunnel.id), prefix, interfaces.list) || prefix + device.num;
     if (prefix !== "opkgtun") tunnel.routerPolicies = false;

@@ -1719,6 +1719,7 @@ let TUNNELS: any[] = [
     description: "NL",
     enable: true,
     routerPolicies: true,
+    opkgHealth: true,
     active: 1,
     by: "connection",
     interval: 60,
@@ -1821,6 +1822,16 @@ const tunnelRefusal = (tunnels: any[]) => {
         field: "routerPolicies",
         tunnel: tn.id,
       };
+    }
+    if (tn.opkgHealth !== undefined) {
+      if (typeof tn.opkgHealth !== "boolean")
+        return { error: "must be true or false", field: "opkgHealth", tunnel: tn.id };
+      if (!String(tn.device).startsWith("opkgtun"))
+        return {
+          error: "opkgHealth needs an opkgtun<N> device",
+          field: "opkgHealth",
+          tunnel: tn.id,
+        };
     }
     devices.add(tn.device);
     const fb = String(tn.desyncFallback ?? "");
@@ -2252,6 +2263,12 @@ app.put(`${API_BASE}/tunnels`, async (c) => {
     ...tn,
     description: tn.description ?? "",
     routerPolicies: tn.routerPolicies ?? false,
+    ...(tn.device.startsWith("opkgtun")
+      ? {
+          opkgHealth:
+            tn.opkgHealth ?? before.get(tn.id)?.opkgHealth ?? RUNNING["app.check.opkgHealth"],
+        }
+      : {}),
     advanced: {
       ca: "",
       insecure: false,
@@ -2641,6 +2658,7 @@ const SETTINGS_DEFAULTS: Record<string, unknown> = {
   "app.check.interval": 30,
   "app.check.timeout": 5,
   "app.check.serviceInterval": 300,
+  "app.check.opkgHealth": true,
   "app.autolist.enabled": false,
   "app.autolist.mode": "candidates",
   "app.autolist.keepSubdomains": false,
@@ -2669,6 +2687,7 @@ const SETTINGS_LIVE = new Set([
   "app.check.interval",
   "app.check.timeout",
   "app.check.serviceInterval",
+  "app.check.opkgHealth",
   "app.autolist.enabled",
   "app.autolist.mode",
   "app.autolist.keepSubdomains",

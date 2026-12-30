@@ -78,6 +78,7 @@ export function plain(tunnels: readonly Tunnel[]): Tunnel[] {
       description,
       enable,
       routerPolicies,
+      opkgHealth,
       active,
       by,
       interval,
@@ -96,6 +97,9 @@ export function plain(tunnels: readonly Tunnel[]): Tunnel[] {
       description,
       enable,
       routerPolicies,
+      ...(opkgHealth !== undefined && splitDevice(device).prefix === "opkgtun"
+        ? { opkgHealth }
+        : {}),
       active,
       by,
       interval,
@@ -130,6 +134,7 @@ export function normalizeTunnel(raw: Partial<Tunnel>): Tunnel {
     description: raw.description ?? "",
     enable: raw.enable ?? true,
     routerPolicies: raw.routerPolicies ?? false,
+    ...(raw.opkgHealth !== undefined ? { opkgHealth: raw.opkgHealth } : {}),
     active: raw.active ?? 1,
     by: raw.by ?? "connection",
     interval: raw.interval ?? 60,

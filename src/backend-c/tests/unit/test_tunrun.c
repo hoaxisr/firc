@@ -8425,6 +8425,7 @@ static void otunnels(firc_tunnels_t *out, const ospec_t *o, size_t n)
     tunnels_of(out, sp, n);
     for (size_t i = 0; i < n; i++) {
         snprintf(out->t[i].device, sizeof out->t[i].device, "%s", o[i].dev);
+        out->t[i].opkg_health = true;
     }
 }
 
@@ -8432,6 +8433,17 @@ static void oapply(fx_t *f, const ospec_t *o, size_t n)
 {
     firc_tunnels_t t;
     otunnels(&t, o, n);
+    (void)firc_tunrun_apply(f->run, &t);
+    firc_tunnels_free(&t);
+}
+
+static void oapply_policies(fx_t *f, const ospec_t *o, size_t n)
+{
+    firc_tunnels_t t;
+    otunnels(&t, o, n);
+    for (size_t i = 0; i < n; i++) {
+        t.t[i].router_policies = true;
+    }
     (void)firc_tunrun_apply(f->run, &t);
     firc_tunnels_free(&t);
 }
@@ -8627,6 +8639,8 @@ TEST a_link_down_of_a_ready_device_asks_for_a_converge(void)
 
 static const char k_opkg3_doc[] = "tunnels:\n  - id: t1\n    device: opkgtun3\n    sources:\n      - id: 0000000a\n"
                                   "        link: \"vless://" U "@a.example:443?security=none#A\"\n";
+static const char k_opkg3_policies_doc[] = "tunnels:\n  - id: t1\n    device: opkgtun3\n    routerPolicies: true\n    sources:\n      - id: 0000000a\n"
+                                           "        link: \"vless://" U "@a.example:443?security=none#A\"\n";
 
 static void fr_toggle(bool up, uint32_t turned)
 {
@@ -9021,12 +9035,264 @@ TEST a_renamed_record_answers_no_earlier_state(void)
     "      - id: 0000000a\n        link: \"vless://" U "@a.example:443?security=none#A\"\n" \
     "      - id: 0000000b\n        link: \"vless://" U "@b.example:443?security=none#B\"\n"
 
-static void starve(fx_t *f, const char *yaml)
+#define AB_OPKG0_POLICIES                                                       \
+    "tunnels:\n  - id: a\n    device: opkgtun0\n    routerPolicies: true\n    sources:\n" \
+    "      - id: 0000000a\n        link: \"vless://" U "@a.example:443?security=none#A\"\n" \
+    "      - id: 0000000b\n        link: \"vless://" U "@b.example:443?security=none#B\"\n"
+
+#define AB_OPKG0_OFF_POLICIES                                                   \
+    "tunnels:\n  - id: a\n    device: opkgtun0\n    routerPolicies: true\n    opkgHealth: false\n    sources:\n" \
+    "      - id: 0000000a\n        link: \"vless://" U "@a.example:443?security=none#A\"\n" \
+    "      - id: 0000000b\n        link: \"vless://" U "@b.example:443?security=none#B\"\n"
+
+static uint32_t starve(fx_t *f, const char *yaml)
 {
     setenv("FAKE_MODE", "nodes", 1);
     setenv("FAKE_EVENTS", "{\"type\":\"no_node\",\"retry\":60}", 1);
     apply_yaml(f, yaml);
+    const firc_opkgtun_want_t *w = fr_last("OpkgTun0");
+    uint32_t turn = w != NULL ? w->turn : 0;
     (void)run_until_status(f, "a", FIRC_TUN_ST_NO_NODE, 3000);
+    return turn;
+}
+
+/* A failed uplink also leaves the supervisor with no child to report events. */
+TEST opkg_failed_uplink_is_unavailable(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    fr_attach(&f, FR_READY);
+    fake_rtnl_fail_next_of(f.kernel, RTM_NEWRULE, EPERM);
+    apply_yaml(&f, "tunnels:\n  - id: a\n    device: opkgtun0\n    routerPolicies: true\n    uplink: \"iface:lo\"\n"
+                   "    sources:\n      - link: \"vless://" U "@a.example:443?security=none#A\"\n");
+    ASSERT_EQ(FIRC_TUN_ST_UPLINK_DOWN, state_of(&f, "a").status);
+    const firc_opkgtun_want_t *w = fr_last("OpkgTun0");
+    ASSERT(w != NULL && !w->up && !w->route && !w->keep);
+    apply_yaml(&f, AB_OPKG0_POLICIES);
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "a", FIRC_TUN_ST_UP, 3000));
+    w = fr_last("OpkgTun0");
+    ASSERT(w != NULL && w->up);
+    fx_down(&f);
+    PASS();
+}
+
+/* A subscription without a usable list has no child to report no_node. */
+TEST opkg_waiting_for_nodes_is_unavailable(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    fr_attach(&f, FR_READY);
+    apply_yaml(&f, "tunnels:\n  - id: a\n    device: opkgtun0\n    routerPolicies: true\n    sources:\n"
+                   "      - id: 0000000a\n        subscription: { name: P, url: \"http://sub.test/list\" }\n");
+    ASSERT_EQ(FIRC_TUN_ST_WAITING, state_of(&f, "a").status);
+    const firc_opkgtun_want_t *w = fr_last("OpkgTun0");
+    ASSERT(w != NULL && !w->up && !w->route && !w->keep);
+    ASSERT_EQ(0, starts_of(&f, "opkgtun0"));
+    apply_yaml(&f, AB_OPKG0_POLICIES);
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "a", FIRC_TUN_ST_UP, 3000));
+    w = fr_last("OpkgTun0");
+    ASSERT(w != NULL && w->up);
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_no_node_marks_the_router_record_down(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    fr_attach(&f, FR_READY);
+    starve(&f, AB_OPKG0_POLICIES);
+    ASSERT_EQ(FIRC_TUN_ST_NO_NODE, state_of(&f, "a").status);
+    const firc_opkgtun_want_t *w = fr_last("OpkgTun0");
+    ASSERT(w != NULL);
+    ASSERT_FALSE(w->up);
+    ASSERT(w->health_down);
+    ASSERT_FALSE(w->route);
+    ASSERT_FALSE(w->keep);
+
+    setenv("FAKE_MODE", "ok", 1);
+    unsetenv("FAKE_EVENTS");
+    ASSERT_EQ(FIRC_OK, firc_tunrun_restart(f.run, "a"));
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "a", FIRC_TUN_ST_UP, 3000));
+    w = fr_last("OpkgTun0");
+    ASSERT(w != NULL);
+    ASSERT(w->up);
+    fx_down(&f);
+    PASS();
+}
+
+/* Neither outage nor recovery may be inferred from a manual restart. */
+TEST opkg_health_tracks_recovery_in_one_run(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    fr_attach(&f, FR_READY);
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"no_node\",\"retry\":60}\n{\"type\":\"active\",\"nodes\":[\"A\"],\"index\":[0]}", 1);
+    apply_yaml(&f, AB_OPKG0_POLICIES);
+    const firc_opkgtun_want_t *w = fr_last("OpkgTun0");
+    ASSERT(w != NULL && w->up);
+    uint32_t turn = w->turn;
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "a", FIRC_TUN_ST_UP, 3000));
+    w = fr_last("OpkgTun0");
+    ASSERT(w != NULL && w->up);
+    ASSERT_EQ(turn + 2, w->turn);
+    ASSERT_EQ(1, starts_of(&f, "opkgtun0"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_health_can_be_disabled_for_one_tunnel(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    fr_attach(&f, FR_READY);
+    uint32_t turn = starve(&f, AB_OPKG0_OFF_POLICIES);
+    ASSERT_EQ(FIRC_TUN_ST_NO_NODE, state_of(&f, "a").status);
+    const firc_opkgtun_want_t *w = fr_last("OpkgTun0");
+    ASSERT(w != NULL && w->up);
+    ASSERT_EQ(turn, w->turn);
+
+    apply_yaml(&f, AB_OPKG0_POLICIES);
+    w = fr_last("OpkgTun0");
+    ASSERT(w != NULL && !w->up);
+    ASSERT_EQ(turn + 1, w->turn);
+    apply_yaml(&f, AB_OPKG0_OFF_POLICIES);
+    w = fr_last("OpkgTun0");
+    ASSERT(w != NULL && w->up);
+    ASSERT_EQ(turn + 2, w->turn);
+    ASSERT_EQ(1, starts_of(&f, "opkgtun0"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_health_does_not_override_router_policies_off(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    fr_attach(&f, FR_READY);
+    uint32_t turn = starve(&f, AB_OPKG0);
+    ASSERT_EQ(FIRC_TUN_ST_NO_NODE, state_of(&f, "a").status);
+    const firc_opkgtun_want_t *w = fr_last("OpkgTun0");
+    ASSERT(w != NULL && w->up);
+    ASSERT_EQ(turn, w->turn);
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_health_does_not_follow_a_reused_device(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    fr_attach(&f, FR_READY);
+    starve(&f, AB_OPKG0_POLICIES);
+    const firc_opkgtun_want_t *w = fr_last("OpkgTun0");
+    ASSERT(w != NULL && !w->up);
+    const ospec_t other[] = {{"other", "opkgtun0", false}};
+    oapply_policies(&f, other, 1);
+    w = fr_last("OpkgTun0");
+    ASSERT(w != NULL && w->up);
+    ASSERT_STR_EQ("firc:other", w->mark);
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_desync_clears_no_node_health(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    fr_attach(&f, FR_READY);
+    starve(&f, AB_OPKG0_POLICIES);
+    ASSERT_EQ(FIRC_TUN_ST_NO_NODE, state_of(&f, "a").status);
+    setenv("FAKE_MODE", "desync", 1);
+    unsetenv("FAKE_EVENTS");
+    apply_yaml(&f, "tunnels:\n  - id: a\n    device: opkgtun0\n    routerPolicies: true\n    desync: true\n");
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "a", FIRC_TUN_ST_UP, 3000));
+    const firc_opkgtun_want_t *w = fr_last("OpkgTun0");
+    ASSERT(w != NULL);
+    ASSERT(w->up);
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_manual_on_during_no_node_is_reasserted(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    fr_attach(&f, FR_READY);
+    starve(&f, AB_OPKG0_POLICIES);
+    const firc_opkgtun_want_t *w = fr_last("OpkgTun0");
+    ASSERT(w != NULL && !w->up);
+    int wants = g_fr.wants;
+    for (size_t i = 0; i < g_fr.n_seen; i++) {
+        if (strcmp(g_fr.seen[i].name, "OpkgTun0") == 0) {
+            g_fr.seen[i].toggled = true;
+            g_fr.seen[i].turned = w->turn;
+            g_fr.seen[i].router_up = true;
+        }
+    }
+    fr_signal();
+    run_ms(&f, 100);
+    ASSERT(g_fr.wants > wants);
+    w = fr_last("OpkgTun0");
+    ASSERT(w != NULL && !w->up);
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_link_up_during_no_node_rechecks(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    fr_attach(&f, FR_READY);
+    oapply_policies(&f, k_t1_opkg3, 1);
+    ASSERT_EQ(1, run_until_starts(&f, "opkgtun3", 1, 2000));
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"no_node\",\"retry\":60}", 1);
+    ASSERT_EQ(FIRC_OK, firc_tunrun_restart(f.run, "t1"));
+    ASSERT_EQ(FIRC_TUN_ST_NO_NODE, run_until_status(&f, "t1", FIRC_TUN_ST_NO_NODE, 3000));
+    const firc_opkgtun_want_t *w = fr_last("OpkgTun3");
+    ASSERT(w != NULL && !w->up);
+    uint32_t recheck = w->recheck;
+    int wants = g_fr.wants;
+    firc_tunrun_link(f.run, "opkgtun3", true);
+    ASSERT(g_fr.wants > wants);
+    ASSERT(fr_last("OpkgTun3")->recheck > recheck);
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_manual_on_success_advances_turn(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, 0));
+    char path[128];
+    snprintf(path, sizeof path, "%s/tunnels.yaml", f.dir);
+    firc_tunrun_set_path(f.run, path);
+    fr_attach(&f, FR_READY);
+    apply_file(&f, path, k_opkg3_policies_doc);
+    ASSERT_EQ(1, run_until_starts(&f, "opkgtun3", 1, 2000));
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"no_node\",\"retry\":60}", 1);
+    ASSERT_EQ(FIRC_OK, firc_tunrun_restart(f.run, "t1"));
+    ASSERT_EQ(FIRC_TUN_ST_NO_NODE, run_until_status(&f, "t1", FIRC_TUN_ST_NO_NODE, 3000));
+    const firc_opkgtun_want_t *w = fr_last("OpkgTun3");
+    ASSERT(w != NULL && !w->up);
+    uint32_t turn = w->turn;
+    int wants = g_fr.wants;
+    fr_toggle(true, turn);
+    run_ms(&f, 200);
+    ASSERT(g_fr.wants > wants);
+    w = fr_last("OpkgTun3");
+    ASSERT(w != NULL);
+    ASSERT(w->turn > turn);
+    ASSERT_FALSE(w->up);
+    char buf[2048];
+    slurp(path, buf, sizeof buf);
+    ASSERT_STR_EQ(k_opkg3_policies_doc, buf);
+    unlink(path);
+    fx_down(&f);
+    PASS();
 }
 
 TEST an_event_on_an_opkg_tunnel_s_own_device_is_not_a_network_change(void)
@@ -9221,6 +9487,136 @@ static firc_opkgtun_seen_t router_of_t1(fx_t *f)
     memset(&r, 0, sizeof r);
     (void)firc_tunrun_router_of(f->run, "t1", &r);
     return r;
+}
+
+/* An old, already checked route is not permission to re-add it on a fast recovery. */
+TEST opkg_recovery_does_not_reuse_an_old_route_read(void)
+{
+    static fx_t f;
+    ASSERT(pol_up(&f, IFF_UP | IFF_LOWER_UP));
+    main_default(&f, WAN_IF);
+    tick(&f, 1000);
+    tick(&f, 2000);
+    tick(&f, 7000);
+    ASSERT(route_wanted() && g_fr.route_line);
+    ASSERT_EQ(g_fr.adds, checked());
+    g_fr.stuck = true;
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"no_node\",\"retry\":60}", 1);
+    ASSERT_EQ(FIRC_OK, firc_tunrun_restart(f.run, "t1"));
+    ASSERT_EQ(FIRC_TUN_ST_NO_NODE, run_until_status(&f, "t1", FIRC_TUN_ST_NO_NODE, 3000));
+    ASSERT_FALSE(route_wanted());
+    setenv("FAKE_MODE", "ok", 1);
+    unsetenv("FAKE_EVENTS");
+    ASSERT_EQ(FIRC_OK, firc_tunrun_restart(f.run, "t1"));
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "t1", FIRC_TUN_ST_UP, 3000));
+    ASSERT(router_of_t1(&f).route);
+    tick(&f, 8000);
+    ASSERT_FALSE(route_wanted());
+    g_fr.stuck = false;
+    fr_route_read(false);
+    tick(&f, 13000);
+    ASSERT(route_wanted());
+    fx_down(&f);
+    PASS();
+}
+
+/* A normal withdrawal and recovery must not count as a routing loop. */
+TEST opkg_no_node_does_not_trip_guard(void)
+{
+    static fx_t f;
+    ASSERT(pol_up(&f, IFF_UP | IFF_LOWER_UP));
+    main_default(&f, WAN_IF);
+    tick(&f, 1000);
+    ASSERT(route_wanted());
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"no_node\",\"retry\":60}", 1);
+    ASSERT_EQ(FIRC_OK, firc_tunrun_restart(f.run, "t1"));
+    ASSERT_EQ(FIRC_TUN_ST_NO_NODE, run_until_status(&f, "t1", FIRC_TUN_ST_NO_NODE, 3000));
+    ASSERT_FALSE(g_fr.route_line);
+    /* The supervisor and the router reply use separate fds. Until the
+     * withdrawal is observed the guard must still protect the old route. */
+    int64_t end = now_ms() + 3000;
+    while (router_of_t1(&f).route_reads != g_fr.reads && now_ms() < end) {
+        run_ms(&f, 20);
+    }
+    ASSERT_EQ(g_fr.reads, router_of_t1(&f).route_reads);
+    ASSERT_FALSE(router_of_t1(&f).route);
+    main_default(&f, TUN_IF);
+    tick(&f, 2000);
+    ASSERT_EQ(0, trips());
+
+    setenv("FAKE_MODE", "ok", 1);
+    unsetenv("FAKE_EVENTS");
+    ASSERT_EQ(FIRC_OK, firc_tunrun_restart(f.run, "t1"));
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "t1", FIRC_TUN_ST_UP, 3000));
+    main_default(&f, WAN_IF);
+    tick(&f, 3000);
+    tick(&f, 8000);
+    ASSERT(route_wanted());
+    ASSERT(g_fr.route_line);
+    fx_down(&f);
+    PASS();
+}
+
+/* A requested withdrawal is not evidence that the route actually went away. */
+TEST opkg_no_node_keeps_the_guard_on_a_stuck_route(void)
+{
+    static fx_t f;
+    ASSERT(pol_up(&f, IFF_UP | IFF_LOWER_UP));
+    main_default(&f, WAN_IF);
+    tick(&f, 1000);
+    ASSERT(g_fr.route_line);
+    g_fr.stuck = true;
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"no_node\",\"retry\":60}", 1);
+    ASSERT_EQ(FIRC_OK, firc_tunrun_restart(f.run, "t1"));
+    ASSERT_EQ(FIRC_TUN_ST_NO_NODE, run_until_status(&f, "t1", FIRC_TUN_ST_NO_NODE, 3000));
+    ASSERT_FALSE(route_wanted());
+    ASSERT(g_fr.route_line);
+    main_default(&f, TUN_IF);
+    tick(&f, 2000);
+    ASSERT_EQ(1, trips());
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_no_node_preserves_guard_recovery(void)
+{
+    static fx_t f;
+    ASSERT(pol_up(&f, IFF_UP | IFF_LOWER_UP));
+    tick(&f, 1000);
+    g_fr.stuck = true;
+    main_default(&f, TUN_IF);
+    tick(&f, 2000);
+    ASSERT_EQ(1, trips());
+    tick(&f, 6999);
+    run_ms(&f, 300);
+    tick(&f, 7000);
+    run_ms(&f, 1500);
+    g_fr.stuck = false;
+    fr_route_read(false);
+    run_ms(&f, 100);
+
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"no_node\",\"retry\":60}", 1);
+    ASSERT_EQ(FIRC_OK, firc_tunrun_restart(f.run, "t1"));
+    ASSERT_EQ(FIRC_TUN_ST_NO_NODE, run_until_status(&f, "t1", FIRC_TUN_ST_NO_NODE, 3000));
+    main_default(&f, TUN_IF);
+    tick(&f, 8000);
+    ASSERT_EQ(1, trips());
+
+    setenv("FAKE_MODE", "ok", 1);
+    unsetenv("FAKE_EVENTS");
+    ASSERT_EQ(FIRC_OK, firc_tunrun_restart(f.run, "t1"));
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "t1", FIRC_TUN_ST_UP, 3000));
+    fake_rtnl_clear_routes(f.kernel);
+    main_default(&f, WAN_IF);
+    tick(&f, 9000);
+    tick(&f, 14000);
+    ASSERT(route_wanted());
+    fx_down(&f);
+    PASS();
 }
 
 /* catches: the guard off, a trip that does not remove the route, or a trip said nowhere */
@@ -9897,6 +10293,21 @@ SUITE(opkg)
     RUN_TEST(a_stale_wait_does_not_open_a_tunnel_moved_to_another_record);
     RUN_TEST(a_sweep_removal_of_a_named_record_is_not_a_completed_removal);
     RUN_TEST(a_renamed_record_answers_no_earlier_state);
+    RUN_TEST(opkg_failed_uplink_is_unavailable);
+    RUN_TEST(opkg_waiting_for_nodes_is_unavailable);
+    RUN_TEST(opkg_recovery_does_not_reuse_an_old_route_read);
+    RUN_TEST(opkg_no_node_marks_the_router_record_down);
+    RUN_TEST(opkg_health_tracks_recovery_in_one_run);
+    RUN_TEST(opkg_health_can_be_disabled_for_one_tunnel);
+    RUN_TEST(opkg_health_does_not_override_router_policies_off);
+    RUN_TEST(opkg_health_does_not_follow_a_reused_device);
+    RUN_TEST(opkg_desync_clears_no_node_health);
+    RUN_TEST(opkg_manual_on_during_no_node_is_reasserted);
+    RUN_TEST(opkg_link_up_during_no_node_rechecks);
+    RUN_TEST(opkg_manual_on_success_advances_turn);
+    RUN_TEST(opkg_no_node_does_not_trip_guard);
+    RUN_TEST(opkg_no_node_keeps_the_guard_on_a_stuck_route);
+    RUN_TEST(opkg_no_node_preserves_guard_recovery);
     RUN_TEST(an_event_on_an_opkg_tunnel_s_own_device_is_not_a_network_change);
     RUN_TEST(an_event_on_a_foreign_opkgtun_is_a_network_change);
     RUN_TEST(an_event_on_an_opkgtun_being_removed_is_not_a_network_change);

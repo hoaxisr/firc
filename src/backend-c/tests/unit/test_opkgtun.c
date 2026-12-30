@@ -2391,6 +2391,61 @@ TEST a_refused_global_sends_no_route(void)
     PASS();
 }
 
+/* A refused health write must not hold the spawn gate or leave a stale route. */
+TEST refused_health_down_still_withdraws_the_route(void)
+{
+    fake_t *f = fake_new();
+    add(f->lists, &f->n_lists, ok(global3(8191)));
+    routes(f, "with", "without", NULL);
+    add(f->posts, &f->n_posts, ok(fx("create-index-too-large.json")));
+    add(f->posts, &f->n_posts, ok(fx("route-off.json")));
+    f->devs[f->n_devs++] = true;
+    fake_start(f);
+    firc_opkgtun_want_t w = pol3(true, false, 0);
+    w.up = false;
+    w.health_down = true;
+    want1(f, w);
+    fake_go(f);
+    ASSERT(fake_settle(f));
+    firc_opkgtun_seen_t s = seen_of(f);
+    ASSERT_EQ(FIRC_OPKG_READY, s.state);
+    ASSERT_EQ(FIRC_OPKG_POL_FAILED, s.policies);
+    ASSERT(s.pol_error[0] != '\0');
+    ASSERT_FALSE(s.toggled);
+    ASSERT_EQ(1, count(f, NOROUTE3));
+    ASSERT_EQ(2u, s.route_reads);
+    ASSERT_FALSE(s.route);
+    fake_end(f);
+    PASS();
+}
+
+/* A successful POST is not proof of DOWN: check the resulting router record. */
+TEST an_ignored_health_write_is_retried_as_a_policy_error(void)
+{
+    fake_t *f = fake_new();
+    add(f->lists, &f->n_lists, ok(global3(8191)));
+    add(f->lists, &f->n_lists, ok(global3(8191)));
+    routes(f, "without", NULL, NULL);
+    add(f->posts, &f->n_posts, ok(fx("configure-up-only.json")));
+    f->devs[f->n_devs++] = true;
+    fake_start(f);
+    firc_opkgtun_want_t w = pol3(true, false, 0);
+    w.up = false;
+    w.health_down = true;
+    want1(f, w);
+    fake_go(f);
+    ASSERT(fake_settle(f));
+    firc_opkgtun_seen_t s = seen_of(f);
+    ASSERT_EQ(FIRC_OPKG_READY, s.state);
+    ASSERT_EQ(FIRC_OPKG_POL_FAILED, s.policies);
+    ASSERT_STR_EQ("the router kept OpkgTun3 up", s.pol_error);
+    ASSERT_FALSE(s.toggled);
+    ASSERT_EQ(1u, s.route_reads);
+    ASSERT_EQ(3, count(f, "L"));
+    fake_end(f);
+    PASS();
+}
+
 /* catches: a policies failure that fails the record, so the spawn gate would hold the tunnel */
 TEST a_policies_failure_keeps_the_tunnel_running(void)
 {
@@ -3201,6 +3256,8 @@ int main(int argc, char **argv)
     RUN_TEST(policies_on_reads_global_back_before_the_route);
     RUN_TEST(the_global_item_is_auto);
     RUN_TEST(a_refused_global_sends_no_route);
+    RUN_TEST(refused_health_down_still_withdraws_the_route);
+    RUN_TEST(an_ignored_health_write_is_retried_as_a_policy_error);
     RUN_TEST(a_policies_failure_keeps_the_tunnel_running);
     RUN_TEST(a_route_without_global_is_removed);
     RUN_TEST(a_kept_route_is_read_and_left_in_place);

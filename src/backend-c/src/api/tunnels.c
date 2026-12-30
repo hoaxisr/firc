@@ -15,6 +15,7 @@
 #include "firc/paths.h"
 #include "firc/ruleset.h"
 #include "firc/settings.h"
+#include "firc/tunvless_name.h"
 #include "firc/utf8.h"
 #include "groups_internal.h"
 
@@ -173,6 +174,9 @@ static cJSON *tunnel_json(const firc_tunnel_t *t)
          cJSON_AddStringToObject(o, "description", t->description) != NULL &&
          cJSON_AddBoolToObject(o, "enable", t->enable) != NULL &&
          cJSON_AddBoolToObject(o, "routerPolicies", t->router_policies) != NULL;
+    if (ok && firc_tundev_is_opkg(t->device) && t->opkg_health_set) {
+        ok = cJSON_AddBoolToObject(o, "opkgHealth", t->opkg_health) != NULL;
+    }
     if (ok) {
         ok = put_item(o, "uplink", up);
         up = NULL;
@@ -539,6 +543,7 @@ static const jkey_t TUNNEL_KEYS[] = {
     {"select", T_STR}, {"interrupt", T_STR}, {"bandwidth", T_OBJ}, {"checkUrls", T_ARR}, {"checkStatus", T_STR}, {"selectedCheckInterval", T_NUM},
     {"tolerance", T_NUM}, {"idleTimeout", T_NUM}, {"desync", T_BOOL}, {"desyncFallback", T_STR},
     {"advanced", T_OBJ}, {"description", T_STR}, {"inbounds", T_ARR}, {"routerPolicies", T_BOOL},
+    {"opkgHealth", T_BOOL},
 };
 static const jkey_t BW_KEYS[] = {
     {"url", T_STR}, {"strategy", T_STR}, {"minMbps", T_NUM}, {"speedTolerance", T_NUM}, {"interval", T_NUM},
@@ -634,6 +639,9 @@ static bool tunnel_typed(const cJSON *t, load_err_t *le)
     if (cJSON_IsString(id)) {
         le->has_tunnel = true;
         snprintf(le->tunnel, sizeof le->tunnel, "%.63s", id->valuestring);
+    }
+    if (cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(t, "opkgHealth"))) {
+        return refuse_type(le, type_why(T_BOOL), "opkgHealth");
     }
     if (!keys_typed(t, TUNNEL_KEYS, sizeof TUNNEL_KEYS / sizeof TUNNEL_KEYS[0], "", le)) {
         return false;
@@ -837,6 +845,10 @@ static bool commit_tunnels(firc_tunnels_ctx_t *ctx, const cJSON *arr, firc_http_
     firc_tunnels_t set;
     load_err_t le;
     firc_err_t err = load_json(arr, &set, &le);
+    if (err == FIRC_OK) {
+        bool enabled = ctx->app == NULL || firc_app_running_settings(ctx->app)->check.opkg_health;
+        firc_tunnels_resolve_opkg_health(&set, firc_tunrun_config(ctx->run), enabled);
+    }
     bool checked = err == FIRC_OK && ctx->app != NULL;
     if (checked) {
         err = firc_inbounds_check(&set, ctx->run, firc_app_running_settings(ctx->app), &le.err);

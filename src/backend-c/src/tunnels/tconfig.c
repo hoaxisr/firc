@@ -942,6 +942,7 @@ static void tunnel_defaults(firc_tunnel_t *t)
 {
     memset(t, 0, sizeof *t);
     t->enable = true;
+    t->opkg_health = true;
     t->uplink = FIRC_UPLINK_AUTO;
     t->active = 1;
     strcpy(t->by, "connection");
@@ -1022,6 +1023,11 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
             if (!parse_bool(v, &t->router_policies)) {
                 return fail(c, "must be true or false", "tunnels[%zu].routerPolicies", ti);
             }
+        } else if (strcmp(key, "opkgHealth") == 0) {
+            if (!parse_bool(v, &t->opkg_health)) {
+                return fail(c, "must be true or false", "tunnels[%zu].opkgHealth", ti);
+            }
+            t->opkg_health_set = true;
         } else if (strcmp(key, "uplink") == 0) {
             r = parse_uplink(c, v, ti, t);
         } else if (strcmp(key, "sources") == 0) {
@@ -1362,6 +1368,9 @@ static firc_err_t validate(ctx_t *c, const firc_tunnels_t *ts)
         if (why != NULL) {
             return fail(c, why, "tunnels[%zu].device", i);
         }
+        if (t->opkg_health_set && !firc_tundev_is_opkg(t->device)) {
+            return fail(c, "opkgHealth needs an opkgtun<N> device", "tunnels[%zu].opkgHealth", i);
+        }
         if (t->router_policies && !firc_tundev_is_opkg(t->device)) {
             return fail(c, "routerPolicies needs an opkgtun<N> device", "tunnels[%zu].routerPolicies", i);
         }
@@ -1555,9 +1564,25 @@ firc_err_t firc_tunnels_load_file(firc_tunnels_t *out, const char *path, firc_tu
     if (r == FIRC_OK) {
         firc_sha256((const uint8_t *)(buf != NULL ? buf : ""), len, out->file_sha);
         out->file_known = true;
+        /* A legacy file describes existing tunnels. Freeze the original default
+         * in memory; changing the creation default must not alter them on restart. */
+        firc_tunnels_resolve_opkg_health(out, NULL, true);
     }
     free(buf);
     return r;
+}
+
+void firc_tunnels_resolve_opkg_health(firc_tunnels_t *t, const firc_tunnels_t *current, bool enabled)
+{
+    for (size_t i = 0; i < t->n; i++) {
+        firc_tunnel_t *x = &t->t[i];
+        if (!firc_tundev_is_opkg(x->device) || x->opkg_health_set) {
+            continue;
+        }
+        const firc_tunnel_t *old = current != NULL ? firc_tunnels_by_id(current, x->id) : NULL;
+        x->opkg_health = old != NULL && firc_tundev_is_opkg(old->device) ? old->opkg_health : enabled;
+        x->opkg_health_set = true;
+    }
 }
 
 bool firc_tunnels_file_unchanged(const firc_tunnels_t *t, const char *path)
@@ -1701,6 +1726,9 @@ static void emit_tunnel(em_t *e, const firc_tunnel_t *t)
     kv(e, "enable", t->enable ? "true" : "false", false);
     if (t->router_policies) {
         kv(e, "routerPolicies", "true", false);
+    }
+    if (firc_tundev_is_opkg(t->device) && t->opkg_health_set) {
+        kv(e, "opkgHealth", t->opkg_health ? "true" : "false", false);
     }
     if (t->uplink == FIRC_UPLINK_AUTO) {
         snprintf(b, sizeof b, "auto");

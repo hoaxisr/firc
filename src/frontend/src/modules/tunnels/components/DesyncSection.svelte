@@ -10,6 +10,7 @@
   import AdvancedSection from "./AdvancedSection.svelte";
   import DesyncMemoryDialog from "./DesyncMemoryDialog.svelte";
   import DesyncTable from "./DesyncTable.svelte";
+  import OpkgHealthRow from "./OpkgHealthRow.svelte";
   import RouterPoliciesRow from "./RouterPoliciesRow.svelte";
   import UplinkSelect from "./UplinkSelect.svelte";
 
@@ -217,6 +218,7 @@
     </div>
   </div>
   <RouterPoliciesRow {store} bind:tunnel />
+  <OpkgHealthRow bind:tunnel />
   <AdvancedSection {store} bind:tunnel />
 </section>
 

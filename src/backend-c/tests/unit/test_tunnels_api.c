@@ -3915,6 +3915,55 @@ TEST router_policies_are_echoed_shown_and_refused_off_opkg(void)
     PASS();
 }
 
+/* A client predating opkgHealth must not turn it on again on an unrelated edit. */
+TEST opkg_health_survives_an_older_client(void)
+{
+    ASSERT(hx_start(NULL, 0) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
+                            "{\"tunnels\":[{\"id\":\"o\",\"device\":\"opkgtun2\",\"opkgHealth\":false,\"enable\":false}]}", &ans));
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
+                            "{\"tunnels\":[{\"id\":\"o\",\"device\":\"opkgtun2\",\"description\":\"edited\",\"enable\":false}]}", &ans));
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &ans));
+    ASSERT(cJSON_IsFalse(at(cJSON_GetArrayItem(at(ans, "tunnels"), 0), "opkgHealth")));
+    cJSON_Delete(ans);
+    PASS();
+}
+
+/* catches: opkgHealth dropped on the way in or out, or a non-bool accepted by the API */
+TEST opkg_health_is_echoed_and_refused_wrong_type(void)
+{
+    ASSERT(hx_start(NULL, 0) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
+                            "{\"tunnels\":[{\"id\":\"o\",\"device\":\"opkgtun2\",\"opkgHealth\":false,\"sources\":"
+                            "[{\"id\":\"0000000a\",\"kind\":\"link\",\"link\":\"" LINK_A "\"}]}]}",
+                            &ans));
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &ans));
+    const cJSON *t = cJSON_GetArrayItem(at(ans, "tunnels"), 0);
+    ASSERT(cJSON_IsFalse(at(t, "opkgHealth")));
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(400, put_field_error("{\"id\":\"v\",\"device\":\"tunvless1\",\"opkgHealth\":true,\"enable\":false}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"opkgHealth needs an opkgtun<N> device\",\"field\":\"opkgHealth\",\"tunnel\":\"v\"}"));
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(400, put_field_error("{\"id\":\"v\",\"device\":\"opkgtun1\",\"opkgHealth\":null,\"enable\":false}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"must be true or false\",\"field\":\"opkgHealth\",\"tunnel\":\"v\"}"));
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(400, put_field_error("{\"id\":\"v\",\"device\":\"opkgtun1\",\"opkgHealth\":\"yes\",\"enable\":false}", &ans));
+    ASSERT(same_json(ans, "{\"error\":\"must be true or false\",\"field\":\"opkgHealth\",\"tunnel\":\"v\"}"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
 /* catches: inbound rates taken from the tunnel's device counters, or not the byte difference over the poll gap */
 TEST inbound_rates_are_the_byte_difference_over_the_time_between_polls(void)
 {
@@ -4231,6 +4280,8 @@ SUITE(tunnels_api)
     RUN_TEST(inbound_rates_are_the_byte_difference_over_the_time_between_polls);
     RUN_TEST(router_only_for_opkg);
     RUN_TEST(router_policies_are_echoed_shown_and_refused_off_opkg);
+    RUN_TEST(opkg_health_survives_an_older_client);
+    RUN_TEST(opkg_health_is_echoed_and_refused_wrong_type);
     RUN_TEST(speedtest_without_iperf3_is_refused_as_such);
     RUN_TEST(speedtest_result_shows_on_its_node_row_until_the_node_changes);
     RUN_TEST(speedtest_refuses_nodes_the_tunnel_does_not_use);

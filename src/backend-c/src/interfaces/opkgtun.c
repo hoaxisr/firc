@@ -663,16 +663,12 @@ static bool read_back(const firc_opkgtun_rc_t *rc, const firc_opkgtun_want_t *w,
         say(msg, cap, "the router kept mask %s", rc->mask[0] != '\0' ? rc->mask : "none");
         return false;
     }
-    if (rc->up != w->up) {
-        say(msg, cap, "the router kept %s %s", w->name, rc->up ? "up" : "down");
-        return false;
-    }
     return true;
 }
 
-static seq_t device_step(ctx_t *c, rec_t *r)
+static seq_t device_step(ctx_t *c, rec_t *r, bool up)
 {
-    int d = r->w.up ? dev_wait(c, r->w.device, true) : 1;
+    int d = up ? dev_wait(c, r->w.device, true) : 1;
     if (d < 0) { return S_STOP; }
     if (d == 0) {
         finish(c, r, FIRC_OPKG_FAILED, true, "no device yet");
@@ -940,7 +936,19 @@ static seq_t settle(ctx_t *c, rec_t *r, const firc_opkgtun_rc_t *rc)
 {
     r->switched = true;
     seq_t p = policies_step(c, r, rc);
-    return p == S_STOP ? S_STOP : device_step(c, r);
+    return p == S_STOP ? S_STOP : device_step(c, r, r->w.up);
+}
+
+/* The router refused only the temporary DOWN on an otherwise valid record.
+ * Withdraw the route independently. Retry as a policy error without blocking
+ * node checks on a usable device or treating the refusal as a manual ON. */
+static seq_t health_refused(ctx_t *c, rec_t *r, const char *why)
+{
+    char err[MSG_MAX];
+    rm_t g = route_clear(c, r, r->w.name, err, sizeof err);
+    if (g == RM_STOP) { return S_STOP; }
+    pol_set(r, FIRC_OPKG_POL_FAILED, "%s", g == RM_DONE ? why : err);
+    return device_step(c, r, true);
 }
 
 static seq_t configure(ctx_t *c, rec_t *r, const firc_opkgtun_rc_t *rc, bool held_ok)
@@ -997,6 +1005,7 @@ static seq_t configure(ctx_t *c, rec_t *r, const firc_opkgtun_rc_t *rc, bool hel
                 next.dirty = false;
                 if (!put_intent(c, &next)) { FIRC_WARN("opkgtun: cannot write %s", c->io->intent_path); }
             }
+            if (only_up && w->health_down) { return health_refused(c, r, err); }
             finish(c, r, FIRC_OPKG_FAILED, only_up, "%s", err);
             return S_DONE;
         }
@@ -1014,6 +1023,12 @@ static seq_t configure(ctx_t *c, rec_t *r, const firc_opkgtun_rc_t *rc, bool hel
     }
     char msg[MSG_MAX];
     if (!read_back(&back, w, addr, msg, sizeof msg)) {
+        finish(c, r, FIRC_OPKG_FAILED, true, "%s", msg);
+        return S_DONE;
+    }
+    if (back.up != w->up) {
+        say(msg, sizeof msg, "the router kept %s %s", w->name, back.up ? "up" : "down");
+        if (w->health_down) { return health_refused(c, r, msg); }
         finish(c, r, FIRC_OPKG_FAILED, true, "%s", msg);
         return S_DONE;
     }
@@ -1461,7 +1476,8 @@ static void sync_wants(firc_opkgtun_t *m)
                 r->attempts = 0;
                 r->s.state = FIRC_OPKG_PENDING;
             }
-            if (old->w.turn != wants[i].turn || old->w.up != wants[i].up) {
+            if (old->w.turn != wants[i].turn || old->w.up != wants[i].up ||
+                old->w.health_down != wants[i].health_down) {
                 r->due = true;
                 r->next_ms = 0;
                 r->attempts = 0;

@@ -364,6 +364,7 @@ export type Tunnel = {
   description: string;
   enable: boolean;
   routerPolicies: boolean;
+  opkgHealth?: boolean;
   active: number;
   by: "connection" | "site" | "site-client";
   interval: number;

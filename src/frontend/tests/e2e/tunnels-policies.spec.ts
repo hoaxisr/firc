@@ -63,6 +63,59 @@ test.describe("Router policies", () => {
     });
   }
 
+  test("new OpkgTun uses the saved default before Settings is opened", async ({ page }) => {
+    await stubDaemon(page, { tunnels: [], states: [] });
+    await page.route("**/system/settings", (route) =>
+      route.fulfill({
+        json: {
+          settings: { "app.check.opkgHealth": false },
+          classes: { "app.check.opkgHealth": "live" },
+          pendingRestart: [],
+          boot: "test",
+        },
+      }),
+    );
+    const tunnels = new TunnelsPage(page);
+    await tunnels.open();
+    await tunnels.addTunnel();
+    const card = tunnels.card("tunnel1");
+    await card.getByRole("button", { name: "Device prefix" }).click();
+    await page.locator('[data-select-item][data-value="opkgtun"]').click();
+    const health = card.getByRole("switch", { name: "Consider OpkgTun node health" });
+    await expect(health).toBeVisible();
+    await expect(health).not.toBeChecked();
+  });
+
+  test("the opkg health switch is only on an opkg tunnel and writes opkgHealth", async ({
+    page,
+  }) => {
+    const { daemon, tunnels } = await cards(page);
+    const a = tunnels.card("a");
+    const b = tunnels.card("b");
+    await expect(a.locator("[data-opkg-health]")).toBeVisible();
+    await expect(b.locator("[data-opkg-health]")).toHaveCount(0);
+    const rows = a.locator("[data-router-policies], [data-opkg-health]");
+    await expect(rows).toHaveCount(2);
+    await expect(rows.nth(0)).toHaveAttribute("data-router-policies", "");
+    await expect(rows.nth(1)).toHaveAttribute("data-opkg-health", "");
+    const health = a.getByRole("switch", { name: "Consider OpkgTun node health" });
+    const policies = a.getByRole("switch", { name: "Router policies" });
+    await expect(health).toBeChecked();
+    await expect(health).toBeDisabled();
+    await policies.click();
+    await expect(health).toBeEnabled();
+    await health.click();
+    await policies.click();
+    await expect(health).toBeDisabled();
+    await expect(health).not.toBeChecked();
+    await policies.click();
+    await expect(health).not.toBeChecked();
+    await tunnels.save.click();
+    await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+    expect(daemon.puts[0].tunnels[0].opkgHealth).toBe(false);
+    expect(daemon.puts[0].tunnels[1].opkgHealth).toBeUndefined();
+  });
+
   test("a desync tunnel on an opkg device has the switch and writes it", async ({ page }) => {
     const daemon = await stubDaemon(page, {
       tunnels: [tunnel("d", "opkgtun2", { sources: [], desync: true })],
@@ -73,7 +126,13 @@ test.describe("Router policies", () => {
     const d = tunnels.card("d");
     await d.getByRole("button", { name: "Expand", exact: true }).click();
     await expect(d.locator("[data-desync-connection] [data-router-policies]")).toBeVisible();
+    await expect(d.locator("[data-opkg-health]")).toBeVisible();
+    const drows = d.locator("[data-router-policies], [data-opkg-health]");
+    await expect(drows).toHaveCount(2);
+    await expect(drows.nth(0)).toHaveAttribute("data-router-policies", "");
+    await expect(drows.nth(1)).toHaveAttribute("data-opkg-health", "");
     await d.getByRole("switch", { name: "Router policies" }).click();
+    await expect(d.getByRole("switch", { name: "Consider OpkgTun node health" })).toBeDisabled();
     await tunnels.save.click();
     await expect(page.getByText("Saved", { exact: true })).toBeVisible();
     expect(daemon.puts[0].tunnels[0].routerPolicies).toBe(true);

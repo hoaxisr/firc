@@ -44,10 +44,10 @@ typedef struct firc_setting {
     firc_setting_class_t cls;
     size_t off;   /* offsetof(firc_app_config_t, ...) */
     size_t off_n; /* FIRC_SK_LIST only: where the count is */
-    firc_setting_apply_t apply; /* FIRC_APPLY_NONE for update.check and every restart row */
+    firc_setting_apply_t apply; /* FIRC_APPLY_NONE for settings without a live apply hook */
 } firc_setting_t;
 
-#define FIRC_SETTINGS_COUNT 47
+#define FIRC_SETTINGS_COUNT 48
 extern const firc_setting_t firc_settings[FIRC_SETTINGS_COUNT];
 
 /* An http or https URL with a name or IPv4 host, no blanks, 512 characters at most; what the check's fetch accepts,

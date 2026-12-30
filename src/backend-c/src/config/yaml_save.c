@@ -487,6 +487,10 @@ static void emit_app(emitter_ctx_t *ctx, const firc_app_config_t *a)
     emit_duration(ctx, a->check.timeout);
     emit_plain(ctx, "serviceInterval");
     emit_duration(ctx, a->check.service_interval);
+    if (!a->check.opkg_health) {
+        emit_plain(ctx, "opkgHealth");
+        emit_bool(ctx, false);
+    }
     map_end(ctx);
     emit_plain(ctx, "autolist");
     map_start(ctx);

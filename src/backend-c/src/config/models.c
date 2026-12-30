@@ -875,6 +875,7 @@ firc_err_t firc_app_config_init_defaults(firc_app_config_t *c)
     c->check.interval = 30 * FIRC_DURATION_SEC;
     c->check.timeout = 5 * FIRC_DURATION_SEC;
     c->check.service_interval = 300 * FIRC_DURATION_SEC;
+    c->check.opkg_health = true;
     c->autolist.enabled = false;
     c->autolist.fail_threshold = 3;
     c->autolist.fail_time = 60 * FIRC_DURATION_SEC;
