@@ -248,10 +248,15 @@ describe("describeBypassTail", () => {
       "→ 142.250.1.1:443/udp · media · by address · firc remembers no question from this address (it keeps 30 minutes at most)",
     );
   });
-  it("says an issued answer carried no address of the flow's family", () => {
+  it("names the address family firc's answer was without", () => {
+    const last = { decision: "issued" as const, at: 1789647203 };
     assert.strictEqual(
-      describeBypassTail(bypass({ last: { decision: "issued", at: 1789647203 } }), id, stamp),
-      "→ 142.250.1.1:443/udp · media · by address · firc issued, but no address of this family at 12:00:03",
+      describeBypassTail(bypass({ last }), id, stamp),
+      "→ 142.250.1.1:443/udp · media · by address · firc answered without an IPv4 address at 12:00:03",
+    );
+    assert.match(
+      describeBypassTail(bypass({ last, dst: "2001:db8::1" }), id, stamp),
+      /firc answered without an IPv6 address at 12:00:03$/,
     );
   });
   it("says what firc answered when the last answer was not issued", () => {
@@ -309,10 +314,20 @@ describe("describeDns", () => {
       "youtube.com A → media · issued 198.18.0.5 and 1 more",
     );
   });
-  it("says an issued name got no address of the queried family", () => {
+  it("names the address family the answer has none of", () => {
     assert.strictEqual(
-      describeDns(dns({ fakes: [], reals: ["2001:db8::1"] }), id),
-      "youtube.com A → media · issued, but no address of this family in the answer",
+      describeDns(dns({ qtype: "AAAA", fakes: [], reals: [] }), id),
+      "youtube.com AAAA → media · no IPv6 address in the answer",
+    );
+    assert.strictEqual(
+      describeDns(dns({ fakes: [], reals: [] }), id),
+      "youtube.com A → media · no IPv4 address in the answer",
+    );
+  });
+  it("says firc removed the IPv6 address of a group that routes IPv4 only", () => {
+    assert.strictEqual(
+      describeDns(dns({ qtype: "AAAA", fakes: [], reals: ["2001:db8::1"] }), id),
+      "youtube.com AAAA → media · IPv6 address removed: the group routes IPv4 only",
     );
   });
   it("says a name matched no group", () => {

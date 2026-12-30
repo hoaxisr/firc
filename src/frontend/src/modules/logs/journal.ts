@@ -212,7 +212,13 @@ function decisionTail(e: DnsEvent, t: (s: string) => string, names?: GroupNames)
   switch (e.decision) {
     case "issued": {
       if (!e.fakes.length) {
-        return `${head} ${group}${t("issued, but no address of this family in the answer")}`;
+        const none = e.reals.length
+          ? t("IPv6 address removed: the group routes IPv4 only")
+          : t("no {family} address in the answer").replace(
+              "{family}",
+              e.qtype === "A" ? "IPv4" : "IPv6",
+            );
+        return `${head} ${group}${none}`;
       }
       const pairs = e.fakes.map((fake, i) =>
         e.reals[i] ? `${fake}\u00a0→\u00a0${e.reals[i]}` : fake,
@@ -257,7 +263,8 @@ function describeBypassLast(
     return `${t("firc issued")} ${e.last.fake} ${t("at")} ${at}` + t(", the client did not use it");
   }
   if (e.last.decision === "issued") {
-    return `${t("firc issued, but no address of this family")} ${t("at")} ${at}`;
+    const family = e.dst.includes(":") ? "IPv6" : "IPv4";
+    return `${t("firc answered without an {family} address").replace("{family}", family)} ${t("at")} ${at}`;
   }
   return `${t("firc answered")} ${e.last.decision} ${t("at")} ${at}`;
 }
