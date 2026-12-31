@@ -5,11 +5,13 @@
   import Select from "../../components/ui/Select.svelte";
   import { groupsBridge } from "../../data/groups-bridge.svelte";
   import { hosts } from "../../data/hosts.svelte";
+  import { interfaces } from "../../data/interfaces.svelte";
   import { locale, t } from "../../data/locale.svelte";
   import { persistedState } from "../../utils/persisted-state.svelte";
   import ConnDiagram from "./ConnDiagram.svelte";
 
   import { GroupExpand, Search } from "../../components/ui/icons";
+  import { ifaceTitle } from "../../data/iface-choices";
   import { fetcher, HttpError } from "../../utils/fetcher";
   import { counted } from "../../utils/plural";
   import { formatSize } from "../tunnels/sub-usage";
@@ -83,7 +85,8 @@
   const macs = $derived(
     new Map(hosts.list.filter((h) => h.mac && h.name).map((h) => [h.mac.toLowerCase(), h.name])),
   );
-  const rows = $derived(data ? toRows(data.connections, speed, names, macs, t) : []);
+  const ifaces = $derived(new Map(interfaces.list.map((i) => [i.id, ifaceTitle(i).title])));
+  const rows = $derived(data ? toRows(data.connections, speed, names, macs, t, ifaces) : []);
   const hold = $derived(
     pointerIn ||
       focusIn ||
@@ -96,7 +99,9 @@
   const withDiagram = $derived(!narrow && diagramOn.current && !failure);
   const flows = $derived(
     withDiagram && traffic
-      ? toRows(traffic.conns, traffic.sums, names, macs, t).filter((r) => matchesConn(r, query))
+      ? toRows(traffic.conns, traffic.sums, names, macs, t, ifaces).filter((r) =>
+          matchesConn(r, query),
+        )
       : [],
   );
 
@@ -308,11 +313,17 @@
       t("{n} connections"),
     );
 
+  function wayTitle(r: Row): string {
+    const id = r.c.tunnel?.id ?? (r.c.group && r.c.interface);
+    return id && id !== r.way ? `${r.way} · ${id}` : r.way;
+  }
+
   function pathText(r: Row): string {
     if (isPast(r.c)) return `${r.group} → ${r.way}`;
     if (!r.c.group) return r.way;
-    const parts = [r.group, r.c.interface ?? ""];
-    if (r.c.tunnel && r.way !== r.c.interface) parts.push(r.way);
+    const id = r.c.interface ?? "";
+    const parts = [r.group, r.iface === id ? id : `${r.iface} (${id})`];
+    if (r.c.tunnel && r.way !== r.iface) parts.push(r.way);
     return parts.filter(Boolean).join(" → ");
   }
 
@@ -340,11 +351,7 @@
         >{r.device}</span
       >
       <span class="grp" class:past={!r.c.group} title={r.group}>{r.group}</span>
-      <span
-        class="way"
-        class:past={!r.c.group}
-        title={r.c.tunnel ? `${r.way} · ${r.c.tunnel.id}` : r.way}>{r.way}</span
-      >
+      <span class="way" class:past={!r.c.group} title={wayTitle(r)}>{r.way}</span>
       <span class="gw" class:past={!r.c.group}>{r.c.group ? `${r.group} · ${r.way}` : r.way}</span>
       <span class="proto">{r.c.proto.toUpperCase()}</span>
       {@render speedCell(r.rate.down, r.rate.up)}

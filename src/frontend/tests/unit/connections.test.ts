@@ -160,6 +160,23 @@ describe("toRows", () => {
     assert.strictEqual(way({ fake: "198.18.0.9" }).way, "its group is gone");
   });
 
+  it("calls an interface by the name it has in the rules, and finds it by both", () => {
+    const ifaces = new Map([
+      ["nwg1", "AmneziaWG NL"],
+      ["tunvless0", "Germany"],
+    ]);
+    const row = (extra: Partial<Conn>) =>
+      toRows([conn(1, { group: VIDEO, ...extra })], new Map(), names, macs, t, ifaces)[0];
+    const plain = row({ interface: "nwg1" });
+    assert.deepStrictEqual([plain.way, plain.wayKey], ["AmneziaWG NL", "i:nwg1"]);
+    assert.ok(matchesConn(plain, "amnezia"));
+    assert.ok(matchesConn(plain, "nwg1"));
+    const node = { id: "t1", node: { key: "k1", name: "Frankfurt 1" } };
+    const tunnel = row({ interface: "tunvless0", tunnel: node });
+    assert.deepStrictEqual([tunnel.way, tunnel.iface], ["Frankfurt 1", "Germany"]);
+    assert.strictEqual(row({ interface: "nwg7" }).way, "nwg7");
+  });
+
   it("takes the name, else the real address, else the fake", () => {
     assert.strictEqual(way({ name: "a.example" }).domain, "a.example");
     assert.strictEqual(way({}).domain, "1.1.1.1");

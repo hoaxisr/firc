@@ -51,6 +51,7 @@ export type Row = {
   deviceKey: string;
   group: string;
   groupKey: string;
+  iface: string;
   way: string;
   wayKey: string;
 };
@@ -181,7 +182,7 @@ export function siteOf(domain: string): string {
   return labels.slice(short ? -3 : -2).join(".");
 }
 
-function wayOf(c: Conn, t: T): [string, string] {
+function wayOf(c: Conn, iface: string, t: T): [string, string] {
   if (!c.group && c.fake) return ["gone", t("its group is gone")];
   if (!c.group) return ["past", t("usual route")];
   const tun = c.tunnel;
@@ -189,7 +190,7 @@ function wayOf(c: Conn, t: T): [string, string] {
   if (tun?.strategy === "none") return ["s:none", t("Without a strategy")];
   if (tun?.strategy) return [`s:${tun.strategy}`, strategyLabel(tun.strategy, t)];
   if (tun?.fallback) return [`f:${tun.id}`, t("Fallback")];
-  return [`i:${c.interface ?? ""}`, c.interface ?? ""];
+  return [`i:${c.interface ?? ""}`, iface];
 }
 
 export const isPast = (c: Conn) => !c.group && !c.fake;
@@ -200,11 +201,13 @@ export function toRows(
   names: Map<string, string>,
   macs: Map<string, string>,
   t: T,
+  ifaces = new Map<string, string>(),
 ): Row[] {
   return conns.map((c) => {
     const key = connKey(c);
     const mac = c.mac?.toLowerCase();
-    const [wayKey, way] = wayOf(c, t);
+    const iface = ifaces.get(c.interface ?? "") ?? c.interface ?? "";
+    const [wayKey, way] = wayOf(c, iface, t);
     return {
       c,
       key,
@@ -214,6 +217,7 @@ export function toRows(
       deviceKey: mac ?? c.client.toLowerCase(),
       group: c.group?.name ?? t("no group"),
       groupKey: c.group?.id ?? (c.fake ? "gone" : "past"),
+      iface,
       way,
       wayKey,
     };
@@ -249,9 +253,17 @@ export function fold(rows: Row[], by: FoldBy): Fold[] {
 export function matchesConn(r: Row, query: string): boolean {
   const q = query.trim().toLowerCase();
   if (!q) return true;
-  return [r.domain, r.device, r.c.client, r.c.real, r.c.fake, r.c.group?.name, r.way].some((s) =>
-    s?.toLowerCase().includes(q),
-  );
+  return [
+    r.domain,
+    r.device,
+    r.c.client,
+    r.c.real,
+    r.c.fake,
+    r.c.group?.name,
+    r.way,
+    r.iface,
+    r.c.interface,
+  ].some((s) => s?.toLowerCase().includes(q));
 }
 
 const speedOf = (rate: Rate) =>
