@@ -40,7 +40,7 @@
   import { usageAlert } from "../sub-usage";
   import { descriptionProblem, formatRate, policiesLeaving, routerWrite } from "../tunnel-editor";
   import { tunnelLook } from "../tunnel-state";
-  import { freeDevice, type ClientTunnel } from "../tunnels-data";
+  import { freeDevice, opkgHealthFields, type ClientTunnel } from "../tunnels-data";
 
   type Props = {
     store: TunnelsStore;
@@ -79,11 +79,11 @@
       : (live.why ?? ""),
   );
 
-  async function setPrefix(prefix: string) {
-    if (prefix === "opkgtun" && !(await store.initOpkgHealth(tunnel))) return;
+  function setPrefix(prefix: string) {
     tunnel.device =
       freeDevice(store.othersOf(tunnel.id), prefix, interfaces.list) || prefix + device.num;
-    if (prefix !== "opkgtun") tunnel.routerPolicies = false;
+    if (prefix === "opkgtun") Object.assign(tunnel, opkgHealthFields(tunnel));
+    else tunnel.routerPolicies = false;
   }
   const up = $derived(live?.status === "up");
   const usable = $derived((live?.nodes ?? []).filter((n) => n.state !== "skipped").length);

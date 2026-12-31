@@ -942,7 +942,7 @@ static void tunnel_defaults(firc_tunnel_t *t)
 {
     memset(t, 0, sizeof *t);
     t->enable = true;
-    t->opkg_health = true;
+    t->opkg_health_delay_s = 30;
     t->uplink = FIRC_UPLINK_AUTO;
     t->active = 1;
     strcpy(t->by, "connection");
@@ -986,6 +986,8 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
         return fail(c, "must be a mapping", "tunnels[%zu]", ti);
     }
     bool have_id = false;
+    bool opkg_health_set = false;
+    bool opkg_delay_set = false;
     bool failback_set = false;
     bool select_set = false;
     for (yaml_node_pair_t *p = m->data.mapping.pairs.start; p < m->data.mapping.pairs.top; p++) {
@@ -1024,10 +1026,15 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
                 return fail(c, "must be true or false", "tunnels[%zu].routerPolicies", ti);
             }
         } else if (strcmp(key, "opkgHealth") == 0) {
-            if (!parse_bool(v, &t->opkg_health)) {
+            if (!parse_bool(v, &t->opkg_health) || v->data.scalar.style != YAML_PLAIN_SCALAR_STYLE) {
                 return fail(c, "must be true or false", "tunnels[%zu].opkgHealth", ti);
             }
-            t->opkg_health_set = true;
+            opkg_health_set = true;
+        } else if (strcmp(key, "opkgHealthDelay") == 0) {
+            if (!parse_secs(v, &t->opkg_health_delay_s, 0, 3600)) {
+                return fail(c, "whole seconds, 0s..1h", "tunnels[%zu].opkgHealthDelay", ti);
+            }
+            opkg_delay_set = true;
         } else if (strcmp(key, "uplink") == 0) {
             r = parse_uplink(c, v, ti, t);
         } else if (strcmp(key, "sources") == 0) {
@@ -1117,6 +1124,12 @@ static firc_err_t parse_tunnel(ctx_t *c, node_t *m, size_t ti, firc_tunnel_t *t)
     }
     if (!have_id) {
         return fail(c, "required", "tunnels[%zu].id", ti);
+    }
+    if (opkg_health_set && !firc_tundev_is_opkg(t->device)) {
+        return fail(c, "opkgHealth needs an opkgtun<N> device", "tunnels[%zu].opkgHealth", ti);
+    }
+    if (opkg_delay_set && !firc_tundev_is_opkg(t->device)) {
+        return fail(c, "opkgHealthDelay needs an opkgtun<N> device", "tunnels[%zu].opkgHealthDelay", ti);
     }
     if (strcmp(t->select, "order") != 0 && strcmp(t->select, "latency") != 0) {
         return fail(c, "order or latency", "tunnels[%zu].select", ti);
@@ -1368,9 +1381,6 @@ static firc_err_t validate(ctx_t *c, const firc_tunnels_t *ts)
         if (why != NULL) {
             return fail(c, why, "tunnels[%zu].device", i);
         }
-        if (t->opkg_health_set && !firc_tundev_is_opkg(t->device)) {
-            return fail(c, "opkgHealth needs an opkgtun<N> device", "tunnels[%zu].opkgHealth", i);
-        }
         if (t->router_policies && !firc_tundev_is_opkg(t->device)) {
             return fail(c, "routerPolicies needs an opkgtun<N> device", "tunnels[%zu].routerPolicies", i);
         }
@@ -1564,25 +1574,9 @@ firc_err_t firc_tunnels_load_file(firc_tunnels_t *out, const char *path, firc_tu
     if (r == FIRC_OK) {
         firc_sha256((const uint8_t *)(buf != NULL ? buf : ""), len, out->file_sha);
         out->file_known = true;
-        /* A legacy file describes existing tunnels. Freeze the original default
-         * in memory; changing the creation default must not alter them on restart. */
-        firc_tunnels_resolve_opkg_health(out, NULL, true);
     }
     free(buf);
     return r;
-}
-
-void firc_tunnels_resolve_opkg_health(firc_tunnels_t *t, const firc_tunnels_t *current, bool enabled)
-{
-    for (size_t i = 0; i < t->n; i++) {
-        firc_tunnel_t *x = &t->t[i];
-        if (!firc_tundev_is_opkg(x->device) || x->opkg_health_set) {
-            continue;
-        }
-        const firc_tunnel_t *old = current != NULL ? firc_tunnels_by_id(current, x->id) : NULL;
-        x->opkg_health = old != NULL && firc_tundev_is_opkg(old->device) ? old->opkg_health : enabled;
-        x->opkg_health_set = true;
-    }
 }
 
 bool firc_tunnels_file_unchanged(const firc_tunnels_t *t, const char *path)
@@ -1727,8 +1721,9 @@ static void emit_tunnel(em_t *e, const firc_tunnel_t *t)
     if (t->router_policies) {
         kv(e, "routerPolicies", "true", false);
     }
-    if (firc_tundev_is_opkg(t->device) && t->opkg_health_set) {
+    if (firc_tundev_is_opkg(t->device)) {
         kv(e, "opkgHealth", t->opkg_health ? "true" : "false", false);
+        kv_secs(e, "opkgHealthDelay", t->opkg_health_delay_s);
     }
     if (t->uplink == FIRC_UPLINK_AUTO) {
         snprintf(b, sizeof b, "auto");

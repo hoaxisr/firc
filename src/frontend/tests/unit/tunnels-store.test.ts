@@ -26,7 +26,6 @@ const { fieldRefusal, normalizeSource, probeRefusal } =
   await import("../../src/modules/tunnels/tunnels-data");
 const { withStrategy } = await import("../../src/modules/tunnels/speed-choice");
 const { HttpError } = await import("../../src/utils/fetcher");
-const { settings } = await import("../../src/modules/settings/settings.svelte");
 
 type Handler = unknown | ((init?: any) => unknown);
 
@@ -1091,30 +1090,44 @@ describe("TunnelsStore subscription headers", () => {
   });
 });
 
-describe("TunnelsStore OpkgTunnel health default", () => {
-  it("copies the global default only when the draft first becomes an OpkgTun", async () => {
-    const loaded = settings.loaded;
-    const previous = settings.saved["app.check.opkgHealth"];
-    try {
-      settings.loaded = true;
-      settings.saved["app.check.opkgHealth"] = false;
-      const store = new TunnelsStore();
-      store.loaded = true;
-      store.addTunnel();
-      assert.strictEqual(store.data[0].opkgHealth, undefined);
-      await store.initOpkgHealth(store.data[0]);
-      assert.strictEqual(store.data[0].opkgHealth, false);
+describe("TunnelsStore OpkgTun node health", () => {
+  it("loads older tunnels with health off and no pending changes", async () => {
+    stub({ "/tunnels": { tunnels: [tunnel("a", { device: "opkgtun2" }), tunnel("b")] } });
+    const store = new TunnelsStore();
+    await store.load();
+    const a = store.data[0];
+    assert.strictEqual(a.opkgHealth, false);
+    assert.strictEqual(a.opkgHealthDelay, 30);
+    assert.strictEqual(store.dirty, false);
+    a.opkgHealthDelay = 45;
+    assert.strictEqual(store.dirty, true);
+    a.opkgHealthDelay = 30;
+    assert.strictEqual(store.dirty, false);
+  });
 
-      settings.saved["app.check.opkgHealth"] = true;
-      await store.initOpkgHealth(store.data[0]);
-      assert.strictEqual(store.data[0].opkgHealth, false);
-      store.addDesyncTunnel();
-      await store.initOpkgHealth(store.data[1]);
-      assert.strictEqual(store.data[1].opkgHealth, true);
-    } finally {
-      settings.loaded = loaded;
-      if (previous === undefined) delete settings.saved["app.check.opkgHealth"];
-      else settings.saved["app.check.opkgHealth"] = previous;
+  it("only sends delays from 0 to 3600 in whole seconds", async () => {
+    const a = tunnel("a", { device: "opkgtun2", routerPolicies: true, opkgHealth: true });
+    const { requests } = stub({
+      "/tunnels": (body: unknown) => body ?? { tunnels: [a] },
+      "/tunnels/state": { tunnels: [] },
+      "/system/interfaces": { interfaces: [] },
+    });
+    const store = new TunnelsStore();
+    await store.load();
+    const delays = () =>
+      requests.filter((r) => r.method === "PUT").map((r) => r.body.tunnels[0].opkgHealthDelay);
+    for (const delay of [-1, 3601, 1.5, undefined]) {
+      store.data[0].opkgHealthDelay = delay;
+      await store.saveChanges();
+      assert.deepStrictEqual(delays(), []);
+      assert.strictEqual(store.refusalFor("a")?.field, "opkgHealthDelay");
     }
+    for (const delay of [0, 1, 3600]) {
+      store.data[0].opkgHealthDelay = delay;
+      await store.saveChanges();
+      assert.strictEqual(store.dirty, false);
+      assert.strictEqual(store.refusalFor("a"), null);
+    }
+    assert.deepStrictEqual(delays(), [0, 1, 3600]);
   });
 });

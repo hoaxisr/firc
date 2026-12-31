@@ -66,7 +66,6 @@ const firc_setting_t firc_settings[] = {
     {"app.check.interval", FIRC_SK_SEC, LIVE, AT(check.interval), 0, FIRC_APPLY_CHECK},
     {"app.check.timeout", FIRC_SK_SEC, LIVE, AT(check.timeout), 0, FIRC_APPLY_CHECK},
     {"app.check.serviceInterval", FIRC_SK_SEC, LIVE, AT(check.service_interval), 0, FIRC_APPLY_CHECK},
-    {"app.check.opkgHealth", FIRC_SK_BOOL, LIVE, AT(check.opkg_health), 0, FIRC_APPLY_NONE},
     {"app.autolist.enabled", FIRC_SK_BOOL, LIVE, AT(autolist.enabled), 0, FIRC_APPLY_AUTOLIST},
     {"app.autolist.group", FIRC_SK_STRING, LIVE, AT(autolist.group), 0, FIRC_APPLY_AUTOLIST},
     {"app.autolist.failThreshold", FIRC_SK_U32, LIVE, AT(autolist.fail_threshold), 0, FIRC_APPLY_AUTOLIST},

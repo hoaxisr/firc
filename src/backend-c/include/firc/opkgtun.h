@@ -45,7 +45,7 @@ typedef struct {
     bool policies;
     bool route;
     bool keep;
-    bool health_down; /* temporary policy withdrawal, not an administrative OFF */
+    bool temporary_route;
     uint32_t checked;
 } firc_opkgtun_want_t;
 

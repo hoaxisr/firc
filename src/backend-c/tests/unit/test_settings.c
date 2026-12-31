@@ -41,7 +41,7 @@ static const char EVERY_FIELD[] =
     "    maxNames: 4096\n"
     "  link: [br0, br1]\n"
     "  update: {check: true}\n"
-    "  check: {url: 'https://check.example/204', wanUrl: 'http://wan.example/204', interval: 45s, timeout: 3s, serviceInterval: 10m, opkgHealth: false}\n"
+    "  check: {url: 'https://check.example/204', wanUrl: 'http://wan.example/204', interval: 45s, timeout: 3s, serviceInterval: 10m}\n"
     "  autolist: {enabled: true, group: 0a0b0c0d, failThreshold: 5, failTime: 2m, retransThreshold: 4,\n"
     "             exclude: [example.com], recheck: true, recheckInterval: 2h,\n"
     "             checkInterface: ppp0, mode: add, keepSubdomains: true}\n"
@@ -260,23 +260,6 @@ TEST wan_url_defaults_empty(void) {
     PASS();
 }
 
-TEST opkg_health_yaml_roundtrip(void) {
-    firc_config_t d, back;
-    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&d));
-    ASSERT(d.app.check.opkg_health);
-    d.app.check.opkg_health = false;
-    char *y = emit_settings(&d.app);
-    ASSERT(y != NULL);
-    ASSERT(strstr(y, "opkgHealth: false") != NULL);
-    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&back));
-    ASSERT_EQ(FIRC_OK, firc_config_load_buffer(&back, y, strlen(y)));
-    ASSERT(!back.app.check.opkg_health);
-    free(y);
-    firc_config_clear(&d);
-    firc_config_clear(&back);
-    PASS();
-}
-
 /* Catches: an empty or bad iperf3 server in firc.conf stopping the whole config from loading. */
 TEST a_bad_iperf3_server_does_not_stop_the_load(void) {
     static const char y[] = "app:\n  speedtest: {host: '', ports: ''}\n";
@@ -339,8 +322,7 @@ TEST the_check_settings_default_to_the_spec_and_are_live(void) {
     c.check.timeout = 1 * FIRC_DURATION_SEC;
     ASSERT_EQ(FIRC_OK, firc_app_config_check(&c, &field, &why));
     static const char *const live[] = {"app.check.url", "app.check.interval", "app.check.timeout"};
-    ASSERT(c.check.opkg_health);
-    for (size_t i = 0; i < sizeof(live) / sizeof(live[0]); i++) {
+    for (size_t i = 0; i < 3; i++) {
         const firc_setting_t *s = firc_setting_find(live[i]);
         ASSERT(s != NULL);
         ASSERT_EQ(FIRC_SETTING_LIVE, s->cls);
@@ -540,7 +522,6 @@ TEST each_row_has_the_specs_class_and_apply(void) {
         {"app.check.interval", FIRC_APPLY_CHECK},
         {"app.check.timeout", FIRC_APPLY_CHECK},
         {"app.check.serviceInterval", FIRC_APPLY_CHECK},
-        {"app.check.opkgHealth", FIRC_APPLY_NONE},
         {"app.autolist.enabled", FIRC_APPLY_AUTOLIST},
         {"app.autolist.group", FIRC_APPLY_AUTOLIST},
         {"app.autolist.failThreshold", FIRC_APPLY_AUTOLIST},
@@ -734,7 +715,6 @@ static const field_t NUMERIC[] = {
     FIELD("app.check.interval", check.interval),
     FIELD("app.check.timeout", check.timeout),
     FIELD("app.check.serviceInterval", check.service_interval),
-    FIELD("app.check.opkgHealth", check.opkg_health),
     FIELD("app.httpWeb.host.port", http_web.host.port),
     FIELD("app.autolist.enabled", autolist.enabled),
     FIELD("app.autolist.failThreshold", autolist.fail_threshold),
@@ -794,7 +774,6 @@ int main(int argc, char **argv) {
     RUN_TEST(the_check_names_the_field_that_broke);
     RUN_TEST(the_check_passes_what_the_daemon_accepts);
     RUN_TEST(wan_url_defaults_empty);
-    RUN_TEST(opkg_health_yaml_roundtrip);
     RUN_TEST(a_bad_iperf3_server_does_not_stop_the_load);
     RUN_TEST(wan_url_takes_a_url_or_empty);
     RUN_TEST(a_wan_url_keeps_what_a_node_check_url_may_not_have);

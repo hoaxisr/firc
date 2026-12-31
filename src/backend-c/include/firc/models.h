@@ -285,7 +285,6 @@ typedef struct firc_app_config {
         firc_duration_t interval;
         firc_duration_t timeout;
         firc_duration_t service_interval;
-        bool opkg_health;
     } check;
     struct {
         bool enabled;

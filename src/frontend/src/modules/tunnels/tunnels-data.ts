@@ -79,6 +79,7 @@ export function plain(tunnels: readonly Tunnel[]): Tunnel[] {
       enable,
       routerPolicies,
       opkgHealth,
+      opkgHealthDelay,
       active,
       by,
       interval,
@@ -97,9 +98,7 @@ export function plain(tunnels: readonly Tunnel[]): Tunnel[] {
       description,
       enable,
       routerPolicies,
-      ...(opkgHealth !== undefined && splitDevice(device).prefix === "opkgtun"
-        ? { opkgHealth }
-        : {}),
+      ...(device.startsWith("opkgtun") ? { opkgHealth, opkgHealthDelay } : {}),
       active,
       by,
       interval,
@@ -125,6 +124,10 @@ export function plain(tunnels: readonly Tunnel[]): Tunnel[] {
   });
 }
 
+export function opkgHealthFields(raw: Partial<Tunnel>) {
+  return { opkgHealth: raw.opkgHealth ?? false, opkgHealthDelay: raw.opkgHealthDelay ?? 30 };
+}
+
 export function normalizeTunnel(raw: Partial<Tunnel>): Tunnel {
   const checkUrls = (raw.checkUrls ?? []).map((u) => u.trim()).filter(Boolean);
   const bandwidth = normalizeBandwidth(raw.bandwidth);
@@ -134,7 +137,7 @@ export function normalizeTunnel(raw: Partial<Tunnel>): Tunnel {
     description: raw.description ?? "",
     enable: raw.enable ?? true,
     routerPolicies: raw.routerPolicies ?? false,
-    ...(raw.opkgHealth !== undefined ? { opkgHealth: raw.opkgHealth } : {}),
+    ...(raw.device?.startsWith("opkgtun") ? opkgHealthFields(raw) : {}),
     active: raw.active ?? 1,
     by: raw.by ?? "connection",
     interval: raw.interval ?? 60,

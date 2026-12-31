@@ -554,6 +554,14 @@ export function routerName(device: string): string | null {
   return device.startsWith("opkgtun") ? `OpkgTun${splitDevice(device).num}` : null;
 }
 
+export function opkgHealthDelayProblem(tunnel: Tunnel, t: T): string | null {
+  if (!tunnel.device.startsWith("opkgtun")) return null;
+  const delay = tunnel.opkgHealthDelay;
+  if (delay == null || !Number.isInteger(delay) || delay < 0 || delay > 3600)
+    return t("Enter a whole number of seconds from 0 to 3600");
+  return null;
+}
+
 export function policiesLeaving(saved: Tunnel | undefined, draft: Tunnel | null): string | null {
   if (!saved?.routerPolicies) return null;
   if (draft && draft.routerPolicies && draft.device === saved.device) return null;

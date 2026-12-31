@@ -253,11 +253,10 @@ TEST get_answers_every_setting_typed(void) {
     ASSERT_EQ(200, do_request("GET", "/api/v1/system/settings", NULL, &out));
     ASSERT(out != NULL);
     const cJSON *s = item(out, "settings"), *c = item(out, "classes");
-    ASSERT_EQ(48, cJSON_GetArraySize(s));
+    ASSERT_EQ(47, cJSON_GetArraySize(s));
     ASSERT_EQ(NULL, item(s, "app.logLevel"));
     ASSERT_EQ(NULL, item(s, "app.showAllInterfaces"));
     ASSERT(cJSON_IsFalse(item(s, "app.update.check")));
-    ASSERT(cJSON_IsTrue(item(s, "app.check.opkgHealth")));
     ASSERT_STR_EQ("live", item(c, "app.update.check")->valuestring);
     ASSERT_EQ(NULL, item(s, "app.httpWeb.enabled"));
     ASSERT_EQ(5000, (int)item(s, "app.dnsProxy.timeout")->valuedouble);
@@ -285,7 +284,7 @@ TEST get_answers_every_setting_typed(void) {
     int live = 0;
     const cJSON *e;
     cJSON_ArrayForEach(e, c) { live += strcmp(e->valuestring, "live") == 0; }
-    ASSERT_EQ(27, live);
+    ASSERT_EQ(26, live);
     ASSERT(strings_are(item(out, "pendingRestart"), NONE, 0));
     cJSON_Delete(out);
     harness_stop(h);
@@ -533,31 +532,6 @@ TEST wan_url_is_live(void) {
     harness_join(h);
     ASSERT_EQ(1, check_applies);
     ASSERT_STR_EQ("http://wan.example/204", firc_app_running_settings(h->app)->check.wan_url);
-    harness_stop(h);
-    PASS();
-}
-
-TEST opkg_health_is_live(void) {
-    harness_t *h = harness_start();
-    ASSERT(h != NULL);
-    check_applies = 0;
-    firc_app_ifaces_t hooks = {.settings = count_apply};
-    firc_app_set_ifaces(h->app, &hooks);
-    cJSON *out = NULL;
-    ASSERT_EQ(200, do_request("PUT", "/api/v1/system/settings",
-                              "{\"settings\":{\"app.check.opkgHealth\":false}}", &out));
-    static const char *const applied[] = {"app.check.opkgHealth"};
-    ASSERT(strings_are(item(out, "applied"), applied, 1));
-    ASSERT(strings_are(item(out, "pendingRestart"), NONE, 0));
-    cJSON_Delete(out);
-    out = NULL;
-    ASSERT_EQ(200, do_request("GET", "/api/v1/system/settings", NULL, &out));
-    ASSERT(cJSON_IsFalse(item(item(out, "settings"), "app.check.opkgHealth")));
-    ASSERT_STR_EQ("live", item(item(out, "classes"), "app.check.opkgHealth")->valuestring);
-    cJSON_Delete(out);
-    harness_join(h);
-    ASSERT_EQ(0, check_applies);
-    ASSERT(!firc_app_running_settings(h->app)->check.opkg_health);
     harness_stop(h);
     PASS();
 }
@@ -1343,7 +1317,6 @@ int main(int argc, char **argv) {
     RUN_TEST(an_old_short_timeout_does_not_refuse_an_unrelated_save);
     RUN_TEST(a_put_of_the_check_interval_answers_it_live);
     RUN_TEST(wan_url_is_live);
-    RUN_TEST(opkg_health_is_live);
     RUN_TEST(pending_restart_is_the_whole_list_after_each_save);
     RUN_TEST(a_value_equal_to_the_saved_one_is_not_a_change);
     RUN_TEST(a_web_port_another_program_holds_is_refused);

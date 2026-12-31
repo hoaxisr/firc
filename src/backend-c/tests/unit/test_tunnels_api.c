@@ -3915,52 +3915,101 @@ TEST router_policies_are_echoed_shown_and_refused_off_opkg(void)
     PASS();
 }
 
-/* A client predating opkgHealth must not turn it on again on an unrelated edit. */
+TEST opkg_health_defaults_only_on_opkg(void)
+{
+    ASSERT(hx_start(NULL, 0) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
+                            "{\"tunnels\":[{\"id\":\"o\",\"device\":\"opkgtun2\",\"enable\":false},"
+                            "{\"id\":\"v\",\"device\":\"tunvless1\",\"enable\":false}]}", &ans));
+    const cJSON *o = tunnel_named(ans, "o");
+    ASSERT(cJSON_IsFalse(at(o, "opkgHealth")));
+    ASSERT(same_json(at(o, "opkgHealthDelay"), "30"));
+    const cJSON *v = tunnel_named(ans, "v");
+    ASSERT(v != NULL);
+    ASSERT_EQ(NULL, at(v, "opkgHealth"));
+    ASSERT_EQ(NULL, at(v, "opkgHealthDelay"));
+    cJSON_Delete(ans);
+    PASS();
+}
+
 TEST opkg_health_survives_an_older_client(void)
 {
     ASSERT(hx_start(NULL, 0) != NULL);
     cJSON *ans = NULL;
     ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
-                            "{\"tunnels\":[{\"id\":\"o\",\"device\":\"opkgtun2\",\"opkgHealth\":false,\"enable\":false}]}", &ans));
-    cJSON_Delete(ans);
-    ans = NULL;
+                            "{\"tunnels\":[{\"id\":\"o\",\"device\":\"opkgtun2\",\"enable\":false,"
+                            "\"opkgHealth\":true,\"opkgHealthDelay\":3600}]}", NULL));
     ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
-                            "{\"tunnels\":[{\"id\":\"o\",\"device\":\"opkgtun2\",\"description\":\"edited\",\"enable\":false}]}", &ans));
-    cJSON_Delete(ans);
-    ans = NULL;
+                            "{\"tunnels\":[{\"id\":\"new\",\"device\":\"opkgtun2\",\"enable\":false},"
+                            "{\"id\":\"o\",\"device\":\"opkgtun3\",\"desync\":true,\"enable\":false}]}", NULL));
     ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &ans));
-    ASSERT(cJSON_IsFalse(at(cJSON_GetArrayItem(at(ans, "tunnels"), 0), "opkgHealth")));
+    ASSERT(cJSON_IsTrue(at(tunnel_named(ans, "o"), "opkgHealth")));
+    ASSERT(same_json(at(tunnel_named(ans, "o"), "opkgHealthDelay"), "3600"));
+    ASSERT(cJSON_IsFalse(at(tunnel_named(ans, "new"), "opkgHealth")));
+    ASSERT(same_json(at(tunnel_named(ans, "new"), "opkgHealthDelay"), "30"));
     cJSON_Delete(ans);
     PASS();
 }
 
-/* catches: opkgHealth dropped on the way in or out, or a non-bool accepted by the API */
-TEST opkg_health_is_echoed_and_refused_wrong_type(void)
+TEST opkg_health_fields_can_be_changed_independently(void)
 {
     ASSERT(hx_start(NULL, 0) != NULL);
     cJSON *ans = NULL;
     ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
+                            "{\"tunnels\":[{\"id\":\"o\",\"device\":\"opkgtun2\",\"opkgHealth\":true,\"sources\":"
+                            "[{\"id\":\"0000000a\",\"kind\":\"link\",\"link\":\"" LINK_A "\"}]}]}", &ans));
+    ASSERT(same_json(at(ans, "restarted"), "[\"opkgtun2\"]"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
+                            "{\"tunnels\":[{\"id\":\"o\",\"device\":\"opkgtun2\",\"opkgHealthDelay\":0,\"sources\":"
+                            "[{\"id\":\"0000000a\",\"kind\":\"link\",\"link\":\"" LINK_A "\"}]}]}", &ans));
+    ASSERT(cJSON_IsTrue(at(tunnel_named(ans, "o"), "opkgHealth")));
+    ASSERT(same_json(at(tunnel_named(ans, "o"), "opkgHealthDelay"), "0"));
+    ASSERT(same_json(at(ans, "restarted"), "[]"));
+    ASSERT(same_json(at(ans, "updated"), "[]"));
+    cJSON_Delete(ans);
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
                             "{\"tunnels\":[{\"id\":\"o\",\"device\":\"opkgtun2\",\"opkgHealth\":false,\"sources\":"
-                            "[{\"id\":\"0000000a\",\"kind\":\"link\",\"link\":\"" LINK_A "\"}]}]}",
-                            &ans));
+                            "[{\"id\":\"0000000a\",\"kind\":\"link\",\"link\":\"" LINK_A "\"}]}]}", &ans));
+    ASSERT(cJSON_IsFalse(at(tunnel_named(ans, "o"), "opkgHealth")));
+    ASSERT(same_json(at(tunnel_named(ans, "o"), "opkgHealthDelay"), "0"));
+    ASSERT(same_json(at(ans, "restarted"), "[]"));
+    ASSERT(same_json(at(ans, "updated"), "[]"));
     cJSON_Delete(ans);
-    ans = NULL;
-    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &ans));
-    const cJSON *t = cJSON_GetArrayItem(at(ans, "tunnels"), 0);
-    ASSERT(cJSON_IsFalse(at(t, "opkgHealth")));
-    cJSON_Delete(ans);
-    ans = NULL;
-    ASSERT_EQ(400, put_field_error("{\"id\":\"v\",\"device\":\"tunvless1\",\"opkgHealth\":true,\"enable\":false}", &ans));
-    ASSERT(same_json(ans, "{\"error\":\"opkgHealth needs an opkgtun<N> device\",\"field\":\"opkgHealth\",\"tunnel\":\"v\"}"));
-    cJSON_Delete(ans);
-    ans = NULL;
-    ASSERT_EQ(400, put_field_error("{\"id\":\"v\",\"device\":\"opkgtun1\",\"opkgHealth\":null,\"enable\":false}", &ans));
-    ASSERT(same_json(ans, "{\"error\":\"must be true or false\",\"field\":\"opkgHealth\",\"tunnel\":\"v\"}"));
-    cJSON_Delete(ans);
-    ans = NULL;
-    ASSERT_EQ(400, put_field_error("{\"id\":\"v\",\"device\":\"opkgtun1\",\"opkgHealth\":\"yes\",\"enable\":false}", &ans));
-    ASSERT(same_json(ans, "{\"error\":\"must be true or false\",\"field\":\"opkgHealth\",\"tunnel\":\"v\"}"));
-    cJSON_Delete(ans);
+    PASS();
+}
+
+TEST opkg_health_refuses_bad_fields(void)
+{
+    ASSERT(hx_start(NULL, 0) != NULL);
+    static const char *const bad[][3] = {
+        {"opkgtun1", "opkgHealthDelay", "null"},
+        {"opkgtun1", "opkgHealthDelay", "30,\"opkgHealthDelay\":null"},
+        {"opkgtun1", "opkgHealthDelay", "\"30s\""},
+        {"opkgtun1", "opkgHealthDelay", "\"30\""},
+        {"opkgtun1", "opkgHealthDelay", "false"},
+        {"opkgtun1", "opkgHealthDelay", "-1"},
+        {"opkgtun1", "opkgHealthDelay", "3601"},
+        {"opkgtun1", "opkgHealthDelay", "1.5"},
+        {"opkgtun1", "opkgHealthDelay", "1.0000001"},
+        {"opkgtun1", "opkgHealth", "null"},
+        {"opkgtun1", "opkgHealth", "true,\"opkgHealth\":null"},
+        {"opkgtun1", "opkgHealth", "\"true\""},
+        {"opkgtun1", "opkgHealth", "1"},
+        {"tunvless1", "opkgHealth", "false"},
+        {"tunvless1", "opkgHealthDelay", "0"},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        char body[256];
+        snprintf(body, sizeof body, "{\"id\":\"v\",\"device\":\"%s\",\"enable\":false,\"%s\":%s}", bad[i][0], bad[i][1], bad[i][2]);
+        cJSON *ans = NULL;
+        ASSERT_EQm(body, 400, put_field_error(body, &ans));
+        ASSERT_STR_EQm(body, bad[i][1], at(ans, "field")->valuestring);
+        ASSERT_STR_EQm(body, "v", at(ans, "tunnel")->valuestring);
+        cJSON_Delete(ans);
+    }
+    ASSERT_EQ(-1, access(g_hx->path, F_OK));
     PASS();
 }
 
@@ -4280,8 +4329,10 @@ SUITE(tunnels_api)
     RUN_TEST(inbound_rates_are_the_byte_difference_over_the_time_between_polls);
     RUN_TEST(router_only_for_opkg);
     RUN_TEST(router_policies_are_echoed_shown_and_refused_off_opkg);
+    RUN_TEST(opkg_health_defaults_only_on_opkg);
     RUN_TEST(opkg_health_survives_an_older_client);
-    RUN_TEST(opkg_health_is_echoed_and_refused_wrong_type);
+    RUN_TEST(opkg_health_fields_can_be_changed_independently);
+    RUN_TEST(opkg_health_refuses_bad_fields);
     RUN_TEST(speedtest_without_iperf3_is_refused_as_such);
     RUN_TEST(speedtest_result_shows_on_its_node_row_until_the_node_changes);
     RUN_TEST(speedtest_refuses_nodes_the_tunnel_does_not_use);

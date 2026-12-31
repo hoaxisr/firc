@@ -36,7 +36,6 @@ export const DEFAULTS: Record<string, unknown> = {
   "app.check.interval": 30,
   "app.check.timeout": 5,
   "app.check.serviceInterval": 300,
-  "app.check.opkgHealth": true,
   "app.speedtest.host": "iperf3-vie-at.alwyzon.net",
   "app.speedtest.ports": "5201-5210",
 };
@@ -47,7 +46,6 @@ const LIVE = new Set([
   "app.check.interval",
   "app.check.timeout",
   "app.check.serviceInterval",
-  "app.check.opkgHealth",
   "app.dnsProxy.upstream.address",
   "app.dnsProxy.upstream.port",
   "app.dnsProxy.disableDropAAAA",

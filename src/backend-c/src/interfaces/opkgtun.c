@@ -59,6 +59,7 @@ typedef struct {
     bool switched;
     bool unsaved;
     bool hold;
+    bool restore_route;
     bool adopt;
     bool pol_retry;
     unsigned pol_attempts;
@@ -663,12 +664,16 @@ static bool read_back(const firc_opkgtun_rc_t *rc, const firc_opkgtun_want_t *w,
         say(msg, cap, "the router kept mask %s", rc->mask[0] != '\0' ? rc->mask : "none");
         return false;
     }
+    if (rc->up != w->up) {
+        say(msg, cap, "the router kept %s %s", w->name, rc->up ? "up" : "down");
+        return false;
+    }
     return true;
 }
 
-static seq_t device_step(ctx_t *c, rec_t *r, bool up)
+static seq_t device_step(ctx_t *c, rec_t *r)
 {
-    int d = up ? dev_wait(c, r->w.device, true) : 1;
+    int d = r->w.up ? dev_wait(c, r->w.device, true) : 1;
     if (d < 0) { return S_STOP; }
     if (d == 0) {
         finish(c, r, FIRC_OPKG_FAILED, true, "no device yet");
@@ -748,13 +753,13 @@ static route_t read_route(ctx_t *c, rec_t *r, const char *name, char *err, size_
     return has ? RT_HAS : RT_NONE;
 }
 
-static rm_t route_clear(ctx_t *c, rec_t *r, const char *name, char *err, size_t err_cap)
+static rm_t route_clear(ctx_t *c, rec_t *r, const char *name, bool temporary, char *err, size_t err_cap)
 {
     route_t rt = read_route(c, r, name, err, err_cap);
     if (rt == RT_STOP) { return RM_STOP; }
     if (rt == RT_UNKNOWN) { return RM_RETRY; }
     if (rt == RT_NONE) { return RM_DONE; }
-    if (!mark_dirty(c)) {
+    if (!temporary && !mark_dirty(c)) {
         say(err, err_cap, "cannot write %s", c->io->intent_path);
         return RM_RETRY;
     }
@@ -762,8 +767,12 @@ static rm_t route_clear(ctx_t *c, rec_t *r, const char *name, char *err, size_t 
     char perr[MSG_MAX];
     post_t p = post_items(c, route_body(name, false), T_WRITE, out, 1, perr, sizeof perr);
     if (p == P_STOP) { return RM_STOP; }
-    c->pending = true;
-    if (r != NULL) { r->unsaved = true; }
+    if (temporary && r != NULL) {
+        r->restore_route = true;
+    } else {
+        c->pending = true;
+        if (r != NULL) { r->unsaved = true; }
+    }
     rt = read_route(c, r, name, err, err_cap);
     if (rt == RT_STOP) { return RM_STOP; }
     if (rt == RT_UNKNOWN) { return RM_RETRY; }
@@ -852,10 +861,11 @@ static seq_t route_on(ctx_t *c, rec_t *r)
         return S_DONE;
     }
     if (rt == RT_HAS) {
+        r->restore_route = false;
         pol_set(r, FIRC_OPKG_POL_ON, "%s", "");
         return S_DONE;
     }
-    if (!mark_dirty(c)) {
+    if (!r->restore_route && !mark_dirty(c)) {
         pol_set(r, FIRC_OPKG_POL_FAILED, "cannot write %s", c->io->intent_path);
         return S_DONE;
     }
@@ -867,11 +877,13 @@ static seq_t route_on(ctx_t *c, rec_t *r)
     r->hold = true;
     rt = read_route(c, r, name, err, sizeof err);
     if (rt == RT_STOP) { return S_STOP; }
-    if (rt == RT_HAS) {
-        c->pending = true;
-        r->unsaved = true;
-    } else if (rt == RT_NONE && p == P_ANSWERED && out[0] == FIRC_OPKG_ITEM_REFUSED) {
-        clear_on_refusal(c);
+    if (!r->restore_route) {
+        if (rt == RT_HAS) {
+            c->pending = true;
+            r->unsaved = true;
+        } else if (rt == RT_NONE && p == P_ANSWERED && out[0] == FIRC_OPKG_ITEM_REFUSED) {
+            clear_on_refusal(c);
+        }
     }
     if (rt == RT_UNKNOWN) {
         pol_set(r, FIRC_OPKG_POL_FAILED, "%s", err);
@@ -882,6 +894,7 @@ static seq_t route_on(ctx_t *c, rec_t *r)
                 perr[0] != '\0' ? perr : "no answer");
         return S_DONE;
     }
+    r->restore_route = false;
     pol_set(r, FIRC_OPKG_POL_ON, "%s", "");
     return S_DONE;
 }
@@ -895,7 +908,7 @@ static seq_t policies_step(ctx_t *c, rec_t *r, const firc_opkgtun_rc_t *rc)
         return S_DONE;
     }
     if (!r->w.policies || !rc->global) {
-        rm_t g = route_clear(c, r, name, err, sizeof err);
+        rm_t g = route_clear(c, r, name, false, err, sizeof err);
         if (g == RM_STOP) { return S_STOP; }
         if (g != RM_DONE) {
             pol_set(r, FIRC_OPKG_POL_FAILED, "%s", err);
@@ -922,7 +935,7 @@ static seq_t policies_step(ctx_t *c, rec_t *r, const firc_opkgtun_rc_t *rc)
         pol_set(r, FIRC_OPKG_POL_ON, "%s", "");
         return S_DONE;
     }
-    rm_t g = route_clear(c, r, name, err, sizeof err);
+    rm_t g = route_clear(c, r, name, r->w.temporary_route, err, sizeof err);
     if (g == RM_STOP) { return S_STOP; }
     if (g != RM_DONE) {
         pol_set(r, FIRC_OPKG_POL_FAILED, "%s", err);
@@ -936,19 +949,7 @@ static seq_t settle(ctx_t *c, rec_t *r, const firc_opkgtun_rc_t *rc)
 {
     r->switched = true;
     seq_t p = policies_step(c, r, rc);
-    return p == S_STOP ? S_STOP : device_step(c, r, r->w.up);
-}
-
-/* The router refused only the temporary DOWN on an otherwise valid record.
- * Withdraw the route independently. Retry as a policy error without blocking
- * node checks on a usable device or treating the refusal as a manual ON. */
-static seq_t health_refused(ctx_t *c, rec_t *r, const char *why)
-{
-    char err[MSG_MAX];
-    rm_t g = route_clear(c, r, r->w.name, err, sizeof err);
-    if (g == RM_STOP) { return S_STOP; }
-    pol_set(r, FIRC_OPKG_POL_FAILED, "%s", g == RM_DONE ? why : err);
-    return device_step(c, r, true);
+    return p == S_STOP ? S_STOP : device_step(c, r);
 }
 
 static seq_t configure(ctx_t *c, rec_t *r, const firc_opkgtun_rc_t *rc, bool held_ok)
@@ -1005,7 +1006,6 @@ static seq_t configure(ctx_t *c, rec_t *r, const firc_opkgtun_rc_t *rc, bool hel
                 next.dirty = false;
                 if (!put_intent(c, &next)) { FIRC_WARN("opkgtun: cannot write %s", c->io->intent_path); }
             }
-            if (only_up && w->health_down) { return health_refused(c, r, err); }
             finish(c, r, FIRC_OPKG_FAILED, only_up, "%s", err);
             return S_DONE;
         }
@@ -1023,12 +1023,6 @@ static seq_t configure(ctx_t *c, rec_t *r, const firc_opkgtun_rc_t *rc, bool hel
     }
     char msg[MSG_MAX];
     if (!read_back(&back, w, addr, msg, sizeof msg)) {
-        finish(c, r, FIRC_OPKG_FAILED, true, "%s", msg);
-        return S_DONE;
-    }
-    if (back.up != w->up) {
-        say(msg, sizeof msg, "the router kept %s %s", w->name, back.up ? "up" : "down");
-        if (w->health_down) { return health_refused(c, r, msg); }
         finish(c, r, FIRC_OPKG_FAILED, true, "%s", msg);
         return S_DONE;
     }
@@ -1220,7 +1214,7 @@ static rm_t clear_global(ctx_t *c, const char *name)
 static rm_t remove_record(ctx_t *c, rec_t *r, const char *name, const char *dev, bool global, char *err,
                           size_t err_cap)
 {
-    rm_t res = route_clear(c, r, name, err, err_cap);
+    rm_t res = route_clear(c, r, name, false, err, err_cap);
     if (res != RM_DONE) { return res; }
     if (global) {
         res = clear_global(c, name);
@@ -1465,7 +1459,7 @@ static void sync_wants(firc_opkgtun_t *m)
         if (old != NULL && same_want(&old->w, &wants[i])) {
             *r = *old;
             if (old->w.policies != wants[i].policies || old->w.route != wants[i].route ||
-                old->w.keep != wants[i].keep) {
+                old->w.keep != wants[i].keep || old->w.temporary_route != wants[i].temporary_route) {
                 r->due = true;
                 r->next_ms = 0;
                 r->pol_attempts = 0;
@@ -1476,8 +1470,7 @@ static void sync_wants(firc_opkgtun_t *m)
                 r->attempts = 0;
                 r->s.state = FIRC_OPKG_PENDING;
             }
-            if (old->w.turn != wants[i].turn || old->w.up != wants[i].up ||
-                old->w.health_down != wants[i].health_down) {
+            if (old->w.turn != wants[i].turn || old->w.up != wants[i].up) {
                 r->due = true;
                 r->next_ms = 0;
                 r->attempts = 0;
@@ -1489,6 +1482,7 @@ static void sync_wants(firc_opkgtun_t *m)
             r->unsaved = old != NULL ? old->unsaved : m->c.in.dirty;
             if (old != NULL) {
                 r->hold = old->hold;
+                r->restore_route = old->restore_route && strcmp(old->w.mark, wants[i].mark) == 0;
                 r->adopt = old->adopt;
                 r->s.route = old->s.route;
                 r->s.route_reads = old->s.route_reads;
@@ -1501,6 +1495,7 @@ static void sync_wants(firc_opkgtun_t *m)
             r->s.state = FIRC_OPKG_PENDING;
             r->s.removing = !wants[i].present;
         }
+        if (!wants[i].up || !wants[i].policies) { r->restore_route = false; }
         if (wants[i].checked == r->s.route_adds) { r->hold = false; }
         r->w = wants[i];
     }
@@ -1584,7 +1579,7 @@ static bool run_trips(firc_opkgtun_t *m)
         int k = name_index(r->w.name);
         if (k < 0 || (bits & (1u << k)) == 0 || !r->w.present) { continue; }
         char err[MSG_MAX];
-        rm_t res = route_clear(&m->c, r, r->w.name, err, sizeof err);
+        rm_t res = route_clear(&m->c, r, r->w.name, false, err, sizeof err);
         if (res == RM_STOP) { return false; }
         if (res != RM_DONE) { pol_set(r, FIRC_OPKG_POL_FAILED, "%s", err); }
         publish(m);

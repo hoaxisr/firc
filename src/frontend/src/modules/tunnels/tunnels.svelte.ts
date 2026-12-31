@@ -1,6 +1,6 @@
 import { fetchInterfaces, interfaces } from "../../data/interfaces.svelte";
 import { t } from "../../data/locale.svelte";
-import { loadSettings, settings } from "../settings/settings.svelte";
+import { settings } from "../settings/settings.svelte";
 import { loadStrategies, strategiesFresh } from "./strategies.svelte";
 
 import { changes } from "../../data/changes";
@@ -23,7 +23,12 @@ import { fetcher, HttpError } from "../../utils/fetcher";
 import { inboundRefusal } from "./inbounds";
 import { switchedOrder, switchRefusal } from "./node-card";
 import { lacksTestFile } from "./speed-choice";
-import { deviceProblem, fetchViaRefusal, restartingDevices } from "./tunnel-editor";
+import {
+  deviceProblem,
+  fetchViaRefusal,
+  opkgHealthDelayProblem,
+  restartingDevices,
+} from "./tunnel-editor";
 import {
   defaultDesyncTunnel,
   defaultTunnel,
@@ -52,6 +57,7 @@ export class TunnelsStore {
   saving = $state(false);
   switching = $state(0);
   fieldError = $state<TunnelFieldError | null>(null);
+  readonly validHealthDelays = new WeakMap<Tunnel, number>();
   states = $state<TunnelState[]>([]);
   statesAt = $state(0);
   statesSeq = $state(0);
@@ -90,19 +96,6 @@ export class TunnelsStore {
   get link(): string[] {
     const link = settings.saved["app.link"];
     return Array.isArray(link) ? (link as string[]) : [];
-  }
-
-  // The settings tab may never have been opened. Only a new OpkgTun
-  // needs the default, and switching prefixes back must keep its draft.
-  async initOpkgHealth(tunnel: ClientTunnel): Promise<boolean> {
-    if (tunnel.opkgHealth !== undefined) return true;
-    if (!settings.loaded && !(await loadSettings())) {
-      toast.error(t("Request failed"));
-      return false;
-    }
-    const value = settings.saved["app.check.opkgHealth"];
-    tunnel.opkgHealth = typeof value === "boolean" ? value : true;
-    return true;
   }
 
   get deviceBlocked() {
@@ -326,6 +319,12 @@ export class TunnelsStore {
     this.saving = true;
     this.fieldError = null;
     for (const tn of this.data) {
+      const delayError = opkgHealthDelayProblem(tn, t);
+      if (delayError) {
+        this.fieldError = { tunnel: tn.id, field: "opkgHealthDelay", error: delayError };
+        this.saving = false;
+        return;
+      }
       if (lacksTestFile(tn)) {
         const error = t("Enter the address of a test file: without it speed cannot be measured");
         this.fieldError = { tunnel: tn.id, field: "bandwidth.url", error };

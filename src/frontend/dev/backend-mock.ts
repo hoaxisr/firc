@@ -1719,7 +1719,8 @@ let TUNNELS: any[] = [
     description: "NL",
     enable: true,
     routerPolicies: true,
-    opkgHealth: true,
+    opkgHealth: false,
+    opkgHealthDelay: 30,
     active: 1,
     by: "connection",
     interval: 60,
@@ -1823,16 +1824,20 @@ const tunnelRefusal = (tunnels: any[]) => {
         tunnel: tn.id,
       };
     }
-    if (tn.opkgHealth !== undefined) {
-      if (typeof tn.opkgHealth !== "boolean")
-        return { error: "must be true or false", field: "opkgHealth", tunnel: tn.id };
-      if (!String(tn.device).startsWith("opkgtun"))
-        return {
-          error: "opkgHealth needs an opkgtun<N> device",
-          field: "opkgHealth",
-          tunnel: tn.id,
-        };
+    for (const field of ["opkgHealth", "opkgHealthDelay"]) {
+      if (tn[field] !== undefined && !tn.device.startsWith("opkgtun")) {
+        return { error: `${field} needs an opkgtun<N> device`, field, tunnel: tn.id };
+      }
     }
+    if (tn.opkgHealth !== undefined && typeof tn.opkgHealth !== "boolean")
+      return { error: "must be true or false", field: "opkgHealth", tunnel: tn.id };
+    const delay = tn.opkgHealthDelay;
+    if (delay !== undefined && (!Number.isInteger(delay) || delay < 0 || delay > 3600))
+      return {
+        error: "must be an integer from 0 to 3600",
+        field: "opkgHealthDelay",
+        tunnel: tn.id,
+      };
     devices.add(tn.device);
     const fb = String(tn.desyncFallback ?? "");
     if (fb !== "") {
@@ -2265,8 +2270,8 @@ app.put(`${API_BASE}/tunnels`, async (c) => {
     routerPolicies: tn.routerPolicies ?? false,
     ...(tn.device.startsWith("opkgtun")
       ? {
-          opkgHealth:
-            tn.opkgHealth ?? before.get(tn.id)?.opkgHealth ?? RUNNING["app.check.opkgHealth"],
+          opkgHealth: tn.opkgHealth ?? before.get(tn.id)?.opkgHealth ?? false,
+          opkgHealthDelay: tn.opkgHealthDelay ?? before.get(tn.id)?.opkgHealthDelay ?? 30,
         }
       : {}),
     advanced: {
@@ -2292,12 +2297,13 @@ app.put(`${API_BASE}/tunnels`, async (c) => {
   const restarted = TUNNELS.filter(
     (tn: any) => !before.has(tn.id) || runOf(before.get(tn.id)) !== runOf(tn),
   ).map((tn: any) => tn.device);
+  const updateOf = ({ description, opkgHealth, opkgHealthDelay, ...rest }: any) =>
+    JSON.stringify(rest);
   const updated = TUNNELS.filter(
     (tn: any) =>
       before.has(tn.id) &&
       runOf(before.get(tn.id)) === runOf(tn) &&
-      JSON.stringify({ ...before.get(tn.id), description: "" }) !==
-        JSON.stringify({ ...tn, description: "" }),
+      updateOf(before.get(tn.id)) !== updateOf(tn),
   ).map((tn: any) => tn.device);
   return c.json({ tunnels: TUNNELS, restarted, updated });
 });
@@ -2658,7 +2664,6 @@ const SETTINGS_DEFAULTS: Record<string, unknown> = {
   "app.check.interval": 30,
   "app.check.timeout": 5,
   "app.check.serviceInterval": 300,
-  "app.check.opkgHealth": true,
   "app.autolist.enabled": false,
   "app.autolist.mode": "candidates",
   "app.autolist.keepSubdomains": false,
@@ -2687,7 +2692,6 @@ const SETTINGS_LIVE = new Set([
   "app.check.interval",
   "app.check.timeout",
   "app.check.serviceInterval",
-  "app.check.opkgHealth",
   "app.autolist.enabled",
   "app.autolist.mode",
   "app.autolist.keepSubdomains",

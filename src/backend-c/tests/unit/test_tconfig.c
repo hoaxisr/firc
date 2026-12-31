@@ -1006,44 +1006,51 @@ TEST router_policies_default_off_and_round_trip(void) {
     PASS();
 }
 
-/* catches: opkgHealth missing from the tunnel shape, lost on save, or coerced from a non-bool */
-TEST opkg_health_loads_saves_and_refuses_a_non_bool(void) {
-    static const char off[] = "tunnels:\n  - id: a1\n    device: opkgtun3\n    opkgHealth: false\n    sources:\n" LINK;
-    static const char on[] = "tunnels:\n  - id: a1\n    device: opkgtun3\n    opkgHealth: true\n    sources:\n" LINK;
-    firc_tunnels_t b = {0};
+TEST opkg_health_round_trips_when_inactive(void) {
+    static const char doc[] =
+        "tunnels:\n  - id: a\n    device: opkgtun3\n    opkgHealth: true\n    opkgHealthDelay: 0s\n    sources:\n" LINK
+        "  - id: b\n    device: opkgtun4\n    desync: true\n    routerPolicies: true\n    opkgHealth: true\n    opkgHealthDelay: 1h\n";
+    firc_tunnels_t t = {0};
     char file[4096];
-    ASSERT(save_and_reload(off, &b, file, sizeof file));
-    ASSERT(strstr(file, "\n  opkgHealth: false\n") != NULL);
-    firc_tunnels_free(&b);
-    ASSERT(save_and_reload(on, &b, file, sizeof file));
-    ASSERT(strstr(file, "\n  opkgHealth: true\n") != NULL);
-    firc_tunnels_free(&b);
-    ASSERT(with_extra("    opkgHealth: yes\n", "tunnels[0].opkgHealth", "true or false"));
+    ASSERT(save_and_reload(doc, &t, file, sizeof file));
+    ASSERT_EQ(2u, t.n);
+    ASSERT(t.t[0].opkg_health && t.t[1].opkg_health);
+    ASSERT_EQ(0, t.t[0].opkg_health_delay_s);
+    ASSERT_EQ(3600, t.t[1].opkg_health_delay_s);
+    ASSERT(strstr(file, "\n  opkgHealthDelay: 0s\n") != NULL);
+    ASSERT(strstr(file, "\n  opkgHealthDelay: 3600s\n") != NULL);
+    firc_tunnels_free(&t);
     PASS();
 }
 
-/* catches: a global default overwriting an explicit per-tunnel choice */
-TEST opkg_health_default_only_fills_missing(void) {
-    static const char missing[] = "tunnels:\n  - id: a1\n    device: opkgtun3\n    sources:\n" LINK;
-    static const char off[] = "tunnels:\n  - id: a1\n    device: opkgtun3\n    opkgHealth: false\n    sources:\n" LINK;
+TEST opkg_health_needs_a_boolean_and_an_opkg_device(void) {
+    ASSERT(refused("tunnels: [{id: a, device: opkgtun3, enable: false, opkgHealth: 'true'}]",
+                   "tunnels[0].opkgHealth", "true or false"));
+    ASSERT(with_extra("    opkgHealth: null\n", "tunnels[0].opkgHealth", "true or false"));
+    ASSERT(with_extra("    opkgHealth: yes\n", "tunnels[0].opkgHealth", "true or false"));
+    ASSERT(with_extra("    opkgHealth: false\n", "tunnels[0].opkgHealth", "needs an opkgtun"));
+    ASSERT(with_extra("    opkgHealthDelay: 30s\n", "tunnels[0].opkgHealthDelay", "needs an opkgtun"));
+    PASS();
+}
+
+TEST opkg_health_delay_requires_whole_seconds_in_range(void) {
+    static const char *const bad[] = {"-1s", "3601s", "1.5s", "30", "null", "false", "[]"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        char doc[256];
+        snprintf(doc, sizeof doc, "tunnels: [{id: a, device: opkgtun3, enable: false, opkgHealthDelay: %s}]", bad[i]);
+        ASSERTm(bad[i], refused(doc, "tunnels[0].opkgHealthDelay", "whole seconds"));
+    }
+    PASS();
+}
+
+TEST opkg_health_defaults_off_for_existing_files(void) {
+    static const char legacy[] = "tunnels:\n  - id: a1\n    device: opkgtun3\n    sources:\n" LINK;
     firc_tunnels_t t = {0};
-    firc_tun_err_t e = {0};
-    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&t, missing, sizeof missing - 1, &e));
-    firc_tunnels_resolve_opkg_health(&t, NULL, false);
-    ASSERT(!t.t[0].opkg_health);
-    /* A legacy file is an existing configuration, not a new PUT. */
-    firc_tunnels_t legacy = {0};
     char file[4096];
-    ASSERT(save_and_reload(missing, &legacy, file, sizeof file));
-    ASSERT(legacy.t[0].opkg_health_set && legacy.t[0].opkg_health);
-    firc_tunnels_resolve_opkg_health(&legacy, NULL, false);
-    ASSERT(legacy.t[0].opkg_health);
-    firc_tunnels_free(&legacy);
-    ASSERT(t.t[0].opkg_health_set);
-    firc_tunnels_free(&t);
-    ASSERT_EQ(FIRC_OK, firc_tunnels_load_buffer(&t, off, sizeof off - 1, &e));
-    firc_tunnels_resolve_opkg_health(&t, NULL, true);
-    ASSERT(!t.t[0].opkg_health);
+    ASSERT(save_and_reload(legacy, &t, file, sizeof file));
+    ASSERT_FALSE(t.t[0].opkg_health);
+    ASSERT_EQ(30, t.t[0].opkg_health_delay_s);
+    ASSERT(strstr(file, "\n  opkgHealthDelay: 30s\n") != NULL);
     firc_tunnels_free(&t);
     PASS();
 }
@@ -1052,6 +1059,7 @@ TEST opkg_health_default_only_fills_missing(void) {
 TEST router_policies_do_not_change_the_argv(void) {
     static const char base[] = "tunnels:\n  - id: x1\n    device: opkgtun3\n    active: 1\n    sources:\n" LINK;
     ASSERT_EQ(3, same_after_in(base, "active: 1", "active: 1\n    routerPolicies: true"));
+    ASSERT_EQ(3, same_after_in(base, "active: 1", "active: 1\n    opkgHealth: true\n    opkgHealthDelay: 2m"));
     PASS();
 }
 
@@ -2452,8 +2460,10 @@ int main(int argc, char **argv) {
     RUN_TEST(inbounds_change_nothing_sent_and_no_restart);
     RUN_TEST(router_policies_need_an_opkg_device);
     RUN_TEST(router_policies_default_off_and_round_trip);
-    RUN_TEST(opkg_health_loads_saves_and_refuses_a_non_bool);
-    RUN_TEST(opkg_health_default_only_fills_missing);
+    RUN_TEST(opkg_health_round_trips_when_inactive);
+    RUN_TEST(opkg_health_needs_a_boolean_and_an_opkg_device);
+    RUN_TEST(opkg_health_delay_requires_whole_seconds_in_range);
+    RUN_TEST(opkg_health_defaults_off_for_existing_files);
     RUN_TEST(router_policies_do_not_change_the_argv);
     RUN_TEST(node_selection_defaults_and_round_trip);
     RUN_TEST(node_selection_validation_and_desync_refusals);

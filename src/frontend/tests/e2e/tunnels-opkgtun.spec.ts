@@ -117,7 +117,11 @@ test.describe("OpkgTun tunnels", () => {
     await tunnels.addLink("tunnel1", "vless://u@h.example:443?security=tls#Solo");
     await tunnels.save.click();
     await expect(page.getByText("Saved", { exact: true })).toBeVisible();
-    expect(daemon.puts[0].tunnels[1].device).toBe("opkgtun5");
+    expect(daemon.puts[0].tunnels[1]).toMatchObject({
+      device: "opkgtun5",
+      opkgHealth: false,
+      opkgHealthDelay: 30,
+    });
     await expect(card.getByRole("textbox", { name: "Device number" })).toHaveCount(0);
     await expect(card.locator("[data-router-hint]")).toHaveCount(0);
   });

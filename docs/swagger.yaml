@@ -338,10 +338,7 @@ definitions:
           interfaces of a list and, through each node, the nodes of a
           tunnel, which restart when it changes. app.check.serviceInterval
           (live, seconds, 300 to 86400, 300 by default) is how often a
-          group's check URL is asked. app.check.opkgHealth (live, boolean,
-          true by default) sets the initial opkgHealth for new OpkgTun
-          tunnels. Changing it does not reconfigure running tunnels or
-          their checks. app.dnsProxy.groupTimeout (live,
+          group's check URL is asked. app.dnsProxy.groupTimeout (live,
           milliseconds, 300 to 5000, 1000 by default) is the most a group's
           DNS is waited for; a save that carries app.dnsProxy.timeout or
           app.dnsProxy.groupTimeout is a 400 with field app.dnsProxy.timeout
@@ -364,7 +361,6 @@ definitions:
           app.check.interval: 30
           app.check.timeout: 5
           app.check.serviceInterval: 300
-          app.check.opkgHealth: true
           app.autolist.enabled: false
           app.autolist.group: ""
           app.autolist.mode: candidates
@@ -2434,22 +2430,35 @@ definitions:
           type: string
         type: array
       opkgHealth:
-        description: 'opkgtun<N> only (400 otherwise). With routerPolicies on, mark OpkgTun unavailable and
-          withdraw its default route when no nodes are available, the uplink cannot be set up, or the child is
-          in backoff or has a bad configuration. An active node restores availability. This does not disable the
-          tunnel or change its checks. Ignored for desync and while routerPolicies is off. If omitted on PUT,
-          keep the value for the same tunnel id or use app.check.opkgHealth for a new OpkgTun. Null is not a
-          valid value. Existing tunnels in YAML without this key use true, independent of the creation default.'
-        example: true
+        description: 'opkgtun<N> only. With routerPolicies on and desync off, firc withdraws only the default
+          route through this tunnel after opkgHealthDelay seconds without an active node. The whole period
+          must be uninterrupted and includes waiting for nodes, no uplink, backoff and bad_config. The route
+          returns after an active node has been running for 5 seconds. These temporary changes neither switch
+          OpkgTun up or down nor request a router configuration save. Both fields are kept when routerPolicies
+          is off or desync is on. Changing either field does not restart tunvless. Omitted on PUT: keep the
+          value for the same tunnel id. New tunnels and old YAML files without this field use false.
+          A non-boolean value (including null) or a non-OpkgTun device returns 400.'
+        default: false
+        example: false
         type: boolean
+      opkgHealthDelay:
+        description: 'opkgtun<N> only. Whole seconds without an active node before opkgHealth withdraws the
+          default route. Zero withdraws it immediately. Omitted on PUT: keep the value for the same tunnel id.
+          New tunnels and old YAML files without this field use 30. In tunnels.yaml use a duration such as 30s
+          or 0s. Null, a non-integer, a value outside 0..3600 or a non-OpkgTun device returns 400.'
+        default: 30
+        minimum: 0
+        maximum: 3600
+        example: 30
+        type: integer
       routerPolicies:
         description: 'opkgtun<N> only (refused with 400 otherwise): firc gives OpkgTun<N> ip global (auto, the lowest
           priority; a priority set in the router is kept, and one that makes it the main route turns this off). Once
           the tunnel has been enabled and up for 5 seconds it also gets a default route through it, so the router''s
           own policies can use it. A route that has stood 5 seconds with no main default through the tunnel stays
-          while the link is down; a newer one is taken back. Which policies do is set in the router; turning this off,
-          deleting the tunnel or changing its device drops OpkgTun<N> from them. Not part of what tunvless runs with,
-          so a flip restarts nothing. Default false'
+          while the link is down unless opkgHealth withdraws it; a newer one is taken back. The router selects
+          the policies. Turning this off, deleting the tunnel or changing its device drops OpkgTun<N> from them.
+          Not part of what tunvless runs with, so a flip restarts nothing. Default false'
         example: false
         type: boolean
       select:

@@ -2391,61 +2391,6 @@ TEST a_refused_global_sends_no_route(void)
     PASS();
 }
 
-/* A refused health write must not hold the spawn gate or leave a stale route. */
-TEST refused_health_down_still_withdraws_the_route(void)
-{
-    fake_t *f = fake_new();
-    add(f->lists, &f->n_lists, ok(global3(8191)));
-    routes(f, "with", "without", NULL);
-    add(f->posts, &f->n_posts, ok(fx("create-index-too-large.json")));
-    add(f->posts, &f->n_posts, ok(fx("route-off.json")));
-    f->devs[f->n_devs++] = true;
-    fake_start(f);
-    firc_opkgtun_want_t w = pol3(true, false, 0);
-    w.up = false;
-    w.health_down = true;
-    want1(f, w);
-    fake_go(f);
-    ASSERT(fake_settle(f));
-    firc_opkgtun_seen_t s = seen_of(f);
-    ASSERT_EQ(FIRC_OPKG_READY, s.state);
-    ASSERT_EQ(FIRC_OPKG_POL_FAILED, s.policies);
-    ASSERT(s.pol_error[0] != '\0');
-    ASSERT_FALSE(s.toggled);
-    ASSERT_EQ(1, count(f, NOROUTE3));
-    ASSERT_EQ(2u, s.route_reads);
-    ASSERT_FALSE(s.route);
-    fake_end(f);
-    PASS();
-}
-
-/* A successful POST is not proof of DOWN: check the resulting router record. */
-TEST an_ignored_health_write_is_retried_as_a_policy_error(void)
-{
-    fake_t *f = fake_new();
-    add(f->lists, &f->n_lists, ok(global3(8191)));
-    add(f->lists, &f->n_lists, ok(global3(8191)));
-    routes(f, "without", NULL, NULL);
-    add(f->posts, &f->n_posts, ok(fx("configure-up-only.json")));
-    f->devs[f->n_devs++] = true;
-    fake_start(f);
-    firc_opkgtun_want_t w = pol3(true, false, 0);
-    w.up = false;
-    w.health_down = true;
-    want1(f, w);
-    fake_go(f);
-    ASSERT(fake_settle(f));
-    firc_opkgtun_seen_t s = seen_of(f);
-    ASSERT_EQ(FIRC_OPKG_READY, s.state);
-    ASSERT_EQ(FIRC_OPKG_POL_FAILED, s.policies);
-    ASSERT_STR_EQ("the router kept OpkgTun3 up", s.pol_error);
-    ASSERT_FALSE(s.toggled);
-    ASSERT_EQ(1u, s.route_reads);
-    ASSERT_EQ(3, count(f, "L"));
-    fake_end(f);
-    PASS();
-}
-
 /* catches: a policies failure that fails the record, so the spawn gate would hold the tunnel */
 TEST a_policies_failure_keeps_the_tunnel_running(void)
 {
@@ -3115,6 +3060,81 @@ TEST a_line_found_after_a_dirty_start_counts_as_an_add(void)
     PASS();
 }
 
+TEST temporary_route_restoration_survives_a_description_edit(void)
+{
+    fake_t *f = fake_new();
+    static const int idx[] = {0};
+    const char *desc = "firc:t1 PRAW-2";
+    add(f->lists, &f->n_lists, ok(global3(8191)));
+    add(f->lists, &f->n_lists, ok(global3(8191)));
+    add(f->lists, &f->n_lists, ok(global_desc3(desc)));
+    add(f->lists, &f->n_lists, ok(global_desc3(desc)));
+    routes(f, "with", "without", "without");
+    routes(f, "without", "with", NULL);
+    add(f->posts, &f->n_posts, ok(fx("route-off.json")));
+    add(f->posts, &f->n_posts, ok(pick("configure-ok.json", idx, 1)));
+    add(f->posts, &f->n_posts, ok(strdup(SAVE_OK)));
+    add(f->posts, &f->n_posts, ok(fx("route-on.json")));
+    add(f->posts, &f->n_posts, ok(strdup(SAVE_OK)));
+    for (int i = 0; i < 3; i++) { f->devs[f->n_devs++] = true; }
+    fake_start(f);
+    firc_opkgtun_want_t w = pol3(true, false, 0);
+    w.temporary_route = true;
+    want1(f, w);
+    fake_go(f);
+    ASSERT(reach(f, "DEV opkgtun3", 1));
+    ASSERT_FALSE(seen_of(f).route);
+    snprintf(w.desc, sizeof w.desc, "%s", desc);
+    want1(f, w);
+    ASSERT(reach(f, SAVE, 1));
+    ASSERT_EQ(1, count(f, "INTENT dirty"));
+    want1(f, desc3(desc, 0));
+    ASSERT(reach(f, "DEV opkgtun3", 3));
+    ASSERT(seen_of(f).route);
+    want1(f, desc3(desc, 1));
+    ASSERT(fake_settle(f));
+    ASSERT_EQ(1, count(f, "INTENT dirty"));
+    ASSERT_EQ(1, count(f, SAVE));
+    fake_end(f);
+    PASS();
+}
+
+TEST temporary_route_changes_do_not_save_router_settings(void)
+{
+    fake_t *f = fake_new();
+    add(f->lists, &f->n_lists, ok(global3(8191)));
+    add(f->lists, &f->n_lists, ok(global3(8191)));
+    routes(f, "with", "without", "without");
+    add(f->routes, &f->n_routes, ok(renamed("rc-route-with.json", "OpkgTun3")));
+    add(f->posts, &f->n_posts, ok(fx("route-off.json")));
+    add(f->posts, &f->n_posts, ok(fx("route-on.json")));
+    f->devs[f->n_devs++] = true;
+    f->devs[f->n_devs++] = true;
+    fake_start(f);
+    firc_opkgtun_want_t w = pol3(true, false, 0);
+    w.temporary_route = true;
+    want1(f, w);
+    fake_go(f);
+    ASSERT(reach(f, "DEV opkgtun3", 1));
+    ASSERT(fake_settle(f));
+    ASSERT_FALSE(seen_of(f).route);
+    w = pol3(true, true, 0);
+    want1(f, w);
+    ASSERT(reach(f, "DEV opkgtun3", 2));
+    ASSERT(seen_of(f).route);
+    ASSERT_EQ(1u, seen_of(f).route_adds);
+    w.checked = 1;
+    want1(f, w);
+    ASSERT(fake_settle(f));
+    ASSERT_EQ(1, count(f, NOROUTE3));
+    ASSERT_EQ(1, count(f, ROUTE3));
+    ASSERT_EQ(0, count(f, "INTENT dirty"));
+    ASSERT_EQ(0, count(f, SAVE));
+    ASSERT(seen_of(f).saved);
+    fake_end(f);
+    PASS();
+}
+
 /* catches: the switch off trusting a route state it never read, so a line left without global outlives a restart */
 TEST an_orphan_route_with_the_switch_off_is_removed_once(void)
 {
@@ -3256,9 +3276,9 @@ int main(int argc, char **argv)
     RUN_TEST(policies_on_reads_global_back_before_the_route);
     RUN_TEST(the_global_item_is_auto);
     RUN_TEST(a_refused_global_sends_no_route);
-    RUN_TEST(refused_health_down_still_withdraws_the_route);
-    RUN_TEST(an_ignored_health_write_is_retried_as_a_policy_error);
     RUN_TEST(a_policies_failure_keeps_the_tunnel_running);
+    RUN_TEST(temporary_route_restoration_survives_a_description_edit);
+    RUN_TEST(temporary_route_changes_do_not_save_router_settings);
     RUN_TEST(a_route_without_global_is_removed);
     RUN_TEST(a_kept_route_is_read_and_left_in_place);
     RUN_TEST(dropping_keep_removes_the_kept_route);

@@ -498,7 +498,6 @@ static firc_err_t load_app(yaml_document_t *doc, node_t *app,
         GET_OR_FAIL(get_duration(map_get(doc, cn, "interval"), &c->check.interval, &err));
         GET_OR_FAIL(get_duration(map_get(doc, cn, "timeout"), &c->check.timeout, &err));
         GET_OR_FAIL(get_duration(map_get(doc, cn, "serviceInterval"), &c->check.service_interval, &err));
-        GET_OR_FAIL(get_bool(map_get(doc, cn, "opkgHealth"), &c->check.opkg_health, &err));
     }
     node_t *al = map_get(doc, app, "autolist");
     if (al != NULL && !node_is_null(al)) {

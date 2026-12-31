@@ -2,6 +2,7 @@
   import Switch from "../../../components/ui/Switch.svelte";
   import { t } from "../../../data/locale.svelte";
   import type { TunnelsStore } from "../tunnels.svelte";
+  import OpkgHealthRow from "./OpkgHealthRow.svelte";
 
   import { policiesLeaving, routerName } from "../tunnel-editor";
   import type { ClientTunnel } from "../tunnels-data";
@@ -48,4 +49,5 @@
       />
     </div>
   </div>
+  <OpkgHealthRow {store} bind:tunnel />
 {/if}
