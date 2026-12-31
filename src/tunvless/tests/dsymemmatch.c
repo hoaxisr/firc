@@ -2992,6 +2992,52 @@ static void the_warm_up_that_won_on_one_node_leads_on_the_next(void) {
     dsymem_free(m);
 }
 
+static void what_opened_one_video_node_leads_on_the_next(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    static const char next[] = "rr2---sn-y.googlevideo.com";
+    feed(m, "rutracker.org", 7, 1, 0, 10);
+    feed(m, VIDEO, 5, 1, 0, 10);
+    check_rank("next node: the winner, the warm-up, the cuts, what won on other sites", m, next,
+               (uint8_t[]){5, WARM, ZEROS, CUT, 7, 0}, 6, 11);
+    feed(m, "rr3---sn-z.googlevideo.com", 9, 1, 0, 12);
+    feed(m, "rr3---sn-z.googlevideo.com", 9, 1, 0, 13);
+    check_rank("next node: two winners, the better one first", m, next, (uint8_t[]){9, WARM, 5, ZEROS, CUT}, 5, 14);
+    feed(m, next, 9, 0, 0, 15);
+    check_rank("next node: what lost here does not lead", m, next, (uint8_t[]){5, WARM, ZEROS, CUT}, 4, 16);
+    dsymem_froze(m, DSY_TCP, "rr4---sn-w.googlevideo.com", 5, 17);
+    check_rank("next node: what froze nearby does not lead", m, next, (uint8_t[]){ZEROS, WARM, CUT, 7, 0}, 5, 18);
+    dsymem_clear(m);
+    feed(m, VIDEO, 5, 1, 0, 10);
+    check_rank("next node: a win of two days ago does not lead", m, next, (uint8_t[]){ZEROS, WARM, CUT, 0}, 4, 10 + 2 * DSYMEM_TTL_S);
+    dsymem_free(m);
+}
+
+static void a_win_that_no_longer_holds_here_does_not_lead(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, VIDEO, 5, 1, 0, 10);
+    feed(m, VIDEO, 5, 0, 0, 11);
+    check_rank("lost here after a win: the bundled ones first", m, VIDEO, (uint8_t[]){ZEROS, WARM, CUT, 0, OOB}, 5, 12);
+    check_rank("lost here after a win: the next node still starts with it", m, "rr2---sn-y.googlevideo.com",
+               (uint8_t[]){5, WARM, ZEROS, CUT}, 4, 12);
+    dsymem_free(m);
+}
+
+static void own_strategies_keep_their_places_on_video_nodes(void) {
+    users(1);
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "rr3---sn-z.googlevideo.com", 5, 1, 0, 10);
+    feed(m, VIDEO, 0, 0, 0, 10);
+    check_rank("video: an untried own one leads where the plain hello lost", m, VIDEO, (uint8_t[]){66, WARM, 5}, 3, 11);
+    uint8_t key[DSY_USER_MAX];
+    memset(key, DSY_ORDER_BELOW, sizeof key);
+    dsymem_set_order(m, key);
+    feed(m, "rr3---sn-z.googlevideo.com", 66, 1, 0, 12);
+    check_rank("video: one placed below stays there after a win on another node", m, "rr4---sn-w.googlevideo.com",
+               (uint8_t[]){5, WARM, ZEROS, CUT, 0, OOB}, 6, 13);
+    dsymem_free(m);
+    users(0);
+}
+
 static void a_frozen_win_is_no_longer_learned(void) {
     struct dsy_mem *m = dsymem_new(0);
     uint8_t v[DSY_MEM_MAX];
@@ -3526,6 +3572,9 @@ int main(void) {
     a_video_name_moves_past_the_cuts_that_lost();
     what_opened_the_site_leads_over_what_opens_many_others();
     the_warm_up_that_won_on_one_node_leads_on_the_next();
+    what_opened_one_video_node_leads_on_the_next();
+    a_win_that_no_longer_holds_here_does_not_lead();
+    own_strategies_keep_their_places_on_video_nodes();
     a_frozen_win_is_no_longer_learned();
     a_freeze_warns_the_neighbours();
     a_freeze_is_forgiven_after_a_day();

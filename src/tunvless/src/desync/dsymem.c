@@ -605,14 +605,35 @@ static void lift(uint8_t *all, int n, int id, int to) {
     all[to] = (uint8_t)id;
 }
 
+static double host_score(const struct slot *sl) {
+    return ((double)sl->s + 1.0) / ((double)sl->n + 2.0) - sl->ewma / 1e7;
+}
+
+static int other_nodes_first(struct dsy_mem *m, const struct keys *ks, const struct entry *he, const uint8_t *tier,
+                             uint8_t *all, int n, int to, uint64_t now_s) {
+    const struct entry *e = ks->n == LEVELS ? find(m, ks->k[1], fnv(ks->k[1])) : NULL;
+    for (int best = 0; e && !expired(e, now_s) && best >= 0;) {
+        best = -1;
+        for (int i = to; i < n; i++) {
+            const struct slot *sl = &e->slot[all[i]];
+            if (sl->s == 0 || tier[all[i]] == TIER_FROZEN || tier[all[i]] == TIER_BELOW) continue;
+            if (he && he->slot[all[i]].n > 0) continue;
+            if (best < 0 || host_score(sl) > host_score(&e->slot[best])) best = all[i];
+        }
+        if (best >= 0) lift(all, n, best, to++);
+    }
+    return to;
+}
+
 static void video_first(struct dsy_mem *m, const struct keys *ks, const struct entry *he, const uint8_t *tier, int own,
                         uint8_t *all, int n, uint64_t now_s) {
     static const uint8_t early[] = {CUT_SLOT, ZEROS_SLOT};
-    int won = 0, above = 1;
+    int won = 0, above = 1, placed = 0;
     while (won < n && (all[won] == WARM_SLOT || known_win(m, ks, all[won], now_s))) won++;
     for (int i = 0; i < n; i++)
-        if (tier[all[i]] == TIER_UNTRIED_OWN) above = i + 1;
-    for (size_t i = 0; above == 1 && i < sizeof early; i++)
+        if (tier[all[i]] == TIER_UNTRIED_OWN) above = i + 1, placed = 1;
+    if (!placed) won = other_nodes_first(m, ks, he, tier, all, n, won, now_s);
+    for (size_t i = 0; !placed && i < sizeof early; i++)
         if (tier[early[i]] != TIER_FROZEN && !(he && he->slot[early[i]].n > 0)) lift(all, n, early[i], won);
     if (tier[WARM_SLOT] != TIER_FROZEN && !(he && he->slot[WARM_SLOT].n > 0)) lift(all, n, WARM_SLOT, own ? 1 : above);
 }
@@ -672,10 +693,6 @@ int dsymem_rank(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t *o
     if (n > cap) n = cap;
     memcpy(order, all, (size_t)n);
     return n;
-}
-
-static double host_score(const struct slot *sl) {
-    return ((double)sl->s + 1.0) / ((double)sl->n + 2.0) - sl->ewma / 1e7;
 }
 
 int dsymem_learned(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint64_t now_s, uint8_t *id) {
