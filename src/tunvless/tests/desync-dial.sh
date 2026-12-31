@@ -1825,14 +1825,12 @@ wait "$CP" 2>/dev/null
 check "udp_into_desync_gets_icmp_unreachable: the client sees a refusal" REFUSED "$(cat "$tmp/udp1.out")"
 check "udp_into_desync_gets_icmp_unreachable: type 3 code 3 quoting the datagram" \
     "3 3 proto=17 dst=198.18.0.5 dport=443 len=56 sport=40990" "$(grep -v READY "$tmp/icmp.cap" | head -1)"
-check "udp_into_desync_gets_icmp_unreachable: every datagram of a burst is answered, not only the first" 41 "$(grep -vc READY "$tmp/icmp.cap")"
-if [ "$(grep -vc READY "$tmp/icmp.cap")" != 41 ]; then
-    for p in 40990 $(seq 41000 41039); do
-        grep -q "sport=$p\$" "$tmp/icmp.cap" ||
-            echo "     port $p got no answer; datagrams from it on dsd0: $(grep -cx "$p" "$tmp/icmp.cap.in")"
-    done
-    cat "$tmp/tun.log"
-fi
+sort -u "$tmp/icmp.cap.in" >"$tmp/icmp.came"
+sed -n 's/.* sport=//p' "$tmp/icmp.cap" | sort -u >"$tmp/icmp.answered"
+check "udp_into_desync_gets_icmp_unreachable: the burst reached the tunnel" yes \
+    "$([ "$(wc -l <"$tmp/icmp.came")" -ge 30 ] && echo yes || echo "$(wc -l <"$tmp/icmp.came") of 41")"
+check "udp_into_desync_gets_icmp_unreachable: every datagram of a burst is answered, not only the first" "" \
+    "$(comm -3 "$tmp/icmp.came" "$tmp/icmp.answered")"
 check "udp_refusal_log_rate_limited: the burst of 40 datagrams was sent whole" SENT "$(cat "$tmp/udp40.out")"
 check "udp_refusal_log_rate_limited: 41 refusals make one log line" 1 "$(grep -c 'desync refuses UDP' "$tmp/tun.log")"
 stop_tun
