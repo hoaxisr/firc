@@ -1816,8 +1816,8 @@ static void t_hy2_xray(void) {
     check("an_xray_hysteria_outbound_is_a_node: sni", "s.example", nodes[0].sni);
     check("an_xray_hysteria_outbound_is_a_node: obfs", "salamander", nodes[0].obfs);
     check("an_xray_hysteria_outbound_is_a_node: obfs_pw", "obfs1234", hs_s(nodes[0].obfs_pw));
-    check_n("an_xray_hysteria_outbound_is_a_node: up", 104, (long)nodes[0].up_mbps);
-    check_n("an_xray_hysteria_outbound_is_a_node: down", 52, (long)nodes[0].down_mbps);
+    check_n("an_xray_hysteria_outbound_is_a_node: up", 100, (long)nodes[0].up_mbps);
+    check_n("an_xray_hysteria_outbound_is_a_node: down", 50, (long)nodes[0].down_mbps);
     check("an_xray_hysteria_outbound_is_a_node: qp", "{\"brutalUp\":\"100 mbps\",\"brutalDown\":\"50 mbps\"}", hs_s(nodes[0].qp));
     check_n("an_xray_hysteria_outbound_is_a_node: fm", 1, nodes[0].fm == NULL);
     check("an_xray_hysteria_outbound_is_a_node: ports", "", nodes[0].ports);
@@ -1889,21 +1889,21 @@ static void t_hy2_xray(void) {
     static const char *const usable[] = {
         HXOK(SAL(",\"packetSize\":0")), HXOK(SAL(",\"packetSize\":\"0\"")), HXOK(SAL("")), HXOK("null"),
         HXOK("{\"udp\":[]}"), HXOK("{\"udp\":null,\"quicParams\":null}"), HXOK("{\"quicParams\":{}}"),
-        HXOK("{\"quicParams\":{\"brutalUp\":\"\",\"brutalDown\":\"512 kbps\"}}"),
+        HXOK("{\"quicParams\":{\"brutalUp\":\"\",\"brutalDown\":\"525 kbps\"}}"),
     };
     for (size_t i = 0; i < sizeof usable / sizeof *usable; i++)
         hs_usable("xray_hysteria_refusals_are_named: a usable form stays usable", usable[i]);
 
     static const struct { const char *rate; unsigned mbps; } rate[] = {
-        { "100 mbps", 104 }, { "50 mbps", 52 }, { "1 gbps", 1073 }, { "1mbps", 1 }, { "8 MB", 8 }, { "512 kbps", 0 },
-        { "1.5 mbps", 1 }, { "1 tbps", 0 }, { "10 gbps", 10737 }, { "524288", 0 }, { "  100 Mbps ", 104 },
+        { "100 mbps", 100 }, { "50 mbps", 50 }, { "1 gbps", 1000 }, { "1mbps", 1 }, { "8 MB", 8 }, { "525 kbps", 0 },
+        { "1.5 mbps", 1 }, { "1 tbps", 0 }, { "10 gbps", 10000 }, { "524288", 0 }, { "  100 Mbps ", 100 },
     };
     for (size_t i = 0; i < sizeof rate / sizeof *rate; i++) {
         char js[600];
         snprintf(js, sizeof js, HXOK("{\"quicParams\":{\"brutalUp\":\"%s\"}}"), rate[i].rate);
         n = hs_parse(js, nodes, &st);
-        check_n("brutal_rates_are_1024_based_bytes_turned_into_decimal_mbps: count", 1, (long)n);
-        check_n("brutal_rates_are_1024_based_bytes_turned_into_decimal_mbps: up", rate[i].mbps, (long)nodes[0].up_mbps);
+        check_n("brutal_rates_are_decimal: count", 1, (long)n);
+        check_n("brutal_rates_are_decimal: up", rate[i].mbps, (long)nodes[0].up_mbps);
     }
 
     static const struct { const char *settings; const char *ports; unsigned from, to; const char *why; unsigned mode, port; } hop[] = {
@@ -2504,8 +2504,8 @@ static void t_qp_all(void) {
                    "\"disablePathMTUDiscovery\":true,\"futureKey\":{\"a\":1}}", &q, w, sizeof w);
     check_n("quic_params_are_read_as_xray_reads_them: rc", 0, rc);
     check_n("quic_params_are_read_as_xray_reads_them: cc", HY2_CC_FORCE, q.cc);
-    check_n("quic_params_are_read_as_xray_reads_them: up", 13107200, (long)q.up_bps);
-    check_n("quic_params_are_read_as_xray_reads_them: down", 6553600, (long)q.down_bps);
+    check_n("quic_params_are_read_as_xray_reads_them: up", 12500000, (long)q.up_bps);
+    check_n("quic_params_are_read_as_xray_reads_them: down", 6250000, (long)q.down_bps);
     check_n("quic_params_are_read_as_xray_reads_them: loss", 1, q.no_loss_comp);
     check_n("quic_params_are_read_as_xray_reads_them: init stream", 1048576, (long)q.init_stream_win);
     check_n("quic_params_are_read_as_xray_reads_them: max stream", 4194304, (long)q.max_stream_win);
@@ -2570,16 +2570,17 @@ static void t_qp_all(void) {
         "{\"initStreamReceiveWindow\":16384}", "{\"maxStreamReceiveWindow\":16384}",
         "{\"initConnectionReceiveWindow\":16384}", "{\"maxConnectionReceiveWindow\":16384}",
         "{\"maxIdleTimeout\":4}", "{\"maxIdleTimeout\":120}", "{\"keepAlivePeriod\":2}", "{\"keepAlivePeriod\":60}",
-        "{\"maxIncomingStreams\":8}", "{\"brutalUp\":\"512 kbps\"}", "{\"congestion\":\"force-brutal\",\"brutalUp\":\"1 mbps\"}",
+        "{\"maxIncomingStreams\":8}", "{\"brutalUp\":\"525 kbps\"}", "{\"congestion\":\"force-brutal\",\"brutalUp\":\"1 mbps\"}",
         "{\"brutalUp\":\"\"}", "{\"bbrProfile\":\"Standard\"}", "{\"brutalDown\":null,\"debug\":null}",
     };
     for (size_t i = 0; i < sizeof okq / sizeof *okq; i++) qp_ok("xray_refusals_keep_xrays_words: accepted", okq[i]);
-    rc = qp_rc("{\"brutalUp\":\"512 kbps\"}", &q, w, sizeof w);
-    check_n("xray_refusals_keep_xrays_words: 512 kbps", 65536, (long)q.up_bps);
+    rc = qp_rc("{\"brutalUp\":\"525 kbps\"}", &q, w, sizeof w);
+    check_n("xray_refusals_keep_xrays_words: 525 kbps", 65625, (long)q.up_bps);
+    qp_refused("xray_refusals_keep_xrays_words", "{\"brutalUp\":\"512 kbps\"}", "BrutalUp must be at least 65536 bytes per second");
 
     rc = qp_rc("{\"BRUTALUP\":\"100 mbps\"}", &q, w, sizeof w);
     check_n("the_decoder_rules_come_first: case rc", 0, rc);
-    check_n("the_decoder_rules_come_first: case up", 13107200, (long)q.up_bps);
+    check_n("the_decoder_rules_come_first: case up", 12500000, (long)q.up_bps);
     rc = qp_rc("{\"maxIdleTimeout\":10,\"maxIdleTimeout\":60}", &q, w, sizeof w);
     check_n("the_decoder_rules_come_first: duplicate", 60, (long)q.idle_s);
     rc = qp_rc("{\"maxIdleTimeout\":60,\"maxIdleTimeout\":10}", &q, w, sizeof w);
@@ -2603,7 +2604,7 @@ static void t_qp_all(void) {
         snprintf(js, sizeof js, "{\"brutalUp\":\"100 mbps%*s\"}", 119, "");
         rc = qp_rc(js, &q, w, sizeof w);
         check_n("string_values_not_held_whole_are_refused: 127 bytes held", 0, rc);
-        check_n("string_values_not_held_whole_are_refused: 127 bytes up", 13107200, (long)q.up_bps);
+        check_n("string_values_not_held_whole_are_refused: 127 bytes up", 12500000, (long)q.up_bps);
         snprintf(js, sizeof js, "{\"brutalUp\":\"100 mbps%*s\"}", 120, "");
         qp_refused("string_values_not_held_whole_are_refused: 128 bytes", js, "quicParams: brutalUp is too long");
     }
@@ -2617,10 +2618,10 @@ static void t_qp_all(void) {
     qp_refused("string_values_not_held_whole_are_refused", "{\"bbrProfile\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}", "quicParams: bbrProfile is too long");
     rc = qp_rc("{\"brutalUp\":\"100 mbps\",\"brutalUp\\u0000x\":\"1\",\"debug\\u0000\":\"yes\"}", &q, w, sizeof w);
     check_n("a_key_holding_a_nul_is_unknown: rc", 0, rc);
-    check_n("a_key_holding_a_nul_is_unknown: up", 13107200, (long)q.up_bps);
+    check_n("a_key_holding_a_nul_is_unknown: up", 12500000, (long)q.up_bps);
     rc = qp_rc("{\"brutalUp\":\"100 mbps\",\"brutalUp\\u0000\":\"1 mbps\"}", &q, w, sizeof w);
     check_n("a_key_holding_a_nul_is_unknown: real key rc", 0, rc);
-    check_n("a_key_holding_a_nul_is_unknown: the real key's value stays", 13107200, (long)q.up_bps);
+    check_n("a_key_holding_a_nul_is_unknown: the real key's value stays", 12500000, (long)q.up_bps);
     rc = qp_rc("{\"congestion\":\"b\\u0000\",\"congestion\":\"reno\"}", &q, w, sizeof w);
     check_n("the_last_value_wins_after_a_flagged_one: rc", 0, rc);
     check_n("the_last_value_wins_after_a_flagged_one: reno", HY2_CC_RENO, q.cc);
@@ -2633,8 +2634,8 @@ static void t_qp_node(void) {
     size_t n = hs_parse(HXOK("{\"quicParams\":{\"brutalUp\":\"100 mbps\"}}"), nodes, &st);
     check_n("a_node_keeps_xrays_exact_rates: xray count", 1, (long)n);
     hy2_node_qp(&nodes[0], &q);
-    check_n("a_node_keeps_xrays_exact_rates: xray up", 13107200, (long)q.up_bps);
-    check_n("a_node_keeps_xrays_exact_rates: xray up_mbps", 104, (long)nodes[0].up_mbps);
+    check_n("a_node_keeps_xrays_exact_rates: xray up", 12500000, (long)q.up_bps);
+    check_n("a_node_keeps_xrays_exact_rates: xray up_mbps", 100, (long)nodes[0].up_mbps);
     check_n("a_node_keeps_xrays_exact_rates: xray down", 0, (long)q.down_bps);
 
     struct vless_node ln;
@@ -2650,7 +2651,7 @@ static void t_qp_node(void) {
     rc = vless_parse_url("hysteria2://pw@h:443?upmbps=5&qp=%7B%22brutalUp%22%3A%22100%20mbps%22%7D", &ln);
     check_n("a_node_keeps_xrays_exact_rates: qp rc", 0, rc);
     hy2_node_qp(&ln, &q);
-    check_n("a_node_keeps_xrays_exact_rates: qp wins up", 13107200, (long)q.up_bps);
+    check_n("a_node_keeps_xrays_exact_rates: qp wins up", 12500000, (long)q.up_bps);
     memset(&ln, 0, sizeof ln);
     rc = vless_parse_url("hysteria2://pw@h:443?downmbps=8&qp=%7B%22congestion%22%3A%22bbr%22%7D", &ln);
     hy2_node_qp(&ln, &q);

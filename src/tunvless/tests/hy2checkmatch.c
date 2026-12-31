@@ -1112,7 +1112,7 @@ static void rx_header_round(const char *tag, const char *qp, unsigned down_mbps,
 
 static void the_node_asks_for_its_down_rate(void) {
     rx_header_round("link", NULL, 40, "5000000");
-    rx_header_round("brutalDown", "{\"brutalDown\":\"50 mbps\"}", 0, "6553600");
+    rx_header_round("brutalDown", "{\"brutalDown\":\"50 mbps\"}", 0, "6250000");
     rx_header_round("none", NULL, 0, "0");
 }
 
@@ -1213,10 +1213,10 @@ static void bbr_profiles_reach_the_connection_config(void) {
 static void the_node_hands_its_controller_to_the_session(void) {
     cc_check(NULL, 0, HY2_CC_AUTO, 0, 0, QC_CC_BBR, 0);
     cc_check(NULL, 100, HY2_CC_AUTO, 12500000, 0, QC_CC_BBR, 0);
-    cc_check("{\"congestion\":\"reno\",\"brutalUp\":\"100 mbps\"}", 0, HY2_CC_RENO, 13107200, 0, QC_CC_RENO, 0);
+    cc_check("{\"congestion\":\"reno\",\"brutalUp\":\"100 mbps\"}", 0, HY2_CC_RENO, 12500000, 0, QC_CC_RENO, 0);
     cc_check("{\"congestion\":\"bbr\"}", 0, HY2_CC_BBR, 0, 0, QC_CC_BBR, 0);
     cc_check("{\"congestion\":\"force-brutal\",\"brutalUp\":\"50 mbps\",\"brutalDisableLossCompensation\":true}", 0,
-             HY2_CC_FORCE, 6553600, 1, QC_CC_BBR, 0);
+             HY2_CC_FORCE, 6250000, 1, QC_CC_BBR, 0);
     cc_check("{\"maxConnectionReceiveWindow\":67108864,\"maxIdleTimeout\":60,\"initStreamReceiveWindow\":1048576}", 0,
              HY2_CC_AUTO, 0, 0, QC_CC_BBR, 1 | 16);
     cc_check("{" NP "\"maxIdleTimeout\":60}", 0, HY2_CC_AUTO, 0, 0, QC_CC_BBR, 0);

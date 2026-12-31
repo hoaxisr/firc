@@ -826,7 +826,7 @@ static void ready_line_round(const char *name, const char *shown, const char *qp
 
 static void a_ready_link_says_how_it_sends(void) {
     ready_line_round("N1", "N1", "{\"brutalUp\":\"100 mbps\",\"brutalDown\":\"50 mbps\",\"disableGSO\":true}", "10000000",
-                     "up brutal 10000000 B/s, down asked 6553600 B/s, " R_WIN_DEFAULT ", GSO off");
+                     "up brutal 10000000 B/s, down asked 6250000 B/s, " R_WIN_DEFAULT ", GSO off");
     ready_line_round("N1", "N1", "{\"initConnectionReceiveWindow\":1048576}", NULL,
                      R_BBR_DEFAULT ", not applied: initConnectionReceiveWindow");
     ready_line_round("N1", "N1", "{\"maxStreamReceiveWindow\":1048576}", NULL,
@@ -840,7 +840,7 @@ static void a_ready_link_says_how_it_sends(void) {
     ready_line_round("N1", "N1", "{\"udpHop\":{\"ports\":\"abc\"}}", NULL, R_BBR_DEFAULT ", not applied: udpHop");
     ready_line_round("N1", "N1", "{\"udpHop\":{\"ports\":\"20000-20010\",\"interval\":9}}", NULL, R_BBR_DEFAULT);
     ready_line_round("N1", "N1", "{\"congestion\":\"reno\",\"brutalDown\":\"40 mbps\"}", NULL,
-                     "up reno, down asked 5242880 B/s, " R_WIN_DEFAULT ", GSO on");
+                     "up reno, down asked 5000000 B/s, " R_WIN_DEFAULT ", GSO on");
     ready_line_round("N1", "N1",
                      "{\"maxConnectionReceiveWindow\":67108864,\"debug\":true,\"maxIdleTimeout\":60,"
                      "\"initStreamReceiveWindow\":1048576,\"maxIncomingStreams\":64,\"bbrProfile\":\"aggressive\","

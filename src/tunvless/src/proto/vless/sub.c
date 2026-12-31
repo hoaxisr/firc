@@ -720,8 +720,8 @@ static int xray_bps(const char *s, uint64_t *bytes, char *why, size_t why_n) {
     const char *u = t + i;
     while (bps_space(*u)) u++;
     static const struct { const char *name[3]; double mul; } units[] = {
-        { { "", "b", "bps" }, 1 }, { { "k", "kb", "kbps" }, 1024 }, { { "m", "mb", "mbps" }, 1048576 },
-        { { "g", "gb", "gbps" }, 1073741824 }, { { "t", "tb", "tbps" }, 1099511627776.0 },
+        { { "", "b", "bps" }, 1 }, { { "k", "kb", "kbps" }, 1e3 }, { { "m", "mb", "mbps" }, 1e6 },
+        { { "g", "gb", "gbps" }, 1e9 }, { { "t", "tb", "tbps" }, 1e12 },
     };
     double mul = 0;
     for (size_t k = 0; k < sizeof units / sizeof *units && !mul; k++)

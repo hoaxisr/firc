@@ -426,7 +426,7 @@ static void cb_handshake(void *u) {
 static void cc_choose(struct hy2c *c, uint64_t rx) {
     uint64_t bps = 0;
     if (c->cc == HY2_CC_FORCE) bps = c->up_bps;
-    else if (c->cc == HY2_CC_AUTO && c->up_bps && rx) bps = c->up_bps < rx ? c->up_bps : rx;
+    else if (c->cc == HY2_CC_AUTO) bps = rx && rx < c->up_bps ? rx : c->up_bps;
     if (bps && qc_cc_brutal(c->q, bps, c->no_loss_comp) == 0) c->tx_bps = bps < QCB_BPS_MAX ? bps : QCB_BPS_MAX;
 }
 

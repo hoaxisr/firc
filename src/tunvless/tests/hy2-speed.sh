@@ -10,7 +10,7 @@ Measures tunvless's Hysteria2 client against Xray-core's own Hysteria2 client, o
 other, through one Xray server on a netem line (RTT 50 ms, 40 Mbit/s each way, a queue of 1000
 packets, loss on the data direction), and judges the rules printed at the start.
 
-  XRAY=<binary>        Xray-core 26.10.21 or later (default: xray in PATH)
+  XRAY=<binary>        Xray-core 26.12.22 or later (default: xray in PATH)
   TUNVLESS=<path>      the binary (default ./out/tunvless)
   HY2PROBE=<path>      the probe (default ./out/tests/hy2probe)
   CASES="..."          the cases to run, or as arguments (default: all)
@@ -48,8 +48,8 @@ command -v python3 >/dev/null 2>&1 || { echo "hy2-speed: SKIPPED — needs pytho
 command -v openssl >/dev/null 2>&1 || { echo "hy2-speed: SKIPPED — needs openssl. Not a failure."; exit 0; }
 [ -n "$XRAY" ] && [ -x "$XRAY" ] || { echo "hy2-speed: SKIPPED — no Xray-core (XRAY=/path/to/xray). Not a failure."; exit 0; }
 XV=$("$XRAY" version 2>/dev/null | awk 'NR == 1 { print $2 }')
-printf '%s\n' "$XV" | awk -F. '{ v = $1 * 10000 + $2 * 100 + $3; exit !(NF >= 3 && v >= 261021) }' ||
-    { echo "hy2-speed: SKIPPED — Xray $XV is older than 26.10.21. Not a failure."; exit 0; }
+printf '%s\n' "$XV" | awk -F. '{ v = $1 * 10000 + $2 * 100 + $3; exit !(NF >= 3 && v >= 261222) }' ||
+    { echo "hy2-speed: SKIPPED — Xray $XV is older than 26.12.22. Not a failure."; exit 0; }
 [ -x "$BIN" ] || { echo "hy2-speed: no binary $BIN (make)"; exit 2; }
 [ -x "$PROBE" ] || { echo "hy2-speed: no binary $PROBE (make out/tests/hy2probe)"; exit 2; }
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
@@ -118,7 +118,7 @@ hy2-speed: rules, fixed before the run (no number in them came from a run of our
   and at most 110 % of Xray's. Inside that band, a median under 95 % or over 105 % of Xray's is a finding to
   investigate; it fails nothing.
 - P2 Brutal sends at the node's rate, loss or not: in cc-brutal-low our median and Xray's are each at least
-  90 % and at most 110 % of 2,097,152 B/s at 0 %, 3 % and 15 % loss. A client on BBR would deliver about
+  90 % and at most 110 % of 2,000,000 B/s at 0 %, 3 % and 15 % loss. A client on BBR would deliver about
   4.8 MB/s there, about 230 %; a Brutal that does not make up for loss about 83 % at 15 %. An Xray median
   outside the band is a fault of the stand: the run ends without a verdict.
 - P3 a rate above the line: in cc-over-line our median is at least 85 % and at most 115 % of Xray's. The queue drops of each client are printed; a client with no queue drops in a cell where the other shows them is a finding to investigate; it fails nothing.
@@ -628,34 +628,29 @@ hop_srv() {
 for CASE in $CASES; do
     OQ=""; OURS_NODOWN=""; NODOWN_UP=""; SRV_CC=""; DIR=up; HOPP=""; COMPETE=""; FRESH=""; REC=""; LIM=1000; NRUNS=$RUNS
     case "$CASE" in
-    # shows the rate is the node's, loss or not: a client on BBR there fills the line, one without compensation falls short at 15 %
     cc-brutal-low)
         LOSSES="0 3 15"; SQ='"brutalDown":"40 mbps"'; CQ='"brutalUp":"16 mbps"'
-        OURS_UP="brutal 2097152 B/s, down asked nothing"; XCC=brutal
+        OURS_UP="brutal 2000000 B/s, down asked nothing"; XCC=brutal
         [ -z "$NV" ] || { OQ='"congestion":"bbr"'; OURS_UP="bbr standard, down asked nothing"; } ;;
-    # catches our Brutal sending at another rate than Xray's at the same node rate
     cc-brutal-up)
         LOSSES="0 1 3"; SQ='"brutalDown":"40 mbps"'; CQ='"brutalUp":"32 mbps"'
-        OURS_UP="brutal 4194304 B/s, down asked nothing"; XCC=brutal ;;
+        OURS_UP="brutal 4000000 B/s, down asked nothing"; XCC=brutal ;;
     # shows whether the BBR that ignores loss keeps up with Xray's BBR under loss
     cc-bbr-up)
         LOSSES="0 1 3"; SQ=""; CQ=""; OURS_UP="bbr standard, down asked nothing"; XCC=bbr ;;
-    # catches the asked down rate not reaching the server or our receiving side holding it back
     cc-brutal-down)
         LOSSES="0 3"; DIR=down; SQ='"brutalUp":"40 mbps"'; CQ='"brutalDown":"32 mbps"'
-        OURS_UP="bbr standard, down asked 4194304 B/s"; XCC=bbr; SRV_CC=brutal
+        OURS_UP="bbr standard, down asked 4000000 B/s"; XCC=bbr; SRV_CC=brutal
         OURS_NODOWN=1; NODOWN_UP="bbr standard, down asked nothing" ;;
-    # catches a rate above the line costing us more goodput than it costs Xray
     cc-over-line)
         LOSSES="0"; SQ='"brutalDown":"80 mbps"'; CQ='"brutalUp":"80 mbps"'
-        OURS_UP="brutal 10485760 B/s, down asked nothing"; XCC=brutal ;;
+        OURS_UP="brutal 10000000 B/s, down asked nothing"; XCC=brutal ;;
     # records Reno beside Xray's Reno
     cc-reno-up)
         LOSSES="1"; SQ=""; CQ='"congestion":"reno"'; OURS_UP="reno, down asked nothing"; XCC=reno ;;
-    # records Brutal on a node hopping its local and remote ports every 5 s beside Xray's own client with the same hops
     cc-hop-brutal)
         LOSSES="0 1"; SQ='"brutalDown":"40 mbps"'; CQ='"brutalUp":"32 mbps"'
-        OURS_UP="brutal 4194304 B/s, down asked nothing"; XCC=brutal; HOPP=20000-20009; REC=1 ;;
+        OURS_UP="brutal 4000000 B/s, down asked nothing"; XCC=brutal; HOPP=20000-20009; REC=1 ;;
     # records BBR on the same hopping node
     cc-hop-bbr)
         LOSSES="0 1"; SQ=""; CQ=""; OURS_UP="bbr standard, down asked nothing"; XCC=bbr; HOPP=20000-20009; REC=1 ;;
@@ -759,17 +754,17 @@ pair() {
 echo "hy2-speed: P1 (our median at least 90 % and at most 110 % of Xray's)"
 for l in 0 1 3; do pair cc-brutal-up $l 0.90 1.10 find; done
 for l in 0 3; do pair cc-brutal-down $l 0.90 1.10 find; done
-echo "hy2-speed: P2 (each median at least 90 % and at most 110 % of 2,097,152 B/s)"
+echo "hy2-speed: P2 (each median at least 90 % and at most 110 % of 2,000,000 B/s)"
 P2_0=""
 for l in 0 3 15; do
     ran cc-brutal-low || { echo "    cc-brutal-low $l %: not run"; continue; }
     for k in ours xray; do
         s=$(st cc-brutal-low $l $k); [ -n "$s" ] || { echo "    cc-brutal-low $l % $k: no numbers"; BAD=1; continue; }
         set -- $s
-        if awk -v a="$2" 'BEGIN { r = a / 2097152; exit !(r >= 0.90 && r <= 1.10) }'; then vr=holds; else vr=FAILS; BAD=1; fi
+        if awk -v a="$2" 'BEGIN { r = a / 2000000; exit !(r >= 0.90 && r <= 1.10) }'; then vr=holds; else vr=FAILS; BAD=1; fi
         [ "$l$k" != 0ours ] || P2_0=$vr
         [ "$k$vr" != xrayFAILS ] || NOV="${NOV}Xray's median in cc-brutal-low $l % is outside P2's band: a fault of the stand. "
-        echo "    cc-brutal-low $l % $k: $(mb "$2") MB/s = $(pct "$2" 2097152) % — $vr"
+        echo "    cc-brutal-low $l % $k: $(mb "$2") MB/s = $(pct "$2" 2000000) % — $vr"
     done
 done
 echo "hy2-speed: P3 (our median at least 85 % and at most 115 % of Xray's)"

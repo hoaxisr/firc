@@ -9,7 +9,7 @@ usage: sh tests/hy2.sh [-h]
 Runs hy2probe against Xray-core's own Hysteria2 inbound in network namespaces,
 then the same load through Xray's own client.
 
-  XRAY=<binary>     Xray-core 26.10.21 or later (default: xray in PATH)
+  XRAY=<binary>     Xray-core 26.12.22 or later (default: xray in PATH)
   HY2PROBE=<path>   the probe (default ./out/tests/hy2probe, make out/tests/hy2probe)
   CASES="..."       the cases to run (default: all)
   DUR=<seconds>     length of hy2-down and hy2-up (default 20)
@@ -41,8 +41,8 @@ command -v python3 >/dev/null 2>&1 || { echo "hy2: SKIPPED — needs python3. No
 command -v openssl >/dev/null 2>&1 || { echo "hy2: SKIPPED — needs openssl. Not a failure."; exit 0; }
 [ -n "$XRAY" ] && [ -x "$XRAY" ] || { echo "hy2: SKIPPED — no Xray-core (XRAY=/path/to/xray). Not a failure."; exit 0; }
 XV=$("$XRAY" version 2>/dev/null | awk 'NR == 1 { print $2 }')
-printf '%s\n' "$XV" | awk -F. '{ v = $1 * 10000 + $2 * 100 + $3; exit !(NF >= 3 && v >= 261021) }' ||
-    { echo "hy2: SKIPPED — Xray $XV is older than 26.10.21. Not a failure."; exit 0; }
+printf '%s\n' "$XV" | awk -F. '{ v = $1 * 10000 + $2 * 100 + $3; exit !(NF >= 3 && v >= 261222) }' ||
+    { echo "hy2: SKIPPED — Xray $XV is older than 26.12.22. Not a failure."; exit 0; }
 [ -x "$PROBE" ] || { echo "hy2: no binary $PROBE (make out/tests/hy2probe)"; exit 2; }
 PROBE="$(cd "$(dirname "$PROBE")" && pwd)/$(basename "$PROBE")"
 ip netns add "hy2-probe-$$" 2>/dev/null || { echo "hy2: SKIPPED — ip netns unavailable. Not a failure."; exit 0; }
@@ -304,7 +304,7 @@ run_case() {
     hy2-chacha)
         base 15 "--chacha auth"; ok0 " cipher 0x1303 " || return 1
         base 15 "--aes auth"; ok0 " cipher 0x1301 " ;;
-    hy2-rx) pr 15 --server "$S_IP:$P_RX" $CA auth; ok0 "^ready rx 13107200 " ;;
+    hy2-rx) pr 15 --server "$S_IP:$P_RX" $CA auth; ok0 "^ready rx 12500000 " ;;
     hy2-loss)
         r=0
         base 120 "tcp $TARGET:7000 4194304"; ok0 "^echoed 4194304 ok$" || r=1

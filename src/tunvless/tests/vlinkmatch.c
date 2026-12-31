@@ -549,7 +549,7 @@ static void t_hy2_fm_link(void) {
           "hysteria2://pw@h.example:443/?sni=s&qp=%7B%22initStreamReceiveWindow%22%3A8388608%7D" },
         { "a_hysteria2_link_takes_brutal_bandwidth_from_fm",
           "%7B%22quicParams%22%3A%7B%22brutalUp%22%3A%22100%20mbps%22%2C%22brutalDown%22%3A%22200%20mbps%22%7D%7D",
-          "hysteria2://pw@h.example:443/?sni=s&upmbps=104&downmbps=209"
+          "hysteria2://pw@h.example:443/?sni=s&upmbps=100&downmbps=200"
           "&qp=%7B%22brutalUp%22%3A%22100%20mbps%22%2C%22brutalDown%22%3A%22200%20mbps%22%7D" },
     };
     char url[1024];
