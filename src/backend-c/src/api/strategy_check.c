@@ -11,6 +11,7 @@
 #include "firc/stratcheck.h"
 #include "firc/tunnet.h"
 #include "firc/tstrat.h"
+#include "firc/tunproto.h"
 #include "groups_internal.h"
 #include "strategies_internal.h"
 
@@ -76,6 +77,39 @@ static bool read_pick(const cJSON *list, asked_t *a, firc_http_res_t *res)
     return true;
 }
 
+static bool is_quic(const char *id) { return strncmp(id, "quic:", 5) == 0; }
+
+static bool bundled(const char *id)
+{
+    return strcmp(id, "none") != 0 && strncmp(id, "user:", 5) != 0 && firc_dsy_strategy_ok(id, is_quic(id));
+}
+
+static bool read_builtin(const cJSON *list, firc_sc_strategy_t *out, asked_t *a, firc_http_res_t *res)
+{
+    int n = cJSON_IsArray(list) ? cJSON_GetArraySize(list) : 0;
+    if (n < 1 || n > FIRC_STRATCHECK_STRATEGIES) {
+        return refuse_value(res, "builtin is a list of 1 to 128 ids", "builtin");
+    }
+    const cJSON *one = NULL;
+    cJSON_ArrayForEach(one, list) {
+        if (!cJSON_IsString(one)) {
+            return refuse_value(res, "builtin is a list of 1 to 128 ids", "builtin");
+        }
+        const char *id = one->valuestring;
+        if (!bundled(id)) {
+            return refuse_value(res, "not the id of a bundled strategy", id);
+        }
+        for (const cJSON *before = list->child; before != one; before = before->next) {
+            if (strcmp(before->valuestring, id) == 0) {
+                return refuse_value(res, "a strategy is picked twice", id);
+            }
+        }
+        out[a->n_pick] = (firc_sc_strategy_t){.n = (int)a->n_pick + 1, .quic = is_quic(id), .id = id};
+        a->n_pick++;
+    }
+    return true;
+}
+
 static bool read_find(const cJSON *find, asked_t *a, firc_http_res_t *res)
 {
     const char *name = cJSON_IsString(find) ? find->valuestring : "";
@@ -105,7 +139,7 @@ static bool take_picked(const asked_t *a, const firc_strat_found_t *found, firc_
             write_refusal(res, 400, c->u.why, c->u.code, c->u.arg, NULL);
             return false;
         }
-        out[i] = (firc_sc_strategy_t){c->number, c->text, c->u.prof.proto == DSY_QUIC};
+        out[i] = (firc_sc_strategy_t){.n = c->number, .text = c->text, .quic = c->u.prof.proto == DSY_QUIC};
     }
     return true;
 }
@@ -224,15 +258,24 @@ static void read_check(firc_tunnels_ctx_t *ctx, firc_http_res_t *res, const cJSO
 {
     const cJSON *text = cJSON_GetObjectItemCaseSensitive(body, "text");
     const cJSON *find = cJSON_GetObjectItemCaseSensitive(body, "find");
+    const cJSON *pick = cJSON_GetObjectItemCaseSensitive(body, "pick");
+    const cJSON *builtin = cJSON_GetObjectItemCaseSensitive(body, "builtin");
     asked_t a = {.n_sites = 0};
     if (!read_sites(cJSON_GetObjectItemCaseSensitive(body, "sites"), &a, res) || !read_tunnel(ctx->run, body, &a, res)) {
         return;
     }
-    if (find != NULL) {
+    if (builtin != NULL) {
+        firc_sc_strategy_t picked[FIRC_STRATCHECK_STRATEGIES] = {0};
+        if (find != NULL || pick != NULL || text != NULL) {
+            refuse_value(res, "builtin goes without text, pick and find", "builtin");
+        } else if (read_builtin(builtin, picked, &a, res)) {
+            start(ctx, res, &a, picked);
+        }
+    } else if (find != NULL) {
         if (read_find(find, &a, res)) {
             start(ctx, res, &a, NULL);
         }
-    } else if (read_pick(cJSON_GetObjectItemCaseSensitive(body, "pick"), &a, res)) {
+    } else if (read_pick(pick, &a, res)) {
         if (cJSON_IsString(text)) {
             check_text(ctx, res, &a, text->valuestring);
         } else {
@@ -314,6 +357,7 @@ static bool add_view(cJSON *o, const firc_stratcheck_view_t *v)
         }
         cJSON *row = add_object(rows);
         cJSON *cells = row != NULL && cJSON_AddNumberToObject(row, "n", v->row[r].n) != NULL &&
+                               (v->row[r].id[0] == 0 || cJSON_AddStringToObject(row, "id", v->row[r].id) != NULL) &&
                                cJSON_AddStringToObject(row, "proto", protos[v->row[r].quic]) != NULL
                            ? cJSON_AddArrayToObject(row, "cells")
                            : NULL;

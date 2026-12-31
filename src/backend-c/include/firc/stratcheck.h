@@ -71,6 +71,7 @@ typedef struct {
 
 typedef struct {
     int n;
+    char id[12];
     bool quic;
     firc_sc_cell_t cell[FIRC_STRATCHECK_SITES];
 } firc_sc_row_t;
@@ -108,6 +109,7 @@ typedef struct {
     int n;
     const char *text;
     bool quic;
+    const char *id;
 } firc_sc_strategy_t;
 
 typedef struct {

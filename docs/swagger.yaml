@@ -3265,8 +3265,16 @@ definitions:
         type: array
     type: object
   types.StrategyCheckReq:
-    description: 'A check has text and pick; a search has find instead and exactly one site'
+    description: 'A check has text and pick, or builtin alone; a search has find instead and exactly one site'
     properties:
+      builtin:
+        description: 'The ids of bundled strategies to check, as GET /api/v1/strategies lists them: golden, silver and quic ones, none twice; none itself is not taken, every site is tried without a strategy anyway. Goes without text, pick and find'
+        example: ['silver:17', 'quic:25']
+        items:
+          type: string
+        maxItems: 128
+        minItems: 1
+        type: array
       find:
         description: 'Search for strategies that open the site: quick plays about 330 TLS strategies in about 1 to 12 minutes, full about 3000 in about 11 minutes to 2 hours, quic about 105 QUIC strategies in about 1 to 6 minutes; 3 hours at most'
         enum:
@@ -3378,6 +3386,10 @@ definitions:
         items:
           $ref: '#/definitions/types.StrategyCheckCell'
         type: array
+      id:
+        description: 'The id of a bundled strategy; absent when it came from a text'
+        example: 'silver:17'
+        type: string
       n:
         description: 'The number of the strategy'
         type: integer
@@ -3417,7 +3429,7 @@ definitions:
         - find
         type: string
       pick:
-        description: 'The strategy numbers, in the order of the request'
+        description: 'The strategy numbers, in the order of the request; of bundled ones 1, 2 and so on'
         items:
           type: integer
         type: array
@@ -3451,7 +3463,7 @@ definitions:
   types.StrategyErrorRes:
     properties:
       arg:
-        description: 'What the code is about, a part of the paste, a name or a number; may be empty. taken and name: the name; same: the id of the other strategy; room and quic_room: how many are too many; used: the names of the users joined by ", "; text_long and size: bytes; value: the field of the body, or the site name of a check. Names are never cut in used, any other arg is cut to 95 bytes at a whole character'
+        description: 'What the code is about, a part of the paste, a name or a number; may be empty. taken and name: the name; same: the id of the other strategy; room and quic_room: how many are too many; used: the names of the users joined by ", "; text_long and size: bytes; value: the field of the body, or the site name or the strategy id of a check. Names are never cut in used, any other arg is cut to 95 bytes at a whole character'
         example: tcp_nop_del
         type: string
       code:
@@ -6508,9 +6520,9 @@ paths:
     post:
       consumes:
       - application/json
-      description: 'Tries the picked strategies of a paste on up to 5 sites, 3 attempts each, from the router itself over the uplink of the first enabled desync tunnel, or the default route; tunnel names another enabled desync tunnel to go out through. Each site is tried without a strategy first. With find it searches one site for strategies that open it, and ends when the set runs out, at finds in 10 families, or when the site turns away; the page may be closed meanwhile. One check or search runs at a time. Stores nothing'
+      description: 'Tries the picked strategies of a paste, or bundled ones named by id, on up to 5 sites, 3 attempts each, from the router itself over the uplink of the first enabled desync tunnel, or the default route; tunnel names another enabled desync tunnel to go out through. Each site is tried without a strategy first. With find it searches one site for strategies that open it, and ends when the set runs out, at finds in 10 families, or when the site turns away; the page may be closed meanwhile. One check or search runs at a time. Stores nothing'
       parameters:
-      - description: 'Sites, the paste and the picked numbers, or a site and find'
+      - description: 'Sites, the paste and the picked numbers, or sites and builtin, or a site and find'
         in: body
         name: body
         required: true
@@ -6524,7 +6536,7 @@ paths:
           schema:
             $ref: '#/definitions/types.StrategyCheckStartRes'
         "400":
-          description: 'Bad Request -- a bad or repeated site (value, arg is the site), a bad list or a number the text does not have (value, arg is sites, pick, text, find or tunnel), a tunnel that is unknown, disabled or not a desync tunnel (value, arg is tunnel), a picked strategy that cannot run (its own code), or a text that parse refuses as a whole'
+          description: 'Bad Request -- a bad or repeated site (value, arg is the site), a bad list or a number the text does not have (value, arg is sites, pick, text, builtin, find or tunnel), an id that is not of a bundled strategy or comes twice (value, arg is the id), a tunnel that is unknown, disabled or not a desync tunnel (value, arg is tunnel), a picked strategy that cannot run (its own code), or a text that parse refuses as a whole'
           schema:
             $ref: '#/definitions/types.StrategyErrorRes'
         "409":

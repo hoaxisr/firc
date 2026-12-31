@@ -1258,7 +1258,7 @@ static firc_sc_state_t check_state(void) { return firc_stratcheck_view(hx.tun.ch
 TEST a_strategy_check_is_told_at_its_start_each_step_and_its_end(void)
 {
     static const char *const sites[] = {"a.test"};
-    static const firc_sc_strategy_t one[] = {{1, "--lua-desync=fake", false}};
+    static const firc_sc_strategy_t one[] = {{1, "--lua-desync=fake", false, NULL}};
     ASSERT(watch(ALL));
     ASSERT_EQ(FIRC_OK, firc_httpd_listen_tcp(hx.http, "127.0.0.1", DOH_PORT));
     put_file(hx.dir, "say",

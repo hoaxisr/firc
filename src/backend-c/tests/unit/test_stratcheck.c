@@ -349,8 +349,8 @@ static bool never_started(void)
     return access(p, F_OK) != 0;
 }
 
-static const firc_sc_strategy_t two[] = {{1, "--lua-desync=multisplit:pos=1,midsld", false},
-                                         {3, "--lua-desync=multisplit:pos=host", false}};
+static const firc_sc_strategy_t two[] = {{1, "--lua-desync=multisplit:pos=1,midsld", false, NULL},
+                                         {3, "--lua-desync=multisplit:pos=host", false, NULL}};
 
 static firc_err_t start(uint32_t *id, const char *a, const char *b)
 {
@@ -419,8 +419,8 @@ TEST the_transcript_ends_done_with_its_numbers(void)
 
 TEST each_kind_keeps_its_own_baseline(void)
 {
-    static const firc_sc_strategy_t both[] = {{1, "--lua-desync=multisplit:pos=1", false},
-                                              {2, "--filter-udp=443 --lua-desync=fake:blob=stun", true}};
+    static const firc_sc_strategy_t both[] = {{1, "--lua-desync=multisplit:pos=1", false, NULL},
+                                              {2, "--filter-udp=443 --lua-desync=fake:blob=stun", true, NULL}};
     static const char *const sites[] = {"a.test", "b.test"};
     say("echo 'site a.test open 1 1'\necho 'qsite a.test wait 0 1'\necho 'qsite a.test wait 0 2'\n"
         "echo 'qsite a.test closed 0 3'\necho 'cell 2 a.test run 1 1'\necho 'qsite b.test silent 0 0'\nexit 1\n");
@@ -443,7 +443,7 @@ TEST each_kind_keeps_its_own_baseline(void)
 
 TEST a_quic_check_waits_for_no_tls_baseline(void)
 {
-    static const firc_sc_strategy_t quic[] = {{2, "--filter-udp=443 --lua-desync=fake:blob=stun", true}};
+    static const firc_sc_strategy_t quic[] = {{2, "--filter-udp=443 --lua-desync=fake:blob=stun", true, NULL}};
     static const char *const sites[] = {"a.test"};
     say("echo 'qsite a.test closed 0 3'\necho 'cell 2 a.test end 0 1'\necho done\n");
     uint32_t id = 0;
@@ -456,8 +456,8 @@ TEST a_quic_check_waits_for_no_tls_baseline(void)
     PASS();
 }
 
-static const firc_sc_strategy_t of_both[] = {{1, "--lua-desync=multisplit:pos=1", false},
-                                             {2, "--filter-udp=443 --lua-desync=fake:blob=stun", true}};
+static const firc_sc_strategy_t of_both[] = {{1, "--lua-desync=multisplit:pos=1", false, NULL},
+                                             {2, "--filter-udp=443 --lua-desync=fake:blob=stun", true, NULL}};
 
 TEST a_check_of_both_kinds_has_time_for_both_baselines(void)
 {
@@ -1162,6 +1162,27 @@ TEST strategies_go_to_stdin_not_to_the_command_line(void)
     ASSERT_EQ(0, strcmp(want, in));
     slurp("argv", in, sizeof in);
     ASSERT_STR_EQ("--desync-check\n--desync-blobs\n/files/here\n", in);
+    PASS();
+}
+
+TEST a_built_in_strategy_goes_by_its_id(void)
+{
+    static const firc_sc_strategy_t mixed[] = {{.n = 1, .id = "silver:17"}, {.n = 2, .id = "quic:25", .quic = true}};
+    say("echo 'site a.test closed 0 3'\necho 'qsite a.test closed 0 3'\necho 'cell 1 a.test end 0 1'\n"
+        "echo 'cell 2 a.test end 3 3'\necho done\n");
+    const char *sites[] = {"a.test"};
+    uint32_t id = 0;
+    ASSERT_EQ(FIRC_OK, firc_stratcheck_start(g_fx.c, &g_fx.o, sites, 1, mixed, 2, &id));
+    ASSERT(run_until(5000, ended));
+    ASSERT_EQ(FIRC_SC_DONE, view()->state);
+    ASSERT_STR_EQ("silver:17", view()->row[0].id);
+    ASSERT_STR_EQ("quic:25", view()->row[1].id);
+    ASSERT(cell_is(&view()->row[1].cell[0], FIRC_SC_CELL_END, 3, 3));
+    char in[256];
+    slurp("stdin", in, sizeof in);
+    ASSERT_STR_EQ("site a.test " PUBLIC "\nbuiltin 1 silver:17\nbuiltin 2 quic:25\nend\n", in);
+    ASSERT_EQ(FIRC_OK, start(&id, "a.test", NULL));
+    ASSERT_STR_EQ("", view()->row[0].id);
     PASS();
 }
 
@@ -1951,6 +1972,7 @@ int main(int argc, char **argv)
     RUN_TEST(ids_after_a_restart_are_far_from_the_old_ones);
     RUN_TEST(a_playing_check_holds_no_texts);
     RUN_TEST(strategies_go_to_stdin_not_to_the_command_line);
+    RUN_TEST(a_built_in_strategy_goes_by_its_id);
     RUN_TEST(partial_lines_are_joined);
     RUN_TEST(the_child_gets_only_fds_0_to_2);
     RUN_TEST(shutdown_kills_the_child);

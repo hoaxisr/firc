@@ -137,7 +137,7 @@ enum dsy_try_end dsy_try_tls(int stop_fd, uint32_t mark, const char *host, const
     return end;
 }
 
-enum dsy_try_end dsy_try_quic(int stop_fd, uint32_t mark, const char *host, const uint8_t addr[4], uint16_t port,
+enum dsy_try_end dsy_try_quic(int stop_fd, uint32_t mark, const char *host, const uint8_t addr[4], uint16_t port, int slot,
                               const struct dsy_profile *prof, uint32_t *ms) {
     enum dsy_try_end end = DSY_TRY_UNSENT;
     struct dsyt_qprobe *b = malloc(sizeof *b);
@@ -151,7 +151,7 @@ enum dsy_try_end dsy_try_quic(int stop_fd, uint32_t mark, const char *host, cons
     if (fd >= 0) {
         uint64_t t0 = dsyt_now_ms();
         const char *reason = "";
-        int sent = dsyt_qplay(fd, mark, b, 0, prof);
+        int sent = dsyt_qplay(fd, mark, b, slot, prof);
         int closed = sent < 0 && errno == ECONNREFUSED;
         if (sent == 0) {
             int rc = dsyt_qreply(stop_fd, fd, b, &reason);
@@ -159,7 +159,7 @@ enum dsy_try_end dsy_try_quic(int stop_fd, uint32_t mark, const char *host, cons
             closed = end == DSY_TRY_LOST && strcmp(reason, "icmp") == 0;
         }
         if (sent > 0) end = DSY_TRY_UNFIT;
-        if (closed) end = prof ? DSY_TRY_LOST : DSY_TRY_NOCONN;
+        if (closed) end = prof || slot ? DSY_TRY_LOST : DSY_TRY_NOCONN;
         *ms = (uint32_t)(dsyt_now_ms() - t0);
         close(fd);
     }
@@ -173,7 +173,7 @@ struct site {
 };
 
 struct strategy {
-    int number;
+    int number, quic_slot;
     struct dsy_profile prof;
 };
 
@@ -248,8 +248,9 @@ static void *player(void *arg) {
         if (dsyl_bucket_wait(c->stop_fd, &c->mu, &c->bucket) == 0) {
             const struct site *s = &c->site[site % c->sites];
             const struct dsy_profile *prof = row ? &c->strategy[row - 1].prof : NULL;
+            const int slot = row ? c->strategy[row - 1].quic_slot : 0;
             end = site < c->sites ? dsy_try_tls(c->stop_fd, c->mark, s->host, s->addr, 443, prof, &ms)
-                                  : dsy_try_quic(c->stop_fd, c->mark, s->host, s->addr, 443, prof, &ms);
+                                  : dsy_try_quic(c->stop_fd, c->mark, s->host, s->addr, 443, slot, slot ? NULL : prof, &ms);
         }
         pthread_mutex_lock(&c->mu);
         dsyc_plan_done(c->plan, row, site, end);
@@ -301,8 +302,8 @@ static void *hunter(void *arg) {
         if (r == 0)
             dsyt_wait(c->stop_fd, -1, 0, (int)wait);
         else if (dsyl_bucket_wait(c->stop_fd, &c->mu, &c->bucket) == 0)
-            end = (c->kind == DSYF_QUIC ? dsy_try_quic : dsy_try_tls)(c->stop_fd, c->mark, c->site[0].host, c->site[0].addr, 443,
-                                                                      prof, &ms);
+            end = c->kind == DSYF_QUIC ? dsy_try_quic(c->stop_fd, c->mark, c->site[0].host, c->site[0].addr, 443, 0, prof, &ms)
+                                       : dsy_try_tls(c->stop_fd, c->mark, c->site[0].host, c->site[0].addr, 443, prof, &ms);
         pthread_mutex_lock(&c->mu);
         if (r == 0) continue;
         int found = dsyf_hunt_done(c->hunt, dsyt_now_ms(), row, end, ms, &find);
@@ -388,15 +389,39 @@ static int read_site(struct check *c, const char *host, const char *addr) {
     return 0;
 }
 
-static int read_strategy(struct check *c, const char *num, const char *len) {
+static int read_number(struct check *c, const char *num, int fits) {
     struct strategy *s = &c->strategy[c->strategies];
-    int n = number(len, DSY_USER_TEXT_MAX), rc = 0;
-    char why[200];
     if (c->strategies == DSY_SPLIT_MAX) return bad("too many strategies");
     s->number = number(num, DSY_SPLIT_MAX);
-    if (s->number < 0 || n < 0) return bad("a strategy has a bad number or length");
+    if (s->number < 0 || !fits) return bad("a strategy has a bad number or length");
     for (size_t i = 0; i < c->strategies; i++)
         if (c->strategy[i].number == s->number) return bad("a strategy number comes twice");
+    return 0;
+}
+
+static int read_built_in(struct check *c, const char *num, const char *id) {
+    struct strategy *s = &c->strategy[c->strategies];
+    int rc = read_number(c, num, 1), quic = strncmp(id, "quic:", 5) == 0;
+    if (rc) return rc;
+    int slot = dsystrat_find(quic ? DSY_QUIC : DSY_TCP, id);
+    if (slot < 1 || (!quic && dsystrat_tcp(slot, &s->prof) != 0)) {
+        char why[200];
+        snprintf(why, sizeof why, "strategy %d: no built-in strategy %s", s->number, id);
+        return bad(why);
+    }
+    if (quic) {
+        s->prof.proto = DSY_QUIC;
+        s->quic_slot = slot;
+    }
+    c->strategies++;
+    return 0;
+}
+
+static int read_strategy(struct check *c, const char *num, const char *len) {
+    struct strategy *s = &c->strategy[c->strategies];
+    int n = number(len, DSY_USER_TEXT_MAX), rc = read_number(c, num, n >= 0);
+    char why[200];
+    if (rc) return rc;
     char *text = malloc((size_t)n + 1);
     struct dsy_user *u = malloc(sizeof *u);
     if (!text || !u) {
@@ -456,10 +481,12 @@ static int read_input(struct check *c) {
             rc = read_site(c, w[1], w[2]);
         else if (n == 3 && strcmp(w[0], "strategy") == 0)
             rc = read_strategy(c, w[1], w[2]);
+        else if (n == 3 && strcmp(w[0], "builtin") == 0)
+            rc = read_built_in(c, w[1], w[2]);
         else if (n == 2 && strcmp(w[0], "find") == 0)
             rc = read_find(c, w[1]);
         else
-            rc = bad("a line is neither a site, a strategy, find nor \"end\"");
+            rc = bad("a line is neither a site, a strategy, a built-in one, find nor \"end\"");
         if (rc) return rc;
     }
 }

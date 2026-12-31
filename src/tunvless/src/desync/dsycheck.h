@@ -12,7 +12,7 @@ enum dsy_try_end { DSY_TRY_WON, DSY_TRY_LOST, DSY_TRY_NOCONN, DSY_TRY_UNSENT, DS
 enum dsy_try_end dsy_try_tls(int stop_fd, uint32_t mark, const char *host, const uint8_t addr[4], uint16_t port,
                              const struct dsy_profile *prof, uint32_t *ms);
 
-enum dsy_try_end dsy_try_quic(int stop_fd, uint32_t mark, const char *host, const uint8_t addr[4], uint16_t port,
+enum dsy_try_end dsy_try_quic(int stop_fd, uint32_t mark, const char *host, const uint8_t addr[4], uint16_t port, int slot,
                               const struct dsy_profile *prof, uint32_t *ms);
 
 enum dsyc_state { DSYC_RUN, DSYC_END, DSYC_UNSENT, DSYC_NOCONN };

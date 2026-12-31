@@ -587,11 +587,13 @@ static char *join(const firc_sc_strategy_t *s, size_t n, size_t *len)
 {
     size_t cap = 1, o = 0;
     for (size_t i = 0; i < n; i++) {
-        cap += strlen(s[i].text) + 48;
+        cap += strlen(s[i].id != NULL ? s[i].id : s[i].text) + 48;
     }
     char *b = malloc(cap);
     for (size_t i = 0; b != NULL && i < n; i++) {
-        o += (size_t)snprintf(b + o, cap - o, "strategy %d %zu\n%s\n", s[i].n, strlen(s[i].text), s[i].text);
+        o += (size_t)(s[i].id != NULL
+                          ? snprintf(b + o, cap - o, "builtin %d %s\n", s[i].n, s[i].id)
+                          : snprintf(b + o, cap - o, "strategy %d %zu\n%s\n", s[i].n, strlen(s[i].text), s[i].text));
     }
     *len = o;
     return b;
@@ -653,6 +655,7 @@ firc_err_t firc_stratcheck_start(firc_stratcheck_t *c, const firc_stratcheck_opt
     for (size_t i = 0; i < n; i++) {
         c->v.row[i].n = strategies[i].n;
         c->v.row[i].quic = strategies[i].quic;
+        snprintf(c->v.row[i].id, sizeof c->v.row[i].id, "%s", strategies[i].id != NULL ? strategies[i].id : "");
         c->v.plays[strategies[i].quic] = true;
     }
     ask_all(c, sites, n_sites);

@@ -314,9 +314,11 @@ static void a_quic_strategy_that_does_not_fit_is_unfit(void) {
     static const uint8_t here[4] = {127, 0, 0, 1};
     struct dsy_profile p = {.proto = DSY_QUIC, .nstages = 1, .stage = {{.kind = DSY_FAKE, .blob = "0x00", .repeats = 300}}};
     uint32_t ms = 7;
-    check(NAME ": 301 packets", DSY_TRY_UNFIT, dsy_try_quic(-1, 0, "q.test", here, 9, &p, &ms));
+    check(NAME ": 301 packets", DSY_TRY_UNFIT, dsy_try_quic(-1, 0, "q.test", here, 9, 0, &p, &ms));
     p.stage[0].repeats = 1;
-    check(NAME ": two are sent, nobody listens", DSY_TRY_LOST, dsy_try_quic(-1, 0, "q.test", here, 9, &p, &ms));
+    check(NAME ": two are sent, nobody listens", DSY_TRY_LOST, dsy_try_quic(-1, 0, "q.test", here, 9, 0, &p, &ms));
+    check(NAME ": the same of a built-in one", DSY_TRY_LOST, dsy_try_quic(-1, 0, "q.test", here, 9, 1, NULL, &ms));
+    check(NAME ": without a strategy it is no loss", DSY_TRY_NOCONN, dsy_try_quic(-1, 0, "q.test", here, 9, 0, NULL, &ms));
 #undef NAME
 }
 

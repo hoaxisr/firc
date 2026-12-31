@@ -86,6 +86,7 @@ start_behind() {
     J=$!
 }
 child() { ip netns pids dck-c | while read -r p; do case "$(readlink "/proc/$p/exe")" in "$BIN") echo "$p" ;; esac; done; }
+built() { printf 'builtin %d %s\n' "$1" "$2"; }
 line() { printf 'strategy %d %d\n%s\n' "$1" "${#2}" "$2"; }
 by_cell() { awk '{ k = $1 == "cell" ? $2 "/" $3 : $1 "/" $2; print k "\t" $0 }' "$1" | sort -s -t "$(printf '\t')" -k1,1 | cut -f2-; }
 CAPS=""
@@ -100,6 +101,12 @@ check "transcript: done comes last" "done" "$(tail -n 1 "$tmp/out")"
 check "transcript: no cell before the site is closed" "" \
     "$(awk '$1 == "site" && $3 == "closed" { c[$2] = 1 } $1 == "cell" && !c[$3]' "$tmp/out")"
 check "transcript: an open site gets no strategy" 3 "$(grep -c '^NAME youtube.com ' "$tmp/peer.out")"
+
+{ echo "site rutracker.org 104.21.32.39"; line 2 "--lua-desync=multidisorder:pos=1,midsld"; built 5 silver:20; built 6 golden:45; echo end; } >"$tmp/in"
+start_check
+check "a_built_in_strategy_plays_by_its_id" "0 cell 2 rutracker.org end 3 3 cell 5 rutracker.org end 3 3" \
+    "$RC $(grep '^cell [25] .* end' "$tmp/out" | sort | paste -sd ' ')"
+check "a_built_in_strategy_plays_by_its_id: another one plays too" 1 "$(grep -cE '^cell 6 rutracker.org end [0-3] [13]$' "$tmp/out")"
 
 { echo "site reset.test $RESET"; line 7 "--lua-desync=fake:blob=fake_default_tls:tcp_md5 $SPLIT"; line 8 "$SPLIT"; echo end; } >"$tmp/in"
 start_check
@@ -388,6 +395,14 @@ refused "a strategy that does not parse" "strategy 42: "
 refused "a file nobody uploaded" "strategy 5: "
 { echo "$GOOD"; line 6 "$SPLIT"; line 6 "--lua-desync=multisplit:pos=2"; echo end; } >"$tmp/in"
 refused "a number twice" "a strategy number comes twice"
+{ echo "$GOOD"; line 6 "$SPLIT"; built 6 silver:1; echo end; } >"$tmp/in"
+refused "a number of a text for a built-in one" "a strategy number comes twice"
+for id in none silver:21 golden:0 quic:26 user:own silver; do
+    { echo "$GOOD"; built 3 $id; echo end; } >"$tmp/in"
+    refused "the built-in $id" "strategy 3: no built-in strategy $id"
+done
+{ echo "find quick"; echo "$GOOD"; built 1 silver:1; echo end; } >"$tmp/in"
+refused "a search with a built-in strategy" "find takes one site and no strategy"
 { echo "$GOOD"; printf 'strategy 1 20\n%s\n' "$SPLIT"; echo end; } >"$tmp/in"
 refused "a wrong length" "strategy 1: the text is not 20 bytes and a newline"
 { echo "$GOOD"; printf 'strategy 1 99\n%s\nend\n' "$SPLIT"; } >"$tmp/in"
@@ -411,7 +426,7 @@ refused "no site" "no site or no strategy"
 { echo "$GOOD"; echo end; } >"$tmp/in"
 refused "no strategy" "no site or no strategy"
 { echo "$GOOD extra"; line 1 "$SPLIT"; echo end; } >"$tmp/in"
-refused "a word too many" 'a line is neither a site, a strategy, find nor "end"'
+refused "a word too many" 'a line is neither a site, a strategy, a built-in one, find nor "end"'
 { echo "find all"; echo "$GOOD"; echo end; } >"$tmp/in"
 refused "a set nobody knows" "find takes quick, full or quic"
 { echo "find quick"; echo "find full"; echo "$GOOD"; echo end; } >"$tmp/in"
@@ -464,6 +479,13 @@ qsite q.test closed 0 3" "$(last_of 'site q.test'; last_of 'qsite q.test')"
     check "quic_alone_leaves_tcp_alone: no connection and no line" "$before 0" "$(accepted) $(grep -c '^site' "$tmp/out")"
 
     start_quic DSY_FIRST=1 DSY_HOLD_MS=30
+    { echo "site q.test 10.76.0.2"; built 1 quic:25; n=2; while [ $n -le 25 ]; do built $n quic:$((n - 1)); n=$((n + 1)); done; echo end; } >"$tmp/in"
+    start_check
+    check "a_built_in_quic_strategy_plays_by_its_id" "0 cell 1 q.test end 3 3" "$RC $(last_of 'cell 1 q.test')"
+    check "a_built_in_quic_strategy_plays_by_its_id: every one had its turn" 25 "$(grep -E ' (end|unsent) ' "$tmp/out" | grep -c '^cell')"
+    check "a_built_in_quic_strategy_plays_by_its_id: some of the table open, some do not" "yes yes" \
+        "$(grep '^cell' "$tmp/out" | grep -v '^cell 1 ' | awk '/ end 3 3$/ { w = 1 } / end 0 1$/ { l = 1 } END { print (w ? "yes" : "no"), (l ? "yes" : "no") }')"
+
     printf 'find quic\nsite q.test 10.76.0.2\nend\n' >"$tmp/in"
     ip netns exec dck-c iptables -Z OUTPUT
     t0="$(now_ms)"

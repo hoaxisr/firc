@@ -163,7 +163,8 @@ firc_err_t __wrap_firc_stratcheck_start(firc_stratcheck_t *c, const firc_stratch
     }
     for (size_t i = 0; i < n; i++) {
         at += (size_t)snprintf(g_asked + at, sizeof g_asked - at, "%d%s %s\n", strategies[i].n,
-                               strategies[i].quic ? " quic" : "", strategies[i].text);
+                               strategies[i].quic ? " quic" : "",
+                               strategies[i].id != NULL ? strategies[i].id : strategies[i].text);
     }
     firc_stratcheck_opts_t local = local_opts(o);
     return __real_firc_stratcheck_start(c, &local, sites, n_sites, strategies, n, id);
@@ -1683,6 +1684,60 @@ TEST known_may_be_picked_and_refused_may_not(void)
     PASS();
 }
 
+#define BUILTIN(ids) "{\"sites\":[\"a.test\"],\"builtin\":" ids "}"
+
+TEST built_in_strategies_are_checked_by_id(void)
+{
+    ASSERT(sx_start(NULL) != NULL);
+    uint32_t id = 0;
+    ASSERT_EQ(202, start_check(BUILTIN("[\"silver:17\",\"quic:25\",\"golden:45\"]"), &id));
+    ASSERT(id > 0);
+    ASSERT(strstr(g_asked, "\na.test\n1 silver:17\n2 quic quic:25\n3 golden:45\n") != NULL);
+    ASSERT(check_says("mode", "\"check\""));
+    ASSERT(check_says("pick", "[1,2,3]"));
+    ASSERT(check_says("sites", "[{\"host\":\"a.test\",\"tcp\":{\"state\":\"wait\",\"opened\":0,\"tried\":0},"
+                               "\"quic\":{\"state\":\"wait\",\"opened\":0,\"tried\":0}}]"));
+    ASSERT(check_says("rows", "[{\"n\":1,\"id\":\"silver:17\",\"proto\":\"tcp\",\"cells\":[{\"state\":\"wait\",\"opened\":0,\"tried\":0}]},"
+                              "{\"n\":2,\"id\":\"quic:25\",\"proto\":\"quic\",\"cells\":[{\"state\":\"wait\",\"opened\":0,\"tried\":0}]},"
+                              "{\"n\":3,\"id\":\"golden:45\",\"proto\":\"tcp\",\"cells\":[{\"state\":\"wait\",\"opened\":0,\"tried\":0}]}]"));
+    PASS();
+}
+
+TEST a_built_in_strategy_that_is_none_is_refused(void)
+{
+    static const struct {
+        const char *body, *arg;
+    } t[] = {
+        {BUILTIN("[]"), "builtin"},
+        {BUILTIN("\"silver:1\""), "builtin"},
+        {BUILTIN("null"), "builtin"},
+        {BUILTIN("[1]"), "builtin"},
+        {BUILTIN("[\"none\"]"), "none"},
+        {BUILTIN("[\"silver:1\",\"silver:21\"]"), "silver:21"},
+        {BUILTIN("[\"golden:0\"]"), "golden:0"},
+        {BUILTIN("[\"golden:46\"]"), "golden:46"},
+        {BUILTIN("[\"quic:26\"]"), "quic:26"},
+        {BUILTIN("[\"user:mine\"]"), "user:mine"},
+        {BUILTIN("[\"silver:01\"]"), "silver:01"},
+        {BUILTIN("[\"silver:1\",\"quic:1\",\"silver:1\"]"), "silver:1"},
+        {"{\"sites\":[\"a.test\"],\"builtin\":[\"silver:1\"],\"pick\":[1]}", "builtin"},
+        {"{\"sites\":[\"a.test\"],\"builtin\":[\"silver:1\"],\"text\":\"" OK_A "\"}", "builtin"},
+        {"{\"sites\":[\"a.test\"],\"builtin\":[\"silver:1\"],\"find\":\"quick\"}", "builtin"},
+        {"{\"sites\":[],\"builtin\":[\"silver:1\"]}", "sites"},
+    };
+    ASSERT(sx_start(NULL) != NULL);
+    strat_file(g_sx, "mine", OK_A);
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+        cJSON *ans = NULL;
+        ASSERT_EQm(t[i].body, 400, call("POST", CHECK, t[i].body, &ans));
+        ASSERT_STR_EQm(t[i].body, "value", str_at(ans, "code"));
+        ASSERT_STR_EQm(t[i].body, t[i].arg, str_at(ans, "arg"));
+        cJSON_Delete(ans);
+    }
+    ASSERT_STR_EQ("", g_asked);
+    PASS();
+}
+
 TEST a_check_of_another_shape_is_400_value(void)
 {
     static const struct {
@@ -2090,6 +2145,8 @@ SUITE(strategies_api)
     RUN_TEST(second_start_is_409);
     RUN_TEST(a_stop_names_the_check_it_stops);
     RUN_TEST(known_may_be_picked_and_refused_may_not);
+    RUN_TEST(built_in_strategies_are_checked_by_id);
+    RUN_TEST(a_built_in_strategy_that_is_none_is_refused);
     RUN_TEST(a_check_of_another_shape_is_400_value);
     RUN_TEST(without_doh_no_check_starts);
     RUN_TEST(a_check_ends_when_its_way_out_changes);
