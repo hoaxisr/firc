@@ -538,6 +538,10 @@ export type TunnelSubState = {
   usage?: TunnelSubUsage | null;
 };
 
+export type TunnelTrafficSum = { rx: number; tx: number };
+
+export type TunnelTraffic = { day: TunnelTrafficSum; month: TunnelTrafficSum };
+
 export type TunnelState = {
   id: string;
   device: string;
@@ -557,6 +561,7 @@ export type TunnelState = {
   subscriptions: TunnelSubState[];
   rxBps: number;
   txBps: number;
+  traffic: TunnelTraffic;
   inbounds: TunnelInboundState[];
   desyncKeys?: number;
   fallback?: { target: string; up: boolean };

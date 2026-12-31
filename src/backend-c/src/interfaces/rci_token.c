@@ -12,7 +12,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -314,26 +313,9 @@ static firc_err_t delete_ours(const char *ndmc, const char *keep, const atomic_b
     return FIRC_OK;
 }
 
-static void make_parents(const char *path)
-{
-    char p[sizeof g.path];
-    snprintf(p, sizeof p, "%s", path);
-    char *slash = strrchr(p, '/');
-    if (slash == NULL || slash == p) { return; }
-    *slash = '\0';
-    for (char *q = p + 1; *q != '\0'; q++) {
-        if (*q == '/') {
-            *q = '\0';
-            (void)mkdir(p, 0700);
-            *q = '/';
-        }
-    }
-    (void)mkdir(p, 0700);
-}
-
 static bool store(const char *tok)
 {
-    make_parents(g.path);
+    firc_make_parents(g.path);
     char line[FIRC_KN_TOKEN_MAX + 1];
     int n = snprintf(line, sizeof line, "%s\n", tok);
     firc_err_t err = firc_atomic_write(g.path, line, (size_t)n);

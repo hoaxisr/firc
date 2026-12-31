@@ -8,7 +8,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -86,32 +85,11 @@ static bool is_id(const char *s)
     return strlen(s) == 16 && strspn(s, "0123456789abcdef") == 16;
 }
 
-static void make_parents(const char *path)
-{
-    char p[512];
-    if (snprintf(p, sizeof p, "%s", path) >= (int)sizeof p) {
-        return;
-    }
-    char *slash = strrchr(p, '/');
-    if (slash == NULL || slash == p) {
-        return;
-    }
-    *slash = '\0';
-    for (char *q = p + 1; *q != '\0'; q++) {
-        if (*q == '/') {
-            *q = '\0';
-            (void)mkdir(p, 0700);
-            *q = '/';
-        }
-    }
-    (void)mkdir(p, 0700);
-}
-
 static void store(const char *path, const char *hwid)
 {
     char line[18];
     snprintf(line, sizeof line, "%.16s\n", hwid);
-    make_parents(path);
+    firc_make_parents(path);
     firc_err_t err = firc_atomic_write(path, line, 17);
     if (err != FIRC_OK) {
         FIRC_WARN("router id: %.120s not written (%s); the id lasts until the next start", path,

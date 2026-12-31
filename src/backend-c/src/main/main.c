@@ -2204,6 +2204,7 @@ int main(int argc, char **argv)
         }
         firc_tunrun_set_subs(d.tunrun, d.tunsubs);
         firc_tunrun_set_path(d.tunrun, firc_tunnels_path());
+        firc_tunrun_set_traffic(d.tunrun, firc_traffic_path(), NULL);
         firc_app_set_tunnel_down(d.app, tunnel_down, d.tunrun);
         firc_ip_t pool;
         uint8_t pool_len = 0;

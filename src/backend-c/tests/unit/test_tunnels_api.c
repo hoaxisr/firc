@@ -72,6 +72,7 @@ typedef struct {
     char path[128];
     char cache[128];
     char sysfs[128];
+    char traffic[128];
     char starts[128];
     char argv[128];
     char shadow[128];
@@ -149,6 +150,7 @@ static void bring_up(hx_t *h)
     static const char *const link[] = {"lo"};
     const firc_tunrun_lan_t lan = {link, 1, lo_is_wan_when_named, NULL};
     h->run = firc_tunrun_new(h->loop, h->rtnl, 4300u, FAKE, &lan);
+    firc_tunrun_set_traffic(h->run, h->traffic, h->sysfs);
     h->subs = firc_tunsubs_new(h->loop, h->cache, firc_tunrun_bodies_changed, h->run);
     firc_subhdr_set_t defaults;
     firc_subhdr_defaults("6e58d9776d738a31", "5.01.C.6.0-1", "Ultra (KN-1810)", &defaults);
@@ -232,6 +234,7 @@ static hx_t *hx_start(const char *initial, unsigned link_flags)
     snprintf(h->cache, sizeof h->cache, "%s/cache", h->dir);
     snprintf(h->sysfs, sizeof h->sysfs, "%s/net", h->dir);
     mkdir(h->sysfs, 0700);
+    snprintf(h->traffic, sizeof h->traffic, "%s/traffic", h->dir);
     snprintf(h->starts, sizeof h->starts, "%s/starts", h->dir);
     snprintf(h->argv, sizeof h->argv, "%s/argv", h->dir);
     snprintf(h->shadow, sizeof h->shadow, "%s/shadow", h->dir);
@@ -1645,6 +1648,26 @@ TEST redirected_bytes_add_to_the_sysfs_rates(void)
     double lo_ms = (double)(t2 - t1), hi_ms = (double)(t3 - t0);
     ASSERT(rx >= 1000000.0 * 1000.0 / hi_ms - 1 && rx <= 1000000.0 * 1000.0 / lo_ms + 1);
     ASSERT(tx >= 46000.0 * 1000.0 / hi_ms - 1 && tx <= 46000.0 * 1000.0 / lo_ms + 1);
+    PASS();
+}
+
+static void apply_again(hx_t *h) { apply_text(h, h->initial); }
+
+TEST state_carries_the_traffic_of_a_tunnel_that_is_off_and_of_one_that_carried_nothing(void)
+{
+    ASSERT(hx_start("tunnels:\n  - id: a\n    device: tunvless0\n    enable: false\n"
+                    "  - id: b\n    device: tunvless1\n    enable: false\n",
+                    0) != NULL);
+    write_counter(g_hx, "tunvless0", "rx_bytes", 5000000000);
+    write_counter(g_hx, "tunvless0", "tx_bytes", 50);
+    on_loop(g_hx, apply_again);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels/state", NULL, &ans));
+    ASSERT(same_json(at(tunnel_named(ans, "a"), "traffic"),
+                     "{\"day\":{\"rx\":5000000000,\"tx\":50},\"month\":{\"rx\":5000000000,\"tx\":50}}"));
+    ASSERT(same_json(at(tunnel_named(ans, "b"), "traffic"),
+                     "{\"day\":{\"rx\":0,\"tx\":0},\"month\":{\"rx\":0,\"tx\":0}}"));
+    cJSON_Delete(ans);
     PASS();
 }
 
@@ -4127,6 +4150,7 @@ SUITE(tunnels_api)
     RUN_TEST(a_later_active_event_without_v6_clears_the_tag);
     RUN_TEST(rates_are_the_counter_difference_over_the_time_between_polls);
     RUN_TEST(redirected_bytes_add_to_the_sysfs_rates);
+    RUN_TEST(state_carries_the_traffic_of_a_tunnel_that_is_off_and_of_one_that_carried_nothing);
     RUN_TEST(refresh_and_restart_answer_202_or_404);
     RUN_TEST(probe_answers_per_node_key_without_links);
     RUN_TEST(a_probe_carries_the_tunnels_fingerprint);

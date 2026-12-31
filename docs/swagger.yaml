@@ -2822,6 +2822,8 @@ definitions:
         - refused
         example: ""
         type: string
+      traffic:
+        $ref: '#/definitions/types.TunnelTraffic'
       txBps:
         example: 0
         type: integer
@@ -2835,6 +2837,27 @@ definitions:
           Empty otherwise'
         example: ""
         type: string
+    type: object
+  types.TunnelTraffic:
+    description: 'What the tunnel carried today and in this calendar month, by the router''s local time: its device,
+      the kernel-terminated TCP and its inbounds. Always present, for a tunnel that is off too; brought up to date
+      about every 10 s'
+    properties:
+      day:
+        $ref: '#/definitions/types.TunnelTrafficSum'
+      month:
+        $ref: '#/definitions/types.TunnelTrafficSum'
+    type: object
+  types.TunnelTrafficSum:
+    properties:
+      rx:
+        description: 'Bytes received (the download)'
+        example: 1288490189
+        type: integer
+      tx:
+        description: 'Bytes sent'
+        example: 83886080
+        type: integer
     type: object
   types.TunnelRouter:
     description: 'Present only for an opkgtun<N> device: the router''s OpkgTun<N> record that firc keeps for it,

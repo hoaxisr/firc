@@ -5,6 +5,8 @@
 
 #include "firc/err.h"
 
+void firc_make_parents(const char *path);
+
 /* mkstemp whose fd is close-on-exec from the start. */
 int firc_mkstemp_cloexec(char *tmpl);
 

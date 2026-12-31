@@ -7,12 +7,34 @@
 #include <libgen.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 int firc_mkstemp_cloexec(char *tmpl)
 {
     return mkostemp(tmpl, O_CLOEXEC);
+}
+
+void firc_make_parents(const char *path)
+{
+    char p[512];
+    if (snprintf(p, sizeof p, "%s", path) >= (int)sizeof p) {
+        return;
+    }
+    char *slash = strrchr(p, '/');
+    if (slash == NULL || slash == p) {
+        return;
+    }
+    *slash = '\0';
+    for (char *q = p + 1; *q != '\0'; q++) {
+        if (*q == '/') {
+            *q = '\0';
+            (void)mkdir(p, 0700);
+            *q = '/';
+        }
+    }
+    (void)mkdir(p, 0700);
 }
 
 firc_err_t firc_atomic_write(const char *path, const char *buf, size_t len)

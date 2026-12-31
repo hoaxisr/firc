@@ -445,6 +445,7 @@ case "$$ACTION" in
     rm -f /opt/var/lib/firc/hwid
     rm -f /opt/var/lib/firc/rci-token
     rm -f /opt/var/lib/firc/opkgtun
+    rm -f /opt/var/lib/firc/traffic
     rmdir /opt/var/lib/firc 2>/dev/null
     rm -f "$$DISABLED"
     ;;

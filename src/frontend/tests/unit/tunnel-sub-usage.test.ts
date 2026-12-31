@@ -1,7 +1,9 @@
 import assert from "node:assert";
 import { describe, it } from "jsr:@std/testing@1.0.19/bdd";
 
+import ru from "../../src/locales/ru.json" with { type: "json" };
 import {
+  carriedTexts,
   EXPIRE_SOON_S,
   expiryText,
   expiryTone,
@@ -12,6 +14,8 @@ import {
 } from "../../src/modules/tunnels/sub-usage.ts";
 
 const id = (k: string) => k;
+const inRussian = (k: string) => (ru as Record<string, string>)[k] ?? k;
+const MiB = 2 ** 20;
 const GiB = 2 ** 30;
 const NOW = 1_800_000_000;
 
@@ -72,5 +76,32 @@ describe("usageAlert", () => {
       text: "95% of traffic used",
       tone: "orange",
     });
+  });
+});
+
+describe("carriedTexts", () => {
+  const none = { rx: 0, tx: 0 };
+
+  it("says today and the month, download first", () => {
+    const traffic = {
+      day: { rx: 1.2 * GiB, tx: 80 * MiB },
+      month: { rx: 40 * GiB, tx: 3 * GiB },
+    };
+    assert.deepStrictEqual(carriedTexts(traffic, id), [
+      "today ↓ 1.2 GB ↑ 80 MB",
+      "this month ↓ 40 GB ↑ 3 GB",
+    ]);
+    assert.deepStrictEqual(carriedTexts(traffic, inRussian), [
+      "сегодня ↓ 1.2 ГБ ↑ 80 МБ",
+      "за месяц ↓ 40 ГБ ↑ 3 ГБ",
+    ]);
+  });
+
+  it("says nothing only while all four are zero", () => {
+    assert.deepStrictEqual(carriedTexts({ day: none, month: none }, id), []);
+    assert.deepStrictEqual(carriedTexts({ day: none, month: { rx: 0, tx: 5 * MiB } }, id), [
+      "today ↓ 0 KB ↑ 0 KB",
+      "this month ↓ 0 KB ↑ 5 MB",
+    ]);
   });
 });

@@ -195,7 +195,8 @@ TUNNELS_SRCS := \
     src/tunnels/tunprobe.c \
     src/tunnels/stratcheck.c \
     src/tunnels/speedtest.c \
-    src/tunnels/tunwatch.c
+    src/tunnels/tunwatch.c \
+    src/tunnels/tuntraffic.c
 
 TUNVLESS_DSY_SRCS := \
     $(TUNVLESS_DIR)/src/desync/dsystage.c \

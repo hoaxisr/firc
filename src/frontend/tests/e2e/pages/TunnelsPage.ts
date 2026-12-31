@@ -38,6 +38,7 @@ export const state = (id: string, device: string, extra: Json = {}): Json => ({
   subscriptions: [],
   rxBps: 0,
   txBps: 0,
+  traffic: { day: { rx: 0, tx: 0 }, month: { rx: 0, tx: 0 } },
   lastExit: 0,
   uplinkOk: true,
   tcpPort: 0,

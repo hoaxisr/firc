@@ -1,6 +1,5 @@
 #include "firc/tunnels_api.h"
 
-#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -959,30 +958,6 @@ static const char *status_name(firc_tun_status_t s)
     }
 }
 
-static bool read_counter(const char *root, const char *dev, const char *which, uint64_t *out)
-{
-    char path[256];
-    snprintf(path, sizeof path, "%s/%s/statistics/%s", root, dev, which);
-    FILE *f = fopen(path, "re");
-    if (f == NULL) {
-        return false;
-    }
-    char line[32];
-    bool ok = fgets(line, sizeof line, f) != NULL;
-    fclose(f);
-    if (!ok) {
-        return false;
-    }
-    char *end = NULL;
-    errno = 0;
-    unsigned long long v = strtoull(line, &end, 10);
-    if (errno != 0 || end == line || (*end != '\n' && *end != 0)) {
-        return false;
-    }
-    *out = (uint64_t)v;
-    return true;
-}
-
 static void rate_of_key(firc_tunnels_ctx_t *ctx, const char *dev, uint64_t rx, uint64_t tx, uint64_t *rx_bps,
                         uint64_t *tx_bps)
 {
@@ -1024,9 +999,8 @@ static void rates_of(firc_tunnels_ctx_t *ctx, const char *dev, uint64_t *rx_bps,
 {
     *rx_bps = 0;
     *tx_bps = 0;
-    const char *root = ctx->sysfs_net != NULL ? ctx->sysfs_net : "/sys/class/net";
     uint64_t rx = 0, tx = 0;
-    if (!read_counter(root, dev, "rx_bytes", &rx) || !read_counter(root, dev, "tx_bytes", &tx)) {
+    if (firc_tun_counters(ctx->sysfs_net, dev, &rx, &tx) != FIRC_OK) {
         return;
     }
     uint64_t krx = 0, ktx = 0;
@@ -1321,6 +1295,20 @@ static bool put_router(cJSON *o, firc_tunnels_ctx_t *ctx, const firc_tunnel_t *t
     return put_item(o, "router", x);
 }
 
+static bool put_sum(cJSON *o, const char *key, const firc_traffic_sum_t *s)
+{
+    cJSON *x = cJSON_AddObjectToObject(o, key);
+    return x != NULL && cJSON_AddNumberToObject(x, "rx", (double)s->rx) != NULL &&
+           cJSON_AddNumberToObject(x, "tx", (double)s->tx) != NULL;
+}
+
+static bool put_traffic(cJSON *o, firc_tunnels_ctx_t *ctx, const firc_tunnel_t *t)
+{
+    const firc_traffic_t sums = firc_tunrun_traffic(ctx->run, t->id);
+    cJSON *x = cJSON_AddObjectToObject(o, "traffic");
+    return x != NULL && put_sum(x, "day", &sums.day) && put_sum(x, "month", &sums.month);
+}
+
 static cJSON *tunnel_state_json(firc_tunnels_ctx_t *ctx, const firc_tunnel_t *t, const firc_tun_state_t *st)
 {
     cJSON *o = cJSON_CreateObject();
@@ -1391,7 +1379,7 @@ static cJSON *tunnel_state_json(firc_tunnels_ctx_t *ctx, const firc_tunnel_t *t,
          put_item(o, "tcpSkipped", skipped_json(ctx, st->tcp_port)) &&
          cJSON_AddStringToObject(o, "tcpOff", off_word(ctx, t)) != NULL &&
          cJSON_AddNumberToObject(o, "rxBps", (double)rx) != NULL &&
-         cJSON_AddNumberToObject(o, "txBps", (double)tx) != NULL &&
+         cJSON_AddNumberToObject(o, "txBps", (double)tx) != NULL && put_traffic(o, ctx, t) &&
          put_item(o, "groups", groups_of(ctx, t->device)) && put_item(o, "inbounds", inbounds_state_json(ctx, t, st));
     if (ok) {
         ok = put_item(o, "subscriptions", subs);

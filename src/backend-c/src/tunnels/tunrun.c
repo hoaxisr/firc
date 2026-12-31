@@ -28,6 +28,7 @@
 
 #define WATCH_MS 15000
 #define GUARD_MS 1000
+#define TRAFFIC_MS 10000
 #define VIA_HOLD_CAP_MS 600000
 #define VIA_FLOWS_MS 5000
 #define GUARD_BOUND_MS 5000
@@ -263,6 +264,9 @@ struct firc_tunrun {
     int watch_timer;
     int guard_timer;
     int64_t (*now)(void);
+    firc_tuntraffic_t *traffic;
+    const char *sysfs_net;
+    int64_t sampled_at;
     bool has_router;
     firc_tunrun_router_t router;
     orec_t orec[OPKG_N];
@@ -760,6 +764,27 @@ static int configured_index(const firc_tunrun_t *t, const char *device)
     return tun != NULL ? firc_tunnel_index(tun) : -1;
 }
 
+static void sample_traffic(firc_tunrun_t *t)
+{
+    t->sampled_at = t->now();
+    time_t wall = time(NULL);
+    for (size_t i = 0; t->traffic != NULL && i < t->cur.n; i++) {
+        const firc_tunnel_t *tun = &t->cur.t[i];
+        uint64_t rx = 0, tx = 0;
+        firc_err_t err = firc_tun_counters(t->sysfs_net, tun->device, &rx, &tx);
+        if (err == FIRC_OK || err == FIRC_ERR_NOENT) {
+            firc_tuntraffic_device(t->traffic, tun->id, tun->device, rx, tx, wall);
+        }
+    }
+    firc_tuntraffic_save(t->traffic, t->sampled_at);
+}
+
+static firc_err_t restart_child(firc_tunrun_t *t, const char *id)
+{
+    sample_traffic(t);
+    return firc_tunsup_restart(t->sup, id);
+}
+
 static void add_bytes(firc_tunrun_t *t, int n, uint32_t rx, uint32_t tx)
 {
     if (n < 0 || n >= FIRC_KTCP_DEVICES) {
@@ -781,6 +806,7 @@ static void ktcp_event(firc_tunrun_t *t, const firc_tun_state_t *st, const firc_
     if (ev->kind == FIRC_TEV_BYTES) {
         if (i >= 0) {
             add_bytes(t, firc_tunnel_index(&t->cur.t[i]), ev->rx, ev->tx);
+            firc_tuntraffic_add(t->traffic, st->id, ev->rx, ev->tx, time(NULL));
         }
         return;
     }
@@ -1060,6 +1086,7 @@ static void inbound_event(firc_tunrun_t *t, const firc_tun_state_t *st, const fi
     if (ev->kind == FIRC_TEV_IBYTES) {
         s->rx += ev->rx;
         s->tx += ev->tx;
+        firc_tuntraffic_add(t->traffic, st->id, ev->rx, ev->tx, time(NULL));
         return;
     }
     if (strcmp(ev->istate, "busy") == 0 && strcmp(s->state, "busy") != 0) {
@@ -1993,7 +2020,7 @@ static void restart_bad(firc_tunrun_t *t, int n)
     size_t k = firc_tunsup_states(t->sup, st, sizeof st / sizeof st[0]);
     for (size_t i = 0; i < k && i < sizeof st / sizeof st[0]; i++) {
         if (st[i].status == FIRC_TUN_ST_BAD_CONFIG && firc_tundev_name_index(st[i].device) == n) {
-            (void)firc_tunsup_restart(t->sup, st[i].id);
+            (void)restart_child(t, st[i].id);
         }
     }
 }
@@ -2225,7 +2252,7 @@ static bool guard_one(firc_tunrun_t *t, orec_t *o, const int *oifs, size_t n_oif
     if (o->tripped && !gone && !o->cut && tun != NULL && now - o->trip_at >= GUARD_BOUND_MS) {
         o->cut = true;
         firc_log_from(FIRC_LOG_ERROR, o->w.device, "%s", BOUND_TEXT);
-        (void)firc_tunsup_restart(t->sup, tun->id);
+        (void)restart_child(t, tun->id);
     } else if (gone && o->cut) {
         o->cut = false;
         if (o->have_seen && o->seen.state == FIRC_OPKG_READY && o->seen.rechecked == o->recheck) {
@@ -2274,6 +2301,9 @@ static bool guard_one(firc_tunrun_t *t, orec_t *o, const int *oifs, size_t n_oif
 
 static void guard(firc_tunrun_t *t)
 {
+    if (!t->stopped && !t->stopping && t->now() - t->sampled_at >= TRAFFIC_MS) {
+        sample_traffic(t);
+    }
     if (t->box != NULL) {
         box_take(t->box);
     }
@@ -2832,6 +2862,7 @@ firc_err_t firc_tunrun_apply(firc_tunrun_t *t, firc_tunnels_t *want)
     if (!plan_wants(want, planned, named)) {
         return FIRC_ERR_INVAL;
     }
+    sample_traffic(t);
     size_t n = want->n;
     firc_tunnet_uplink_t *up = calloc(n + 1, sizeof *up);
     firc_tunnet_uplink_t *dfb = calloc(n + 1, sizeof *dfb);
@@ -2977,6 +3008,8 @@ firc_err_t firc_tunrun_apply(firc_tunrun_t *t, firc_tunnels_t *want)
     t->ext = ext;
     want->t = NULL;
     want->n = 0;
+    firc_tuntraffic_keep(t->traffic, &t->cur);
+    sample_traffic(t);
     sync_tunnels(t);
     free_unheld_fields(t);
     record_wants(t, planned, named, edited);
@@ -3260,7 +3293,7 @@ firc_err_t firc_tunrun_restart(firc_tunrun_t *t, const char *id)
     if (t->stopped || find(&t->cur, id) < 0) {
         return FIRC_ERR_NOENT;
     }
-    firc_err_t err = firc_tunsup_restart(t->sup, id);
+    firc_err_t err = restart_child(t, id);
     return err == FIRC_ERR_NOENT ? FIRC_ERR_STATE : err;
 }
 
@@ -3270,7 +3303,7 @@ size_t firc_tunrun_restart_desync(firc_tunrun_t *t)
     for (size_t i = 0; i < t->cur.n; i++) {
         const firc_tunnel_t *tun = &t->cur.t[i];
         if (tun->desync && firc_tunsup_has_child(t->sup, tun->id) &&
-            firc_tunsup_restart(t->sup, tun->id) == FIRC_OK) {
+            restart_child(t, tun->id) == FIRC_OK) {
             n++;
         }
     }
@@ -3695,6 +3728,8 @@ void firc_tunrun_stop(firc_tunrun_t *t, int grace_ms)
         (void)firc_loop_del_timer(t->loop, t->guard_timer);
         t->guard_timer = 0;
     }
+    sample_traffic(t);
+    firc_tuntraffic_flush(t->traffic);
     firc_tunsup_stop(t->sup, grace_ms);
     forget_all(t);
     while (t->n_drains > 0) {
@@ -3732,6 +3767,7 @@ void firc_tunrun_free(firc_tunrun_t *t)
     free_sent(t->sent, t->cur.n);
     free_ext(t->ext, t->cur.n);
     firc_tunnels_free(&t->cur);
+    firc_tuntraffic_free(t->traffic);
     free(t->up);
     free(t->dfb);
     free(t->ok);
@@ -3955,6 +3991,21 @@ bool firc_tunrun_ktcp_bytes(const firc_tunrun_t *t, const char *device, uint64_t
 void firc_tunrun_ktcp_bytes_add_for_test(firc_tunrun_t *t, const char *device, uint32_t rx, uint32_t tx)
 {
     add_bytes(t, configured_index(t, device), rx, tx);
+}
+
+void firc_tunrun_set_traffic(firc_tunrun_t *t, const char *path, const char *sysfs_net)
+{
+    firc_tuntraffic_free(t->traffic);
+    t->traffic = firc_tuntraffic_new(path, t->now());
+    t->sysfs_net = sysfs_net;
+    if (t->traffic == NULL) {
+        FIRC_WARN("tunnels: out of memory, traffic is not counted");
+    }
+}
+
+firc_traffic_t firc_tunrun_traffic(const firc_tunrun_t *t, const char *id)
+{
+    return firc_tuntraffic_of(t->traffic, id, time(NULL));
 }
 
 void firc_tunrun_set_indextoname_for_test(char *(*fn)(unsigned index, char *name))

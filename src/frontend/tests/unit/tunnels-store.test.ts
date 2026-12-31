@@ -121,6 +121,7 @@ const stateOf = (id: string, status = "up") => ({
   subscriptions: [],
   rxBps: 0,
   txBps: 0,
+  traffic: { day: { rx: 0, tx: 0 }, month: { rx: 0, tx: 0 } },
 });
 
 const stubs: { restore: () => void }[] = [];

@@ -2034,6 +2034,16 @@ const mockCheck = (tn: any, k: number, status: string) => {
   }
 };
 
+const mockTraffic = (k: number) => {
+  const mib = 2 ** 20;
+  const sums = [
+    [1229, 80, 40960, 3072],
+    [0, 0, 512, 37],
+    [0, 0, 0, 0],
+  ][Math.max(0, k) % 3].map((n) => n * mib);
+  return { day: { rx: sums[0], tx: sums[1] }, month: { rx: sums[2], tx: sums[3] } };
+};
+
 const mockSpeed = (tn: any, k: number, status: string) => {
   if (!tn.bandwidth?.url || !tn.enable || status === "off" || k % 5 === 4) return {};
   const ageS = 340 + k * 4100;
@@ -2154,6 +2164,7 @@ const tunnelState = (tn: any) => {
       })),
     rxBps: status === "up" ? 1200 : 0,
     txBps: status === "up" ? 300 : 0,
+    traffic: mockTraffic(TUNNELS.findIndex((x: any) => x.id === tn.id)),
     inbounds: (tn.inbounds ?? []).map((ib: any) => ({
       port: ib.port,
       state: !tn.enable ? "off" : status === "up" ? "up" : "starting",

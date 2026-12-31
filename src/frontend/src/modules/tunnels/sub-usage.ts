@@ -1,4 +1,4 @@
-import type { TunnelSubUsage } from "../../types";
+import type { TunnelSubUsage, TunnelTraffic, TunnelTrafficSum } from "../../types";
 
 type T = (key: string) => string;
 export type UsageTone = "" | "orange" | "red";
@@ -16,6 +16,13 @@ export function formatSize(bytes: number, t: T): string {
   if (b >= 2 ** 30) return t("{n} GB").replace("{n}", () => oneDecimal(b / 2 ** 30));
   if (b >= 2 ** 20) return t("{n} MB").replace("{n}", () => oneDecimal(b / 2 ** 20));
   return t("{n} KB").replace("{n}", () => oneDecimal(b / 2 ** 10));
+}
+
+export function carriedTexts({ day, month }: TunnelTraffic, t: T): string[] {
+  if (![day, month].some((s) => s.rx > 0 || s.tx > 0)) return [];
+  const say = (text: string, s: TunnelTrafficSum) =>
+    text.replace("{down}", () => formatSize(s.rx, t)).replace("{up}", () => formatSize(s.tx, t));
+  return [say(t("today ↓ {down} ↑ {up}"), day), say(t("this month ↓ {down} ↑ {up}"), month)];
 }
 
 function day(unix: number): string {

@@ -715,6 +715,38 @@ test.describe("Tunnels page", () => {
     await expect(tunnels.card("b")).toContainText("not used by groups");
   });
 
+  test("the head line keeps the traffic of a tunnel that is down and fits a phone", async ({
+    page,
+  }) => {
+    const GiB = 2 ** 30;
+    const traffic = {
+      day: { rx: 1023.9 * GiB, tx: 1023.9 * GiB },
+      month: { rx: 1023.9 * GiB, tx: 1023.9 * GiB },
+    };
+    await stubDaemon(page, {
+      tunnels: [tunnel("a", "tunvless0"), tunnel("b", "tunvless1")],
+      states: [
+        state("a", "tunvless0", { status: "off", traffic }),
+        state("b", "tunvless1", { rxBps: 100 }),
+      ],
+    });
+    await page.setViewportSize({ width: 390, height: 844 });
+    const tunnels = new TunnelsPage(page);
+    await tunnels.openOnPhone();
+    const said = tunnels.card("a").locator("[data-traffic]");
+    await expect(said).toContainText(
+      "today ↓ 1023.9 GB ↑ 1023.9 GB · this month ↓ 1023.9 GB ↑ 1023.9 GB",
+    );
+    await expect(tunnels.card("b").locator(".head .line")).toContainText("↓");
+    await expect(tunnels.card("b").locator("[data-traffic]")).toHaveCount(0);
+    const clip = await tunnels.card("a").locator(".line-clip").boundingBox();
+    for (const part of await said.locator(".whole").all()) {
+      const box = await part.boundingBox();
+      expect(box!.x + box!.width).toBeLessThanOrEqual(clip!.x + clip!.width);
+      expect(box!.height).toBeLessThan(24);
+    }
+  });
+
   // Catches the Save and Add buttons drawn over the hint on a phone, where the page has no search to give their row a height.
   test("on a phone the hint sits below Save and Add", async ({ page }) => {
     await stubDaemon(page, {

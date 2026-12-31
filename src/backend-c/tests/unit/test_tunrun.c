@@ -9928,6 +9928,197 @@ SUITE(opkg)
     RUN_TEST(a_removed_record_forgets_its_checked_route);
 }
 
+static char g_net[96];
+static char g_traffic[96];
+
+static bool traffic_up(fx_t *f)
+{
+    if (!fx_up(f, 0)) {
+        return false;
+    }
+    snprintf(g_net, sizeof g_net, "%s/net", f->dir);
+    snprintf(g_traffic, sizeof g_traffic, "%s/traffic", f->dir);
+    mkdir(g_net, 0700);
+    g_watch_now = 1000;
+    (void)firc_tunrun_set_watch_for_test(f->run, watch_now, 3600000);
+    firc_tunrun_set_traffic(f->run, g_traffic, g_net);
+    return true;
+}
+
+static void sysfs_put(const char *dev, unsigned long long rx, unsigned long long tx)
+{
+    char p[192];
+    snprintf(p, sizeof p, "%s/%s", g_net, dev);
+    mkdir(p, 0700);
+    snprintf(p, sizeof p, "%s/%s/statistics", g_net, dev);
+    mkdir(p, 0700);
+    const char *const which[] = {"rx_bytes", "tx_bytes"};
+    const unsigned long long v[] = {rx, tx};
+    for (int i = 0; i < 2; i++) {
+        snprintf(p, sizeof p, "%s/%s/statistics/%s", g_net, dev, which[i]);
+        FILE *fp = fopen(p, "we");
+        if (fp != NULL) {
+            fprintf(fp, "%llu\n", v[i]);
+            fclose(fp);
+        }
+    }
+}
+
+static const char *traffic_of(fx_t *f, const char *id)
+{
+    static char out[128];
+    firc_traffic_t s = firc_tunrun_traffic(f->run, id);
+    snprintf(out, sizeof out, "%llu %llu, %llu %llu", (unsigned long long)s.day.rx, (unsigned long long)s.day.tx,
+             (unsigned long long)s.month.rx, (unsigned long long)s.month.tx);
+    return out;
+}
+
+#define OFF_TUN(id, n) "  - id: " id "\n    device: tunvless" n "\n    enable: false\n"
+
+TEST traffic_is_sampled_every_ten_seconds_without_a_reader(void)
+{
+    static fx_t f;
+    ASSERT(traffic_up(&f));
+    sysfs_put("tunvless0", 5000, 500);
+    apply_yaml(&f, "tunnels:\n" OFF_TUN("a", "0"));
+    sysfs_put("tunvless0", 6000, 510);
+    g_watch_now += 9999;
+    firc_tunrun_guard_for_test(f.run);
+    ASSERT_STR_EQ("0 0, 0 0", traffic_of(&f, "a"));
+    g_watch_now += 1;
+    firc_tunrun_guard_for_test(f.run);
+    ASSERT_STR_EQ("1000 10, 1000 10", traffic_of(&f, "a"));
+    sysfs_put("tunvless0", 6100, 511);
+    g_watch_now += 9999;
+    firc_tunrun_guard_for_test(f.run);
+    ASSERT_STR_EQ("1000 10, 1000 10", traffic_of(&f, "a"));
+    fx_down(&f);
+    PASS();
+}
+
+static bool traffic_is(fx_t *f, const void *arg)
+{
+    return strcmp(traffic_of(f, "a"), arg) == 0;
+}
+
+TEST device_redirected_and_inbound_bytes_count_once_each(void)
+{
+    static fx_t f;
+    ASSERT(traffic_up(&f));
+    ib_env(&f);
+    setenv("FAKE_AFTER",
+           "{\"type\":\"bytes\",\"rx\":1000,\"tx\":20}\n"
+           "{\"type\":\"ibytes\",\"port\":1081,\"rx\":300,\"tx\":4}\n"
+           "{\"type\":\"ibytes\",\"port\":9999,\"rx\":7000000,\"tx\":7000000}",
+           1);
+    apply_yaml(&f, "tunnels:\n" KT_TUN("a", "0", IB_A));
+    bool events = run_until(&f, traffic_is, "1300 24, 1300 24", 3000);
+    unsetenv("FAKE_AFTER");
+    ASSERT_STR_EQ("1300 24, 1300 24", traffic_of(&f, "a"));
+    ASSERT(events);
+    run_ms(&f, 100);
+    sysfs_put("tunvless0", 50000, 6000);
+    g_watch_now += 10000;
+    firc_tunrun_guard_for_test(f.run);
+    g_watch_now += 10000;
+    firc_tunrun_guard_for_test(f.run);
+    ASSERT_STR_EQ("51300 6024, 51300 6024", traffic_of(&f, "a"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST traffic_is_sampled_before_a_tunnel_is_restarted_or_edited(void)
+{
+    static fx_t f;
+    ASSERT(traffic_up(&f));
+    apply_yaml(&f, "tunnels:\n" KT_TUN("a", "0", ""));
+    ASSERT_EQ(1, run_until_starts(&f, "tunvless0", 1, 2000));
+    sysfs_put("tunvless0", 1000, 10);
+    ASSERT_EQ(FIRC_OK, firc_tunrun_restart(f.run, "a"));
+    ASSERT_STR_EQ("1000 10, 1000 10", traffic_of(&f, "a"));
+    sysfs_put("tunvless0", 3000, 30);
+    apply_yaml(&f, "tunnels:\n" OFF_TUN("a", "5"));
+    ASSERT_STR_EQ("3000 30, 3000 30", traffic_of(&f, "a"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_tunnel_added_later_starts_from_what_its_device_shows_then(void)
+{
+    static fx_t f;
+    ASSERT(traffic_up(&f));
+    apply_yaml(&f, "tunnels:\n" OFF_TUN("a", "0"));
+    sysfs_put("tunvless1", 7000, 700);
+    apply_yaml(&f, "tunnels:\n" OFF_TUN("a", "0") OFF_TUN("b", "1") OFF_TUN("c", "2"));
+    sysfs_put("tunvless1", 7001, 702);
+    sysfs_put("tunvless2", 90, 9);
+    g_watch_now += 10000;
+    firc_tunrun_guard_for_test(f.run);
+    ASSERT_STR_EQ("1 2, 1 2", traffic_of(&f, "b"));
+    ASSERT_STR_EQ("90 9, 90 9", traffic_of(&f, "c"));
+    ASSERT_STR_EQ("0 0, 0 0", traffic_of(&f, "a"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_counter_that_cannot_be_read_is_not_a_device_made_anew(void)
+{
+    static fx_t f;
+    ASSERT(traffic_up(&f));
+    sysfs_put("tunvless0", 5000, 500);
+    apply_yaml(&f, "tunnels:\n" OFF_TUN("a", "0"));
+    char p[192];
+    snprintf(p, sizeof p, "%s/tunvless0/statistics/rx_bytes", g_net);
+    ASSERT_EQ(0, truncate(p, 0));
+    g_watch_now += 10000;
+    firc_tunrun_guard_for_test(f.run);
+    sysfs_put("tunvless0", 5030, 503);
+    g_watch_now += 10000;
+    firc_tunrun_guard_for_test(f.run);
+    ASSERT_STR_EQ("30 3, 30 3", traffic_of(&f, "a"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_stop_counts_the_last_bytes_and_the_next_start_shows_them(void)
+{
+    static fx_t f;
+    ASSERT(traffic_up(&f));
+    apply_yaml(&f, "tunnels:\n" OFF_TUN("a", "0"));
+    sysfs_put("tunvless0", 1000, 10);
+    firc_tunrun_stop(f.run, 0);
+    firc_tunrun_t *next = firc_tunrun_new(f.loop, f.rtnl, START, FAKE, NULL);
+    ASSERT(next != NULL);
+    firc_tunrun_set_traffic(next, g_traffic, g_net);
+    firc_tunrun_free(f.run);
+    f.run = next;
+    ASSERT_EQ(FIRC_ERR_NOENT, firc_tunrun_start(f.run, NULL));
+    ASSERT_STR_EQ("1000 10, 1000 10", traffic_of(&f, "a"));
+    apply_yaml(&f, "tunnels:\n" OFF_TUN("a", "0"));
+    ASSERT_STR_EQ("1000 10, 1000 10", traffic_of(&f, "a"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST a_running_daemon_writes_the_traffic_after_600_s(void)
+{
+    static fx_t f;
+    ASSERT(traffic_up(&f));
+    apply_yaml(&f, "tunnels:\n" OFF_TUN("a", "0"));
+    sysfs_put("tunvless0", 1000, 10);
+    g_watch_now += 600000;
+    firc_tunrun_guard_for_test(f.run);
+    struct stat st;
+    bool wrote = false;
+    for (int i = 0; i < 300 && !wrote; i++) {
+        wrote = stat(g_traffic, &st) == 0;
+        run_ms(&f, 10);
+    }
+    ASSERT(wrote);
+    fx_down(&f);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -9938,5 +10129,12 @@ int main(int argc, char **argv)
     RUN_SUITE(tunrun);
     RUN_SUITE(opkg);
     firc_sub_fetch_global_cleanup();
+    RUN_TEST(traffic_is_sampled_every_ten_seconds_without_a_reader);
+    RUN_TEST(device_redirected_and_inbound_bytes_count_once_each);
+    RUN_TEST(traffic_is_sampled_before_a_tunnel_is_restarted_or_edited);
+    RUN_TEST(a_tunnel_added_later_starts_from_what_its_device_shows_then);
+    RUN_TEST(a_counter_that_cannot_be_read_is_not_a_device_made_anew);
+    RUN_TEST(a_stop_counts_the_last_bytes_and_the_next_start_shows_them);
+    RUN_TEST(a_running_daemon_writes_the_traffic_after_600_s);
     GREATEST_MAIN_END();
 }

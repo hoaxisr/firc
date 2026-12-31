@@ -18,6 +18,7 @@
 #include "firc/tunnodes.h"
 #include "firc/tunsubs.h"
 #include "firc/tunsup.h"
+#include "firc/tuntraffic.h"
 
 typedef struct firc_tunrun firc_tunrun_t;
 
@@ -275,6 +276,9 @@ void firc_tunrun_set_ktcp_usable(firc_tunrun_t *t, bool usable);
 /* Redirected bytes tunvless reported for device since fircd started, summed across child restarts. */
 bool firc_tunrun_ktcp_bytes(const firc_tunrun_t *t, const char *device, uint64_t *rx, uint64_t *tx);
 void firc_tunrun_ktcp_bytes_add_for_test(firc_tunrun_t *t, const char *device, uint32_t rx, uint32_t tx); /* test seam */
+
+void firc_tunrun_set_traffic(firc_tunrun_t *t, const char *path, const char *sysfs_net);
+firc_traffic_t firc_tunrun_traffic(const firc_tunrun_t *t, const char *id);
 
 void firc_tunrun_set_indextoname_for_test(char *(*fn)(unsigned index, char *name));
 

@@ -25,6 +25,7 @@ SOCK=/run/firc/firc.sock
 W=$(mktemp -d)
 export FIRC_TUNNELS_CACHE_DIR="$W/cache"
 export FIRC_HWID_PATH="$W/hwid"
+export FIRC_TRAFFIC_PATH="$W/traffic"
 pass=0 fail=0
 check() {
     if [ "$2" = "$3" ]; then pass=$((pass + 1)); echo "ok   $1"; else

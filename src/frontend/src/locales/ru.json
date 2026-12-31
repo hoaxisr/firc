@@ -915,6 +915,8 @@
   "port used twice on this interface": "порт уже занят на этом интерфейсе",
   "choose a node": "выберите узел",
   "Traffic:": "Трафик:",
+  "today ↓ {down} ↑ {up}": "сегодня ↓ {down} ↑ {up}",
+  "this month ↓ {down} ↑ {up}": "за месяц ↓ {down} ↑ {up}",
   "{n} TB": "{n} ТБ",
   "{n} GB": "{n} ГБ",
   "{n} MB": "{n} МБ",
