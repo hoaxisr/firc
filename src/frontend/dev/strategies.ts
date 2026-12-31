@@ -712,6 +712,7 @@ export class MockStrategies {
       sites?: unknown;
       text?: unknown;
       pick?: unknown;
+      builtin?: unknown;
       find?: unknown;
       tunnel?: unknown;
     } | null,
@@ -722,7 +723,8 @@ export class MockStrategies {
         body: { error: "a check is running", code: "running", id: this.#check.id },
       };
     }
-    const { sites, text, pick, find, tunnel } = body ?? {};
+    const { sites, text, builtin, find, tunnel } = body ?? {};
+    let pick = body?.pick;
     if (!Array.isArray(sites) || sites.length < 1 || sites.length > 5) {
       return no(400, "value", "sites", "1 to 5 sites");
     }
@@ -745,9 +747,27 @@ export class MockStrategies {
       return no(503, "no_doh", "", "DNS over HTTPS is not running");
     }
     if (find !== undefined) return this.#startFind(sites, find, through);
-    const read = this.parse(text);
-    if (read.status !== 200) return read;
-    const { found } = read.body as { found: StrategyFound[] };
+    let found: Pick<StrategyFound, "n" | "proto" | "state" | "code" | "arg" | "error">[];
+    let ids: string[] | undefined;
+    if (builtin !== undefined) {
+      if (!Array.isArray(builtin) || builtin.length === 0 || text !== undefined || pick) {
+        return no(400, "value", "builtin", "builtin goes alone");
+      }
+      const known = [...BUILTIN.map((b) => b.id), ...QUIC.map((_, i) => `quic:${i + 1}`)];
+      const bad = builtin.find((id, i) => !known.includes(id) || builtin.indexOf(id) < i);
+      if (bad !== undefined) return no(400, "value", String(bad), "not a bundled strategy");
+      ids = builtin;
+      found = builtin.map((id: string, i) => ({
+        n: i + 1,
+        proto: id.startsWith("quic:") ? "quic" : "tcp",
+        state: "known",
+      }));
+      pick = found.map((c) => c.n);
+    } else {
+      const read = this.parse(text);
+      if (read.status !== 200) return read;
+      found = (read.body as { found: StrategyFound[] }).found;
+    }
     if (!Array.isArray(pick) || pick.length === 0) {
       return no(400, "value", "pick", "pick names strategies that can run");
     }
@@ -773,6 +793,7 @@ export class MockStrategies {
       pick,
       rows: pick.map((n) => ({
         n,
+        ...(ids ? { id: ids[n - 1] } : {}),
         proto: protoOf(n),
         cells: sites.map((): StrategyCheckCell => ({ state: "wait", opened: 0, tried: 0 })),
       })),

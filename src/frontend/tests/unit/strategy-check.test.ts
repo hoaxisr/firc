@@ -1245,13 +1245,9 @@ describe("the paste dialog's state", () => {
   });
 
   it("a saved strategy is checked by its stored text without a parse", async () => {
-    const imp = new StrategyImport({
-      id: "user:mine",
-      kind: "user",
-      name: "mine",
-      text: "--lua-desync=stored",
-      parts: [],
-    });
+    const imp = new StrategyImport([
+      { id: "user:mine", kind: "user", name: "mine", text: "--lua-desync=stored", parts: [] },
+    ]);
     await imp.open();
     assert.strictEqual(imp.canCheck, true);
     assert.strictEqual(imp.canAdd, false);
@@ -1262,6 +1258,37 @@ describe("the paste dialog's state", () => {
       pick: [1],
     });
     assert.strictEqual(asked("POST", "/strategies/parse").length, 0);
+  });
+
+  it("built-in strategies are checked by their ids, and the ones that open go up", async () => {
+    const row = (id: string, kind: "golden" | "quic") => ({ id, kind, name: "", text: "" });
+    const imp = new StrategyImport([
+      row("golden:4", "golden"),
+      row("golden:7", "golden"),
+      row("quic:2", "quic"),
+    ]);
+    await imp.open();
+    assert.deepStrictEqual(imp.kinds, { tcp: 2, quic: 1 });
+    await imp.start();
+    assert.deepStrictEqual(asked("POST", "/strategy-check")[0].body, {
+      sites: ["youtube.com", "rutracker.org"],
+      builtin: ["golden:4", "golden:7", "quic:2"],
+    });
+    assert.strictEqual(asked("POST", "/strategies/parse").length, 0);
+    answers["GET /strategy-check"] = run({
+      state: "done",
+      sites: [{ ...site("a.ru"), quic: { state: "closed", opened: 0, tried: 3 } }],
+      rows: [
+        { n: 1, proto: "tcp", cells: [cell(0)] },
+        { n: 2, proto: "tcp", cells: [cell(3)] },
+        { n: 3, proto: "quic", cells: [cell(0)] },
+      ],
+    });
+    await clock.pass(1000);
+    assert.deepStrictEqual(
+      imp.ordered.map((c) => c.n),
+      [2, 1, 3],
+    );
   });
 
   it("the ready strategies are counted without the sites that are not checked", async () => {

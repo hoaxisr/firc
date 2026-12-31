@@ -139,7 +139,7 @@ export type StrategyCheckRes = {
   leftS: number;
   sites: StrategyCheckSite[];
   pick: number[];
-  rows: { n: number; proto: StrategyProto; cells: StrategyCheckCell[] }[];
+  rows: { n: number; id?: string; proto: StrategyProto; cells: StrategyCheckCell[] }[];
 };
 
 export type StrategySet = "quick" | "full" | "quic";

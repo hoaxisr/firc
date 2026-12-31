@@ -72,7 +72,7 @@ function scoresOf(check: StrategyCheckRes | null): Map<number, Score> {
 }
 
 export class StrategyImport extends StrategyRun {
-  readonly saved: StrategyRow | null;
+  readonly saved: readonly StrategyRow[];
   text = $state.raw("");
   sites = $state.raw<string[]>(rememberedSites());
   found = $state.raw<StrategyFound[]>([]);
@@ -88,13 +88,19 @@ export class StrategyImport extends StrategyRun {
   #parsed = 0;
   #line: Promise<unknown> = Promise.resolve();
 
-  constructor(saved: StrategyRow | null = null) {
+  constructor(saved: readonly StrategyRow[] = []) {
     super();
     this.saved = saved;
-    if (!saved) return;
-    const { name, text, notes, proto = "tcp", parts = [] } = saved;
-    this.text = text;
-    this.found = [{ n: 1, state: "known", proto, name, text, notes, parts }];
+    this.text = saved[0]?.text ?? "";
+    this.found = saved.map(({ kind, name, text, notes, proto, parts = [] }, i) => ({
+      n: i + 1,
+      state: "known",
+      proto: proto ?? (kind === "quic" ? "quic" : "tcp"),
+      name,
+      text,
+      notes,
+      parts,
+    }));
   }
 
   protected get asleep(): boolean {
@@ -162,7 +168,7 @@ export class StrategyImport extends StrategyRun {
   }
 
   get pick(): number[] {
-    if (this.saved) return [1];
+    if (this.saved.length > 0) return this.found.map((c) => c.n);
     const chosen = this.chosen.map((c) => c.n).sort((a, b) => a - b);
     return chosen.length > 0 ? chosen : (this.check?.pick ?? []);
   }
@@ -233,7 +239,7 @@ export class StrategyImport extends StrategyRun {
   }
 
   protected async recount(): Promise<void> {
-    if (this.saved || this.#closed || this.parsing || this.found.length === 0) return;
+    if (this.saved.length > 0 || this.#closed || this.parsing || this.found.length === 0) return;
     const asked = ++this.#parsed;
     try {
       const read = await this.#read();
@@ -365,13 +371,17 @@ export class StrategyImport extends StrategyRun {
     const turn = ++this.turn;
     const current = () => turn === this.turn;
     this.outdate();
-    const { sites, text, pick, kinds } = this;
+    const { sites, text, pick, kinds, saved } = this;
+    const what =
+      saved.length > 0 && saved[0].kind !== "user"
+        ? { builtin: saved.map((row) => row.id) }
+        : { text, pick };
     const protoOf = new Map(this.found.map((c) => [c.n, c.proto]));
     this.failure = null;
     return this.act(() =>
       this.#inLine(async () => {
         if (!current()) return;
-        const id = await this.request({ sites, text, pick }, current);
+        const id = await this.request({ sites, ...what }, current);
         if (!current()) return void (id && (await haltCheck(id).catch(() => {})));
         if (!id) return;
         const waiting = (): StrategyCheckBase => ({ state: "wait", opened: 0, tried: 0 });

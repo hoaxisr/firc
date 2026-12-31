@@ -17,6 +17,7 @@
 
   import type { StrategyFound, StrategyRow } from "../../../types";
   import { HttpError } from "../../../utils/fetcher";
+  import { strategyLabel } from "../desync";
   import { fileToUpload, missingFileNote, noteText, reasonText, shortDate } from "../strategies";
   import {
     basesOf,
@@ -32,17 +33,19 @@
   } from "../strategy-check-text";
 
   type Props = {
-    saved?: StrategyRow | null;
+    saved?: StrategyRow[];
     onclose: () => void;
     onadded?: (names: string[], open: boolean) => void;
     onrefused?: (error: unknown) => void;
   };
 
-  let { saved = null, onclose, onadded, onrefused }: Props = $props();
+  let { saved = [], onclose, onadded, onrefused }: Props = $props();
 
   const TICK_ALL_FROM = 6;
   const uid = $props.id();
   const imp = new StrategyImport(untrack(() => saved));
+  const fixed = imp.saved.length > 0;
+  const bundled = fixed && imp.saved[0].kind !== "user";
 
   let field = $state<HTMLTextAreaElement>();
   let siteField = $state<HTMLInputElement>();
@@ -86,7 +89,7 @@
         locale.current,
       );
     }
-    return !saved && imp.found.length > 0
+    return !fixed && imp.found.length > 0
       ? foundText(imp.found.length, usable, t, locale.current)
       : "";
   });
@@ -112,7 +115,7 @@
         ? estimateText(estimateS(imp.kinds.tcp, imp.kinds.quic, imp.sites.length), t)
         : "";
     const restart =
-      !saved && strategies.running && ticked.size > 0 && imp.fits
+      !fixed && strategies.running && ticked.size > 0 && imp.fits
         ? t("After the add the tunnel restarts, connections open through it will drop")
         : "";
     return [unsentText(imp.check, t), estimate, restart];
@@ -120,7 +123,7 @@
 
   onMount(() => {
     void imp.open();
-    void tick().then(() => (saved ? mainButton() : field)?.focus());
+    void tick().then(() => (fixed ? mainButton() : field)?.focus());
   });
   onDestroy(() => {
     shown = false;
@@ -152,7 +155,19 @@
   );
 
   const isLive = (c: StrategyFound) => c.state === "ok" || c.state === "file";
-  const titleOf = (c: StrategyFound) => t("Strategy #{n}").replace("{n}", String(c.n));
+  const titleOf = (c: StrategyFound) =>
+    bundled
+      ? strategyLabel(imp.saved[c.n - 1].id, t)
+      : t("Strategy #{n}").replace("{n}", String(c.n));
+
+  const heading = $derived.by(() => {
+    if (!fixed) return t("Add strategies");
+    const [{ kind, name }] = imp.saved;
+    if (kind === "user") return t("Check of the strategy {name}").replace("{name}", () => name);
+    return kind === "quic"
+      ? t("Check of the built-in strategies for QUIC")
+      : t("Check of the built-in strategies for sites");
+  });
 
   function hintOf(c: StrategyFound): string {
     if (isLive(c)) return "";
@@ -255,15 +270,13 @@
 
 <GenericDialog
   open={true}
-  title={saved
-    ? t("Check of the strategy {name}").replace("{name}", () => saved.name)
-    : t("Add strategies")}
+  title={heading}
   maxWidth={820}
   contentClass="strategies-dialog"
   on:close={onclose}
 >
   <div slot="body" class="fields" data-add-strategies>
-    {#if !saved}
+    {#if !fixed}
       <div>
         <label class="cap" for="{uid}-text"
           >{t("Paste all you found: one strategy or a whole nfqws2 config")}</label
@@ -338,13 +351,13 @@
 
     {#if imp.found.length > 0}
       <div bind:clientWidth={width} bind:this={list}>
-        {#if summary || (!saved && usable >= TICK_ALL_FROM)}
+        {#if summary || (!fixed && usable >= TICK_ALL_FROM)}
           <div class="sum">
             <span data-check-summary>
               {#if imp.running}<span class="ring spin" aria-hidden="true"></span>{/if}
               {summary}
             </span>
-            {#if !saved && usable >= TICK_ALL_FROM}
+            {#if !fixed && usable >= TICK_ALL_FROM}
               <Button small type="button" class="small-btn" onclick={() => imp.toggleAll()}
                 >{ticked.size > 0 ? t("Untick all") : t("Tick all")}</Button
               >
@@ -353,13 +366,13 @@
         {/if}
         <table
           class:stacked
-          class:plain={!!saved}
+          class:plain={fixed}
           class:bare={hosts.length === 0}
           class:old={imp.parsing}
         >
           <thead>
             <tr>
-              {#if !saved}<th class="k" scope="col"><span class="unseen">{t("Take it")}</span></th
+              {#if !fixed}<th class="k" scope="col"><span class="unseen">{t("Take it")}</span></th
                 >{/if}
               <th scope="col"><span class="unseen">{t("Strategy")}</span></th>
               {#each hosts as { host } (host)}
@@ -370,7 +383,7 @@
           <tbody>
             {#each bases as proto (proto)}
               <tr data-check-baseline={proto}>
-                {#if !saved}<td class="k"></td>{/if}
+                {#if !fixed}<td class="k"></td>{/if}
                 <td class="muted">
                   {t("Without a strategy")}
                   {#if proto === "quic"}<QuicBadge />{/if}
@@ -384,12 +397,12 @@
               {@const live = isLive(c)}
               {@const mark = markOf(c)}
               {@const hint = hintOf(c)}
-              {@const wanted = saved ? "" : fileToUpload(c)}
+              {@const wanted = fixed ? "" : fileToUpload(c)}
               {@const replaces = c.state !== "file" && c.file?.name === wanted}
               {@const own = results.get(c.n)}
               {@const title = titleOf(c)}
-              <tr class:off={!live && !saved} data-candidate={c.n} data-state={c.state}>
-                {#if !saved}
+              <tr class:off={!live && !fixed} data-candidate={c.n} data-state={c.state}>
+                {#if !fixed}
                   <td class="k">
                     <label class="tick">
                       <Checkbox
@@ -406,7 +419,7 @@
                     picks={imp}
                     {c}
                     named={live}
-                    title={saved ? "" : title}
+                    title={fixed && !bundled ? "" : title}
                     {mark}
                     invalid={problems.has(c.n) || imp.failure?.n === c.n}
                   />
@@ -462,7 +475,7 @@
       {notes}
     />
     <div class="buttons" bind:this={buttons}>
-      {#if !saved}
+      {#if !fixed}
         <Button
           type="button"
           class={imp.ended && !everyOpen ? "primary" : ""}
@@ -481,7 +494,7 @@
       {/if}
       <Button
         type="button"
-        class={!imp.check || (saved && imp.ended && !everyOpen) ? "primary" : ""}
+        class={!imp.check || (fixed && imp.ended && !everyOpen) ? "primary" : ""}
         inactive={imp.running ? imp.busy : !canStart}
         aria-disabled={imp.running ? imp.busy : !canStart}
         aria-describedby="{uid}-notes"

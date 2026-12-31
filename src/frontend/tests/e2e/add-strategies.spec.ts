@@ -1089,6 +1089,35 @@ test.describe("The dialog that adds strategies", () => {
     await expect(check).toBeFocused();
   });
 
+  test("the built-in strategies of a kind are checked by their ids and shown by their numbers", async ({
+    page,
+  }) => {
+    const ui = await setup(page, { locale: "ru" });
+    const check = ui.section.getByRole("button", { name: "Проверить встроенные для сайтов" });
+    await check.click();
+    await expect(ui.dialog).toContainText("Проверка встроенных стратегий для сайтов");
+    await expect(ui.main).toBeFocused();
+    await expect(ui.field).toHaveCount(0);
+    await expect(ui.dialog.locator("input[type=checkbox], input.name")).toHaveCount(0);
+    await expect(addButton(ui)).toHaveCount(0);
+    await ui.main.press("Enter");
+    await expect(ui.summary).toHaveText("Работают 39 из 65");
+    await expect(ui.dialog.locator("[data-candidate]").first()).toContainText("Golden №1");
+    const [{ body }] = ui.asked("POST", "/strategy-check");
+    expect(Object.keys(body).sort()).toEqual(["builtin", "sites"]);
+    expect(body.builtin).toHaveLength(65);
+    expect(body.builtin.filter((id: string) => !/^(golden|silver):\d+$/.test(id))).toEqual([]);
+    await page.keyboard.press("Escape");
+    await expect(check).toBeFocused();
+
+    await ui.section.getByRole("button", { name: "Проверить встроенные для QUIC" }).click();
+    await expect(ui.dialog).toContainText("Проверка встроенных стратегий для QUIC");
+    await ui.main.press("Enter");
+    await expect
+      .poll(() => ui.asked("POST", "/strategy-check").at(-1)?.body.builtin)
+      .toEqual(Array.from({ length: 25 }, (_, i) => `quic:${i + 1}`));
+  });
+
   test("the table has column headers and the progress is spoken", async ({ page }) => {
     const ui = await setup(page, { steps: 3 });
     await paste(ui);

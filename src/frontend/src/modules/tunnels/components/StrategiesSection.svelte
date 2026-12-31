@@ -51,7 +51,7 @@
   let { active, tunnels }: { active: boolean; tunnels: SearchTunnel[] } = $props();
 
   let section = $state<HTMLElement>();
-  let dialog = $state.raw<{ saved: StrategyRow | null } | null>(null);
+  let dialog = $state.raw<{ saved: StrategyRow[] } | null>(null);
   let busy = $state(false);
   const none = { key: "", text: "", cause: "" };
   let failure = $state(none);
@@ -355,14 +355,24 @@
   <span class="about">{describe(row.parts, t, locale.current)}</span>
 {/snippet}
 
-{#snippet builtin(which: "sites" | "quic", label: string)}
+{#snippet builtin(which: "sites" | "quic", label: string, check: string)}
   {@const rows = groups[which]}
-  {@render fold(
-    label.replace("{n}", String(rows.length)),
-    unfolded[which],
-    `strategies-${which}`,
-    () => (unfolded[which] = !unfolded[which]),
-  )}
+  <div class="fold-line">
+    {@render fold(
+      label.replace("{n}", String(rows.length)),
+      unfolded[which],
+      `strategies-${which}`,
+      () => (unfolded[which] = !unfolded[which]),
+    )}
+    <Button
+      small
+      class="quiet-btn"
+      aria-haspopup="dialog"
+      aria-label={check}
+      onclick={() => (dialog = { saved: rows })}
+      data-builtin-check={which}>{t("Check")}</Button
+    >
+  </div>
   {#if unfolded[which]}
     <div class="builtin" id="strategies-{which}" data-strategies-builtin>
       {#each rows as row (row.id)}
@@ -383,8 +393,8 @@
 {/snippet}
 
 {#snippet builtins()}
-  {@render builtin("sites", t("Built-in for sites: {n}"))}
-  {@render builtin("quic", t("Built-in for QUIC: {n}"))}
+  {@render builtin("sites", t("Built-in for sites: {n}"), t("Check the built-in ones for sites"))}
+  {@render builtin("quic", t("Built-in for QUIC: {n}"), t("Check the built-in ones for QUIC"))}
 {/snippet}
 
 {#snippet unloaded(text: string)}
@@ -449,7 +459,7 @@
         aria-haspopup="dialog"
         onclick={() => {
           refused = "";
-          dialog = { saved: null };
+          dialog = { saved: [] };
         }}
         data-strategies-add>{t("Add")}</Button
       >
@@ -508,7 +518,7 @@
                   running={strategies.running}
                   {busy}
                   failure={failure.key === key ? failure.text : ""}
-                  oncheck={() => (dialog = { saved: row })}
+                  oncheck={() => (dialog = { saved: [row] })}
                   onremove={() => void remove(key, row)}
                   onupload={(wanted, file) => void upload(key, row, wanted, file)}
                   onstep={(by) => void step(row.name, by)}
@@ -779,6 +789,19 @@
     font-size: 0.9rem;
     text-align: left;
     cursor: pointer;
+  }
+  .fold-line {
+    display: flex;
+    align-items: center;
+    padding-right: 14px;
+    border-top: 1px solid var(--border-light);
+  }
+  .fold-line .fold {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+    padding-right: 0;
+    border-top: 0;
   }
   .fold:hover {
     color: var(--text);
