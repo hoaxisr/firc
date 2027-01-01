@@ -17,7 +17,6 @@ answer is always an HTTP response of the given size, so the test does not depend
 internet either.
 """
 import argparse
-import os
 import select
 import socket
 import socketserver

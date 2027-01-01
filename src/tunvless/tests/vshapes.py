@@ -1,4 +1,4 @@
-import hashlib, os, select, socket, ssl, sys, time
+import hashlib, os, socket, ssl, sys, time
 mode, host, port, sni, cafile, size = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5], int(sys.argv[6])
 body = os.urandom(size)
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
