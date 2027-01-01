@@ -673,6 +673,8 @@ TEST save_shape_matches_committed_fixture(void)
         "  - br0\n"
         "  update:\n"
         "    check: false\n"
+        "  traffic:\n"
+        "    disk: true\n"
         "  check:\n"
         "    url: http://cp.cloudflare.com/generate_204\n"
         "    wanUrl: \"\"\n"

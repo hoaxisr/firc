@@ -17,6 +17,7 @@
 
 static char g_dir[64];
 static char g_path[96];
+static char g_ram[96];
 static firc_tuntraffic_t *g_t;
 
 static void setup(void *ud)
@@ -28,6 +29,7 @@ static void setup(void *ud)
         abort();
     }
     snprintf(g_path, sizeof g_path, "%s/state/traffic", g_dir);
+    snprintf(g_ram, sizeof g_ram, "%s/run/traffic", g_dir);
 }
 
 static void teardown(void *ud)
@@ -54,7 +56,7 @@ static void start(const char *ids)
         tun[all.n].id[0] = ids[all.n];
     }
     if (g_t == NULL) {
-        g_t = firc_tuntraffic_new(g_path, 0);
+        g_t = firc_tuntraffic_new(g_path, g_ram, 0);
     }
     firc_tuntraffic_keep(g_t, &all);
 }
@@ -344,6 +346,52 @@ TEST the_file_is_written_every_600_s_at_most_and_only_after_a_change(void)
     PASS();
 }
 
+TEST switched_off_the_file_moves_to_ram_and_back_with_its_numbers(void)
+{
+    time_t now = msk(2026, 12, 10, 12, 0, 0);
+    start("a");
+    firc_tuntraffic_add(g_t, "a", 100, 10, now);
+    stop();
+    start("a");
+    ASSERT_EQ(0, access(g_path, F_OK));
+    firc_tuntraffic_place(g_t, false);
+    ASSERT_EQ(0, access(g_ram, F_OK));
+    ASSERT(access(g_path, F_OK) != 0);
+    firc_tuntraffic_add(g_t, "a", 5, 1, now);
+    stop();
+    ASSERT(access(g_path, F_OK) != 0);
+    start("a");
+    ASSERT_STR_EQ("day 105 11 month 105 11", sums("a", now));
+    firc_tuntraffic_place(g_t, true);
+    ASSERT_EQ(0, access(g_path, F_OK));
+    ASSERT(access(g_ram, F_OK) != 0);
+    stop();
+    start("a");
+    ASSERT_STR_EQ("day 105 11 month 105 11", sums("a", now));
+    PASS();
+}
+
+TEST a_place_that_cannot_be_written_leaves_the_old_file(void)
+{
+    time_t now = msk(2026, 12, 10, 12, 0, 0);
+    start("a");
+    firc_tuntraffic_add(g_t, "a", 100, 10, now);
+    stop();
+    char run[80];
+    snprintf(run, sizeof run, "%s/run", g_dir);
+    FILE *f = fopen(run, "we");
+    ASSERT(f != NULL);
+    fclose(f);
+    start("a");
+    firc_tuntraffic_place(g_t, false);
+    ASSERT_EQ(0, access(g_path, F_OK));
+    firc_tuntraffic_add(g_t, "a", 1, 0, now);
+    stop();
+    start("a");
+    ASSERT_STR_EQ("day 101 10 month 101 10", sums("a", now));
+    PASS();
+}
+
 TEST an_unchanged_stop_writes_nothing(void)
 {
     start("a");
@@ -427,6 +475,8 @@ int main(int argc, char **argv)
     RUN_TEST(a_foreign_file_loads_as_empty);
     RUN_TEST(a_deleted_tunnel_loses_its_numbers_here_and_in_the_file);
     RUN_TEST(the_file_is_written_every_600_s_at_most_and_only_after_a_change);
+    RUN_TEST(switched_off_the_file_moves_to_ram_and_back_with_its_numbers);
+    RUN_TEST(a_place_that_cannot_be_written_leaves_the_old_file);
     RUN_TEST(an_unchanged_stop_writes_nothing);
     RUN_TEST(a_failed_write_is_tried_again_without_a_new_change);
     RUN_TEST(counters_tell_a_missing_device_from_one_that_cannot_be_read);

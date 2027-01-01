@@ -547,6 +547,26 @@ export const SECTIONS: Section[] = [
     ],
   },
   {
+    id: "tunnels",
+    title: () => t("Tunnels"),
+    rows: [
+      row(
+        () => t("Keep the traffic counter on disk"),
+        () =>
+          t(
+            "The day's and the month's traffic outlives a reboot of the router; written once in 10 minutes at most. Off, it is kept in memory and starts from zero after a reboot",
+          ),
+        [
+          {
+            key: "app.traffic.disk",
+            label: () => t("Keep the traffic counter on disk"),
+            control: { kind: "switch" },
+          },
+        ],
+      ),
+    ],
+  },
+  {
     id: "speedtest",
     title: () => t("Speed test"),
     rows: [

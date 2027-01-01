@@ -348,7 +348,10 @@ definitions:
           on the app.link interfaces send to other servers; private, link-local
           and multicast addresses are left alone, and so is every address or
           subnet of app.dnsProxy.forceRemap53Exclude (at most 64). It does
-          nothing while app.dnsProxy.disableRemap53 is true.
+          nothing while app.dnsProxy.disableRemap53 is true. app.traffic.disk
+          (live, true by default) keeps the tunnels' traffic of the day and
+          the month in /opt, written once in 10 minutes at most; off, the
+          file moves to /tmp within 10 s and a reboot starts from zero.
         example:
           app.dnsProxy.upstream.address: 127.0.0.1
           app.dnsProxy.upstream.port: 53
@@ -372,6 +375,7 @@ definitions:
           app.autolist.recheck: false
           app.autolist.recheckInterval: 21600
           app.autolist.checkInterface: ""
+          app.traffic.disk: true
           app.speedtest.host: iperf3-vie-at.alwyzon.net
           app.speedtest.ports: 5201-5210
         type: object

@@ -39,6 +39,8 @@ app:
   - br0
   update:
     check: false
+  traffic:
+    disk: true
   check:
     url: http://cp.cloudflare.com/generate_204
     wanUrl: ""

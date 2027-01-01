@@ -545,11 +545,19 @@ TEST the_last_run_file_goes_only_with_a_clean_kernel(void) {
     fclose(fp);
     firc_purge_paths_t p = paths_of(&f);
     p.last_run_file = last;
+    char traffic[128];
+    snprintf(traffic, sizeof(traffic), "%s/traffic", f.dir);
+    fp = fopen(traffic, "w");
+    ASSERT(fp != NULL);
+    fclose(fp);
+    p.traffic_file = traffic;
     fake_rtnl_fail_next_of(f.kernel, RTM_DELROUTE, EPERM);
     ASSERT(firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, &p, NULL) != FIRC_OK);
     ASSERT_EQ(0, access(last, F_OK));
     ASSERT_EQ(FIRC_OK, firc_purge(f.ipt4, f.ipt6, f.rtnl, NULL, NULL, "FIRC_", NULL, &p, NULL));
     ASSERT(access(last, F_OK) != 0);
+    ASSERT(access(traffic, F_OK) != 0);
+    ASSERT(access(f.dir, F_OK) != 0);
     down(&f);
     PASS();
 }

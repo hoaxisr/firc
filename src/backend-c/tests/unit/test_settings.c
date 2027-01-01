@@ -41,6 +41,7 @@ static const char EVERY_FIELD[] =
     "    maxNames: 4096\n"
     "  link: [br0, br1]\n"
     "  update: {check: true}\n"
+    "  traffic: {disk: false}\n"
     "  check: {url: 'https://check.example/204', wanUrl: 'http://wan.example/204', interval: 45s, timeout: 3s, serviceInterval: 10m}\n"
     "  autolist: {enabled: true, group: 0a0b0c0d, failThreshold: 5, failTime: 2m, retransThreshold: 4,\n"
     "             exclude: [example.com], recheck: true, recheckInterval: 2h,\n"
@@ -517,6 +518,7 @@ TEST each_row_has_the_specs_class_and_apply(void) {
         {"app.dnsProxy.unmatchedTtl", FIRC_APPLY_UNMATCHED_TTL},
         {"app.dnsProxy.groupTimeout", FIRC_APPLY_GROUP_TIMEOUT},
         {"app.update.check", FIRC_APPLY_NONE},
+        {"app.traffic.disk", FIRC_APPLY_NONE},
         {"app.check.url", FIRC_APPLY_CHECK},
         {"app.check.wanUrl", FIRC_APPLY_CHECK},
         {"app.check.interval", FIRC_APPLY_CHECK},
@@ -551,6 +553,22 @@ TEST each_row_has_the_specs_class_and_apply(void) {
         }
     }
     ASSERT_EQ(sizeof(live) / sizeof(live[0]), n_live);
+    PASS();
+}
+
+TEST traffic_is_kept_on_disk_by_default_and_the_switch_round_trips(void) {
+    firc_config_t cfg;
+    ASSERT_EQ(FIRC_OK, firc_config_init_defaults(&cfg));
+    ASSERT(cfg.app.traffic.disk);
+    static const char text[] = "configVersion: 0.7.0\napp:\n  traffic:\n    disk: false\n";
+    ASSERT_EQ(FIRC_OK, firc_config_load_buffer(&cfg, text, sizeof(text) - 1));
+    ASSERT_FALSE(cfg.app.traffic.disk);
+    char *out = NULL;
+    size_t n = 0;
+    ASSERT_EQ(FIRC_OK, firc_config_save_buffer(&cfg, &out, &n));
+    ASSERT(strstr(out, "  traffic:\n    disk: false\n") != NULL);
+    free(out);
+    firc_config_clear(&cfg);
     PASS();
 }
 
@@ -712,6 +730,7 @@ static const field_t NUMERIC[] = {
     FIELD("app.netfilter.disableIPv6", netfilter.disable_ipv6),
     FIELD("app.netfilter.startMarkTableIndex", netfilter.start_mark_table_index),
     FIELD("app.update.check", update.check),
+    FIELD("app.traffic.disk", traffic.disk),
     FIELD("app.check.interval", check.interval),
     FIELD("app.check.timeout", check.timeout),
     FIELD("app.check.serviceInterval", check.service_interval),
@@ -788,6 +807,7 @@ int main(int argc, char **argv) {
     RUN_TEST(the_autolist_values_are_checked);
     RUN_TEST(each_row_has_the_specs_class_and_apply);
     RUN_TEST(the_update_check_is_live_off_by_default_and_applies_nothing);
+    RUN_TEST(traffic_is_kept_on_disk_by_default_and_the_switch_round_trips);
     RUN_TEST(every_numeric_setting_copies_exactly_the_bytes_of_its_field);
     RUN_TEST(group_timeout_defaults_to_1000_ms);
     RUN_TEST(group_timeout_refuses_299_and_5001_ms);

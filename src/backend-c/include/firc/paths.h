@@ -142,6 +142,7 @@
 #ifndef FIRC_FIELDS_STATE_PATH
 #define FIRC_FIELDS_STATE_PATH FIRC_APP_RUN_DIR "/fields.state"
 #endif
+#define FIRC_TRAFFIC_RAM_PATH FIRC_APP_RUN_DIR "/traffic"
 #ifndef FIRC_LAST_RUN_PATH
 #define FIRC_LAST_RUN_PATH FIRC_APP_RUN_DIR "/last-run"
 #endif

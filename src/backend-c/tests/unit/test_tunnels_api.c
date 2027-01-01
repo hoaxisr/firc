@@ -56,6 +56,8 @@
     "$6$abcdefghijklmnop$EC.xeLW9zNWcX0r23FSpQaV7PG.Ibd4QnLe3w6UC47i3/"                                 \
     "vkPQouEDwvUpGtqFiad5mzQG96cD/LywQiXv9WfH/"
 
+static const bool k_traffic_disk = true;
+
 typedef struct {
     fake_rtnl_t *kernel;
     firc_rtnl_t *rtnl;
@@ -73,6 +75,7 @@ typedef struct {
     char cache[128];
     char sysfs[128];
     char traffic[128];
+    char traffic_ram[128];
     char starts[128];
     char argv[128];
     char shadow[128];
@@ -150,7 +153,7 @@ static void bring_up(hx_t *h)
     static const char *const link[] = {"lo"};
     const firc_tunrun_lan_t lan = {link, 1, lo_is_wan_when_named, NULL};
     h->run = firc_tunrun_new(h->loop, h->rtnl, 4300u, FAKE, &lan);
-    firc_tunrun_set_traffic(h->run, h->traffic, h->sysfs);
+    firc_tunrun_set_traffic(h->run, h->traffic, h->traffic_ram, &k_traffic_disk, h->sysfs);
     h->subs = firc_tunsubs_new(h->loop, h->cache, firc_tunrun_bodies_changed, h->run);
     firc_subhdr_set_t defaults;
     firc_subhdr_defaults("6e58d9776d738a31", "5.01.C.6.0-1", "Ultra (KN-1810)", &defaults);
@@ -235,6 +238,7 @@ static hx_t *hx_start(const char *initial, unsigned link_flags)
     snprintf(h->sysfs, sizeof h->sysfs, "%s/net", h->dir);
     mkdir(h->sysfs, 0700);
     snprintf(h->traffic, sizeof h->traffic, "%s/traffic", h->dir);
+    snprintf(h->traffic_ram, sizeof h->traffic_ram, "%s/traffic.ram", h->dir);
     snprintf(h->starts, sizeof h->starts, "%s/starts", h->dir);
     snprintf(h->argv, sizeof h->argv, "%s/argv", h->dir);
     snprintf(h->shadow, sizeof h->shadow, "%s/shadow", h->dir);

@@ -31,6 +31,7 @@ export const DEFAULTS: Record<string, unknown> = {
   "app.httpWeb.host.address": "[::]",
   "app.httpWeb.host.port": 666,
   "app.update.check": false,
+  "app.traffic.disk": true,
   "app.check.url": "http://cp.cloudflare.com/generate_204",
   "app.check.wanUrl": "",
   "app.check.interval": 30,
@@ -52,6 +53,7 @@ const LIVE = new Set([
   "app.dnsProxy.unmatchedTtl",
   "app.dnsProxy.groupTimeout",
   "app.update.check",
+  "app.traffic.disk",
   "app.speedtest.host",
   "app.speedtest.ports",
 ]);

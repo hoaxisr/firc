@@ -1781,6 +1781,7 @@ int main(int argc, char **argv)
         firc_err_t other = clean_other_prefixes(d.sets, cfg.app.netfilter.iptables.chain_prefix, &last);
         firc_purge_paths_t paths = {.pool_file = FIRC_POOL_STATE_PATH, .fields_file = FIRC_FIELDS_STATE_PATH,
                                     .last_run_file = other == FIRC_OK ? FIRC_LAST_RUN_PATH : NULL,
+                                    .traffic_file = FIRC_TRAFFIC_RAM_PATH,
                                     .sock = FIRC_SOCK_PATH, .lock = FIRC_INSTANCE_LOCK_PATH, .run_dir = FIRC_APP_RUN_DIR};
         firc_purge_report_t report;
         err = firc_purge(d.ipt4, d.ipt6, d.rtnl, d.sets, d.ct, cfg.app.netfilter.iptables.chain_prefix, &last,
@@ -2204,7 +2205,7 @@ int main(int argc, char **argv)
         }
         firc_tunrun_set_subs(d.tunrun, d.tunsubs);
         firc_tunrun_set_path(d.tunrun, firc_tunnels_path());
-        firc_tunrun_set_traffic(d.tunrun, firc_traffic_path(), NULL);
+        firc_tunrun_set_traffic(d.tunrun, firc_traffic_path(), FIRC_TRAFFIC_RAM_PATH, &running->traffic.disk, NULL);
         firc_app_set_tunnel_down(d.app, tunnel_down, d.tunrun);
         firc_ip_t pool;
         uint8_t pool_len = 0;

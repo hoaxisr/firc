@@ -488,6 +488,13 @@ static firc_err_t load_app(yaml_document_t *doc, node_t *app,
         }
         GET_OR_FAIL(get_bool(map_get(doc, upd, "check"), &c->update.check, &err));
     }
+    node_t *traffic = map_get(doc, app, "traffic");
+    if (traffic != NULL && !node_is_null(traffic)) {
+        if (traffic->type != YAML_MAPPING_NODE) {
+            return FIRC_ERR_INVAL;
+        }
+        GET_OR_FAIL(get_bool(map_get(doc, traffic, "disk"), &c->traffic.disk, &err));
+    }
     node_t *cn = map_get(doc, app, "check");
     if (cn != NULL && !node_is_null(cn)) {
         if (cn->type != YAML_MAPPING_NODE) {

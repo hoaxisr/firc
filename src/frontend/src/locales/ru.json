@@ -722,6 +722,8 @@
   "Unsaved rule edits in this group will be lost.": "Несохранённые правки правил этой группы пропадут.",
   "Sync": "Синхронизировать",
   "Choose a config file to import.": "Выберите файл конфигурации для импорта.",
+  "Keep the traffic counter on disk": "Хранить счётчик трафика на диске",
+  "The day's and the month's traffic outlives a reboot of the router; written once in 10 minutes at most. Off, it is kept in memory and starts from zero after a reboot": "Трафик туннелей за день и месяц сохранится после перезагрузки роутера; запись не чаще раза в 10 минут. Если выключить, счётчик хранится в памяти и после перезагрузки начинается с нуля",
   "Updates": "Обновления",
   "Check for updates daily": "Проверять обновления ежедневно",
   "Asks GitHub once a day; off by default": "Раз в сутки спрашивает GitHub; по умолчанию выключено",

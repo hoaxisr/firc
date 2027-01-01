@@ -16,6 +16,7 @@ typedef struct {
     const char *pool_file;
     const char *fields_file;
     const char *last_run_file;
+    const char *traffic_file;
     const char *sock;
     const char *lock;
     const char *run_dir;

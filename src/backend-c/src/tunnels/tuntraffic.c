@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <cjson/cJSON.h>
 
@@ -27,6 +28,8 @@ typedef struct {
 
 struct firc_tuntraffic {
     char *path;
+    char *other;
+    bool on_disk;
     int day;
     time_t behind_at;
     row_t row[FIRC_TUN_MAX];
@@ -116,14 +119,18 @@ static void load(firc_tuntraffic_t *t)
     cJSON_Delete(root);
 }
 
-firc_tuntraffic_t *firc_tuntraffic_new(const char *path, int64_t now_ms)
+firc_tuntraffic_t *firc_tuntraffic_new(const char *disk, const char *ram, int64_t now_ms)
 {
     firc_tuntraffic_t *t = calloc(1, sizeof *t);
     if (t == NULL) {
         return NULL;
     }
-    t->path = strdup(path);
-    if (t->path == NULL) {
+    t->on_disk = access(ram, F_OK) != 0;
+    t->path = strdup(t->on_disk ? disk : ram);
+    t->other = strdup(t->on_disk ? ram : disk);
+    if (t->path == NULL || t->other == NULL) {
+        free(t->path);
+        free(t->other);
         free(t);
         return NULL;
     }
@@ -361,6 +368,30 @@ void firc_tuntraffic_flush(firc_tuntraffic_t *t)
     }
 }
 
+static void swap_paths(firc_tuntraffic_t *t)
+{
+    char *was = t->path;
+    t->path = t->other;
+    t->other = was;
+}
+
+void firc_tuntraffic_place(firc_tuntraffic_t *t, bool on_disk)
+{
+    if (t->on_disk == on_disk) {
+        return;
+    }
+    t->on_disk = on_disk;
+    join_writer(t);
+    swap_paths(t);
+    t->dirty = true;
+    firc_tuntraffic_flush(t);
+    if (t->dirty) {
+        swap_paths(t);
+        return;
+    }
+    (void)unlink(t->other);
+}
+
 void firc_tuntraffic_free(firc_tuntraffic_t *t)
 {
     if (t == NULL) {
@@ -368,6 +399,7 @@ void firc_tuntraffic_free(firc_tuntraffic_t *t)
     }
     firc_tuntraffic_flush(t);
     free(t->path);
+    free(t->other);
     free(t);
 }
 

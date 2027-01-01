@@ -265,6 +265,7 @@ struct firc_tunrun {
     int guard_timer;
     int64_t (*now)(void);
     firc_tuntraffic_t *traffic;
+    const bool *traffic_on_disk;
     const char *sysfs_net;
     int64_t sampled_at;
     bool has_router;
@@ -775,6 +776,9 @@ static void sample_traffic(firc_tunrun_t *t)
         if (err == FIRC_OK || err == FIRC_ERR_NOENT) {
             firc_tuntraffic_device(t->traffic, tun->id, tun->device, rx, tx, wall);
         }
+    }
+    if (t->traffic != NULL) {
+        firc_tuntraffic_place(t->traffic, *t->traffic_on_disk);
     }
     firc_tuntraffic_save(t->traffic, t->sampled_at);
 }
@@ -3993,10 +3997,12 @@ void firc_tunrun_ktcp_bytes_add_for_test(firc_tunrun_t *t, const char *device, u
     add_bytes(t, configured_index(t, device), rx, tx);
 }
 
-void firc_tunrun_set_traffic(firc_tunrun_t *t, const char *path, const char *sysfs_net)
+void firc_tunrun_set_traffic(firc_tunrun_t *t, const char *disk, const char *ram, const bool *on_disk,
+                             const char *sysfs_net)
 {
     firc_tuntraffic_free(t->traffic);
-    t->traffic = firc_tuntraffic_new(path, t->now());
+    t->traffic = firc_tuntraffic_new(disk, ram, t->now());
+    t->traffic_on_disk = on_disk;
     t->sysfs_net = sysfs_net;
     if (t->traffic == NULL) {
         FIRC_WARN("tunnels: out of memory, traffic is not counted");

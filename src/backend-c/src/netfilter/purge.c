@@ -156,6 +156,7 @@ firc_err_t firc_purge(firc_ipt_t *ipt4, firc_ipt_t *ipt6, firc_rtnl_t *rtnl, fir
     if (paths != NULL) {
         char tmp[512];
         if (first == FIRC_OK) { unlink_quiet(paths->last_run_file, &first); }
+        unlink_quiet(paths->traffic_file, &first);
         unlink_quiet(paths->pool_file, &first);
         if (paths->pool_file != NULL && snprintf(tmp, sizeof(tmp), "%s.tmp", paths->pool_file) < (int)sizeof(tmp)) {
             unlink_quiet(tmp, &first);

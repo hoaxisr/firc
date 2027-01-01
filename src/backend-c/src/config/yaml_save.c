@@ -475,6 +475,11 @@ static void emit_app(emitter_ctx_t *ctx, const firc_app_config_t *a)
     emit_plain(ctx, "check");
     emit_bool(ctx, a->update.check);
     map_end(ctx);
+    emit_plain(ctx, "traffic");
+    map_start(ctx);
+    emit_plain(ctx, "disk");
+    emit_bool(ctx, a->traffic.disk);
+    map_end(ctx);
     emit_plain(ctx, "check");
     map_start(ctx);
     emit_plain(ctx, "url");

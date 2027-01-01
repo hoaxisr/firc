@@ -9930,6 +9930,8 @@ SUITE(opkg)
 
 static char g_net[96];
 static char g_traffic[96];
+static char g_traffic_ram[96];
+static bool g_traffic_disk;
 
 static bool traffic_up(fx_t *f)
 {
@@ -9938,10 +9940,12 @@ static bool traffic_up(fx_t *f)
     }
     snprintf(g_net, sizeof g_net, "%s/net", f->dir);
     snprintf(g_traffic, sizeof g_traffic, "%s/traffic", f->dir);
+    snprintf(g_traffic_ram, sizeof g_traffic_ram, "%s/traffic.ram", f->dir);
+    g_traffic_disk = true;
     mkdir(g_net, 0700);
     g_watch_now = 1000;
     (void)firc_tunrun_set_watch_for_test(f->run, watch_now, 3600000);
-    firc_tunrun_set_traffic(f->run, g_traffic, g_net);
+    firc_tunrun_set_traffic(f->run, g_traffic, g_traffic_ram, &g_traffic_disk, g_net);
     return true;
 }
 
@@ -10089,13 +10093,32 @@ TEST a_stop_counts_the_last_bytes_and_the_next_start_shows_them(void)
     firc_tunrun_stop(f.run, 0);
     firc_tunrun_t *next = firc_tunrun_new(f.loop, f.rtnl, START, FAKE, NULL);
     ASSERT(next != NULL);
-    firc_tunrun_set_traffic(next, g_traffic, g_net);
+    firc_tunrun_set_traffic(next, g_traffic, g_traffic_ram, &g_traffic_disk, g_net);
     firc_tunrun_free(f.run);
     f.run = next;
     ASSERT_EQ(FIRC_ERR_NOENT, firc_tunrun_start(f.run, NULL));
     ASSERT_STR_EQ("1000 10, 1000 10", traffic_of(&f, "a"));
     apply_yaml(&f, "tunnels:\n" OFF_TUN("a", "0"));
     ASSERT_STR_EQ("1000 10, 1000 10", traffic_of(&f, "a"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST the_switch_moves_the_traffic_file_within_10_s(void)
+{
+    static fx_t f;
+    ASSERT(traffic_up(&f));
+    apply_yaml(&f, "tunnels:\n" OFF_TUN("a", "0"));
+    g_traffic_disk = false;
+    g_watch_now += 10000;
+    firc_tunrun_guard_for_test(f.run);
+    ASSERT_EQ(0, access(g_traffic_ram, F_OK));
+    ASSERT(access(g_traffic, F_OK) != 0);
+    g_traffic_disk = true;
+    g_watch_now += 10000;
+    firc_tunrun_guard_for_test(f.run);
+    ASSERT_EQ(0, access(g_traffic, F_OK));
+    ASSERT(access(g_traffic_ram, F_OK) != 0);
     fx_down(&f);
     PASS();
 }
@@ -10135,6 +10158,7 @@ int main(int argc, char **argv)
     RUN_TEST(a_tunnel_added_later_starts_from_what_its_device_shows_then);
     RUN_TEST(a_counter_that_cannot_be_read_is_not_a_device_made_anew);
     RUN_TEST(a_stop_counts_the_last_bytes_and_the_next_start_shows_them);
+    RUN_TEST(the_switch_moves_the_traffic_file_within_10_s);
     RUN_TEST(a_running_daemon_writes_the_traffic_after_600_s);
     GREATEST_MAIN_END();
 }

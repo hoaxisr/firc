@@ -280,6 +280,9 @@ typedef struct firc_app_config {
         bool check;
     } update;
     struct {
+        bool disk;
+    } traffic;
+    struct {
         char *url;
         char *wan_url; /* "" means url */
         firc_duration_t interval;

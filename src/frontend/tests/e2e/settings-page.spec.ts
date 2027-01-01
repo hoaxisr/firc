@@ -499,7 +499,7 @@ for (const locale of ["ru", "en"]) {
       await page.setViewportSize({ width, height: 900 });
       await expect(page.locator('[data-section="pool"] header .whole')).toBeVisible();
       expect(await lineCounts(page.locator("section.panel header .title"))).toEqual([
-        1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
       ]);
       const clear = await page.locator("section.panel header:has(.whole)").evaluateAll((els) =>
         els.map((h) => {
@@ -645,4 +645,26 @@ test("other DNS servers are intercepted by a switch, with servers left out", asy
         },
       },
     ]);
+});
+
+test("the traffic counter leaves the disk by a live switch", async ({ page }) => {
+  let sent: unknown;
+  await openSettings(page, (route) => {
+    if (route.request().method() === "PUT") {
+      sent = route.request().postDataJSON();
+      return route.fulfill({
+        json: {
+          ...answer({ "app.traffic.disk": false }),
+          applied: ["app.traffic.disk"],
+        },
+      });
+    }
+    return route.fulfill({ json: answer() });
+  });
+  const toggle = page.getByRole("switch", { name: "Keep the traffic counter on disk" });
+  await expect(toggle).toHaveAttribute("aria-checked", "true");
+  await toggle.click();
+  await page.getByRole("button", { name: "Save" }).first().click();
+  await page.getByRole("dialog").getByRole("button", { name: "Save" }).click();
+  await expect.poll(() => sent).toEqual({ settings: { "app.traffic.disk": false } });
 });

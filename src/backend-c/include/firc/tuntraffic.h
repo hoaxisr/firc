@@ -1,6 +1,7 @@
 #ifndef FIRC_TUNTRAFFIC_H
 #define FIRC_TUNTRAFFIC_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <time.h>
 
@@ -19,7 +20,7 @@ typedef struct {
 
 typedef struct firc_tuntraffic firc_tuntraffic_t;
 
-firc_tuntraffic_t *firc_tuntraffic_new(const char *path, int64_t now_ms);
+firc_tuntraffic_t *firc_tuntraffic_new(const char *disk, const char *ram, int64_t now_ms);
 void firc_tuntraffic_free(firc_tuntraffic_t *t);
 
 void firc_tuntraffic_keep(firc_tuntraffic_t *t, const firc_tunnels_t *all);
@@ -30,6 +31,7 @@ firc_traffic_t firc_tuntraffic_of(firc_tuntraffic_t *t, const char *id, time_t n
 
 void firc_tuntraffic_save(firc_tuntraffic_t *t, int64_t now_ms);
 void firc_tuntraffic_flush(firc_tuntraffic_t *t);
+void firc_tuntraffic_place(firc_tuntraffic_t *t, bool on_disk);
 
 firc_err_t firc_tun_counters(const char *sysfs_net, const char *device, uint64_t *rx, uint64_t *tx);
 
