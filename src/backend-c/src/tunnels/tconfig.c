@@ -507,7 +507,7 @@ static firc_err_t parse_sub(ctx_t *c, node_t *m, size_t ti, size_t i, firc_tun_s
             }
         } else if (strcmp(text(k), "fetchVia") == 0) {
             if (!copy_str(v, sub->fetch_via, sizeof sub->fetch_via) || !firc_route_ref_ok(sub->fetch_via)) {
-                return fail(c, "a tunnel id, iface:<name> or empty", "tunnels[%zu]%s.fetchVia", ti, section);
+                return fail(c, "wan, a tunnel id, iface:<name> or empty", "tunnels[%zu]%s.fetchVia", ti, section);
             }
         } else {
             return bad_key(c, k, ti, section, "unknown key");
@@ -1325,13 +1325,18 @@ static firc_err_t validate_fallback(ctx_t *c, const firc_tunnels_t *ts, size_t i
     return FIRC_OK;
 }
 
+bool firc_tun_sub_has_target(const char *via)
+{
+    return via[0] != '\0' && strcmp(via, "wan") != 0;
+}
+
 static firc_err_t validate_fetch_via(ctx_t *c, const firc_tunnels_t *ts, size_t i)
 {
     const firc_tunnel_t *t = &ts->t[i];
     for (size_t k = 0; k < t->n_src; k++) {
         const firc_tun_sub_t *sub = &t->src[k].sub;
         const char *via = sub->fetch_via;
-        if (t->src[k].kind != FIRC_TUN_SRC_SUB || via[0] == '\0') {
+        if (t->src[k].kind != FIRC_TUN_SRC_SUB || !firc_tun_sub_has_target(via)) {
             continue;
         }
         if (firc_fetch_via_iface(via) != NULL) {

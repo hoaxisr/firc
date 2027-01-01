@@ -402,7 +402,10 @@ export function fetchViaOptions(
   ifaces: IfaceItem[],
   t: T,
 ): UplinkOption[] {
-  const options: UplinkOption[] = [{ value: "", label: t("Tunnel uplink") }];
+  const options: UplinkOption[] = [
+    { value: "", label: t("Tunnel uplink") },
+    { value: "wan", label: t("Router routes") },
+  ];
   for (const other of tunnels) {
     options.push({
       value: other.id,

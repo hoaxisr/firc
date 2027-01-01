@@ -130,9 +130,11 @@
               <span class="badge">{t("own headers")}</span>
             {/if}
             {#if source.fetchVia}
-              <span class="badge" data-fetch-via
-                >{t("via {name}").replace("{name}", () => routeName(source.fetchVia ?? ""))}</span
-              >
+              <span class="badge" data-fetch-via>
+                {source.fetchVia === "wan"
+                  ? t("Router routes")
+                  : t("via {name}").replace("{name}", () => routeName(source.fetchVia ?? ""))}
+              </span>
             {/if}
           </span>
           {#if hint}

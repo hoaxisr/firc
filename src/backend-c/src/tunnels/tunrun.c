@@ -1873,7 +1873,8 @@ static void via_apply(firc_tunrun_t *t)
         const firc_tunnel_t *tun = &t->cur.t[i];
         for (size_t j = 0; tun->enable && t->ok[i] && j < tun->n_src; j++) {
             const firc_tun_src_t *src = &tun->src[j];
-            if (src->kind == FIRC_TUN_SRC_SUB && src->sub.url != NULL) {
+            if (src->kind == FIRC_TUN_SRC_SUB && src->sub.url != NULL &&
+                firc_tun_sub_has_target(src->sub.fetch_via)) {
                 via_take(t, nv, &k, src->sub.fetch_via, &starved);
             }
         }

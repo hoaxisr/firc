@@ -32,6 +32,8 @@ typedef struct {
     char fetch_via[22];
 } firc_tun_sub_t;
 
+bool firc_tun_sub_has_target(const char *via);
+
 typedef enum { FIRC_TUN_SRC_LINK, FIRC_TUN_SRC_SUB } firc_tun_src_kind_t;
 
 typedef struct {

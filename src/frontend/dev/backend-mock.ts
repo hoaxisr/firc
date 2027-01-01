@@ -1853,10 +1853,10 @@ const tunnelRefusal = (tunnels: any[]) => {
         return { error: "url must be http or https", field: `sources[${i}].url`, tunnel: tn.id };
       }
       const via = String(src.fetchVia ?? "");
-      if (src.kind === "subscription" && via !== "") {
+      if (src.kind === "subscription" && via !== "" && via !== "wan") {
         const field = `sources[${i}].fetchVia`;
         if (!/^([A-Za-z0-9_-]{1,15}|iface:[^\s/]{1,15})$/.test(via)) {
-          return { error: "a tunnel id, iface:<name> or empty", field, tunnel: tn.id };
+          return { error: "wan, a tunnel id, iface:<name> or empty", field, tunnel: tn.id };
         }
         if (via.startsWith("iface:") && tunnels.some((x: any) => x.device === via.slice(6))) {
           return { error: "use the tunnel id, not its device", field, tunnel: tn.id };
