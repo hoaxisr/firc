@@ -402,7 +402,10 @@ export function fetchViaOptions(
   ifaces: IfaceItem[],
   t: T,
 ): UplinkOption[] {
-  const options: UplinkOption[] = [{ value: "", label: t("Tunnel uplink") }];
+  const options: UplinkOption[] = [
+    { value: "", label: t("Tunnel uplink") },
+    { value: "wan", label: t("Router routes") },
+  ];
   for (const other of tunnels) {
     options.push({
       value: other.id,
@@ -422,7 +425,7 @@ export function listFetchViaOptions(
   t: T,
   tunnelsKnown = true,
 ): UplinkOption[] {
-  const options: UplinkOption[] = [{ value: "wan", label: "WAN" }];
+  const options: UplinkOption[] = [{ value: "wan", label: t("Router routes") }];
   if (routing) options.push({ value: "group", label: t("Its group") });
   for (const tunnel of tunnels) {
     options.push({

@@ -1166,7 +1166,8 @@ test.describe("The route a subscription is fetched through", () => {
       roles: { ppp0: "wan" },
     });
     const tunnels = new TunnelsPage(page);
-    await tunnels.open();
+    if ((page.viewportSize()?.width ?? 1280) < 700) await tunnels.openOnPhone();
+    else await tunnels.open();
     await tunnels.expand("a");
     return { daemon, tunnels };
   }
@@ -1202,6 +1203,30 @@ test.describe("The route a subscription is fetched through", () => {
     await tunnels.save.click();
     await expect.poll(() => daemon.puts.length).toBe(2);
     expect("fetchVia" in daemon.puts[1].tunnels[0].sources[0]).toBe(false);
+  });
+
+  test("router routes are per subscription and can be reset to the tunnel uplink", async ({
+    page,
+  }) => {
+    const { daemon, tunnels } = await open(page, SUB);
+    const row = tunnels.sourceRow("a", "Provider");
+    const dialog = page.getByRole("dialog");
+    for (const via of ["wan", ""]) {
+      await row.getByRole("button", { name: "Edit" }).click();
+      const selector = dialog.getByRole("button", { name: "Fetch through" });
+      await expect(selector).toContainText(via ? "Tunnel uplink" : "Router routes");
+      await selector.click();
+      await item(page, via).click();
+      await dialog.getByRole("button", { name: "Apply" }).click();
+      const badge = row.locator("[data-fetch-via]");
+      if (via) await expect(badge).toHaveText("Router routes");
+      else await expect(badge).toHaveCount(0);
+      await tunnels.save.click();
+      await expect.poll(() => daemon.puts.length).toBe(via ? 1 : 2);
+      const source = daemon.puts[via ? 0 : 1].tunnels[0].sources[0];
+      if (via) expect(source.fetchVia).toBe("wan");
+      else expect("fetchVia" in source).toBe(false);
+    }
   });
 
   test("a route reason names the target as the page does", async ({ page }) => {

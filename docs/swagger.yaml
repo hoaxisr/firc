@@ -2157,7 +2157,7 @@ definitions:
   types.TunnelSource:
     properties:
       fetchVia:
-        description: 'subscription only: the route the body is fetched through; absent for the tunnel''s uplink. The id of a firc tunnel (this tunnel itself included), or iface:<name> of an interface that is not a firc tunnel device. While that route is not up the subscription is not fetched, keeps its nodes, and its state error says why. A tunnel named here cannot be deleted while a subscription names it'
+        description: 'subscription only: the route the body is fetched through; absent for the tunnel''s uplink. Use wan for normal router routing and system DNS without a tunnel mark. To select a specific route, use a firc tunnel id (including this tunnel), or iface:<name> for a non-tunnel interface. While that specific route is not up the subscription is not fetched, keeps its nodes, and its state error says why. A tunnel named here cannot be deleted while a subscription names it'
         example: v
         type: string
       headers:

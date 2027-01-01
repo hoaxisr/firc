@@ -604,8 +604,9 @@ static void take_result(firc_tunsubs_t *s, result_t *r)
     e->fetching = false;
     e->last_try_ms = r->at_ms;
     e->done_mono = mono_ms(s);
-    const firc_tun_route_t *rt = e->via[0] != 0 ? route_of(s, e->via) : NULL;
-    e->route_down = e->via[0] != 0 &&
+    bool routed = firc_tun_sub_has_target(e->via);
+    const firc_tun_route_t *rt = routed ? route_of(s, e->via) : NULL;
+    e->route_down = routed &&
                     (r->route_refused || ((r->err == FIRC_ERR_IO || r->err == FIRC_ERR_UPSTREAM) && !usable(rt)));
     if (r->err != FIRC_OK) {
         if (r->info.have) {
@@ -614,7 +615,7 @@ static void take_result(firc_tunsubs_t *s, result_t *r)
         if (e->route_down && !r->route_refused) {
             route_why(e->via, rt, e->error, sizeof e->error);
         } else {
-            describe(r, e->via[0] != 0, e->error, sizeof e->error);
+            describe(r, routed, e->error, sizeof e->error);
         }
         firc_logrep_fail(&e->failing, FIRC_LOG_WARN, NULL, "tunnel subscription %s: fetch failed: %s", shown, e->error);
         free_result(r);
@@ -748,8 +749,11 @@ static void enqueue(firc_tunsubs_t *s, entry_t *e)
     r->url = url;
     memcpy(r->key, e->key, sizeof r->key);
     j->r = r;
-    j->mark = e->users[0].mark;
-    memcpy(j->via, e->via, sizeof j->via);
+    if (e->via[0] == 0) {
+        j->mark = e->users[0].mark;
+    } else if (firc_tun_sub_has_target(e->via)) {
+        memcpy(j->via, e->via, sizeof j->via);
+    }
     j->lines = lines;
     snprintf(j->path, sizeof j->path, "%s/%s", s->dir, e->key);
     j->cached = e->cached;
@@ -967,7 +971,7 @@ void firc_tunsubs_want(firc_tunsubs_t *s, const firc_tunnels_t *t, const uint32_
         s->v[k++] = e;
         users += e->n_users;
         if (!e->was_wanted && e->n_users > 0 && (!e->have || e->interval_s > 0 || e->seeded)) {
-            if (e->via[0] != 0 && !usable(route_of(s, e->via))) {
+            if (firc_tun_sub_has_target(e->via) && !usable(route_of(s, e->via))) {
                 e->route_down = true;
             } else {
                 enqueue(s, e);

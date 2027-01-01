@@ -5405,6 +5405,18 @@ TEST a_via_route_follows_its_tunnel_up_and_no_node(void)
     PASS();
 }
 
+TEST router_fetch_does_not_allocate_a_policy_rule(void)
+{
+    static fx_t f;
+    ASSERT(fx_up(&f, IFF_UP | IFF_POINTOPOINT));
+    via_env(&f);
+    apply_yaml(&f, "tunnels:\n" VIA_SUB("a", "2", "x", "wan"));
+    ASSERT_EQ_FMT((size_t)1, firc_tunrun_config(f.run)->n, "%zu");
+    ASSERT_EQ_FMT((size_t)0, via_rules(&f, RTM_NEWRULE), "%zu");
+    fx_down(&f);
+    PASS();
+}
+
 TEST an_iface_via_route_follows_its_link(void)
 {
     static fx_t f;
@@ -8009,6 +8021,7 @@ SUITE(tunrun)
     RUN_TEST(iface_fallback_follows_link_and_route_token);
     RUN_TEST(two_sources_through_one_tunnel_share_one_route);
     RUN_TEST(a_via_route_follows_its_tunnel_up_and_no_node);
+    RUN_TEST(router_fetch_does_not_allocate_a_policy_rule);
     RUN_TEST(an_iface_via_route_follows_its_link);
     RUN_TEST(targets_that_cannot_carry_say_why);
     RUN_TEST(a_route_that_cannot_be_set_up_says_why_and_never_fetches);

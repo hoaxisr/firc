@@ -1405,8 +1405,8 @@ TEST fetch_via_parses_and_emits_both_forms(void) {
 
 TEST the_longest_iface_fetch_via_round_trips(void) {
     ASSERT(via_roundtrip(VIA_A VIA_SUB("\"iface:abcdefghijklmno\"") VIA_B, 0, 0, "iface:abcdefghijklmno"));
-    ASSERT(refused(VIA_A VIA_SUB("\"iface:abcdefghijklmnop\"") VIA_B, VIA_WHERE, "a tunnel id, iface:<name> or empty"));
-    ASSERT(refused(VIA_A VIA_SUB("abcdefghijklmnop") VIA_B, VIA_WHERE, "a tunnel id, iface:<name> or empty"));
+    ASSERT(refused(VIA_A VIA_SUB("\"iface:abcdefghijklmnop\"") VIA_B, VIA_WHERE, "wan, a tunnel id, iface:<name> or empty"));
+    ASSERT(refused(VIA_A VIA_SUB("abcdefghijklmnop") VIA_B, VIA_WHERE, "wan, a tunnel id, iface:<name> or empty"));
     PASS();
 }
 
@@ -1451,12 +1451,19 @@ TEST fetch_via_empty_loads_as_the_uplink(void) {
     PASS();
 }
 
+TEST router_fetch_round_trips_without_a_tunnel_named_wan(void) {
+    ASSERT(via_roundtrip(VIA_A VIA_SUB("wan"), 0, 0, "wan"));
+    ASSERT(refused(VIA_A VIA_SUB("WAN"), VIA_WHERE, "subscription P of tunnel a1 fetches through tunnel WAN"));
+    ASSERT(refused(VIA_A VIA_SUB("group"), VIA_WHERE, "subscription P of tunnel a1 fetches through tunnel group"));
+    PASS();
+}
+
 TEST a_malformed_fetch_via_is_refused(void) {
-    ASSERT(refused(VIA_A VIA_SUB("\"x:y\"") VIA_B, VIA_WHERE, "a tunnel id, iface:<name> or empty"));
-    ASSERT(refused(VIA_A VIA_SUB("\"iface:\"") VIA_B, VIA_WHERE, "a tunnel id, iface:<name> or empty"));
-    ASSERT(refused(VIA_A VIA_SUB("[b2]") VIA_B, VIA_WHERE, "a tunnel id, iface:<name> or empty"));
+    ASSERT(refused(VIA_A VIA_SUB("\"x:y\"") VIA_B, VIA_WHERE, "wan, a tunnel id, iface:<name> or empty"));
+    ASSERT(refused(VIA_A VIA_SUB("\"iface:\"") VIA_B, VIA_WHERE, "wan, a tunnel id, iface:<name> or empty"));
+    ASSERT(refused(VIA_A VIA_SUB("[b2]") VIA_B, VIA_WHERE, "wan, a tunnel id, iface:<name> or empty"));
     ASSERT(refused(VIA_A LINK VIA_SUB("\"x:y\"") VIA_B, "tunnels[0].sources[1].subscription.fetchVia",
-                   "a tunnel id, iface:<name> or empty"));
+                   "wan, a tunnel id, iface:<name> or empty"));
     PASS();
 }
 
@@ -2349,6 +2356,7 @@ int main(int argc, char **argv) {
     RUN_TEST(fetch_via_parses_and_emits_both_forms);
     RUN_TEST(fetch_via_absent_emits_nothing);
     RUN_TEST(fetch_via_empty_loads_as_the_uplink);
+    RUN_TEST(router_fetch_round_trips_without_a_tunnel_named_wan);
     RUN_TEST(a_malformed_fetch_via_is_refused);
     RUN_TEST(the_longest_iface_fetch_via_round_trips);
     RUN_TEST(fetch_via_after_headers_round_trips_apart_from_them);

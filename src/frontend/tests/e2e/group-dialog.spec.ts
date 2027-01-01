@@ -1097,10 +1097,10 @@ test.describe("Group dialog: a list's fetch route", () => {
     await dialog.locator("#gd-url").fill(LIST_URL);
     await dialog.getByRole("button", { name: "Add list", exact: true }).click();
     await expect(dialog.getByRole("switch", { name: OLD_SWITCH })).toHaveCount(0);
-    await expect(routeSelect(dialog)).toContainText("WAN");
+    await expect(routeSelect(dialog)).toContainText("Router routes");
     await routeSelect(dialog).click();
     await expect(page.locator("[data-select-item]")).toHaveText([
-      "WAN",
+      "Router routes",
       "Its group",
       /tunvless0/,
       /eth0/,
@@ -1124,7 +1124,7 @@ test.describe("Group dialog: a list's fetch route", () => {
     await expect(routeSelect(dialog)).toContainText("Its group");
     await dialog.locator(".interface-select [data-select-trigger]").click();
     await page.locator('[data-select-item][data-value="dns"]').click();
-    await expect(routeSelect(dialog)).toContainText("WAN");
+    await expect(routeSelect(dialog)).toContainText("Router routes");
     await routeSelect(dialog).click();
     await expect(page.locator('[data-select-item][data-value="group"]')).toHaveCount(0);
     await page.keyboard.press("Escape");
@@ -1172,7 +1172,7 @@ test.describe("Group dialog: a list's fetch route", () => {
     await dialog.getByRole("button", { name: "Preview", exact: true }).click();
     await expect(dialog.locator(".preview-counts")).toContainText("7");
     await expect(dialog.locator(".gd-preview-wan")).toHaveText(
-      "Fetched by the WAN: the group's interface is used once the group is saved",
+      "Fetched by the router's routes: the group's interface is used once the group is saved",
     );
     expect(asked).toEqual([["wan", null]]);
   });
@@ -1297,6 +1297,27 @@ test.describe("Group dialog: a list's fetch route", () => {
     await expect(page.locator('[data-select-item][data-value="t9"]')).not.toContainText(
       "not on the router",
     );
+  });
+
+  test("the router routes label fits the select on a phone in Russian", async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: 800 });
+    await page.addInitScript(() => {
+      localStorage.setItem("locale", JSON.stringify({ value: "ru" }));
+    });
+    await setup(page, [saved("0a000001", "wan")]);
+    await page.locator(".m-bottom [data-dropdown-menu-trigger]").first().click();
+    await page.getByText("Настройки группы", { exact: true }).click();
+    const text = routeSelect(page.getByRole("dialog")).getByText("Маршруты роутера");
+    await expect(text).toBeVisible();
+    const cut = await text.evaluate((el) => {
+      let node: Element | null = el;
+      while (node && !node.matches("[data-select-trigger]")) {
+        if (node.scrollWidth > node.clientWidth && node.clientWidth > 0) return true;
+        node = node.parentElement;
+      }
+      return false;
+    });
+    expect(cut).toBe(false);
   });
 
   test("a list whose group is down says so in Russian", async ({ page }) => {

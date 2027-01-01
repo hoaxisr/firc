@@ -3359,6 +3359,23 @@ TEST a_subscriptions_fetch_via_goes_through_get_and_put(void)
     PASS();
 }
 
+TEST router_fetch_survives_put_and_get(void)
+{
+    ASSERT(hx_start(NULL, 0) != NULL);
+    cJSON *ans = NULL;
+    ASSERT_EQ(200, call_api("PUT", "/api/v1/tunnels",
+                            "{\"tunnels\":[{\"id\":\"a\",\"device\":\"tunvless0\",\"enable\":false,\"sources\":[{"
+                            "\"id\":\"0000000b\",\"kind\":\"subscription\",\"name\":\"P\",\"url\":\"" SUB_URL "\","
+                            "\"fetchVia\":\"wan\"}]}]}", &ans));
+    cJSON_Delete(ans);
+    ans = NULL;
+    ASSERT_EQ(200, call_api("GET", "/api/v1/tunnels", NULL, &ans));
+    cJSON *src = cJSON_GetArrayItem(at(tunnel_named(ans, "a"), "sources"), 0);
+    ASSERT(same_json(at(src, "fetchVia"), "\"wan\""));
+    cJSON_Delete(ans);
+    PASS();
+}
+
 TEST a_put_fetch_via_reaches_the_file(void)
 {
     ASSERT(hx_start(NULL, 0) != NULL);
@@ -4333,6 +4350,7 @@ SUITE(tunnels_api)
     RUN_TEST(a_bad_header_is_refused_with_its_field);
     RUN_TEST(a_subscription_with_own_headers_reads_its_state_and_cache_under_its_signature);
     RUN_TEST(a_subscriptions_fetch_via_goes_through_get_and_put);
+    RUN_TEST(router_fetch_survives_put_and_get);
     RUN_TEST(a_put_fetch_via_reaches_the_file);
     RUN_TEST(a_fetch_via_of_the_wrong_type_is_refused_with_its_field);
     RUN_TEST(a_put_dropping_a_fetch_target_is_refused_naming_the_source);

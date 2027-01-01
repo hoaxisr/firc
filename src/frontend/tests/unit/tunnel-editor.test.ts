@@ -955,7 +955,7 @@ describe("the route a subscription is fetched through", () => {
   const desync = tn("d", "tunvless1", { desync: true, description: "DPI" });
   const off = tn("w", "tunvless2", { enable: false });
 
-  it("offers_the_uplink_first_then_every_tunnel_then_the_router_interfaces", () => {
+  it("offers_uplink_then_router_routes_then_every_tunnel_and_interface", () => {
     const ifaces = [
       iface("ppp0"),
       iface("tunvless2", "tunnel"),
@@ -965,9 +965,15 @@ describe("the route a subscription is fetched through", () => {
     const options = fetchViaOptions(self, "", [self, desync, off], ifaces, t);
     assert.deepStrictEqual(
       options.map((o) => o.value),
-      ["", "a", "d", "w", "iface:ppp0", "iface:wg0"],
+      ["", "wan", "a", "d", "w", "iface:ppp0", "iface:wg0"],
     );
     assert.strictEqual(options[0].label, "Tunnel uplink");
+    assert.strictEqual(options[1].label, "Router routes");
+    const tr = (k: string) => (ru as Record<string, string>)[k] ?? k;
+    const router = fetchViaOptions(self, "wan", [self], [], tr).filter((o) => o.value === "wan");
+    assert.strictEqual(router.length, 1);
+    assert.strictEqual(router[0].label, "Маршруты роутера");
+    assert.ok(!router[0].missing);
     assert.strictEqual(options.find((o) => o.value === "a")?.description, "this tunnel");
     assert.strictEqual(options.find((o) => o.value === "d")?.label, "tunvless1");
     assert.strictEqual(options.find((o) => o.value === "d")?.description, "DPI");
@@ -978,15 +984,16 @@ describe("the route a subscription is fetched through", () => {
     const gone = fetchViaOptions(self, "old", [self], [], t);
     assert.deepStrictEqual(
       gone.map((o) => o.value),
-      ["", "a", "old"],
+      ["", "wan", "a", "old"],
     );
-    assert.strictEqual(gone[2].missing, true);
-    assert.strictEqual(gone[2].tag, "not on the router");
+    assert.strictEqual(gone[3].missing, true);
+    assert.strictEqual(gone[3].tag, "not on the router");
     const lost = fetchViaOptions(self, "iface:eth9", [self], [iface("eth3")], t);
     assert.deepStrictEqual(
       lost.map((o) => [o.value, o.label]),
       [
         ["", "Tunnel uplink"],
+        ["wan", "Router routes"],
         ["a", "tunvless0"],
         ["iface:eth3", "eth3"],
         ["iface:eth9", "eth9"],
@@ -1071,7 +1078,7 @@ describe("the route a group's list is fetched through", () => {
     assert.deepStrictEqual(
       options.map((o) => [o.value, o.label]),
       [
-        ["wan", "WAN"],
+        ["wan", "Router routes"],
         ["group", "Its group"],
         ["a", "tunvless0"],
         ["d", "tunvless1"],
@@ -1088,6 +1095,8 @@ describe("the route a group's list is fetched through", () => {
     const tr = (k: string) => (ru as Record<string, string>)[k] ?? k;
     const group = listFetchViaOptions(true, "wan", [], [], tr).find((o) => o.value === "group");
     assert.strictEqual(`${tr("Fetch through:")} ${group?.label}`, "Загружать через: свою группу");
+    const router = listFetchViaOptions(true, "wan", [], [], tr).find((o) => o.value === "wan");
+    assert.strictEqual(router?.label, "Маршруты роутера");
   });
 
   it("offers_no_group_route_to_a_group_that_routes_nothing", () => {

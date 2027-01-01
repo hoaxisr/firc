@@ -2742,6 +2742,45 @@ static void set_status(int status)
     pthread_mutex_unlock(&g_mu);
 }
 
+TEST router_fetch_ignores_the_uplink_mark_but_preserves_the_owner_and_retries(void)
+{
+    static fx_t f;
+    ASSERT(server_start());
+    ASSERT(fx_up(&f));
+    uint32_t marks[] = {0x10000};
+    ASSERT(load(&f, TUN("t0", "0", URL, "6h") "    uplink: iface:eth8\n"));
+    want(&f, marks);
+    ASSERT(run_until(&f, changed_once, NULL, 3000));
+    uint32_t seen[8];
+    ASSERT_EQ(1, marks_seen(seen, 8));
+    ASSERT_EQ_FMT(marks[0], seen[0], "%x");
+    set_status(503);
+    ASSERT(load(&f, TUN_VIA("t0", "0", URL, "6h", "wan") "    uplink: iface:eth8\n"));
+    want(&f, marks);
+    ASSERT(run_until(&f, t0_failed, marks, 3000));
+    firc_tun_sub_state_t st;
+    ASSERT(state_of(&f, 0, marks[0], &st));
+    ASSERT(strstr(st.error, "503") != NULL);
+    ASSERT(body_of(&f, 0, marks[0]) != NULL);
+    ASSERT_EQ(2, hits());
+    set_status(200);
+    set_body(BODY_C);
+    firc_tunsubs_advance_for_test(f.subs, 61000);
+    firc_tunsubs_due(f.subs);
+    ASSERT(run_until(&f, t0_ok, marks, 3000));
+    ASSERT_EQ(3, hits());
+    const firc_tun_body_t *b = body_of(&f, 0, marks[0]);
+    ASSERT(b != NULL && b->len == strlen(BODY_C));
+    ASSERT_MEM_EQ(BODY_C, b->body, strlen(BODY_C));
+    ASSERT_EQ(FIRC_OK, firc_tunsubs_refresh(f.subs, "t0"));
+    ASSERT(run_until(&f, t0_ok, marks, 3000));
+    ASSERT_EQ(4, hits());
+    ASSERT_EQ(1, marks_seen(seen, 8));
+    fx_down(&f);
+    server_stop();
+    PASS();
+}
+
 TEST a_seeded_body_retries_on_the_short_tick(void)
 {
     static fx_t f;
@@ -3238,6 +3277,7 @@ SUITE(tunsubs)
     RUN_TEST(a_draft_with_another_route_shows_the_saved_body);
     RUN_TEST(editing_fetch_via_keeps_the_nodes_until_the_new_route_answers);
     RUN_TEST(a_seeded_body_is_fetched_again_until_its_own_route_answers);
+    RUN_TEST(router_fetch_ignores_the_uplink_mark_but_preserves_the_owner_and_retries);
     RUN_TEST(a_seeded_body_retries_on_the_short_tick);
     RUN_TEST(a_seeded_body_survives_a_restart_before_its_route_answers);
     RUN_TEST(a_seed_never_comes_from_another_url_of_the_tunnel);
