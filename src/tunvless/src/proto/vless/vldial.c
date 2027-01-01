@@ -656,12 +656,7 @@ static int vl_deliver(const void *ctx, void *sess, int udp, const unsigned char 
         return -1;
     }
 
-    /* The server announced direct copy: tell the link, so the next read bypasses decryption.
-     * It is set here because the command lives in Vision frames, which only this code knows.
-     * Under VLESS encryption there is no direct copy: the encryption layer's records stay
-     * records to the end of the connection (Xray has CanSpliceCopy = 3 there, and the server
-     * never sends the command). */
-    if (s->vis.recv_direct && !transport_rx_direct(&s->t) && !s->t.enc) {
+    if (s->vis.recv_direct && !transport_rx_direct(&s->t)) {
         transport_direct(&s->t);
         TR("server switched to direct copy — reading the socket as is\n");
     }

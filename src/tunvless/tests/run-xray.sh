@@ -43,6 +43,7 @@ ALL_CASES="grpc-gun grpc-multi grpc-reality-firefox grpc-tls grpc-tls-firefox gr
            h2-wire-grpc h2-wire-grpc-firefox h2-ping h2-ping-firefox h2-credit h2-credit-firefox h2-speed
            ws-wire ws-wire-firefox upg-wire ws-deflate uuid-route grpc-udp grpc-many grpc-restart xhttp-restart xmux-silent
            rec-raw rec-vision rec-ws vis-dl vis-dl-tls
+           vis-dl-enc-native vis-dl-enc-xorpub vis-dl-enc-random vis-dl-enc-tls
            ua-golang ua-edge ua-firefox ua-safari ua-curl ua-empty
            fm-frag-hello-tls fm-frag-hello-reality fm-frag-range fm-frag-loop fm-frag-xhttp
            fm-hc-raw fm-hc-vision fm-hc-xhttp fm-hc-ws fm-hc-neg fm-filter-ok fm-filter-neg
@@ -370,6 +371,13 @@ case_cfg() {
                              FLOW=xtls-rprx-vision ;;
     vis-dl-tls)              SEC=tls; TUN_ARGS="--ca $W/mask.pem"; XALPN=http/1.1; NET='"network":"tcp"'; Q="type=tcp&flow=xtls-rprx-vision"; XCNET="$NET"
                              FLOW=xtls-rprx-vision ;;
+    vis-dl-enc-*)            SEC=none; fmraw; enc_on; FLOW=xtls-rprx-vision
+                             case "$1" in
+                             *-xorpub) enc_mode xorpub ;;
+                             *-random) enc_mode random; CFM="{\"tcp\":[$HCJ]}"; SFM=$CFM ;;
+                             *-tls)    fmtls ;;
+                             esac
+                             Q="$Q&flow=xtls-rprx-vision" ;;
     rec-ws)                  SEC=tls; TUN_ARGS="--ca $W/mask.pem"; NET='"network":"ws","wsSettings":{"path":"/ws"}'
                              Q="type=ws&path=%2Fws"; XCNET="$NET"; XALPN=http/1.1; KEYLOG=1 ;;
     fm-frag-hello-tls)       fmtls; fmfrag '{"packets":"tlshello","length":"10-20"}' ;;
@@ -540,6 +548,7 @@ h1mode() {
     XP="{\"path\":\"/xp/\",\"mode\":\"$XMODE\"}"; Q="type=xhttp&path=%2Fxp%2F&mode=$XMODE"
 }
 enc_on() { ENC=$ENCK; DEC=$DECK; }
+enc_mode() { ENC=$(echo "$ENC" | sed "s/\.native\./.$1./"); DEC=$(echo "$DEC" | sed "s/\.native\./.$1./"); }
 ngx_up() {
     mkdir -p "$W/ngx/logs"
     cat > "$W/ngx/n.conf" <<NGINX
@@ -1260,7 +1269,7 @@ NFT
         tap_check "$W/tap-$MODE-x" "Xray client"
         ua_case "$m" ;;
     rec-raw|rec-vision|rec-ws) rec_case "$m" || XR=1 ;;
-    vis-dl|vis-dl-tls)
+    vis-dl|vis-dl-tls|vis-dl-enc-*)
         N=${VN:-200}
         vloop() {
             ok=0; bad=0; i=0

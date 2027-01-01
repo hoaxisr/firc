@@ -215,10 +215,95 @@ static void t_ticket(void) {
     tr_venc_close(&g_t);
 }
 
+static size_t put_raw(unsigned char *o, int type, size_t len, unsigned char fill) {
+    o[0] = (unsigned char)type;
+    o[1] = o[2] = 3;
+    o[3] = (unsigned char)(len >> 8);
+    o[4] = (unsigned char)len;
+    memset(o + 5, fill, len);
+    return 5 + len;
+}
+
+static void srv_mask(struct sc_aesctr *c, const unsigned char *in, unsigned char *out, size_t n) {
+    memcpy(out, in, n);
+    for (size_t i = 0; i < n;) {
+        const size_t h = n - i < 5 ? n - i : 5;
+        sc_aesctr_xor(c, in + i, out + i, h);
+        const int app = h == 5 && in[i] == 23 && in[i + 1] == 3 && in[i + 2] == 3;
+        i += h + (app ? (size_t)in[i + 3] << 8 | in[i + 4] : 0);
+    }
+}
+
+static void t_direct_at(int random, size_t chunk) {
+    unsigned char want[1024], b[64], all[1024], iv[16] = { 3 };
+    size_t n = 0, all_n = 0, got = 0;
+    n += put_raw(want + n, 23, 40, 0xa1);
+    n += put_raw(want + n, 21, 26, 0xb2);
+    n += put_raw(want + n, 23, 5, 0xc3);
+    n += put_raw(want + n, 23, 300, 0xd4);
+    check("direct: hello", 0, to_answer("1rtt"));
+    unsigned char *rec = g_w.down + g_w.down_n - 23, *raw = rec + 23;
+    memcpy(raw, want, n);
+    if (random) {
+        struct sc_aesctr c;
+        check("direct: the server's mask", 0, ctr_new(&c, g_s.united, 96, iv));
+        sc_aesctr_xor(&c, rec, rec, 5);
+        srv_mask(&c, want, raw, n);
+        sc_aesctr_free(&c);
+    }
+    const size_t end = g_w.down_n + n;
+    g_w.down_n -= 23;
+    check("direct: the handshake ends", 0, step(40));
+    if (random) {
+        check("direct: our mask", 0, ctr_new(&g_t.enc->in_ctr, g_s.united, 96, iv));
+        g_t.enc->have_in_ctr = 1;
+        g_t.enc->xor2 = 1;
+    }
+    g_w.down_n = end;
+    g_w.chunk = chunk;
+    while (!got)
+        if (tr_venc_read(&g_t, b, 1, &got)) break;
+    check("direct: the last record", 1, got == 1 && b[0] == 'o');
+    check("direct: not before the command", 0, transport_rx_direct(&g_t));
+    transport_direct(&g_t);
+    check("direct: after the command", 1, transport_rx_direct(&g_t));
+    check("direct:   the link keeps its own security", 0, g_t.link.rx_direct);
+    check("direct: the rest of the record", 0, tr_venc_read(&g_t, b, sizeof b, &got));
+    check("direct:   its byte", 1, got == 1 && b[0] == 'k');
+    int rc = 0;
+    while (!rc && all_n < n) {
+        const size_t left = g_w.down_n - g_w.down_at;
+        const int held = transport_has_data(&g_t);
+        rc = tr_venc_read(&g_t, b, sizeof b, &got);
+        if (!rc && !got && !left) break;
+        if (held != (left == g_w.down_n - g_w.down_at)) rc = 1;
+        memcpy(all + all_n, b, got);
+        all_n += got;
+    }
+    check("direct: the raw stream reads, held bytes are told", 0, rc);
+    check("direct:   whole", (long)n, (long)all_n);
+    check("direct:   as the target sent it", 0, memcmp(all, want, n));
+    check("direct:   nothing is held after it", 0, transport_has_data(&g_t));
+    g_w.end = TR_ECLOSED;
+    check("direct: the end of the link", TR_ECLOSED, tr_venc_read(&g_t, b, sizeof b, &got));
+    tr_venc_close(&g_t);
+}
+
+static void t_direct(void) {
+    static const size_t chunks[] = { 0, 1, 3, 7, 50 };
+    for (int random = 0; random < 2; random++)
+        for (size_t i = 0; i < sizeof chunks / sizeof *chunks; i++) t_direct_at(random, chunks[i]);
+    check("direct: hello", 0, to_answer("1rtt"));
+    check("direct: a new connection of the same slot", 0, step(40));
+    check("direct:   starts with records", 0, transport_rx_direct(&g_t));
+    tr_venc_close(&g_t);
+}
+
 int main(void) {
     t_steps();
     t_failures();
     t_ticket();
+    t_direct();
     va_free(&g_s.nfs);
     va_free(&g_s.wr);
     va_free(&g_s.rd);

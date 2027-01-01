@@ -288,7 +288,8 @@ struct security_ops {
 
 struct transport {
     const struct transport_ops *fr;
-    struct venc *enc;          /* VLESS encryption over the transport (trvenc.c), or NULL */
+    struct venc *enc;
+    int enc_direct;
     const char *why;
     union {
         struct {
@@ -347,8 +348,6 @@ int transport_read_zc(struct transport *t, unsigned char *buf, size_t cap,
  * in transport.c. */
 int transport_has_data(const struct transport *t);
 
-/* The server announced direct copy (Vision): from now on the socket carries the stream as is, not
- * TLS records. Called by the protocol frame parser. */
 void transport_direct(struct transport *t);
 
 void transport_tx_direct(struct transport *t);
@@ -359,7 +358,7 @@ static inline int transport_fd(const struct transport *t) {
 }
 
 static inline int transport_rx_direct(const struct transport *t) {
-    return !(t->fr && t->fr->dial) && t->link.rx_direct;
+    return t->enc ? t->enc_direct : !(t->fr && t->fr->dial) && t->link.rx_direct;
 }
 
 static inline size_t transport_used(const struct transport *t) {

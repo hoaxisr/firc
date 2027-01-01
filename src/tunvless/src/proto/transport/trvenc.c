@@ -218,6 +218,8 @@ struct venc {
      * write rollback does not move the keystream. */
     struct sc_aesctr out_ctr, in_ctr;
     int have_out_ctr, have_in_ctr;
+    size_t raw_skip, raw_hdr_n;
+    unsigned char raw_hdr[5];
     unsigned char out_mask[5];
     /* Send. */
     unsigned char *prewrite;               /* 0-RTT: iv ‖ relay ‖ ticket, sent with record 1 */
@@ -499,6 +501,7 @@ int tr_venc_start(struct transport *t, const struct tr_node *node) {
         e->hs = NULL;
     }
     t->enc = e;
+    t->enc_direct = 0;
     return rc;
 }
 
@@ -689,11 +692,50 @@ int tr_venc_write(struct transport *t, const unsigned char *d, size_t n) {
     return 0;
 }
 
-/* Parse a record header: the body length, or 0 if it is not an Xray header (DecodeHeader). */
+static int body_len(const unsigned char h[5]) {
+    return h[0] == 23 && h[1] == 3 && h[2] == 3 ? (h[3] << 8) | h[4] : 0;
+}
+
 static int hdr_len(const unsigned char h[5]) {
-    if (h[0] != 23 || h[1] != 3 || h[2] != 3) return 0;
-    int l = (h[3] << 8) | h[4];
+    int l = body_len(h);
     return (l < REC_MIN_LEN || l > REC_MAX_LEN) ? 0 : l;
+}
+
+static void raw_unmask(struct venc *e, unsigned char *d, size_t n) {
+    for (;;) {
+        size_t k = e->raw_skip < n ? e->raw_skip : n;
+        e->raw_skip -= k;
+        d += k;
+        n -= k;
+        if (!n) return;
+        k = 5 - e->raw_hdr_n < n ? 5 - e->raw_hdr_n : n;
+        sc_aesctr_xor(&e->in_ctr, d, d, k);
+        memcpy(e->raw_hdr + e->raw_hdr_n, d, k);
+        e->raw_hdr_n += k;
+        d += k;
+        n -= k;
+        if (e->raw_hdr_n < 5) return;
+        e->raw_hdr_n = 0;
+        e->raw_skip = (size_t)body_len(e->raw_hdr);
+    }
+}
+
+static int raw_read(struct transport *t, unsigned char *d, size_t cap, size_t *got) {
+    struct venc *e = t->enc;
+    if (e->hdr_done) {
+        e->raw_skip = 5 + (size_t)body_len(e->rbuf);
+        e->hdr_done = 0;
+    }
+    if (e->rlen) {
+        *got = e->rlen < cap ? e->rlen : cap;
+        memcpy(d, e->rbuf, *got);
+        rb_drop(e, *got);
+    } else {
+        int rc = t->fr->read(t, d, cap, got);
+        if (rc) return rc;
+    }
+    if (e->xor2) raw_unmask(e, d, *got);
+    return 0;
 }
 
 int tr_venc_read(struct transport *t, unsigned char *d, size_t cap, size_t *got) {
@@ -711,6 +753,7 @@ int tr_venc_read(struct transport *t, unsigned char *d, size_t cap, size_t *got)
             if (!e->pl_len) { rb_drop(e, e->pl_rec); e->pl_rec = 0; e->hdr_done = 0; hdr_prepare(e); }
             return 0;
         }
+        if (t->enc_direct) return raw_read(t, d, cap, got);
         /* 2. Preambles: the server's random 16 bytes (0-RTT) or its padding (1-RTT). */
         if (e->rs == RS_RAND) {
             int rc = raw_fill(t, e, 16);
@@ -799,6 +842,7 @@ int tr_venc_pending(const struct transport *t) {
     const struct venc *e = t->enc;
     if (!e) return 0;
     if (e->pl_len) return 1;
+    if (t->enc_direct) return e->rlen > 0;
     /* A whole record is already in the input: no socket event will come for it. */
     if (e->rs == RS_REC && e->rlen >= 5 && e->hdr_done) {
         int l = hdr_len(e->rbuf);

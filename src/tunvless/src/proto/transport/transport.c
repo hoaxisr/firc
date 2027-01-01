@@ -240,7 +240,8 @@ int transport_has_data(const struct transport *t) {
 }
 
 void transport_direct(struct transport *t) {
-    if (!own_links(t)) t->link.rx_direct = 1;
+    if (t->enc) t->enc_direct = 1;
+    else if (!own_links(t)) t->link.rx_direct = 1;
 }
 
 void transport_tx_direct(struct transport *t) {

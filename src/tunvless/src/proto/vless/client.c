@@ -524,7 +524,7 @@ static int vsvc_take(struct vsvc *s, const unsigned char *b, size_t n) {
         b += used;
         n -= used;
     }
-    if (s->vis.recv_direct && !transport_rx_direct(&s->c) && !s->c.enc) transport_direct(&s->c);
+    if (s->vis.recv_direct && !transport_rx_direct(&s->c)) transport_direct(&s->c);
     return 0;
 }
 
