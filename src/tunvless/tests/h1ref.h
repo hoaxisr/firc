@@ -71,11 +71,9 @@
     "Host: h.example\r\n" \
     "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0\r\n" \
     "Accept: */*\r\n" \
-    "Accept-Language: en-US,en;q=0.5\r\n" \
+    "Accept-Language: en-US,en;q=0.9\r\n" \
     "Cache-Control: no-cache\r\n" \
-    "DNT: 1\r\n" \
     "Pragma: no-cache\r\n" \
-    "Priority: u=4\r\n" \
     "Referer: http://h.example/p/?x_padding=XXX\r\n" \
     "Sec-Fetch-Dest: empty\r\n" \
     "Sec-Fetch-Mode: cors\r\n" \
@@ -90,12 +88,10 @@
     "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0\r\n" \
     "Transfer-Encoding: chunked\r\n" \
     "Accept: */*\r\n" \
-    "Accept-Language: en-US,en;q=0.5\r\n" \
+    "Accept-Language: en-US,en;q=0.9\r\n" \
     "Cache-Control: no-cache\r\n" \
     "Content-Type: application/grpc\r\n" \
-    "DNT: 1\r\n" \
     "Pragma: no-cache\r\n" \
-    "Priority: u=4\r\n" \
     "Referer: http://h.example/p/?x_padding=XXX\r\n" \
     "Sec-Fetch-Dest: empty\r\n" \
     "Sec-Fetch-Mode: cors\r\n" \
@@ -110,11 +106,9 @@
     "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0\r\n" \
     "Content-Length: 5\r\n" \
     "Accept: */*\r\n" \
-    "Accept-Language: en-US,en;q=0.5\r\n" \
+    "Accept-Language: en-US,en;q=0.9\r\n" \
     "Cache-Control: no-cache\r\n" \
-    "DNT: 1\r\n" \
     "Pragma: no-cache\r\n" \
-    "Priority: u=4\r\n" \
     "Referer: http://h.example/p/?x_padding=XXX\r\n" \
     "Sec-Fetch-Dest: empty\r\n" \
     "Sec-Fetch-Mode: cors\r\n" \

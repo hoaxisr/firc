@@ -26,7 +26,7 @@ static const char *const g_fields[] = {
     "name", "host", "port", "uuid", "type", "security", "sni", "fp", "pbk", "sid", "flow", "path",
     "service", "mode", "http_host", "headers", "pad_from", "pad_to", "post_from", "post_to", "pqv",
     "encryption", "tcp_http", "pcs", "pks", "vcn", "ech", "allow_insecure", "insecure", "xhx",
-    "fm", "dl",
+    "fm", "dl", "grpc_ping", "grpc_wait", "grpc_win",
 };
 #define NFIELDS (sizeof g_fields / sizeof *g_fields)
 static unsigned g_cover[NFIELDS];
@@ -61,7 +61,7 @@ static const char *diff(const struct vless_node *n, const struct vless_node *m) 
     FS(sid); FS(flow); FS(path); FS(service); FS(mode); FS(http_host); FS(headers);
     FN(pad_from); FN(pad_to); FN(post_from); FN(post_to); FP(pqv); FP(encryption);
     FN(tcp_http); FP(pcs); FP(pks); FP(vcn); FP(ech); FN(allow_insecure);
-    FN(insecure); FP(xhx); FP(fm);
+    FN(insecure); FP(xhx); FP(fm); FN(grpc_ping); FN(grpc_wait); FN(grpc_win);
     if (!n->dl != !m->dl || (n->dl == &SL_DL_FULL) != (m->dl == &SL_DL_FULL)) bad = "dl";
     else if (n->dl && n->dl != &SL_DL_FULL) {
         static char why[48];
@@ -308,7 +308,7 @@ static void t_fm_roundtrip(void) {
     check("fm round trip: a marker is never written", 1, l > 0 && !strstr(buf, "&fm="));
     static const char *const v[] = {
         "vless://" UUID "@h.example:443?type=tcp&security=tls&sni=h.example&fm=%7B%22tcp%22%3A%5B%7B%22type%22%3A%22filter%22%7D%5D%7D#f",
-        "vless://" UUID "@h.example:443?type=tcp&security=tls&sni=h.example&fm=%7B%22tcp%22%3A%5B%7B%22type%22%3A%22sudoku%22%7D%5D%7D#s",
+        "vless://" UUID "@h.example:443?type=tcp&security=tls&sni=h.example&fm=%7B%22tcp%22%3A%5B%7B%22type%22%3A%22tsudoku%22%2C%22settings%22%3A%7B%22password%22%3A%2200010203-0405-0607-0809-0a0b0c0d0e0f%22%7D%7D%5D%7D#s",
     };
     links("fm links", v, N(v));
 
@@ -685,6 +685,11 @@ int main(void) {
             "vless://" UUID "@example.org:443?type=xhttp&security=none&path=/x&extra=%7B%22xPaddingBytes%22%3A%22100-200%22%7D#x",
             "vless://" UUID "@example.org:443?type=grpc&security=none&serviceName=svc%2Fa&headerType=http#g",
             "vless://" UUID "@example.org:443?type=grpc&security=none&serviceName=s&mode=multi%2Bx#g",
+            "vless://" UUID "@example.org:443?type=grpc&security=none&serviceName=s&host=h.example&authority=a.example#g",
+            "vless://" UUID "@example.org:443?type=grpc&security=none&serviceName=s&headers=User-Agent%3A%20golang%0A#g",
+            "vless://" UUID "@example.org:443?type=grpc&security=none&serviceName=s&permit_without_stream=true#g",
+            "vless://" UUID "@example.org:443?type=grpc&security=none&serviceName=s&idle_timeout=30&health_check_timeout=7"
+            "&initial_windows_size=100000#g",
             "vless://" UUID "@example.org:443?type=tcp&security=none&extra=%7B%22xPaddingObfsMode%22%3Atrue%7D#o",
             "vless://" UUID "@example.org:443?type=tcp&security=none&headerType=http#h",
             "vless://" UUID "@example.org:443?type=tcp&security=none&headerType=none#h",
@@ -1066,6 +1071,10 @@ int main(void) {
                "\"xhttpSettings\":{\"path\":\"/x\"},\"network\":\"websocket\"}"),
             XO("{\"network\":\"ws\",\"wsSettings\":{\"host\":\"h1\",\"headers\":{\"host\":\"h2\"}}}"),
             XO("{\"network\":\"httpupgrade\",\"httpupgradeSettings\":{\"path\":\"/u\",\"host\":\"c\",\"headers\":{\"x-b\":\"2\"}}}"),
+            XO("{\"network\":\"grpc\",\"grpcSettings\":{\"serviceName\":\"/a/b c/One|Two\",\"authority\":\"a.example\","
+               "\"multiMode\":true,\"user_agent\":\"agent/1 (x; y)\",\"idle_timeout\":30,\"health_check_timeout\":7,"
+               "\"permit_without_stream\":true,\"initial_windows_size\":100000}}"),
+            XO("{\"network\":\"grpc\",\"grpcSettings\":{\"serviceName\":\"s\",\"health_check_timeout\":7}}"),
             XO("{\"network\":\"httpupgrade\",\"httpupgradeSettings\":{\"headers\":{\"connection\":\"keep-alive\"}}}"),
             XO("{\"network\":\"ws\",\"wsSettings\":{\"path\":\"/w\",\"headers\":{\"X-A\":\"a b; c=\\\"d\\\"\",\"X-B\":\"\\u00e9\"}}}"),
             XO("{\"network\":\"xhttp\",\"xhttpSettings\":{\"path\":\"/x\"},\"wsSettings\":{\"path\":\"/w\"}}"),
@@ -1309,6 +1318,35 @@ int main(void) {
         check("id with '@': usable from a config", 1, (long)c);
         check("id with '@': no link", 0, c ? (long)vless_node_link(&out[0], buf, sizeof buf) : -1);
 
+        static const char *const routed[] = { UUID ":1234", "panel-user:AbCd" };
+        for (size_t i = 0; i < N(routed); i++) {
+            char want[96];
+            snprintf(buf, sizeof buf, "vless://%s@h.example:443?security=none#r", routed[i]);
+            check("id with a route: a link is taken", 0, vless_parse_url(buf, &n));
+            check_str("id with a route: kept whole", routed[i], n.uuid);
+            check("id with a route: it has a link", 1, vless_node_link(&n, buf, sizeof buf) > 0);
+            snprintf(want, sizeof want, "vless://%s@h.example:443?", routed[i]);
+            check("id with a route: the link carries it", 0, strncmp(buf, want, strlen(want)));
+            snprintf(buf, sizeof buf, "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":"
+                                      "\"h.example\",\"port\":443,\"users\":[{\"id\":\"%s\"}]}]}}]}", routed[i]);
+            c = vless_parse_sub(buf, out, 2, NULL);
+            check("id with a route: JSON is taken", 1, (long)c);
+            check_str("id with a route: kept whole from JSON", routed[i], c ? out[0].uuid : "");
+        }
+        snprintf(buf, sizeof buf, "vless://%s@h.example:443?security=none#r", UUID "%3A1234");
+        check("id in percent form: a link is taken", 0, vless_parse_url(buf, &n));
+        check_str("id in percent form: decoded", UUID ":1234", n.uuid);
+        check("id with a percent sign: a link is taken", 0,
+              vless_parse_url("vless://user%2541@h.example:443?security=none#r", &n));
+        check_str("id with a percent sign: decoded once", "user%41", n.uuid);
+        check("id with a percent sign: it has a link", 1, vless_node_link(&n, buf, sizeof buf) > 0);
+        check("id with a percent sign: its link is taken", 0, vless_parse_url(buf, &n));
+        check_str("id with a percent sign: the link gives it back", "user%41", n.uuid);
+        check("id with a route that is not hex: skipped", 1,
+              vless_parse_url("vless://" UUID ":12g4@h.example:443?security=none#r", &n));
+        check_str("id with a route that is not hex: the reason", "id: the route after ':' is not four hex digits",
+                  n.skip_reason);
+
         /* catches: a header line break from a link reaching the request */
         check("headers= with CR LF: node skipped", 1, vless_parse_url(
             "vless://" UUID "@h.example:443?type=ws&headers=X-A%3A%201%0D%0AX-Evil%3A%202%0A#n", &n));
@@ -1331,10 +1369,9 @@ int main(void) {
         check_str("headers= with Host: reason", "invalid headers for httpupgrade", n.skip_reason);
         check("headers= with a lower-case host on ws: node skipped", 1, vless_parse_url(
             "vless://" UUID "@h.example:443?type=ws&headers=host%3A%20x%0A#n", &n));
-        /* catches: a header gorilla refuses on ws let through from a link */
-        check("headers= with Upgrade on ws: node skipped", 1, vless_parse_url(
+        check("headers= with Upgrade on ws: usable", 0, vless_parse_url(
             "vless://" UUID "@h.example:443?type=ws&headers=Upgrade%3A%20x%0A#n", &n));
-        check("headers= with Sec-WebSocket-Key before type=ws: node skipped", 1, vless_parse_url(
+        check("headers= with Sec-WebSocket-Key before type=ws: usable", 0, vless_parse_url(
             "vless://" UUID "@h.example:443?headers=Sec-WebSocket-Key%3A%20x%0A&type=ws#n", &n));
         check("headers= with Connection on httpupgrade: usable", 0, vless_parse_url(
             "vless://" UUID "@h.example:443?type=httpupgrade&headers=Connection%3A%20keep-alive%0A#n", &n));

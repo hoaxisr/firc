@@ -30,7 +30,6 @@
 
 #define LOG_W  "tunvless[warn] tunnel: "
 #define VL_UP_WRITE 8192
-#define VL_GRPC_FRAME 9
 
 /* The stack's buffer must hold a whole transport record plus room for the VLESS header and
  * Vision padding. TUNNEL_BUF (dialer.h) is a plain number; it is checked here. */
@@ -80,18 +79,10 @@ static const char *vl_why(const void *sess, int rc) {
     return rc && s->why_rc == rc ? s->why : vless_strerror(rc);
 }
 
-/* Moves the link from a spare session into the connection's session. Only the part of struct
- * transport its kind uses is copied (transport_used): the UUID and Vision state in dst are already set up (flow_open), and overwriting them
- * would lose the flow.
- *
- * gRPC's h2 keeps a pointer to its own link (io.ctx), which after the move points into the
- * abandoned spare slot. transport_moved fixes it, not the dialer. xhttp keeps its connections on
- * the heap and needs nothing. */
 static void vl_take(void *dst, void *src) {
     struct vl_sess *d = dst;
     struct vl_sess *s = src;
     memcpy(&d->t, &s->t, transport_used(&s->t));
-    transport_moved(&d->t);
 }
 
 static void vl_close(void *sess) {
@@ -439,8 +430,7 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     size_t first = len;
     if (!udp && !s->header_sent && len > VL_UP_WRITE) {
         long room = transport_room(&s->t);
-        size_t need = len + (s->t.fr == &tr_grpc ? VL_GRPC_FRAME : 0);
-        if (room >= 0 && (size_t)room < need) {
+        if (room >= 0 && (size_t)room < len) {
             s->vis = vis_before;
             return SEND_AGAIN;
         }
@@ -455,13 +445,13 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
         rc = transport_write(&s->t, body + first, len - first);
         if (rc == H2_EWINDOW) return SEND_FATAL;
     }
-    if (rc == H2_ESTATUS) {
+    if (rc == H2_ESTATUS || rc == H2_EGRPCST) {
         static struct ratelog said_refused;
         unsigned held;
         char more[48];
         if (ratelog_take(&said_refused, (unsigned)stack_now_s(), 10, &held))
             fprintf(stderr, LOG_W "node %s refused the data: %s — connection closed; "
-                            "check the node's xhttp settings%s\n", node->name, vless_strerror(rc),
+                            "check the node's %s settings%s\n", node->name, vless_strerror(rc), node->type,
                     ratelog_more(more, sizeof more, held));
     }
     if (rc) return SEND_FATAL;
@@ -479,10 +469,6 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     return SEND_OK;
 }
 
-/* A datagram for the node: the two-byte length and the data in one piece. h2_write sends all
- * or nothing, and a datagram split over two calls could leave half-sent on a closed window: the
- * server would read the length and wait for a tail that never comes, and the next datagram
- * would land inside the previous one. */
 static size_t vl_dgram_frame(const void *ctx, const void *sess, const unsigned char *p, size_t n, unsigned char *out,
                              size_t cap) {
     (void)ctx;
@@ -700,16 +686,12 @@ int vless_tunnel_run(const struct tun_cfg *tc, const struct pool_cfg *pc, stack_
     return pool_run(tc, pc, ready, arg);
 }
 
-/* What vl_send takes now (dialer_ops.room): the transport's room, or its mask queue's when that is
- * smaller, less what vl_send adds to the data — the request header until it is sent, the Vision
- * frames' headers and padding (up to about 1700 bytes on a write) while Vision pads. */
 static long vl_room(const void *ctx, void *sess) {
     const struct vless_node *node = ctx;
     struct vl_sess *s = sess;
     long r = transport_room(&s->t), q = s->t.link.tls.fm ? transport_mask_room(&s->t) : -1;
     if (q >= 0 && (r < 0 || q < r)) r = q;
     if (r < 0) return -1;
-    if (s->t.fr == &tr_grpc) r -= VL_GRPC_FRAME * (r / VL_UP_WRITE);
     if (!s->header_sent) r -= 64 + (s->host[0] ? 1 + (long)strlen(s->host) : 0);
     if (node->flow[0] && s->vis.is_padding) r -= 2048;
     return r > 0 ? r : 0;

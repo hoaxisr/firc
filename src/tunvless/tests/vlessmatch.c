@@ -72,6 +72,7 @@
 #include "../src/proto/transport/trvenc.c"
 #include "fmrelay.h"
 #include "client.h"
+#include "vless_proto.h"
 
 #include "scrypto.h"
 #include "reality.h"
@@ -2617,16 +2618,21 @@ static void t_fm_mask_error(void) {
     check("mask error: nothing left on the heap", 0, LEAK_CHECK());
 }
 
-#define SD_NODE "{\"tcp\":[{\"type\":\"sudoku\",\"settings\":{\"password\":\"p\",\"paddingMin\":0,\"paddingMax\":0}}]}"
+#define TS_KEY "\"password\":\"00010203-0405-0607-0809-0a0b0c0d0e0f\""
+#define TS_NODE "{\"tcp\":[{\"type\":\"tsudoku\",\"settings\":{" TS_KEY "}}]}"
 
-enum { SDK_TCP, SDK_VISION, SDK_WS, SDK_WS_ED, SDK_HU, SDK_N };
+static long ts_least(long n) {
+    return n <= 64 ? 4 * n : 256 + (n - 64 + 3) / 4 * 5;
+}
 
-static const char *const g_sdk_name[SDK_N] = { "none tcp", "vision direct", "plain ws", "plain ws ed", "plain httpupgrade" };
+enum { TSK_TCP, TSK_VISION, TSK_WS, TSK_WS_ED, TSK_HU, TSK_N };
 
-struct sdup { struct srv *s; int go, rc; const unsigned char *d; size_t n; };
+static const char *const g_tsk_name[TSK_N] = { "none tcp", "vision direct", "plain ws", "plain ws ed", "plain httpupgrade" };
 
-static void *sd_upg_half(void *a) {
-    struct sdup *u = a;
+struct tsup { struct srv *s; int go, rc; const unsigned char *d; size_t n; };
+
+static void *ts_upg_half(void *a) {
+    struct tsup *u = a;
     struct srv *s = u->s;
     u->rc = -1;
     size_t rn = 0;
@@ -2656,7 +2662,7 @@ static void *sd_upg_half(void *a) {
     return NULL;
 }
 
-static int sd_read(struct transport *c, unsigned char *out, size_t want) {
+static int ts_read(struct transport *c, unsigned char *out, size_t want) {
     static unsigned char buf[VLESS_MIN_RECV_CAP];
     size_t have = 0;
     uint64_t dl = fmr_ms() + 15000;
@@ -2675,13 +2681,13 @@ static int sd_read(struct transport *c, unsigned char *out, size_t want) {
     return have == want ? 0 : -112;
 }
 
-struct sdres { int rc, zrc; size_t zgot; uint64_t zms; long zinq; };
+struct tsres { int rc, zrc; size_t zgot; uint64_t zms; long zinq; };
 
-static void sd_zero(struct transport *c, struct sdres *o) {
+static void ts_zero(struct transport *c, struct tsres *o) {
     static unsigned char buf[VLESS_MIN_RECV_CAP];
     uint64_t dl = fmr_ms() + 3000;
-    while (!__atomic_load_n(&g_relay.sd_padded, __ATOMIC_SEQ_CST) && fmr_ms() < dl) poll(NULL, 0, 1);
-    if (!__atomic_load_n(&g_relay.sd_padded, __ATOMIC_SEQ_CST)) {
+    while (!__atomic_load_n(&g_relay.ts_held, __ATOMIC_SEQ_CST) && fmr_ms() < dl) poll(NULL, 0, 1);
+    if (!__atomic_load_n(&g_relay.ts_held, __ATOMIC_SEQ_CST)) {
         o->rc = -130;
         return;
     }
@@ -2693,28 +2699,27 @@ static void sd_zero(struct transport *c, struct sdres *o) {
     o->zinq = ioctl(transport_fd(c), FIONREAD, &q) ? -1 : q;
 }
 
-static unsigned char g_sd_down[2048];
+static unsigned char g_ts_down[2048];
 
-static void sd_case(int kind, int mode, struct sdres *o) {
+static void ts_case(int kind, int mode, struct tsres *o) {
     memset(o, 0, sizeof *o);
     o->zrc = -1;
-    static const char *const ty[SDK_N] = { "tcp", "tcp", "ws", "ws", "httpupgrade" };
-    static const char *const pa[SDK_N] = { "", "", "/w?ed=0", "/w?ed=2048", "/w" };
-    const int upg = kind >= SDK_WS;
-    const int first_pad = mode == FMR_SD_PAD && kind == SDK_WS_ED;
-    struct plan pl = { .name = "sd", .reality_ok = 1, .upg = kind == SDK_HU ? 2 : upg, .ed_first = kind == SDK_WS_ED };
+    static const char *const ty[TSK_N] = { "tcp", "tcp", "ws", "ws", "httpupgrade" };
+    static const char *const pa[TSK_N] = { "", "", "/w?ed=0", "/w?ed=2048", "/w" };
+    const int upg = kind >= TSK_WS;
+    const int first_part = mode == FMR_TS_HOLD && kind == TSK_WS_ED;
+    struct plan pl = { .name = "ts", .reality_ok = 1, .upg = kind == TSK_HU ? 2 : upg, .ed_first = kind == TSK_WS_ED };
     struct vless_node n;
-    upg_node(&n, kind == SDK_VISION ? "reality" : "none", ty[kind], pa[kind]);
-    n.fm = SD_NODE;
-    const struct fm_cfg *cf = fm_cfg_get(SD_NODE);
-    g_fmr_sd = cf && cf->n == 1 ? sd_tables(&cf->m[0].u.sd) : NULL;
-    g_fmr_mode = first_pad ? FMR_SD_PAD : FMR_SD_PLAIN;
-    if (!g_fmr_sd) {
+    upg_node(&n, kind == TSK_VISION ? "reality" : "none", ty[kind], pa[kind]);
+    n.fm = TS_NODE;
+    g_fmr_ts = tsp_cfg(TS_NODE);
+    g_fmr_mode = first_part ? FMR_TS_HOLD : FMR_TS_PLAIN;
+    if (!g_fmr_ts) {
         o->rc = -99;
         return;
     }
-    for (size_t i = 0; i < sizeof g_sd_down; i++) g_sd_down[i] = (unsigned char)(i * 37 + (i >> 8) + 5);
-    const size_t dn = mode == FMR_SD_DRIP ? sizeof g_sd_down : 5;
+    for (size_t i = 0; i < sizeof g_ts_down; i++) g_ts_down[i] = (unsigned char)(i * 37 + (i >> 8) + 5);
+    const size_t dn = mode == FMR_TS_DRIP ? sizeof g_ts_down : 5;
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) {
         o->rc = -100;
@@ -2726,11 +2731,11 @@ static void sd_case(int kind, int mode, struct sdres *o) {
     memset(&s, 0, sizeof s);
     s.fd = sv[1];
     s.plan = &pl;
-    struct sdup u = { &s, 0, 0, g_sd_down, dn };
+    struct tsup u = { &s, 0, 0, g_ts_down, dn };
     pthread_t th;
     int th_on = 0;
-    if (kind == SDK_VISION) th_on = !pthread_create(&th, NULL, server_half, &s);
-    else if (upg) th_on = !pthread_create(&th, NULL, sd_upg_half, &u);
+    if (kind == TSK_VISION) th_on = !pthread_create(&th, NULL, server_half, &s);
+    else if (upg) th_on = !pthread_create(&th, NULL, ts_upg_half, &u);
     fm_use(NULL, 1);
     g_give_fd = sv[0];
     g_tcp_dial = fake_dial;
@@ -2738,32 +2743,32 @@ static void sd_case(int kind, int mode, struct sdres *o) {
     int rc = vless_connect(&n, &c, 3);
     g_tcp_dial = NULL;
     const int up = rc == 0;
-    if (kind == SDK_VISION && th_on) {
+    if (kind == TSK_VISION && th_on) {
         pthread_join(th, NULL);
         th_on = 0;
         if (!rc && s.rc) rc = -101;
     }
     unsigned char got[5];
-    if (!rc && kind == SDK_WS_ED) rc = transport_write(&c, (const unsigned char *)"hello", 5);
-    if (!rc && first_pad) {
-        sd_zero(&c, o);
+    if (!rc && kind == TSK_WS_ED) rc = transport_write(&c, (const unsigned char *)"hello", 5);
+    if (!rc && first_part) {
+        ts_zero(&c, o);
         rc = o->rc;
     }
     if (g_relay.on) fmrelay_go(&g_relay);
-    if (!rc && upg) rc = sd_read(&c, got, 5);
+    if (!rc && upg) rc = ts_read(&c, got, 5);
     if (!rc && upg && memcmp(got, "FIRST", 5)) rc = -102;
-    if (!rc && kind == SDK_VISION) transport_direct(&c);
-    if (!rc && mode != FMR_SD_PLAIN && !first_pad) fmrelay_sd(&g_relay, mode);
+    if (!rc && kind == TSK_VISION) transport_direct(&c);
+    if (!rc && mode != FMR_TS_PLAIN && !first_part) fmrelay_ts(&g_relay, mode);
     if (!rc && upg) __atomic_store_n(&u.go, 1, __ATOMIC_SEQ_CST);
-    else if (!rc && wr_all(s.fd, g_sd_down, dn)) rc = -103;
-    if (!rc && mode == FMR_SD_PAD && !first_pad) {
-        sd_zero(&c, o);
+    else if (!rc && wr_all(s.fd, g_ts_down, dn)) rc = -103;
+    if (!rc && mode == FMR_TS_HOLD && !first_part) {
+        ts_zero(&c, o);
         rc = o->rc;
     }
     if (g_relay.on) fmrelay_go(&g_relay);
-    static unsigned char in[sizeof g_sd_down];
-    if (!rc) rc = sd_read(&c, in, dn);
-    if (!rc && memcmp(in, g_sd_down, dn)) rc = -104;
+    static unsigned char in[sizeof g_ts_down];
+    if (!rc) rc = ts_read(&c, in, dn);
+    if (!rc && memcmp(in, g_ts_down, dn)) rc = -104;
     if (up) transport_close(&c);
     __atomic_store_n(&u.go, 1, __ATOMIC_SEQ_CST);
     if (th_on) pthread_join(th, NULL);
@@ -2771,137 +2776,133 @@ static void sd_case(int kind, int mode, struct sdres *o) {
     close(s.fd);
     fmrelay_join(&g_relay);
     fm_use(NULL, 0);
-    g_fmr_sd = NULL;
-    g_fmr_mode = FMR_SD_PLAIN;
+    g_fmr_ts = NULL;
+    g_fmr_mode = FMR_TS_PLAIN;
     o->rc = rc;
 }
 
-static void t_fm_sd_pad_silent(void) {
-    /* catches: a data-phase read site mapping a zero-yield EINTR to TR_EIO */
+static void t_fm_ts_silent(void) {
     int fd0 = fd_count();
-    for (int k = 0; k < SDK_N; k++) {
-        struct sdres o;
+    for (int k = 0; k < TSK_N; k++) {
+        struct tsres o;
         char what[128];
-        sd_case(k, FMR_SD_PAD, &o);
-        snprintf(what, sizeof what, "sd pad silent %s: the read after the pad, rc 0", g_sdk_name[k]);
+        ts_case(k, FMR_TS_HOLD, &o);
+        snprintf(what, sizeof what, "ts silent %s: the read of a part of a group, rc 0", g_tsk_name[k]);
         check(what, 0, o.zrc);
-        snprintf(what, sizeof what, "sd pad silent %s: got 0", g_sdk_name[k]);
+        snprintf(what, sizeof what, "ts silent %s: got 0", g_tsk_name[k]);
         check(what, 0, (long)o.zgot);
-        snprintf(what, sizeof what, "sd pad silent %s: within 100 ms", g_sdk_name[k]);
+        snprintf(what, sizeof what, "ts silent %s: within 100 ms", g_tsk_name[k]);
         check(what, 1, o.zms < 100);
-        snprintf(what, sizeof what, "sd pad silent %s: the pad was read", g_sdk_name[k]);
+        snprintf(what, sizeof what, "ts silent %s: the part was read", g_tsk_name[k]);
         check(what, 0, o.zinq);
-        snprintf(what, sizeof what, "sd pad silent %s: the next bytes decode", g_sdk_name[k]);
+        snprintf(what, sizeof what, "ts silent %s: the next bytes decode", g_tsk_name[k]);
         check(what, 0, o.rc);
     }
-    check("sd pad silent: descriptor count restored", fd0, fd_count());
-    check("sd pad silent: nothing left on the heap", 0, LEAK_CHECK());
+    check("ts silent: descriptor count restored", fd0, fd_count());
+    check("ts silent: nothing left on the heap", 0, LEAK_CHECK());
 }
 
-static void t_fm_sd_drip(void) {
-    /* catches: a zero-yield read in the data phase cutting the flow or losing a byte */
+static void t_fm_ts_drip(void) {
     int fd0 = fd_count();
-    for (int k = 0; k < SDK_N; k++) {
-        struct sdres o;
+    for (int k = 0; k < TSK_N; k++) {
+        struct tsres o;
         char what[128];
-        sd_case(k, FMR_SD_DRIP, &o);
-        snprintf(what, sizeof what, "sd drip %s: 2 KiB down intact", g_sdk_name[k]);
+        ts_case(k, FMR_TS_DRIP, &o);
+        snprintf(what, sizeof what, "ts drip %s: 2 KiB down intact", g_tsk_name[k]);
         check(what, 0, o.rc);
     }
-    check("sd drip: descriptor count restored", fd0, fd_count());
-    check("sd drip: nothing left on the heap", 0, LEAK_CHECK());
+    check("ts drip: descriptor count restored", fd0, fd_count());
+    check("ts drip: nothing left on the heap", 0, LEAK_CHECK());
 }
 
 #if defined(STEER_HAVE_X509WRITE)
-static void t_fm_sd(void) {
-    /* catches: a handshake, record, raw, upgrade or ws read or write bypassing the mask */
-    struct plan ok = { .name = "sd", .reality_ok = 1 };
-    struct plan tok = { .name = "sd tls", .chain = LEAF_OK };
+static void t_fm_ts(void) {
+    struct plan ok = { .name = "ts", .reality_ok = 1 };
+    struct plan tok = { .name = "ts tls", .chain = LEAF_OK };
     int fd0 = fd_count();
-    g_fmr_sd = fmr_sd_of(SD_NODE);
-    check("sd: the relay's tables", 1, g_fmr_sd != NULL);
+    g_fmr_ts = tsp_cfg(TS_NODE);
+    check("ts: the relay's settings", 1, g_fmr_ts != NULL);
     fm_use(NULL, 1);
     struct vless_node rn;
     upg_node(&rn, "reality", "tcp", "");
-    check("sd: the relay alone breaks a reality link", 1, fm_data(&ok, &rn, FM_RECORDS) != 0);
-    rn.fm = SD_NODE;
-    check("sd reality tcp: data both ways", 0, fm_data(&ok, &rn, FM_RECORDS));
-    check("sd reality tcp: the relay carried it", 1, g_relay.n[0] > 4 * 3000 && g_relay.n[1] > 1000);
+    check("ts: the relay alone breaks a reality link", 1, fm_data(&ok, &rn, FM_RECORDS) != 0);
+    rn.fm = TS_NODE;
+    check("ts reality tcp: data both ways", 0, fm_data(&ok, &rn, FM_RECORDS));
+    check("ts reality tcp: the relay carried it", 1, g_relay.n[0] >= ts_least(3000) && g_relay.n[1] > 1000);
     struct vless_node tn;
     node_tls(&tn, "tcp");
-    tn.fm = SD_NODE;
-    check("sd tls tcp: data both ways", 0, fm_data(&tok, &tn, FM_RECORDS));
-    check("sd tls tcp: the relay carried it", 1, g_relay.n[0] > 4 * 3000 && g_relay.n[1] > 1000);
+    tn.fm = TS_NODE;
+    check("ts tls tcp: data both ways", 0, fm_data(&tok, &tn, FM_RECORDS));
+    check("ts tls tcp: the relay carried it", 1, g_relay.n[0] >= ts_least(3000) && g_relay.n[1] > 1000);
     struct vless_node pn;
     upg_node(&pn, "none", "tcp", "");
-    pn.fm = SD_NODE;
-    check("sd none tcp: data both ways", 0, fm_data(&ok, &pn, FM_RECORDS));
-    check("sd none tcp: four hints a byte up, the bytes down", 1, g_relay.n[0] == 4 * 3000 && g_relay.n[1] == 1000);
+    pn.fm = TS_NODE;
+    check("ts none tcp: data both ways", 0, fm_data(&ok, &pn, FM_RECORDS));
+    check("ts none tcp: masked up, the bytes down", 1,
+          g_relay.n[0] >= ts_least(3000) && g_relay.n[0] < 4 * 3000 && g_relay.n[1] == 1000);
     static const char *ty[] = { "ws", "httpupgrade", "ws" };
     static const char *pa[] = { "/w?ed=0", "/w?ed=2048", "/w?ed=2048" };
     static const char *nm[] = { "ws", "httpupgrade", "ws ed" };
     for (int sec = 0; sec < 2; sec++)
         for (int u = 0; u < 3; u++) {
-            struct plan up = { .name = "sd upg", .reality_ok = 1, .upg = u == 1 ? 2 : 1, .ed_first = u == 2 };
+            struct plan up = { .name = "ts upg", .reality_ok = 1, .upg = u == 1 ? 2 : 1, .ed_first = u == 2 };
             struct vless_node n;
             upg_node(&n, sec ? "none" : "reality", ty[u], pa[u]);
-            n.fm = SD_NODE;
+            n.fm = TS_NODE;
             static struct srv s;
             char what[96];
             int rc = fm_upg(&up, &n, &s);
-            snprintf(what, sizeof what, "sd %s %s: FIRST read, hello sent", sec ? "none" : "reality", nm[u]);
+            snprintf(what, sizeof what, "ts %s %s: FIRST read, hello sent", sec ? "none" : "reality", nm[u]);
             check(what, 0, rc);
-            snprintf(what, sizeof what, "sd %s %s: the server read hello", sec ? "none" : "reality", nm[u]);
+            snprintf(what, sizeof what, "ts %s %s: the server read hello", sec ? "none" : "reality", nm[u]);
             check(what, 1, s.got_hello);
             size_t rq = strnlen(s.req, sizeof s.req);
-            snprintf(what, sizeof what, "sd %s %s: the request is at least its bare lines", sec ? "none" : "reality", nm[u]);
+            snprintf(what, sizeof what, "ts %s %s: the request is at least its bare lines", sec ? "none" : "reality", nm[u]);
             check(what, 1, rq >= 38);
-            snprintf(what, sizeof what, "sd %s %s: the relay carried it, four hints a byte", sec ? "none" : "reality", nm[u]);
-            check(what, 1, g_relay.n[0] >= 4 * (long)(rq + 5) && g_relay.n[1] > 0);
+            snprintf(what, sizeof what, "ts %s %s: the relay carried it", sec ? "none" : "reality", nm[u]);
+            check(what, 1, g_relay.n[0] >= ts_least((long)rq + 5) && g_relay.n[1] > 0);
         }
-    g_fmr_mode = FMR_SD_DRIP;
-    check("sd reality tcp, drip through the handshake: data both ways", 0, fm_data(&ok, &rn, FM_RECORDS));
-    check("sd reality tcp, drip: the relay carried it", 1, g_relay.n[0] > 4 * 3000 && g_relay.n[1] > 1000);
-    g_fmr_mode = FMR_SD_PLAIN;
-    g_fmr_sd = NULL;
+    g_fmr_mode = FMR_TS_DRIP;
+    check("ts reality tcp, drip through the handshake: data both ways", 0, fm_data(&ok, &rn, FM_RECORDS));
+    check("ts reality tcp, drip: the relay carried it", 1, g_relay.n[0] >= ts_least(3000) && g_relay.n[1] > 1000);
+    g_fmr_mode = FMR_TS_PLAIN;
+    g_fmr_ts = NULL;
     fm_use(NULL, 0);
-    check("sd: descriptor count restored", fd0, fd_count());
-    check("sd: nothing left on the heap", 0, LEAK_CHECK());
+    check("ts: descriptor count restored", fd0, fd_count());
+    check("ts: nothing left on the heap", 0, LEAK_CHECK());
 }
 #endif
 
-static void t_fm_sd_direct_rx(void) {
-    /* catches: direct reads skipping a non-splice layer, or the record buffer's raw start dropped */
-    struct plan ok = { .name = "sd direct", .reality_ok = 1 };
+static void t_fm_ts_direct_rx(void) {
+    struct plan ok = { .name = "ts direct", .reality_ok = 1 };
     struct vless_node rn;
     upg_node(&rn, "reality", "tcp", "");
-    rn.fm = SD_NODE;
+    rn.fm = TS_NODE;
     int fd0 = fd_count();
-    g_fmr_sd = fmr_sd_of(SD_NODE);
-    check("sd direct: the relay's tables", 1, g_fmr_sd != NULL);
+    g_fmr_ts = tsp_cfg(TS_NODE);
+    check("ts direct: the relay's settings", 1, g_fmr_ts != NULL);
     fm_use(NULL, 1);
-    check("sd direct: the raw downlink decoded", 0, fm_data(&ok, &rn, FM_DIRECT_MASKED));
-    check("sd direct: the relay carried it", 1, g_relay.n[0] > 4 * 3000 && g_relay.n[1] > 1000);
-    check("sd direct: the buffered raw start decoded first", 0, fm_data(&ok, &rn, FM_DIRECT_REC));
-    check("sd direct, buffered: the relay carried it", 1, g_relay.n[0] > 4 * 3000 && g_relay.n[1] > 1000 + 100);
-    g_fmr_sd = NULL;
+    check("ts direct: the raw downlink decoded", 0, fm_data(&ok, &rn, FM_DIRECT_MASKED));
+    check("ts direct: the relay carried it", 1, g_relay.n[0] >= ts_least(3000) && g_relay.n[1] > 1000);
+    check("ts direct: the buffered raw start decoded first", 0, fm_data(&ok, &rn, FM_DIRECT_REC));
+    check("ts direct, buffered: the relay carried it", 1, g_relay.n[0] >= ts_least(3000) && g_relay.n[1] > 1000 + 100);
+    g_fmr_ts = NULL;
     fm_use(NULL, 0);
-    check("sd direct: descriptor count restored", fd0, fd_count());
-    check("sd direct: nothing left on the heap", 0, LEAK_CHECK());
+    check("ts direct: descriptor count restored", fd0, fd_count());
+    check("ts direct: nothing left on the heap", 0, LEAK_CHECK());
 }
 
-static void t_sd_can_tx(void) {
-    /* catches: a mask condition left on the switch */
-    static const char frsd[] = "{\"tcp\":[{\"type\":\"fragment\",\"settings\":{\"packets\":\"1-100\",\"length\":10}},"
-                               "{\"type\":\"sudoku\",\"settings\":{\"password\":\"p\"}}]}";
-    static const char sdhc[] = "{\"tcp\":[{\"type\":\"sudoku\",\"settings\":{\"password\":\"p\"}},"
+static void t_ts_can_tx(void) {
+    static const char frts[] = "{\"tcp\":[{\"type\":\"fragment\",\"settings\":{\"packets\":\"1-100\",\"length\":10}},"
+                               "{\"type\":\"tsudoku\",\"settings\":{" TS_KEY "}}]}";
+    static const char tshc[] = "{\"tcp\":[{\"type\":\"tsudoku\",\"settings\":{" TS_KEY "}},"
                                "{\"type\":\"header-custom\",\"settings\":{\"clients\":[[{\"packet\":[1]}]]}}]}";
     static const struct { const char *what; const char *fm; const struct transport_ops *fr; int enc; int want; } k[] = {
-        { "sd can tx, sudoku: may switch", SD_NODE, &tr_tcp, 0, 1 },
-        { "sd can tx, fragment and sudoku: may switch", frsd, &tr_tcp, 0, 1 },
-        { "sd can tx, sudoku and header-custom: may switch", sdhc, &tr_tcp, 0, 1 },
-        { "sd can tx, sudoku under encryption: may not switch", SD_NODE, &tr_tcp, 1, 0 },
-        { "sd can tx, sudoku on ws: may not switch", SD_NODE, &tr_ws, 0, 0 },
+        { "ts can tx, tsudoku: may switch", TS_NODE, &tr_tcp, 0, 1 },
+        { "ts can tx, fragment and tsudoku: may switch", frts, &tr_tcp, 0, 1 },
+        { "ts can tx, tsudoku and header-custom: may switch", tshc, &tr_tcp, 0, 1 },
+        { "ts can tx, tsudoku under encryption: may not switch", TS_NODE, &tr_tcp, 1, 0 },
+        { "ts can tx, tsudoku on ws: may not switch", TS_NODE, &tr_ws, 0, 0 },
     };
     for (size_t i = 0; i < sizeof k / sizeof k[0]; i++) {
         static struct transport t;
@@ -2912,17 +2913,17 @@ static void t_sd_can_tx(void) {
         check(k[i].what, k[i].want, rc ? -1 : transport_can_tx_direct(&t));
         fm_link_free(t.link.tls.fm);
     }
-    check("sd can tx: nothing left on the heap", 0, LEAK_CHECK());
+    check("ts can tx: nothing left on the heap", 0, LEAK_CHECK());
 }
 
-#define SD_FRAG "{\"tcp\":[{\"type\":\"fragment\",\"settings\":{\"packets\":\"1-100\",\"lengths\":[2000,500],\"delays\":[0,1000]}}," \
-                "{\"type\":\"sudoku\",\"settings\":{\"password\":\"p\",\"paddingMin\":0,\"paddingMax\":0}}]}"
+#define TS_FRAG "{\"tcp\":[{\"type\":\"fragment\",\"settings\":{\"packets\":\"1-100\",\"lengths\":[2000,500],\"delays\":[0,1000]}}," \
+                "{\"type\":\"tsudoku\",\"settings\":{" TS_KEY "}}]}"
 
-static const unsigned char g_sdt_uuid[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+static const unsigned char g_tst_uuid[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
 
-struct sdt { int cmd[2], frames, sw, raw, next; long wire; };
+struct tst { int cmd[2], frames, sw, raw, next; long wire; };
 
-static size_t sdt_sh(unsigned char *o) {
+static size_t tst_sh(unsigned char *o) {
     size_t i = 0;
     static const unsigned char h[11] = { 0x16, 0x03, 0x03, 0x00, 0x7a, 0x02, 0x00, 0x00, 0x76, 0x03, 0x03 };
     memcpy(o, h, sizeof h);
@@ -2940,7 +2941,7 @@ static size_t sdt_sh(unsigned char *o) {
     return i + 32;
 }
 
-static int sdt_frames(struct dir *cd, int fd, struct sdt *o) {
+static int tst_frames(struct dir *cd, int fd, struct tst *o) {
     static unsigned char b[1 << 14];
     size_t have = 0, at = 16;
     while (o->frames < 2) {
@@ -2955,18 +2956,18 @@ static int sdt_frames(struct dir *cd, int fd, struct sdt *o) {
             at += 5 + len + pad;
         }
     }
-    return have == at && !memcmp(b, g_sdt_uuid, 16) ? 0 : -141;
+    return have == at && !memcmp(b, g_tst_uuid, 16) ? 0 : -141;
 }
 
-static int sdt_send(struct transport *c, struct vision *v, const unsigned char *d, size_t n) {
+static int tst_send(struct transport *c, struct vision *v, const unsigned char *d, size_t n) {
     static unsigned char out[4096];
     size_t on = 0, used = 0;
     if (vision_wrap(v, d, n, transport_can_tx_direct(c), out, sizeof out, &on, &used)) return -150;
     return used == n ? transport_write(c, out, on) : -151;
 }
 
-static void sdt_run(const char *fm, int loop, struct sdt *o) {
-    struct plan ok = { .name = "sd tx", .reality_ok = 1 };
+static void tst_run(const char *fm, int loop, struct tst *o) {
+    struct plan ok = { .name = "ts tx", .reality_ok = 1 };
     struct vless_node rn;
     upg_node(&rn, "reality", "tcp", "");
     rn.fm = fm;
@@ -2999,14 +3000,14 @@ static void sdt_run(const char *fm, int loop, struct sdt *o) {
     struct dir *cd = calloc(1, sizeof *cd), *sd = calloc(1, sizeof *sd);
     if (!rc && (!cd || !sd || s.rc || fm_app_keys(&s, cd, sd))) rc = -102;
     struct vision v;
-    vision_init(&v, g_sdt_uuid);
+    vision_init(&v, g_tst_uuid);
     static const unsigned char ch[10] = { 0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x00 };
     unsigned char sh[160], app[37] = { 0x17, 0x03, 0x03, 0x00, 0x20 };
     memset(app + 5, 0x44, 32);
-    if (!rc) rc = sdt_send(&c, &v, ch, sizeof ch);
-    vision_filter(&v, sh, sdt_sh(sh));
-    if (!rc) rc = sdt_send(&c, &v, app, sizeof app);
-    if (!rc) rc = sdt_frames(cd, s.fd, o);
+    if (!rc) rc = tst_send(&c, &v, ch, sizeof ch);
+    vision_filter(&v, sh, tst_sh(sh));
+    if (!rc) rc = tst_send(&c, &v, app, sizeof app);
+    if (!rc) rc = tst_frames(cd, s.fd, o);
     o->sw = v.tx_switch;
     if (!rc && v.tx_switch) transport_tx_direct(&c);
     if (!rc && loop) {
@@ -3037,67 +3038,70 @@ static void sdt_run(const char *fm, int loop, struct sdt *o) {
     fm_use(NULL, 0);
 }
 
-static void t_fm_sd_direct_tx(void) {
-    /* catches: raw writes entering through TLS or past sudoku */
-    int fd0 = fd_count();
-    g_fmr_sd = fmr_sd_of(SD_NODE);
-    check("sd direct tx: the relay's tables", 1, g_fmr_sd != NULL);
-    struct sdt o;
-    sdt_run(SD_NODE, 0, &o);
-    check("sd direct tx: the handshake frame continues", VISION_CMD_CONTINUE, o.cmd[0]);
-    check("sd direct tx: the frame after the inner handshake says direct", VISION_CMD_DIRECT, o.cmd[1]);
-    check("sd direct tx: the writer switches", 1, o.sw);
-    check("sd direct tx: the raw uplink decodes to the inner stream", 1, o.raw);
-    check("sd direct tx: four hints a raw byte", 4L * (long)sizeof g_fmx_raw, o.wire);
-    sdt_run(SD_FRAG, 1, &o);
-    check("sd direct tx, fragment above: direct", VISION_CMD_DIRECT, o.cmd[1]);
-    check("sd direct tx, fragment above: the raw uplink decodes", 1, o.raw);
-    check("sd direct tx, fragment above: four hints a raw byte", 4L * (long)sizeof g_fmx_raw, o.wire);
-    check("sd direct tx, fragment above: no gap after a raw write", 1, o.next >= -1 && o.next <= 1);
-    g_fmr_sd = NULL;
-    check("sd direct tx: descriptor count restored", fd0, fd_count());
-    check("sd direct tx: nothing left on the heap", 0, LEAK_CHECK());
+static int tst_groups(long wire) {
+    long least = ((long)sizeof g_fmx_raw + 3) / 4 * 5;
+    return wire >= least && wire <= least + 320;
 }
 
-#define SD_NODE100 "{\"tcp\":[{\"type\":\"sudoku\",\"settings\":{\"password\":\"p\",\"paddingMin\":100,\"paddingMax\":100}}]}"
+static void t_fm_ts_direct_tx(void) {
+    int fd0 = fd_count();
+    g_fmr_ts = tsp_cfg(TS_NODE);
+    check("ts direct tx: the relay's settings", 1, g_fmr_ts != NULL);
+    struct tst o;
+    tst_run(TS_NODE, 0, &o);
+    check("ts direct tx: the handshake frame continues", VISION_CMD_CONTINUE, o.cmd[0]);
+    check("ts direct tx: the frame after the inner handshake says direct", VISION_CMD_DIRECT, o.cmd[1]);
+    check("ts direct tx: the writer switches", 1, o.sw);
+    check("ts direct tx: the raw uplink decodes to the inner stream", 1, o.raw);
+    check("ts direct tx: the raw bytes in groups, one tail", 1, tst_groups(o.wire));
+    tst_run(TS_FRAG, 1, &o);
+    check("ts direct tx, fragment above: direct", VISION_CMD_DIRECT, o.cmd[1]);
+    check("ts direct tx, fragment above: the raw uplink decodes", 1, o.raw);
+    check("ts direct tx, fragment above: the raw bytes in groups, one tail", 1, tst_groups(o.wire));
+    check("ts direct tx, fragment above: no gap after a raw write", 1, o.next >= -1 && o.next <= 1);
+    g_fmr_ts = NULL;
+    check("ts direct tx: descriptor count restored", fd0, fd_count());
+    check("ts direct tx: nothing left on the heap", 0, LEAK_CHECK());
+}
 
-static unsigned char g_sdv_up[1 << 18];
+#define TS_NODE1 "{\"tcp\":[{\"type\":\"tsudoku\",\"settings\":{" TS_KEY ",\"paddingRate\":1}}]}"
 
-struct sdv { struct dir *cd; int fd; size_t got; int same; };
+static unsigned char g_tsvis_up[1 << 18];
 
-static void *sdv_read(void *a) {
-    struct sdv *v = a;
+struct tsvis { struct dir *cd; int fd; size_t got; int same; };
+
+static void *tsvis_read(void *a) {
+    struct tsvis *v = a;
     static unsigned char rec[1 << 15];
     v->same = 1;
-    while (v->got < sizeof g_sdv_up) {
+    while (v->got < sizeof g_tsvis_up) {
         size_t k = 0;
         unsigned char inner = 0;
         if (rec_open(v->cd, v->fd, rec, sizeof rec, &k, &inner) || inner != 0x17) break;
-        if (v->got + k > sizeof g_sdv_up || memcmp(rec, g_sdv_up + v->got, k)) v->same = 0;
+        if (v->got + k > sizeof g_tsvis_up || memcmp(rec, g_tsvis_up + v->got, k)) v->same = 0;
         v->got += k;
     }
     return NULL;
 }
 
-static int sdv_wait(struct transport *c, int next) {
+static int tsvis_wait(struct transport *c, int next) {
     struct pollfd p = { .fd = transport_fd(c), .events = POLLOUT, .revents = 0 };
     return poll(&p, 1, next >= 0 && next < 10 ? next : 10);
 }
 
-static void t_fm_sd_vision_full(void) {
-    /* catches: a mask room that never reopens past Vision's reserve */
-    struct plan ok = { .name = "sd vision", .reality_ok = 1 };
+static void t_fm_ts_vision_full(void) {
+    struct plan ok = { .name = "ts vision", .reality_ok = 1 };
     struct vless_node rn;
     upg_node(&rn, "reality", "tcp", "");
-    rn.fm = SD_NODE100;
+    rn.fm = TS_NODE1;
     int fd0 = fd_count();
-    g_fmr_sd = fmr_sd_of(SD_NODE100);
-    check("sd vision: the relay's tables", 1, g_fmr_sd != NULL);
+    g_fmr_ts = tsp_cfg(TS_NODE1);
+    check("ts vision: the relay's settings", 1, g_fmr_ts != NULL);
     g_fmr_slow = 1;
     fm_use(NULL, 1);
-    for (size_t i = 0; i < sizeof g_sdv_up; i++) g_sdv_up[i] = (unsigned char)(i * 131 + (i >> 10));
+    for (size_t i = 0; i < sizeof g_tsvis_up; i++) g_tsvis_up[i] = (unsigned char)(i * 131 + (i >> 10));
     int sv[2];
-    int rc = !g_fmr_sd ? -99 : socketpair(AF_UNIX, SOCK_STREAM, 0, sv) ? -100 : 0;
+    int rc = !g_fmr_ts ? -99 : socketpair(AF_UNIX, SOCK_STREAM, 0, sv) ? -100 : 0;
     struct timeval tv = { .tv_sec = 3 };
     static struct srv s;
     memset(&s, 0, sizeof s);
@@ -3122,15 +3126,15 @@ static void t_fm_sd_vision_full(void) {
         transport_set_loop(&c);
         if (tr_link_nonblock(&c.link)) rc = -103;
     }
-    struct sdv v = { cd, s.fd, 0, 0 };
+    struct tsvis v = { cd, s.fd, 0, 0 };
     pthread_t rt;
-    int rt_on = !rc && !pthread_create(&rt, NULL, sdv_read, &v);
+    int rt_on = !rc && !pthread_create(&rt, NULL, tsvis_read, &v);
     if (!rc && !rt_on) rc = -104;
     size_t off = 0;
     long stalls = 0;
     int next = 0;
     uint64_t dl = fmr_ms() + 60000;
-    while (!rc && off < sizeof g_sdv_up && fmr_ms() < dl) {
+    while (!rc && off < sizeof g_tsvis_up && fmr_ms() < dl) {
         if (transport_due(&c, fmr_ms(), &next)) {
             rc = -105;
             break;
@@ -3138,40 +3142,80 @@ static void t_fm_sd_vision_full(void) {
         long room = transport_mask_room(&c) - 2048;
         if (room <= 0) {
             stalls++;
-            sdv_wait(&c, next);
+            tsvis_wait(&c, next);
             continue;
         }
-        size_t k = sizeof g_sdv_up - off;
+        size_t k = sizeof g_tsvis_up - off;
         if (k > (size_t)room) k = (size_t)room;
-        rc = transport_write(&c, g_sdv_up + off, k);
+        rc = transport_write(&c, g_tsvis_up + off, k);
         off += k;
     }
-    if (!rc && off < sizeof g_sdv_up) rc = -107;
+    if (!rc && off < sizeof g_tsvis_up) rc = -107;
     while (!rc && fmr_ms() < dl) {
         if (transport_due(&c, fmr_ms(), &next)) rc = -106;
         else if (next < 0) break;
-        else sdv_wait(&c, next);
+        else tsvis_wait(&c, next);
     }
     if (rt_on) pthread_join(rt, NULL);
-    check("sd vision: 256 KiB up written", 0, rc);
-    check("sd vision: the room closed and reopened", 1, stalls > 0 && off == sizeof g_sdv_up);
-    check("sd vision: the server got 256 KiB, the bytes sent", 1, v.got == sizeof g_sdv_up && v.same);
+    check("ts vision: 256 KiB up written", 0, rc);
+    check("ts vision: the room closed and reopened", 1, stalls > 0 && off == sizeof g_tsvis_up);
+    check("ts vision: the server got 256 KiB, the bytes sent", 1, v.got == sizeof g_tsvis_up && v.same);
     if (up) transport_close(&c);
     fm_dirs_free(cd, sd);
     if (s.fd >= 0) close(s.fd);
     fmrelay_join(&g_relay);
-    check("sd vision: the relay carried it padded", 1, g_relay.n[0] >= 9L * (long)sizeof g_sdv_up);
+    check("ts vision: the relay carried it padded", 1, g_relay.n[0] >= 5L * (long)sizeof g_tsvis_up / 2);
     g_fmr_slow = 0;
-    g_fmr_sd = NULL;
+    g_fmr_ts = NULL;
     fm_use(NULL, 0);
-    check("sd vision: descriptor count restored", fd0, fd_count());
-    check("sd vision: nothing left on the heap", 0, LEAK_CHECK());
+    check("ts vision: descriptor count restored", fd0, fd_count());
+    check("ts vision: nothing left on the heap", 0, LEAK_CHECK());
 }
 
 static int h2_only(const char *security, const char *alpn) {
     (void)security;
     (void)alpn;
     return 0;
+}
+
+static void t_uuid_route(void) {
+    static const struct { const char *id, *want; } v[] = {
+        { "example:AbCd", "feb54431301babcda6dde1e93e81bb9e" },
+        { "example:0000", "feb54431301b0000a6dde1e93e81bb9e" },
+        { "2418d087-648d-4990-86e8-19dca1d006d3:1234", "2418d087648d123486e819dca1d006d3" },
+        { "012345678901234567890123456789:ffff", "f419e6793adcffff8896f8785ab48bf9" },
+        { "example:abcd:1234", "6f5f733bd27e12348723b2d57df1e30c" },
+        { "example:abc", "f17f21d8971d5a498bb6f186d82f9b04" },
+        { "example:abcde", "15a85a1be34a537e9597409a267119bf" },
+        { "example:", "cdab6edc295b5ce68b60f2993562ceee" },
+        { "example:\xe4\xbd\xa0\xe5\xa5\xbd", "6e1f84ff90535fadb43d55b547a67b89" },
+        { "example:ab:c", "2fb6c2165422502b8e1cebdfcbcfae78" },
+    };
+    static const struct { const char *id; int form; } bad[] = {
+        { "example:qwer", VLESS_UUID_ROUTE },
+        { "example:abcz", VLESS_UUID_ROUTE },
+        { "example:0x12", VLESS_UUID_ROUTE },
+        { "example:abcd:qwer", VLESS_UUID_ROUTE },
+        { "example:\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9", VLESS_UUID_ROUTE },
+        { ":abcd", VLESS_UUID_EMPTY },
+        { "2418d087-648k-4990-86e8-19dca1d006d3:abcd", VLESS_UUID_NOTHEX },
+    };
+    char what[96];
+    for (size_t i = 0; i < sizeof v / sizeof *v; i++) {
+        unsigned char u[16] = { 0 };
+        char hex[33] = "";
+        int rc = vless_uuid_parse(v[i].id, u);
+        for (int k = 0; k < 16; k++) snprintf(hex + 2 * k, 3, "%02x", u[k]);
+        snprintf(what, sizeof what, "id %s: the bytes of the server", v[i].id);
+        check(what, 1, !rc && !strcmp(hex, v[i].want));
+    }
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        unsigned char u[16];
+        snprintf(what, sizeof what, "id %s: refused", bad[i].id);
+        check(what, -1, vless_uuid_parse(bad[i].id, u));
+        snprintf(what, sizeof what, "id %s: the reason", bad[i].id);
+        check(what, bad[i].form, vless_uuid_form(bad[i].id));
+    }
 }
 
 int main(void) {
@@ -3188,6 +3232,7 @@ int main(void) {
     check("descriptors can be counted (/proc/self/fd)", 1, fd_count() > 0);
 
     heap_check_selftest();
+    t_uuid_route();
 
     struct vless_node node;
     node_reality(&node, "tcp");
@@ -3378,12 +3423,12 @@ int main(void) {
     t_fm_free_paths();
     t_fm_pending_ready();
     t_fm_mask_error();
-    t_fm_sd_pad_silent();
-    t_fm_sd_drip();
-    t_fm_sd_direct_rx();
-    t_sd_can_tx();
-    t_fm_sd_direct_tx();
-    t_fm_sd_vision_full();
+    t_fm_ts_silent();
+    t_fm_ts_drip();
+    t_fm_ts_direct_rx();
+    t_ts_can_tx();
+    t_fm_ts_direct_tx();
+    t_fm_ts_vision_full();
 
     {
         struct plan ok = { .name = "two links", .reality_ok = 1, .hold = 1 };
@@ -3791,7 +3836,7 @@ int main(void) {
             int rc = run_case(&up, &tn, NULL, 0, NULL);
             check("tls + ws: server chose h2, refused with TR_ENOH1", TR_ENOH1, rc);
         }
-        t_fm_sd();
+        t_fm_ts();
         cc_tests();
         g_cert_roots = NULL;
         chain_free();

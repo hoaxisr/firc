@@ -417,6 +417,10 @@ static int link_try(struct tr_link *l, const struct tr_node *n, const char *alpn
     return rc ? rc : link_finish(l, n, &p);
 }
 
+enum h2_browser tr_browser(const struct tr_node *n) {
+    return !tr_plain(n->security) && reality_fp_of(n->fp) == REALITY_FP_FIREFOX ? H2B_FIREFOX : H2B_CHROMIUM;
+}
+
 static int link_nopq(const struct tr_node *n, int *retry) {
     *retry = 0;
     if (reality_fp_of(n->fp) == REALITY_FP_FIREFOX) return 0;

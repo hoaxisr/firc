@@ -107,7 +107,7 @@ static int tcp_read(struct transport *t, unsigned char *d, size_t cap, size_t *g
 
 const struct transport_ops tr_tcp = {
     .name = "tcp", .alpn = NULL, .zc = 1,
-    .open = NULL, .write = tcp_write, .read = tcp_read, .moved = NULL, .close = NULL,
+    .open = NULL, .write = tcp_write, .read = tcp_read,
 };
 
 /* The transport by the link field. The node parser drops unsupported types (sl_link_usable_post
@@ -149,29 +149,10 @@ int transport_open(struct transport *t, const struct tr_node *n, int timeout_s) 
     if (rc) return rc;
     if (!t->fr->open) return tr_venc_after(t, n, timeout_s);
 
-    /* ALPN is NOT required here.
-     *
-     * A Reality server that accepted the client serves the connection itself with
-     * `NextProtos: nil` (Xray config.go): it selects no ALPN and sends empty
-     * EncryptedExtensions. So "h2 negotiated" follows from the node config, not from the answer;
-     * Xray decides the HTTP version for reality the same way (decideHTTPVersion returns "2" for
-     * reality without looking at anything). On a live node openssl with -alpn h2 gets "h2"
-     * because it was NOT accepted and was proxied to the real site. Requiring ALPN would reject
-     * exactly the nodes that work. So only a contradiction is an error: the server named a
-     * protocol, and not the one asked for.
-     *
-     * Failures AFTER a successful handshake close through transport_close, not close(fd): the
-     * keys are expanded by now and the cipher contexts live on the HEAP. Callers do not clean up
-     * (the node probe returns at once, the spare pool just marks the slot empty). A grpc
-     * node with security=reality that Reality did not accept fails here on EVERY attempt (a
-     * cover site without h2 picks http/1.1), and the spare pool refills on every SYN: a leak
-     * here grows RSS until the OOM killer. */
     if (!own_links(t) && !t->link.plain && t->fr->alpn && t->link.tls.alpn[0] &&
         strcmp(t->link.tls.alpn, t->fr->alpn) != 0) {
         transport_close(t);
-        /* The code follows WHAT was asked: ws and httpupgrade ask for http/1.1 only, and "did not
-         * agree to HTTP/2" would send the user the wrong way. */
-        return strcmp(t->fr->alpn, "h2") ? TR_ENOH1 : TR_ENOH2;
+        return TR_ENOH1;
     }
     /* An open failure closes the same way for every security, security=none included: a
      * descriptor leaked per probe of a node that does not speak h2 hits RLIMIT_NOFILE within a
@@ -270,10 +251,6 @@ int transport_can_tx_direct(const struct transport *t) {
     return !t->enc && t->fr == &tr_tcp && !t->link.plain;
 }
 
-void transport_moved(struct transport *t) {
-    if (t->fr && t->fr->moved) t->fr->moved(t);
-}
-
 void transport_close(struct transport *t) {
     /* The transport closes its part FIRST, while the link is alive: ws sends a close frame on
      * closing, as Xray does, and after tr_link_close there is nothing to encrypt it with. xhttp's
@@ -320,6 +297,7 @@ const char *transport_strerror(int rc) {
         case TR_EUPTIMEOUT: return "server did not answer the Upgrade request (timeout)";
         case TR_EUPTOOBIG: return "cannot parse the response to the Upgrade request";
         case TR_EWSFRAME: return "WebSocket frame violates RFC 6455";
+        case TR_EWSCLOSE: return "server closed the WebSocket with an error code";
         case TR_EVENC: {
             static __thread char why[128];
             snprintf(why, sizeof why, "VLESS encryption: %s", tr_venc_reason());
@@ -330,8 +308,8 @@ const char *transport_strerror(int rc) {
         case TR_EVENC0RTT: return "VLESS encryption: server rejected the 0-RTT ticket";
         case H2_EIO: case H2_EPROTO: case H2_ESTATUS:
         case H2_ERESET: case H2_ETOOBIG: case H2_EWINDOW:
-        case H2_EFULL: case H2_EFLOW: return h2_strerror(rc);
-        case XC_EPING: return "HTTP/2 PING got no answer within 15 s";
+        case H2_EFULL: case H2_EFLOW: case H2_EGRPCST: return h2_strerror(rc);
+        case XC_EPING: return "HTTP/2 connection stopped answering";
         case XC_EGOAWAY: return "server sent GOAWAY before this stream was served";
         case XC_EREFUSED: return "server refused the stream before serving it";
         case REALITY_EBADKEY: return "cannot parse pbk or sid";
@@ -398,7 +376,7 @@ void transport_ck(int rc, const struct vless_node *node, struct ck *out) {
             tr_dial_ck(rc, out);
             return;
         case TR_EMASK: c = CK_FINALMASK; break;
-        case TR_ECLOSED: c = CK_CLOSED; break;
+        case TR_ECLOSED: case TR_EWSCLOSE: c = CK_CLOSED; break;
         case TR_ENOH2: c = CK_H2_REFUSED; break;
         case TR_ENOH1: c = CK_TLS; break;
         case TR_EUPSTATUS: ck_fill_int(out, CK_UPGRADE_STATUS, tr_h1_last_status()); return;
@@ -407,7 +385,7 @@ void transport_ck(int rc, const struct vless_node *node, struct ck *out) {
         case TR_EVENCAUTH: c = CK_VENC_KEYS; break;
         case TR_EVENC: case TR_EVENC0RTT: c = CK_VENC; break;
         case H2_ESTATUS: ck_fill_int(out, CK_H2_STATUS, h2_last_status()); return;
-        case TR_EGRPC: case H2_EIO: case H2_EPROTO: case H2_ERESET: case H2_ETOOBIG: case H2_EWINDOW:
+        case TR_EGRPC: case H2_EGRPCST: case H2_EIO: case H2_EPROTO: case H2_ERESET: case H2_ETOOBIG: case H2_EWINDOW:
         case H2_EFULL: case H2_EFLOW: case XC_EPING: case XC_EGOAWAY: case XC_EREFUSED: c = CK_H2; break;
         case REALITY_EBADKEY: c = CK_BAD_LINK; arg = "pbk/sid"; break;
         case TLS13_EECH: case ECH_EPARSE: case ECH_ENOCONFIG: c = CK_BAD_LINK; arg = "ech"; break;

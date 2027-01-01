@@ -313,6 +313,13 @@ static int tt_link_put(const struct vless_node *n, struct wbuf *w0) {
     return 0;
 }
 
+static void param_num(struct wbuf *w, const char *key, uint32_t v) {
+    char num[12];
+    if (!v) return;
+    snprintf(num, sizeof num, "%u", v);
+    param(w, key, num);
+}
+
 static int link_build(const struct vless_node *n, struct wbuf *w0) {
     if (n->skip_reason[0] || !n->port || !n->host[0]) return -1;
     if (n->proto == VLESS_PROTO_HY2) return hy2_link_build(n, w0);
@@ -323,7 +330,7 @@ static int link_build(const struct vless_node *n, struct wbuf *w0) {
     struct wbuf w = *w0;
     if (w.p) w.p[0] = '\0';
     puts_(&w, "vless://");
-    puts_(&w, n->uuid);
+    put_name(&w, n->uuid);
     put(&w, "@", 1);
     if (v6) put(&w, "[", 1);
     puts_(&w, n->host);
@@ -341,8 +348,11 @@ static int link_build(const struct vless_node *n, struct wbuf *w0) {
     param(&w, "path", n->path);
     param(&w, "serviceName", n->service);
     param(&w, "mode", n->mode);
-    param(&w, "host", n->http_host);
+    param(&w, strcmp(n->type, "grpc") ? "host" : "authority", n->http_host);
     param(&w, "headers", n->headers);
+    param_num(&w, "idle_timeout", n->grpc_ping);
+    param_num(&w, "health_check_timeout", n->grpc_wait);
+    param_num(&w, "initial_windows_size", n->grpc_win);
     if (n->tcp_http) param(&w, "headerType", "http");
     extra(&w, n);
     param_long(&w, "pqv", n->pqv);

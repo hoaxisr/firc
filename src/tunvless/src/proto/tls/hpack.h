@@ -10,10 +10,13 @@
 
 struct hpe_ent { uint16_t off, nl, vl; };
 
+struct hpe_style { uint8_t path, all_paths, secrets; };
+
 struct hpe {
     uint32_t max, min, size;
     uint16_t n;
     uint8_t pending;
+    struct hpe_style style;
     struct hpe_ent ent[HPE_ENTS];
     unsigned char data[HPE_TABLE];
 };

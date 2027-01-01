@@ -73,13 +73,6 @@ static int hexval(char c) {
     return -1;
 }
 
-/* Groups 8-4-4-4-12 as in Xray: at most one hyphen before each group, only hex digits inside.
- * out may be NULL to only validate.
- *
- * Like Xray, the tail after the last group is ignored: the length is already capped at 36, so
- * "32 hex digits plus 4 arbitrary characters" parses by the first 32. Being stricter would
- * reject links every other client accepts, and cannot cause a mismatch with the server, which
- * never sees our string. */
 static int hex_groups(const char *s, size_t n, unsigned char *out) {
     static const size_t groups[5] = { 8, 4, 4, 4, 12 };
     size_t i = 0, o = 0;
@@ -97,11 +90,29 @@ static int hex_groups(const char *s, size_t n, unsigned char *out) {
     return 0;
 }
 
-/* The form of the id is decided by the string's length, as in Xray (common/uuid/uuid.go,
- * ParseString). A panel id such as "TMG_74317ba5f91" is valid VLESS: the UUID is derived from
- * it by a hash, and both ends must derive the same bytes. */
+static size_t id_len(const char *s, const char **route) {
+    const char *c = s ? strrchr(s, ':') : NULL;
+    size_t chars = 0;
+    for (const char *p = c ? c + 1 : ""; *p; p++) chars += (*p & 0xc0) != 0x80;
+    *route = chars == 4 ? c + 1 : NULL;
+    return *route ? (size_t)(c - s) : s ? strlen(s) : 0;
+}
+
+static int route_bytes(const char *r, unsigned char out[2]) {
+    if (strlen(r) != 4) return -1;
+    for (int i = 0; i < 2; i++) {
+        int hi = hexval(r[2 * i]), lo = hexval(r[2 * i + 1]);
+        if (hi < 0 || lo < 0) return -1;
+        out[i] = (unsigned char)((hi << 4) | lo);
+    }
+    return 0;
+}
+
 int vless_uuid_form(const char *s) {
-    size_t n = s ? strlen(s) : 0;
+    const char *route;
+    unsigned char r[2];
+    size_t n = id_len(s, &route);
+    if (route && route_bytes(route, r)) return VLESS_UUID_ROUTE;
     if (n >= 32 && n <= 36)
         return hex_groups(s, n, NULL) == 0 ? VLESS_UUID_HEX : VLESS_UUID_NOTHEX;
     if (n == 0) return VLESS_UUID_EMPTY;
@@ -110,18 +121,14 @@ int vless_uuid_form(const char *s) {
     return VLESS_UUID_DERIVED;
 }
 
-/* The branch is chosen by the one rule above: two separate decisions on the length could
- * silently disagree. */
 int vless_uuid_parse(const char *s, unsigned char out[16]) {
+    const char *route;
+    size_t n = id_len(s, &route);
     switch (vless_uuid_form(s)) {
     case VLESS_UUID_HEX:
-        return hex_groups(s, strlen(s), out);
+        if (hex_groups(s, n, out)) return -1;
+        break;
     case VLESS_UUID_DERIVED: {
-        /* The first 16 bytes of sha1(16 zero bytes || string), then version 5 in the high
-         * nibble of byte 6 and the RFC 4122 variant in byte 8, exactly as in Xray. The zero
-         * bytes are not a salt: Xray hashes the string into an empty UUID (h.Write(uuid[:])
-         * before the text), and without them the result differs. */
-        size_t n = strlen(s);
         unsigned char msg[16 + 30], dg[20];
         memset(msg, 0, 16);
         memcpy(msg + 16, s, n);
@@ -129,11 +136,12 @@ int vless_uuid_parse(const char *s, unsigned char out[16]) {
         memcpy(out, dg, 16);
         out[6] = (unsigned char)((out[6] & 0x0f) | 0x50);
         out[8] = (unsigned char)((out[8] & 0x3f) | 0x80);
-        return 0;
+        break;
     }
     default:
         return -1;
     }
+    return route ? route_bytes(route, out + 6) : 0;
 }
 
 /* The request header. The address goes as a name when one is known, so the server resolves

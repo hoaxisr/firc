@@ -15,7 +15,7 @@
 
 #include "xconn.h"
 #include "trxmux.h"
-#include "sdpeer.h"
+#include "tspeer.h"
 #include "ttdial.h"
 #include "hpack.h"
 #include "roots.h"
@@ -246,7 +246,7 @@ static long wu_sum(int k, uint32_t sid, int *frames, uint32_t *min_inc) {
 
 struct pl { struct xconn *x; int pfd; size_t pre_n; };
 
-static int open_plain(struct pl *p, int shared, int64_t ka, int peer_rcvbuf, uint64_t now) {
+static int open_bare(struct pl *p, int shared, int64_t ka, int peer_rcvbuf, uint64_t now) {
     p->x = NULL;
     p->pfd = -1;
     int l = listen_lo(peer_rcvbuf);
@@ -259,11 +259,28 @@ static int open_plain(struct pl *p, int shared, int64_t ka, int peer_rcvbuf, uin
     }
     int rc = xconn_dial(p->x, 3);
     p->pfd = accept(l, NULL, NULL);
+    setsockopt(p->pfd, IPPROTO_TCP, TCP_NODELAY, &(int){ 1 }, sizeof(int));
     close(l);
     unsigned char b[128];
     p->pre_n = p->pfd >= 0 ? peer_drain(p->pfd, b, sizeof b, 30) : 0;
     if (!rc && shared) rc = xconn_adopt(p->x, now);
     return rc;
+}
+
+static int io_in(struct xconn *x, uint64_t now) {
+    struct pollfd p = { .fd = x->link.fd, .events = POLLIN };
+    poll(&p, 1, 200);
+    return xconn_io(x, EPOLLIN, now);
+}
+
+static int open_plain(struct pl *p, int shared, int64_t ka, int peer_rcvbuf, uint64_t now) {
+    int rc = open_bare(p, shared, ka, peer_rcvbuf, now);
+    if (rc || !shared || p->x->h2.h1) return rc;
+    unsigned char ack[9];
+    pw(p->pfd, FR_SETTINGS, 0, 0, NULL, 0);
+    rc = io_in(p->x, now);
+    xconn_flush(p->x);
+    return rc || peer_drain(p->pfd, ack, sizeof ack, 200) != sizeof ack;
 }
 
 static void close_plain(struct pl *p) {
@@ -287,12 +304,6 @@ static void low_hold(struct xconn *x, int32_t hold) {
     c.hold_conn = c.hold_stream = hold;
     x->h2.conf = &c;
     x->h2.in_conn.hold = hold;
-}
-
-static int io_in(struct xconn *x, uint64_t now) {
-    struct pollfd p = { .fd = x->link.fd, .events = POLLIN };
-    poll(&p, 1, 200);
-    return xconn_io(x, EPOLLIN, now);
 }
 
 static const struct h2_req RQ_GET = { .authority = "a.example", .path = "/d", .method = "GET", .end_stream = 1 };
@@ -1887,7 +1898,7 @@ static void t_keepalive(void) {
     struct pl p;
     struct xs s;
     int rc;
-    open_plain(&p, 1, 0, 0, 0);
+    open_plain(&p, 1, 45, 0, 0);
     xs_open(p.x, &RQ_GET, 5, &s);
     answered(&p, 1);
     g_wk_n = 0;
@@ -1903,7 +1914,7 @@ static void t_keepalive(void) {
     xs_close(&s);
     close_plain(&p);
 
-    open_plain(&p, 1, 0, 0, 0);
+    open_plain(&p, 1, 45, 0, 0);
     xs_open(p.x, &RQ_GET, 5, &s);
     answered(&p, 1);
     xconn_tick(p.x, 45000);
@@ -1926,18 +1937,24 @@ static void t_keepalive(void) {
     xs_close(&s);
     close_plain(&p);
 
-    open_plain(&p, 1, -1, 0, 0);
-    xs_open(p.x, &RQ_GET, 5, &s);
-    answered(&p, 1);
-    int n = 0, bad = 0;
-    for (uint64_t t = 0; t <= 600000; t += 1000) {
-        if (xconn_tick(p.x, t)) bad++;
-        xconn_flush(p.x);
+    for (int64_t ka = -1; ka <= 0; ka++) {
+        open_plain(&p, 1, ka, 0, 0);
+        xs_open(p.x, &RQ_GET, 5, &s);
+        answered(&p, 1);
+        int bad = 0;
+        for (uint64_t t = 0; t <= 600000; t += 1000) {
+            if (xconn_tick(p.x, t)) bad++;
+            xconn_flush(p.x);
+        }
+        int n = pings(peer_frames(p.pfd, 10), NULL);
+        check(ka ? "keepalive off: no PING in 10 min" : "keepalive unset: no PING of an idle link", 0, n);
+        check(ka ? "keepalive off: no tick error" : "keepalive unset: no tick error", 0, bad);
+        xs_close(&s);
+        close_plain(&p);
     }
-    n = pings(peer_frames(p.pfd, 10), NULL);
-    check("keepalive off: no PING in 10 min", 0, n);
-    check("keepalive off: no tick error", 0, bad);
-    xs_close(&s);
+
+    open_plain(&p, 1, INT64_MAX, 0, 0);
+    check("keepalive endless: no PING at once", 0, tick_pings(&p, 200000, &rc));
     close_plain(&p);
 }
 
@@ -1964,7 +1981,7 @@ static void t_h2_params_conf(void) {
     char what[96];
     for (size_t i = 0; i < sizeof r / sizeof *r; i++) {
         struct h2m_conf_own o;
-        h2m_conf_of(&r[i].p, &o);
+        h2m_conf_of(&r[i].p, &H2M_CHROMIUM, &o);
         int f5 = r[i].frame != 16384;
         const uint32_t *v = o.c.set_val;
         snprintf(what, sizeof what, "h2 conf %s: settings", r[i].what);
@@ -1975,6 +1992,168 @@ static void t_h2_params_conf(void) {
         check(what, 1, o.c.conn_inc == r[i].inc && (uint32_t)o.c.stream_win == r[i].stream && o.c.hold_stream == r[i].hold_s &&
               o.c.hold_conn == r[i].hold_c && o.c.arrival == r[i].arrival && o.c.frame_in == r[i].frame && o.c.browser == 1);
     }
+}
+
+static void t_h2_params_firefox(void) {
+    static const uint32_t T = 65536, S = 6291456, D = 131072, C = 12517377;
+    static const struct { const char *what; struct xh_h2 p; uint32_t table, set, frame, stream, inc; int32_t hold_s, hold_c; uint8_t arrival; } r[] = {
+        { "none", { 0 }, T, D, 16384, S, C, 2097151, 4194303, 1 },
+        { "table 4096", { .table = 4096 }, 4096, D, 16384, S, C, 2097151, 4194303, 1 },
+        { "frame 32768", { .frame = 32768 }, T, D, 32768, S, C, 2097151, 4194303, 1 },
+        { "frame 16383", { .frame = 16383 }, T, D, 1048576, S, C, 2097151, 4194303, 1 },
+        { "stream 1 MiB", { .stream = 1048576 }, T, D, 16384, 1048576, C, 349524, 4194303, 1 },
+        { "stream 64 KiB", { .stream = 65536 }, T, 65536, 16384, 65536, C, 21844, 4194303, 1 },
+        { "stream 2", { .stream = 2 }, T, 2, 16384, 2, C, 0, 4194303, 1 },
+        { "stream 12 MiB, cut to 6", { .stream = 12582912 }, T, D, 16384, S, C, 2097151, 4194303, 1 },
+        { "conn 1 MiB", { .conn = 1048576 }, T, D, 16384, S, 983041, 2097151, 0, 0 },
+        { "conn 65534", { .conn = 65534 }, T, D, 16384, S, C, 2097151, 4194303, 1 },
+        { "conn 16 MiB, cut to 12", { .conn = 16777216 }, T, D, 16384, S, C, 2097151, 0, 0 },
+    };
+    char what[96];
+    for (size_t i = 0; i < sizeof r / sizeof *r; i++) {
+        struct h2m_conf_own o;
+        h2m_conf_of(&r[i].p, &H2M_FIREFOX, &o);
+        const uint32_t *v = o.c.set_val;
+        const uint16_t *id = o.c.set_id;
+        snprintf(what, sizeof what, "h2 conf firefox, %s: settings 1, 2, 4, 5", r[i].what);
+        check(what, 1, o.c.set_n == 4 && id[0] == 1 && v[0] == r[i].table && id[1] == 2 && !v[1] && id[2] == 4 &&
+              v[2] == r[i].set && id[3] == 5 && v[3] == r[i].frame);
+        snprintf(what, sizeof what, "h2 conf firefox, %s: windows and limits", r[i].what);
+        check(what, 1, o.c.conn_inc == r[i].inc && (uint32_t)o.c.stream_win == r[i].stream && o.c.hold_stream == r[i].hold_s &&
+              o.c.hold_conn == r[i].hold_c && o.c.arrival == r[i].arrival && o.c.frame_in == r[i].frame &&
+              o.c.browser == H2B_FIREFOX && o.c.first_sid == 3 && o.c.data_max == 16000);
+    }
+}
+
+static int open_as(struct pl *p, const char *fp, int64_t ka, const struct xh_h2 *h, uint64_t now, unsigned char *pre) {
+    p->pfd = -1;
+    int l = listen_lo(0);
+    if (l < 0) exit(2);
+    struct tr_node n = plain_node(g_port);
+    n.security = "reality";
+    n.fp = fp;
+    p->x = xconn_new(&n, ka, 1);
+    if (!p->x) exit(2);
+    p->x->node.security = "none";
+    if (h) xconn_params(p->x, h);
+    int rc = xconn_dial(p->x, 3);
+    p->pfd = accept(l, NULL, NULL);
+    setsockopt(p->pfd, IPPROTO_TCP, TCP_NODELAY, &(int){ 1 }, sizeof(int));
+    close(l);
+    p->pre_n = peer_drain(p->pfd, pre, 128, 30);
+    return rc ? rc : xconn_adopt(p->x, now);
+}
+
+static void settle(struct pl *p, uint64_t now) {
+    unsigned char ack[9];
+    pw(p->pfd, FR_SETTINGS, 0, 0, NULL, 0);
+    io_in(p->x, now);
+    xconn_flush(p->x);
+    peer_drain(p->pfd, ack, sizeof ack, 200);
+}
+
+static void t_fp_picks_the_conf(void) {
+    static const char *const FP[] = { "chrome", "safari", "", "edge", "firefox" };
+    static const unsigned char win[6] = { 0, 4, 0, 2, 0, 0 };
+    unsigned char pre[5][128];
+    struct pl p;
+    char what[64];
+    for (int i = 0; i < 5; i++) {
+        memset(pre[i], 0, sizeof pre[i]);
+        check("fp conf: opened", 0, open_as(&p, FP[i], 0, NULL, 0, pre[i]));
+        check("fp conf: 70 bytes of preface", 70, (long)p.pre_n);
+        close_plain(&p);
+        snprintf(what, sizeof what, "fp conf: \"%s\" %s Chrome", FP[i], i < 4 ? "speaks as" : "does not speak as");
+        check(what, i < 4, !memcmp(pre[0], pre[i], 70));
+    }
+    check("fp conf: firefox has a stream window of 128 KiB in SETTINGS", 0, memcmp(pre[4] + 45, win, 6));
+}
+
+static void t_firefox_idle_ping(void) {
+    static const struct xh_h2 own = { .ping_ns = 20000000000 }, off = { .ping_ns = -1 };
+    static const struct { const char *what; int64_t ka; const struct xh_h2 *h; long at; } K[] = {
+        { "firefox idle ping: 58 s of its own", 0, NULL, 58000 },
+        { "firefox idle ping: the keepalive of 45", 45, NULL, 45000 },
+        { "firefox idle ping: SendPingTimeout of 20 s", 0, &own, 20000 },
+        { "firefox idle ping: a negative keepalive, none", -1, NULL, 0 },
+        { "firefox idle ping: a negative SendPingTimeout, none", 0, &off, 0 },
+    };
+    unsigned char pre[128];
+    for (size_t i = 0; i < sizeof K / sizeof *K; i++) {
+        struct pl p;
+        struct xs s;
+        int rc;
+        open_as(&p, "firefox", K[i].ka, K[i].h, 0, pre);
+        settle(&p, 0);
+        xs_open(p.x, &RQ_GET, 1, &s);
+        answered(&p, 3);
+        const long at = K[i].at ? K[i].at : 250000;
+        check(K[i].what, 0, tick_pings(&p, (uint64_t)at - 1, &rc));
+        check(K[i].what, K[i].at != 0, tick_pings(&p, (uint64_t)at, &rc));
+        if (K[i].at) check(K[i].what, XC_EPING, xconn_tick(p.x, (uint64_t)at + 15000));
+        xs_close(&s);
+        close_plain(&p);
+    }
+    struct pl p;
+    struct xs s;
+    open_as(&p, "firefox", -1, NULL, 1000, pre);
+    settle(&p, 1000);
+    p.x->now_ms = 30000;
+    xs_open(p.x, &RQ_GET, 1, &s);
+    xconn_flush(p.x);
+    int k = peer_frames(p.pfd, 10);
+    check("firefox idle ping: none with the HEADERS after a silence", 1,
+          k == 2 && g_fv[0].type == FR_HEADERS && wu_is(k, 1, 3, 6160384));
+    xs_close(&s);
+    close_plain(&p);
+    open_as(&p, "firefox", 0, NULL, 5000, pre);
+    check("firefox settings: 9999 ms are allowed", 0, xconn_tick(p.x, 14999));
+    check("firefox settings: 10 s without them end the link", XC_EPING, xconn_tick(p.x, 15000));
+    close_plain(&p);
+}
+
+static void stalled(struct pl *p, struct xs *s) {
+    unsigned char pre[128];
+    open_as(p, "firefox", 0, NULL, 0, pre);
+    settle(p, 0);
+    xs_open(p->x, &RQ_GET, 1, s);
+    xconn_flush(p->x);
+    peer_drain(p->pfd, pre, sizeof pre, 10);
+    long win = p->x->h2.st[p->x->st[s->slot].h2slot].in.avail;
+    size_t cap = (size_t)(win / 16384 + 2) * (16384 + 9), n = 0;
+    unsigned char *b = malloc(cap);
+    if (!b) exit(2);
+    n = frame(b, 1, FR_HEADERS, FLAG_END_HEADERS, 3, ST200);
+    for (long at = 0; at < win; at += 16384) n += frame(b + n, win - at < 16384 ? (uint32_t)(win - at) : 16384, FR_DATA, 0, 3, NULL);
+    struct bg g;
+    bg_start(&g, p->pfd, b, n);
+    for (int still = 0; still < 5 && p->x->held_n < win && xconn_wants_in(p->x);) {
+        int64_t was = p->x->held_n;
+        io_in(p->x, 0);
+        still = p->x->held_n == was ? still + 1 : 0;
+    }
+    if (p->x->held_n < win) shutdown(p->pfd, SHUT_RDWR);
+    pthread_join(g.th, NULL);
+    free(b);
+}
+
+static void t_firefox_stalled_clients(void) {
+    struct pl a, b;
+    struct xs sa, sb;
+    const uint32_t soft = XC_RX_BUDGET / 2, hard = xc_rx_hard(2);
+    xc_budget_set(soft, hard, XC_RX_RESUME(hard));
+    stalled(&a, &sa);
+    check("firefox budget: a stalled client holds its window, 6 MiB", 6291456, (long)xc_held());
+    check("firefox budget: under the soft half of two loops, credit goes on", 1, xc_held() < (int64_t)soft);
+    stalled(&b, &sb);
+    check("firefox budget: two hold 12 MiB", 12582912, (long)xc_held());
+    check("firefox budget: and pause no link", 1, xconn_wants_in(a.x) && xconn_wants_in(b.x));
+    xs_close(&sa);
+    xs_close(&sb);
+    close_plain(&a);
+    close_plain(&b);
+    check("firefox budget: all given back", 0, (long)xc_held());
+    xc_budget_set(XC_RX_BUDGET, XC_RX_HARD, XC_RX_RESUME(XC_RX_HARD));
 }
 
 static void t_h2_params_times(void) {
@@ -2010,8 +2189,15 @@ static void t_h2_params_times(void) {
     xconn_params(p.x, &off);
     xs_open(p.x, &RQ_GET, 5, &s);
     answered(&p, 1);
-    check("h2 times negative: the default 45 s stays", 0, tick_pings(&p, 44999, &rc));
-    check("h2 times negative: PING at 45000", 1, tick_pings(&p, 45000, &rc));
+    check("h2 times negative: no idle PING", 0, tick_pings(&p, 200000, &rc));
+    struct xs t;
+    xs_open(p.x, &RQ_GET, 6, &t);
+    xconn_flush(p.x);
+    int k = peer_frames(p.pfd, 10);
+    check("h2 times negative: the request goes", 1, count_type(k, FR_HEADERS, 3));
+    check("h2 times negative: and no PING with it", 0, count_type(k, FR_PING, -1));
+    check("h2 times negative: silence is not judged", 0, tick_pings(&p, 230000, &rc) || rc);
+    xs_close(&t);
     xs_close(&s);
     close_plain(&p);
 }
@@ -2108,11 +2294,8 @@ static void t_orphan_post_times_out(void) {
     size_t n = peer_drain(p.pfd, b, sizeof b, 10);
     static const unsigned char want[26] = { 0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 8,
                                             0, 0, 4, 3, 0, 0, 0, 0, 3, 0, 0, 0, 8 };
-    static const unsigned char ping[9] = { 0, 0, 8, 6, 0, 0, 0, 0, 0 };
-    check("orphan: RST_STREAM CANCEL on both, a PING after the first", 43, (long)n);
-    check("orphan: first RST", 0, n == 43 ? memcmp(b, want, 13) : -1);
-    check("orphan: PING", 0, n == 43 ? memcmp(b + 13, ping, 9) : -1);
-    check("orphan: second RST", 0, n == 43 ? memcmp(b + 30, want + 13, 13) : -1);
+    check("orphan: RST_STREAM CANCEL on both and no more", 26, (long)n);
+    check("orphan: the two frames", 0, memcmp(b, want, 26));
     check("orphan: released one gone", 1, xconn_streams(p.x));
     check("orphan: held one's owner woken", 1, wakes(4, XW_READ));
     size_t got;
@@ -2510,10 +2693,8 @@ static void t_get_closed_early(void) {
     unsigned char b[64];
     size_t n = peer_drain(p.pfd, b, sizeof b, 10);
     static const unsigned char rst1[13] = { 0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 8 };
-    static const unsigned char ping[9] = { 0, 0, 8, 6, 0, 0, 0, 0, 0 };
-    check("early GET: RST_STREAM CANCEL and PING at once", 30, (long)n);
-    check("early GET: RST bytes", 0, n == 30 ? memcmp(b, rst1, 13) : -1);
-    check("early GET: PING", 0, n == 30 ? memcmp(b + 13, ping, 9) : -1);
+    check("early GET: RST_STREAM CANCEL at once, alone", 13, (long)n);
+    check("early GET: RST bytes", 0, n == 13 ? memcmp(b, rst1, 13) : -1);
     check("early GET: no stream left", 0, xconn_streams(p.x));
     struct xs h;
     xs_open(p.x, &RQ_GET, 2, &h);
@@ -2894,7 +3075,7 @@ static void t_pend_flush_write_fails(void) {
     close_plain(&p);
 }
 
-static void t_cancel_ping_ceiling(void) {
+static void t_cancel_ceiling(void) {
     struct tp p;
     struct xconn *x;
     struct xs s;
@@ -2902,19 +3083,18 @@ static void t_cancel_ping_ceiling(void) {
     xconn_adopt(x, 0);
     xs_open(x, &RQ_GET, 1, &s);
     xconn_flush(x);
-    x->q_ctl = XC_CTL_MAX - 52;
-    /* catches: the cancel PING left out of the control ceiling, or charged a record of its own */
+    x->q_ctl = XC_CTL_MAX - 35;
     xs_close(&s);
-    check("cancel ceiling: RST + PING, one 52 B record, within 52 B left", XC_LIVE, x->state);
+    check("cancel ceiling: RST, one 35 B record, within 35 B left", XC_LIVE, x->state);
     xconn_free(x);
     tp_free(&p);
     check("cancel ceiling: tls link again", 0, tls_link(&p, &x));
     xconn_adopt(x, 0);
     xs_open(x, &RQ_GET, 1, &s);
     xconn_flush(x);
-    x->q_ctl = XC_CTL_MAX - 51;
+    x->q_ctl = XC_CTL_MAX - 34;
     xs_close(&s);
-    check("cancel ceiling: past 51 B left fails the link", XC_DEAD, x->state);
+    check("cancel ceiling: past 34 B left fails the link", XC_DEAD, x->state);
     xconn_free(x);
     tp_free(&p);
 }
@@ -3402,6 +3582,7 @@ static void t_pause_no_keepalive(void) {
     struct bg g;
     int rc;
     ceiling_link(&p, 0, &a, 1);
+    p.x->keepalive_ms = 45000;
     pour_bg(&p, 0, &g, 1, 9, 0, 1);
     io_until_paused(p.x, &p, 0);
     pthread_join(g.th, NULL);
@@ -3558,6 +3739,7 @@ static void t_pause_holds_ping_clock(void) {
     struct bg g;
     int rc;
     ceiling_at(&p, 0, &a, 1, 0);
+    p.x->keepalive_ms = 45000;
     check("ping clock: PING at 45000", 1, tick_pings(&p, 45000, &rc));
     pour_bg(&p, 0, &g, 1, 9, 0, 1);
     io_until_paused(p.x, &p, 50000);
@@ -3875,8 +4057,8 @@ static size_t fm_get_body(struct xconn *x, const struct xs *g, unsigned char *ou
     return have;
 }
 
-static void x55_plain(int shared, const char *sd) {
-    const char *nm = sd ? shared ? "sd xconn plain shared" : "sd xconn plain private"
+static void x55_plain(int shared, const char *ts) {
+    const char *nm = ts ? shared ? "ts xconn plain shared" : "ts xconn plain private"
                         : shared ? "x55 xconn plain shared" : "x55 xconn plain private";
     char what[96];
     int fd0 = fd_count();
@@ -3884,16 +4066,16 @@ static void x55_plain(int shared, const char *sd) {
     uint16_t sp = g_port;
     int rl = listen_lo(0);
     struct fmrelay r;
-    g_fmr_sd = sd ? fmr_sd_of(sd) : NULL;
-    if (sd) {
-        snprintf(what, sizeof what, "%s: the relay's tables", nm);
-        check(what, 1, g_fmr_sd != NULL);
+    g_fmr_ts = ts ? tsp_cfg(ts) : NULL;
+    if (ts) {
+        snprintf(what, sizeof what, "%s: the relay's settings", nm);
+        check(what, 1, g_fmr_ts != NULL);
     }
     fmrelay_listen(&r, rl, sp);
-    g_fmr_sd = NULL;
+    g_fmr_ts = NULL;
     struct tr_node n = plain_node(g_port);
-    n.fm = sd;
-    fm_use(sd ? NULL : &FMT_X55, 0);
+    n.fm = ts;
+    fm_use(ts ? NULL : &FMT_X55, 0);
     struct xconn *x = xconn_new(&n, 0, shared);
     int rc = xconn_dial(x, 3);
     fm_use(NULL, 0);
@@ -3942,7 +4124,7 @@ static void x55_plain(int shared, const char *sd) {
     close(pfd);
     fmrelay_join(&r);
     snprintf(what, sizeof what, "%s: the relay carried it", nm);
-    check(what, 1, r.n[0] >= (sd ? 4 : 1) * (70 + 40000) && r.n[1] > 0);
+    check(what, 1, r.n[0] >= (ts ? 5 : 4) * (70 + 40000) / 4 && r.n[1] > 0);
     snprintf(what, sizeof what, "%s: descriptors back", nm);
     check(what, fd0, fd_count());
 }
@@ -3952,14 +4134,13 @@ static void t_fm_x55_xconn_plain(void) {
     x55_plain(1, NULL);
 }
 
-static void t_fm_sd_xconn_plain(void) {
-    /* catches: a private or shared xconn's reads, writes or shaping bypassing the mask */
-    x55_plain(0, SD_NODE);
-    x55_plain(1, SD_NODE);
+static void t_fm_ts_xconn_plain(void) {
+    x55_plain(0, TS_NODE);
+    x55_plain(1, TS_NODE);
 }
 
-static void x55_tls(int shared, const char *sd) {
-    const char *nm = sd ? shared ? "sd xconn tls shared" : "sd xconn tls private" : "x55 xconn tls";
+static void x55_tls(int shared, const char *ts) {
+    const char *nm = ts ? shared ? "ts xconn tls shared" : "ts xconn tls private" : "x55 xconn tls";
     char what[96];
     int fd0 = fd_count();
     struct tp p;
@@ -3968,16 +4149,16 @@ static void x55_tls(int shared, const char *sd) {
     uint16_t sp = g_port;
     int rl = listen_lo(0);
     struct fmrelay r;
-    g_fmr_sd = sd ? fmr_sd_of(sd) : NULL;
-    if (sd) {
-        snprintf(what, sizeof what, "%s: the relay's tables", nm);
-        check(what, 1, g_fmr_sd != NULL);
+    g_fmr_ts = ts ? tsp_cfg(ts) : NULL;
+    if (ts) {
+        snprintf(what, sizeof what, "%s: the relay's settings", nm);
+        check(what, 1, g_fmr_ts != NULL);
     }
     fmrelay_listen(&r, rl, sp);
-    g_fmr_sd = NULL;
+    g_fmr_ts = NULL;
     struct tr_node n = tls_node(g_port);
-    n.fm = sd;
-    fm_use(sd ? NULL : &FMT_X55, 0);
+    n.fm = ts;
+    fm_use(ts ? NULL : &FMT_X55, 0);
     struct xconn *x = xconn_new(&n, 0, shared);
     int rc = xconn_dial(x, 3);
     fm_use(NULL, 0);
@@ -4033,7 +4214,7 @@ static void x55_tls(int shared, const char *sd) {
     tp_free(&p);
     fmrelay_join(&r);
     snprintf(what, sizeof what, "%s: the relay carried it", nm);
-    check(what, 1, r.n[0] >= (sd ? 4 : 1) * 40000 && r.n[1] > 0);
+    check(what, 1, r.n[0] >= (ts ? 5 : 4) * 40000 / 4 && r.n[1] > 0);
     snprintf(what, sizeof what, "%s: descriptors back", nm);
     check(what, fd0, fd_count());
 }
@@ -4042,10 +4223,9 @@ static void t_fm_x55_xconn_tls(void) {
     x55_tls(1, NULL);
 }
 
-static void t_fm_sd_xconn_tls(void) {
-    /* catches: a private or shared xconn's TLS reads, writes or seal-time shaping bypassing the mask */
-    x55_tls(0, SD_NODE);
-    x55_tls(1, SD_NODE);
+static void t_fm_ts_xconn_tls(void) {
+    x55_tls(0, TS_NODE);
+    x55_tls(1, TS_NODE);
 }
 
 static void t_ccs_fin_one_write(void) {
@@ -4720,11 +4900,12 @@ static void t_xconn_read_pass_no_scratch(void) {
     close_plain(&p);
 }
 
-#define SD_C0 "{\"tcp\":[{\"type\":\"sudoku\",\"settings\":{\"password\":\"p\",\"paddingMin\":0,\"paddingMax\":0}}]}"
-#define SD_C100 "{\"tcp\":[{\"type\":\"sudoku\",\"settings\":{\"password\":\"p\",\"paddingMin\":100,\"paddingMax\":100}}]}"
+#define TS_C0 "{\"tcp\":[{\"type\":\"tsudoku\",\"settings\":{\"password\":\"00010203-0405-0607-0809-0a0b0c0d0e0f\"}}]}"
+#define TS_C1 "{\"tcp\":[{\"type\":\"tsudoku\",\"settings\":{\"password\":\"00010203-0405-0607-0809-0a0b0c0d0e0f\",\"paddingRate\":1}}]}"
 
-#define SD_REC_OVER 22L
-#define SD_PIECE_COST (sizeof(void *) == 8 ? 64L : 56L)
+#define TS_REC_OVER 22L
+#define TS_TAIL 330L
+#define TS_PIECE_COST (sizeof(void *) == 8 ? 64L : 56L)
 
 static long g_grow_calls;
 unsigned __real_fm_grow(const struct fm_link *l);
@@ -4733,26 +4914,23 @@ unsigned __wrap_fm_grow(const struct fm_link *l) {
     return __real_fm_grow(l);
 }
 
-struct sdp { int fd; struct tdec dec; struct tpk pk; unsigned char *pt; size_t n, cap; };
+struct tsp { int fd; struct ts_dec dec; struct ts_enc enc; unsigned char *pt; size_t n, cap; };
 
-static int sdp_init(struct sdp *q, int fd, const char *fm) {
+static int tsp_init(struct tsp *q, int fd, const char *fm) {
+    const struct fm_ts *c = tsp_cfg(fm);
     memset(q, 0, sizeof *q);
     q->fd = fd;
-    const struct fm_cfg *c = fm_cfg_get(fm);
-    const struct sd_set *s = c && c->n == 1 ? sd_tables(&c->m[0].u.sd) : NULL;
-    q->pk = (struct tpk){ s, 0, 30, 0x9e3779b97f4a7c15u };
     q->cap = 8u << 20;
     q->pt = malloc(q->cap);
-    return !s || !q->pt || tdec_init(&q->dec, s) ? -1 : 0;
+    return !c || !q->pt || ts_dec_init(&q->dec, c, TS_UP) || ts_enc_init(&q->enc, c, TS_DOWN) ? -1 : 0;
 }
 
-static void sdp_free(struct sdp *q) {
-    tdec_free(&q->dec);
+static void tsp_free(struct tsp *q) {
     free(q->pt);
     q->pt = NULL;
 }
 
-static size_t sdp_pull(struct sdp *q, int wait_ms) {
+static size_t tsp_pull(struct tsp *q, int wait_ms) {
     static unsigned char raw[1 << 16];
     size_t got = 0;
     for (;;) {
@@ -4761,27 +4939,30 @@ static size_t sdp_pull(struct sdp *q, int wait_ms) {
         ssize_t r = recv(q->fd, raw, sizeof raw, MSG_DONTWAIT);
         if (r <= 0 || q->n + (size_t)r > q->cap) break;
         got += (size_t)r;
-        q->n += tdec_run(&q->dec, raw, (size_t)r, q->pt + q->n);
+        long k = ts_recv(&q->dec, raw, (size_t)r, sizeof raw);
+        if (k < 0) break;
+        memcpy(q->pt + q->n, raw, (size_t)k);
+        q->n += (size_t)k;
     }
     return got;
 }
 
-static void sdp_frame(struct sdp *q, unsigned type, unsigned flags, uint32_t sid, const void *body, uint32_t len) {
-    unsigned char f[9 + 64], w[2 * sizeof f + 8];
+static void tsp_frame(struct tsp *q, unsigned type, unsigned flags, uint32_t sid, const void *body, uint32_t len) {
+    unsigned char f[9 + 64], w[1024];
     size_t n = frame(f, len, type, flags, sid, body);
-    wr_all(q->fd, w, tpk_pack(&q->pk, f, n, w));
+    wr_all(q->fd, w, tsp_pack(&q->enc, f, n, w));
 }
 
-static void sdp_open_windows(struct sdp *q) {
+static void tsp_open_windows(struct tsp *q) {
     unsigned char s[6] = { 0, 4, 0x7f, 0xff, 0xff, 0xff };
     unsigned char u[4] = { 0x7f, 0xff, 0x00, 0x00 };
-    sdp_frame(q, FR_SETTINGS, 0, 0, s, 6);
-    sdp_frame(q, FR_WINDOW_UPDATE, 0, 0, u, 4);
+    tsp_frame(q, FR_SETTINGS, 0, 0, s, 6);
+    tsp_frame(q, FR_WINDOW_UPDATE, 0, 0, u, 4);
 }
 
-struct sdsum { size_t bytes[8]; int end[8], frames, bad; };
+struct tssum { size_t bytes[8]; int end[8], frames, bad; };
 
-static void sdp_sum(const struct sdp *q, const uint32_t *sid, int ns, struct sdsum *o) {
+static void tsp_sum(const struct tsp *q, const uint32_t *sid, int ns, struct tssum *o) {
     static struct fv f[65536];
     memset(o, 0, sizeof *o);
     int k = parse(q->pt, q->n, f, 65536);
@@ -4797,7 +4978,7 @@ static void sdp_sum(const struct sdp *q, const uint32_t *sid, int ns, struct sds
     }
 }
 
-static int open_sd(struct pl *p, struct sdp *q, int shared, const char *fm, uint64_t now) {
+static int open_ts(struct pl *p, struct tsp *q, int shared, const char *fm, uint64_t now) {
     p->x = NULL;
     p->pfd = -1;
     q->pt = NULL;
@@ -4809,41 +4990,41 @@ static int open_sd(struct pl *p, struct sdp *q, int shared, const char *fm, uint
     int rc = p->x ? xconn_dial(p->x, 3) : -1;
     p->pfd = rc ? -1 : accept(l, NULL, NULL);
     close(l);
-    if (rc || p->pfd < 0 || sdp_init(q, p->pfd, fm)) return -1;
-    sdp_pull(q, 30);
+    if (rc || p->pfd < 0 || tsp_init(q, p->pfd, fm)) return -1;
+    tsp_pull(q, 30);
     return shared ? xconn_adopt(p->x, now) : 0;
 }
 
-static void sd_close(struct pl *p, struct sdp *q) {
+static void ts_close(struct pl *p, struct tsp *q) {
     close_plain(p);
-    sdp_free(q);
+    tsp_free(q);
 }
 
-static long sd_queue(const struct xconn *x) {
+static long ts_queue(const struct xconn *x) {
     return x->shared ? (long)xc_queued() + (long)(xc_pend_limit() - xc_pend_free()) : (long)x->q_pay;
 }
 
-static void window_once(int shared, const char *fm, long g, long pad, int ns) {
+static void window_once(int shared, const char *fm, long g, int ns) {
     char nm[64], what[160];
-    snprintf(nm, sizeof nm, "sd window %s g=%ld x%d", shared ? "shared" : "private", g, ns);
+    snprintf(nm, sizeof nm, "ts window %s g=%ld x%d", shared ? "shared" : "private", g, ns);
     struct pl p;
-    struct sdp q;
-    int ok = open_sd(&p, &q, shared, fm, 0) == 0;
+    struct tsp q;
+    int ok = open_ts(&p, &q, shared, fm, 0) == 0;
     snprintf(what, sizeof what, "%s: dial", nm);
     check(what, 1, ok);
     if (!ok) {
-        sd_close(&p, &q);
+        ts_close(&p, &q);
         return;
     }
     small_sndbuf(p.x);
-    sdp_open_windows(&q);
+    tsp_open_windows(&q);
     io_in(p.x, 0);
     xconn_flush(p.x);
-    sdp_pull(&q, 10);
+    tsp_pull(&q, 10);
     struct xs s[20];
     for (int i = 0; i < ns; i++) xs_open(p.x, &RQ_POST, (uint16_t)(1 + i), &s[i]);
     xconn_flush(p.x);
-    sdp_pull(&q, 10);
+    tsp_pull(&q, 10);
     for (int i = 0; i < 400 && !p.x->out.head; i++) {
         xs_send(&s[0], g_big, 4096, 0);
         xconn_flush(p.x);
@@ -4851,8 +5032,8 @@ static void window_once(int shared, const char *fm, long g, long pad, int ns) {
     for (int i = 0; i < ns; i++) xs_send(&s[i], g_big, 1, 0);
     xconn_flush(p.x);
     snprintf(what, sizeof what, "%s: the socket is full", nm);
-    check(what, 1, p.x->out.head != NULL && sd_queue(p.x) < XC_OUT_HIGH / 2);
-    long q0 = sd_queue(p.x), r[20], each = (XC_OUT_HIGH - q0) / g / ns, sum = 0;
+    check(what, 1, p.x->out.head != NULL && ts_queue(p.x) < XC_OUT_HIGH / 2);
+    long q0 = ts_queue(p.x), r[20], each = (XC_OUT_HIGH - q0) / g / ns, sum = 0;
     int same = 1;
     for (int i = 0; i < ns; i++) {
         r[i] = xs_room(&s[i]);
@@ -4872,26 +5053,36 @@ static void window_once(int shared, const char *fm, long g, long pad, int ns) {
         }
     snprintf(what, sizeof what, "%s: %ld B in %ld sends, no TR_EIO", nm, sum, sends);
     check(what, 1, rc == 0 && p.x->state == XC_LIVE);
-    long bound = XC_OUT_HIGH + sends * (g * (9 + SD_REC_OVER) + pad + SD_PIECE_COST);
+    long bound = XC_OUT_HIGH + sends * (g * (9 + TS_REC_OVER) + TS_TAIL + TS_PIECE_COST);
     snprintf(what, sizeof what, "%s: queue %ld, wire %ld <= %ld", nm, (long)p.x->q_pay, (long)p.x->out.n, bound);
     check(what, 1, (long)p.x->q_pay <= bound && (long)p.x->out.n <= bound);
-    int zero = 1;
-    for (int i = 0; i < ns; i++) zero &= xs_room(&s[i]) == 0;
-    snprintf(what, sizeof what, "%s: then no room", nm);
-    check(what, 1, zero);
-    sd_close(&p, &q);
+    int open = 1;
+    for (int k = 0; k < 10000 && open && !rc; k++) {
+        open = 0;
+        for (int i = 0; i < ns; i++) {
+            long f = xs_room(&s[i]);
+            if (f <= 0) continue;
+            open = 1;
+            rc |= xs_send(&s[i], g_big, (size_t)(f < XC_MSS ? f : XC_MSS), 0);
+            xconn_flush(p.x);
+        }
+    }
+    snprintf(what, sizeof what, "%s: sent till no room, no TR_EIO", nm);
+    check(what, 1, !open && rc == 0 && p.x->state == XC_LIVE);
+    snprintf(what, sizeof what, "%s: queue %ld, wire %ld still <= %ld", nm, (long)p.x->q_pay, (long)p.x->out.n, bound);
+    check(what, 1, (long)p.x->q_pay <= bound && (long)p.x->out.n <= bound);
+    ts_close(&p, &q);
 }
 
-static void t_sd_xconn_window_once(void) {
-    /* catches: q_free not divided by the growth, or the XC_MSS floor kept */
-    window_once(0, SD_C0, 4, 0, 1);
-    window_once(0, SD_C100, 9, 1, 1);
-    window_once(1, SD_C0, 4, 0, 1);
-    window_once(1, SD_C100, 9, 1, 1);
-    window_once(1, SD_C100, 9, 1, 20);
+static void t_ts_xconn_window_once(void) {
+    window_once(0, TS_C0, 2, 1);
+    window_once(0, TS_C1, 3, 1);
+    window_once(1, TS_C0, 2, 1);
+    window_once(1, TS_C1, 3, 1);
+    window_once(1, TS_C1, 3, 20);
 }
 
-static int sd_fill_pend(struct pl *p, struct sdp *q, struct xs *s, size_t *sent, int ns) {
+static int ts_fill_pend(struct pl *p, struct tsp *q, struct xs *s, size_t *sent, int ns) {
     uint64_t end = mono_us() + 5000000;
     while (mono_us() < end) {
         int any = 0;
@@ -4903,7 +5094,7 @@ static int sd_fill_pend(struct pl *p, struct sdp *q, struct xs *s, size_t *sent,
             any = 1;
         }
         xconn_flush(p->x);
-        sdp_pull(q, 2);
+        tsp_pull(q, 2);
         if (!any && !xc_queued() && !p->x->out.head) break;
     }
     for (int i = 0; i < ns; i++)
@@ -4913,32 +5104,31 @@ static int sd_fill_pend(struct pl *p, struct sdp *q, struct xs *s, size_t *sent,
 
 static void t_count_of_a_masked_link(void) {
     struct pl p;
-    struct sdp q;
+    struct tsp q;
     struct xs s;
-    if (open_sd(&p, &q, 1, SD_C100, 0)) {
+    if (open_ts(&p, &q, 1, TS_C1, 0)) {
         check("masked count: link", 0, 1);
-        sd_close(&p, &q);
+        ts_close(&p, &q);
         return;
     }
     small_sndbuf(p.x);
-    sdp_open_windows(&q);
+    tsp_open_windows(&q);
     io_in(p.x, 0);
     xs_open(p.x, &RQ_POST, 36, &s);
     fill_link(&p, &s);
     check("masked count: the padding is counted too", 1, p.x->q_pay >= XC_OUT_HIGH);
     check("masked count: the loop holds what the link holds", (long)p.x->q_pay, (long)xc_queued());
-    sd_close(&p, &q);
+    ts_close(&p, &q);
     check("masked count: nothing left", 0, (long)xc_queued());
 }
 
-static void t_sd_pend_flush_gate(void) {
-    /* catches: pend_flush sending past the queue, a re-flush that waits for an inbound frame, one xconn's pend left when another drains, or a kick walking on every flush */
+static void t_ts_pend_flush_gate(void) {
     struct pl p;
-    struct sdp q;
-    int ok = open_sd(&p, &q, 1, SD_C100, 0) == 0;
-    check("sd pend gate: dial", 1, ok);
+    struct tsp q;
+    int ok = open_ts(&p, &q, 1, TS_C1, 0) == 0;
+    check("ts pend gate: dial", 1, ok);
     if (!ok) {
-        sd_close(&p, &q);
+        ts_close(&p, &q);
         return;
     }
     small_sndbuf(p.x);
@@ -4950,18 +5140,18 @@ static void t_sd_pend_flush_gate(void) {
         sid[i] = s[i].sid;
     }
     xconn_flush(p.x);
-    sdp_pull(&q, 10);
-    check("sd pend gate: four uploads fill their pend", 0, sd_fill_pend(&p, &q, s, sent, 4));
+    tsp_pull(&q, 10);
+    check("ts pend gate: four uploads fill their pend", 0, ts_fill_pend(&p, &q, s, sent, 4));
     long pend = (long)(xc_pend_limit() - xc_pend_free());
-    check("sd pend gate: over 1 MiB / 9 held, the queue empty", 1,
-          pend > 4 * XC_OUT_HIGH / 9 && !xc_queued() && !p.x->out.head);
+    check("ts pend gate: 252 KiB held, 2.4 queues of wire, the queue empty", 1,
+          pend > 4 * (XC_PEND_STREAM - 1024) && !xc_queued() && !p.x->out.head);
     g_grow_calls = 0;
     for (int i = 0; i < 1000; i++) xconn_flush(p.x);
-    check("sd pend gate: 1,000 flushes with nothing completing run no pend flush", 0, g_grow_calls);
-    struct sdsum a;
-    sdp_sum(&q, sid, 4, &a);
+    check("ts pend gate: 1,000 flushes with nothing completing run no pend flush", 0, g_grow_calls);
+    struct tssum a;
+    tsp_sum(&q, sid, 4, &a);
     int f0 = a.frames;
-    sdp_open_windows(&q);
+    tsp_open_windows(&q);
     int rc = io_in(p.x, 0);
     long qmax = (long)p.x->q_pay, wmax = (long)p.x->out.n;
     for (int i = 0; i < 20; i++) {
@@ -4969,23 +5159,23 @@ static void t_sd_pend_flush_gate(void) {
         if ((long)p.x->q_pay > qmax) qmax = (long)p.x->q_pay;
         if ((long)p.x->out.n > wmax) wmax = (long)p.x->out.n;
     }
-    check("sd pend gate: the window opens, no TR_EIO", 1, rc == 0 && p.x->state == XC_LIVE);
-    check("sd pend gate: the queue under the 1 MiB cap", 1, qmax < 4 * XC_OUT_HIGH && wmax < 4 * XC_OUT_HIGH);
+    check("ts pend gate: the window opens, no TR_EIO", 1, rc == 0 && p.x->state == XC_LIVE);
+    check("ts pend gate: the queue under the 1 MiB cap", 1, qmax < 4 * XC_OUT_HIGH && wmax < 4 * XC_OUT_HIGH);
     uint64_t t0 = mono_us();
     int done = 0;
     while (!done && mono_us() < t0 + 1000000) {
-        sdp_pull(&q, 2);
+        tsp_pull(&q, 2);
         xconn_io(p.x, EPOLLOUT, 0);
         if ((long)p.x->q_pay > qmax) qmax = (long)p.x->q_pay;
         if ((long)p.x->out.n > wmax) wmax = (long)p.x->out.n;
-        sdp_sum(&q, sid, 4, &a);
+        tsp_sum(&q, sid, 4, &a);
         done = !a.bad;
         for (int i = 0; i < 4; i++) done &= a.bytes[i] == sent[i] && a.end[i];
     }
-    check("sd pend gate: every byte and end of stream in 1 s, no frame from the peer", 1, done);
-    long bound = XC_OUT_HIGH + (long)(a.frames - f0) * (9 * (9 + SD_REC_OVER) + 1 + SD_PIECE_COST);
+    check("ts pend gate: every byte and end of stream in 1 s, no frame from the peer", 1, done);
+    long bound = XC_OUT_HIGH + (long)(a.frames - f0) * (3 * (9 + TS_REC_OVER) + TS_TAIL + TS_PIECE_COST);
     char what[128];
-    snprintf(what, sizeof what, "sd pend gate: queue %ld, wire %ld <= %ld", qmax, wmax, bound);
+    snprintf(what, sizeof what, "ts pend gate: queue %ld, wire %ld <= %ld", qmax, wmax, bound);
     check(what, 1, qmax <= bound && wmax <= bound);
     xs_open(p.x, &RQ_POST, 5, &s[4]);
     sid[4] = s[4].sid;
@@ -4998,21 +5188,21 @@ static void t_sd_pend_flush_gate(void) {
         long b = g_grow_calls;
         xconn_flush(p.x);
         kicks += g_grow_calls - b;
-        sdp_pull(&q, 2);
+        tsp_pull(&q, 2);
     }
-    sdp_sum(&q, sid + 4, 1, &a);
-    check("sd pend gate: chunks complete with nothing held", 1,
+    tsp_sum(&q, sid + 4, 1, &a);
+    check("ts pend gate: chunks complete with nothing held", 1,
           a.bytes[0] > 0 && !a.bad && xc_pend_free() == xc_pend_limit());
-    check("sd pend gate: and no pend flush runs", 0, kicks);
-    sd_close(&p, &q);
+    check("ts pend gate: and no pend flush runs", 0, kicks);
+    ts_close(&p, &q);
 
     struct pl A, B;
-    struct sdp qb;
-    ok = open_plain(&A, 1, 0, 4096, 0) == 0 && open_sd(&B, &qb, 1, SD_C100, 0) == 0;
-    check("sd pend gate two: dial", 1, ok);
+    struct tsp qb;
+    ok = open_plain(&A, 1, 0, 4096, 0) == 0 && open_ts(&B, &qb, 1, TS_C1, 0) == 0;
+    check("ts pend gate two: dial", 1, ok);
     if (!ok) {
         close_plain(&A);
-        sd_close(&B, &qb);
+        ts_close(&B, &qb);
         return;
     }
     small_sndbuf(A.x);
@@ -5026,49 +5216,49 @@ static void t_sd_pend_flush_gate(void) {
         bsid[i] = sb[i].sid;
     }
     xconn_flush(B.x);
-    sdp_pull(&qb, 10);
-    check("sd pend gate two: the second xconn fills its pend", 0, sd_fill_pend(&B, &qb, sb, bsent, 2));
+    tsp_pull(&qb, 10);
+    check("ts pend gate two: the second xconn fills its pend", 0, ts_fill_pend(&B, &qb, sb, bsent, 2));
     xs_open(A.x, &RQ_POST, 10, &sa);
     for (int i = 0; i < 80 && xc_queued() < XC_LOOP_CAP; i++) {
         xs_send(&sa, g_big, 65536, 0);
         xconn_flush(A.x);
     }
-    check("sd pend gate two: the first fills the loop to its cap", 1, xc_queued() >= XC_LOOP_CAP);
-    sdp_open_windows(&qb);
+    check("ts pend gate two: the first fills the loop to its cap", 1, xc_queued() >= XC_LOOP_CAP);
+    tsp_open_windows(&qb);
     io_in(B.x, 0);
     size_t left = B.x->pend_n;
-    check("sd pend gate two: at the loop cap the second holds the rest behind its first bytes", 1,
+    check("ts pend gate two: at the loop cap the second holds the rest behind its first bytes", 1,
           left > 0 && B.x->q_pay > 0 && xc_queued() >= XC_LOOP_CAP);
-    struct sdsum b;
+    struct tssum b;
     uint64_t t1 = mono_us();
     while (B.x->pend_n == left && mono_us() < t1 + 1000000) {
         peer_drain(A.pfd, g_pb, sizeof g_pb, 1);
         xconn_io(A.x, EPOLLOUT, 0);
     }
-    check("sd pend gate two: the first's drain stages more of it", 1, B.x->pend_n < left);
+    check("ts pend gate two: the first's drain stages more of it", 1, B.x->pend_n < left);
     t1 = mono_us();
     done = 0;
     while (!done && mono_us() < t1 + 1000000) {
         peer_drain(A.pfd, g_pb, sizeof g_pb, 1);
         xconn_io(A.x, EPOLLOUT, 0);
-        sdp_pull(&qb, 1);
+        tsp_pull(&qb, 1);
         if (xconn_wants_out(B.x)) xconn_io(B.x, EPOLLOUT, 0);
-        sdp_sum(&qb, bsid, 2, &b);
+        tsp_sum(&qb, bsid, 2, &b);
         done = !b.bad && b.bytes[0] == bsent[0] && b.bytes[1] == bsent[1] && b.end[0] && b.end[1];
     }
-    check("sd pend gate two: the second's pend arrives in 1 s, no frame from either peer", 1, done);
+    check("ts pend gate two: the second's pend arrives in 1 s, no frame from either peer", 1, done);
     close_plain(&A);
-    sd_close(&B, &qb);
+    ts_close(&B, &qb);
 }
 
 static void pend_kick_end(int how) {
     struct pl A, B;
-    struct sdp qb;
-    int ok = open_plain(&A, 1, 0, 4096, 0) == 0 && open_sd(&B, &qb, 1, SD_C100, 0) == 0;
-    check("sd pend fail: dial", 1, ok);
+    struct tsp qb;
+    int ok = open_plain(&A, 1, 0, 4096, 0) == 0 && open_ts(&B, &qb, 1, TS_C1, 0) == 0;
+    check("ts pend fail: dial", 1, ok);
     if (!ok) {
         close_plain(&A);
-        sd_close(&B, &qb);
+        ts_close(&B, &qb);
         return;
     }
     small_sndbuf(A.x);
@@ -5082,18 +5272,18 @@ static void pend_kick_end(int how) {
         bsid[i] = sb[i].sid;
     }
     xconn_flush(B.x);
-    sdp_pull(&qb, 10);
-    check("sd pend fail: the second xconn fills its pend", 0, sd_fill_pend(&B, &qb, sb, bsent, 2));
+    tsp_pull(&qb, 10);
+    check("ts pend fail: the second xconn fills its pend", 0, ts_fill_pend(&B, &qb, sb, bsent, 2));
     xs_open(A.x, &RQ_POST, 20, &sa);
     for (int i = 0; i < 80 && xc_queued() < XC_LOOP_CAP; i++) {
         xs_send(&sa, g_big, 65536, 0);
         xconn_flush(A.x);
     }
-    check("sd pend fail: the first fills the loop to its cap", 1, xc_queued() >= XC_LOOP_CAP);
-    sdp_open_windows(&qb);
+    check("ts pend fail: the first fills the loop to its cap", 1, xc_queued() >= XC_LOOP_CAP);
+    tsp_open_windows(&qb);
     io_in(B.x, 0);
     size_t left = B.x->pend_n;
-    check("sd pend fail: at the loop cap the second holds the rest behind its first bytes", 1,
+    check("ts pend fail: at the loop cap the second holds the rest behind its first bytes", 1,
           left > 0 && B.x->q_pay > 0 && xc_queued() >= XC_LOOP_CAP);
     if (how) {
         xconn_free(A.x);
@@ -5101,24 +5291,23 @@ static void pend_kick_end(int how) {
     } else {
         xconn_fail(A.x, TR_EIO);
     }
-    check(how ? "sd pend fail: the free stages the second's pend" : "sd pend fail: the failure stages the second's pend", 1,
+    check(how ? "ts pend fail: the free stages the second's pend" : "ts pend fail: the failure stages the second's pend", 1,
           B.x->pend_n < left);
-    struct sdsum b;
+    struct tssum b;
     uint64_t t1 = mono_us();
     int done = 0;
     while (!done && mono_us() < t1 + 1000000) {
-        sdp_pull(&qb, 1);
+        tsp_pull(&qb, 1);
         if (xconn_wants_out(B.x)) xconn_io(B.x, EPOLLOUT, 0);
-        sdp_sum(&qb, bsid, 2, &b);
+        tsp_sum(&qb, bsid, 2, &b);
         done = !b.bad && b.bytes[0] == bsent[0] && b.bytes[1] == bsent[1] && b.end[0] && b.end[1];
     }
-    check("sd pend fail: the second's pend arrives in 1 s, nothing else completing", 1, done);
+    check("ts pend fail: the second's pend arrives in 1 s, nothing else completing", 1, done);
     close_plain(&A);
-    sd_close(&B, &qb);
+    ts_close(&B, &qb);
 }
 
-static void t_sd_pend_kick_on_fail(void) {
-    /* catches: a gated pend left held when the xconn that filled the queue fails or is freed instead of draining */
+static void t_ts_pend_kick_on_fail(void) {
     pend_kick_end(0);
     pend_kick_end(1);
 }
@@ -5164,26 +5353,25 @@ static void t_private_send_delivers_wakes(void) {
     close_plain(&B);
 }
 
-static void t_sd_window_floor(void) {
-    /* catches: the XC_MSS floor dropped when the connection window, not the queue, limits a growing link */
+static void t_ts_window_floor(void) {
     struct pl p;
-    struct sdp q;
-    int ok = open_sd(&p, &q, 0, SD_C100, 0) == 0;
-    check("sd window floor: dial", 1, ok);
+    struct tsp q;
+    int ok = open_ts(&p, &q, 0, TS_C1, 0) == 0;
+    check("ts window floor: dial", 1, ok);
     if (!ok) {
-        sd_close(&p, &q);
+        ts_close(&p, &q);
         return;
     }
     struct xs u;
     xs_open(p.x, &RQ_POST, 1, &u);
     xconn_flush(p.x);
-    sdp_pull(&q, 10);
+    tsp_pull(&q, 10);
     p.x->h2.send_win_conn = 1000;
     long w = h2m_room(&p.x->h2, p.x->st[u.slot].h2slot);
-    check("sd window floor: empty queue, stream window open, connection window 1,000", 1,
+    check("ts window floor: empty queue, stream window open, connection window 1,000", 1,
           !p.x->q_pay && !p.x->out.head && w == 1000);
-    check("sd window floor: the room is min(XC_MSS, w)", w < XC_MSS ? w : XC_MSS, xs_room(&u));
-    sd_close(&p, &q);
+    check("ts window floor: the room is min(XC_MSS, w)", w < XC_MSS ? w : XC_MSS, xs_room(&u));
+    ts_close(&p, &q);
 }
 
 
@@ -5191,7 +5379,7 @@ static const uint16_t TT_XID[5] = { 0x1, 0x2, 0x3, 0x4, 0x5 };
 static const uint32_t TT_XVAL[5] = { 65536, 0, 1000, 131072, 16384 };
 static const struct h2m_conf TT_X = {
     .set_id = TT_XID, .set_val = TT_XVAL, .set_n = 5, .conn_inc = 8388608 - 65535, .stream_win = 131072,
-    .table = 65536, .end_data = 1, .no_ping = 1, .stream_max = 4194304,
+    .table = 65536, .end_data = 1, .stream_max = 4194304,
 };
 static const struct h2_field TT_XREQ[2] = { { ":method", "CONNECT" }, { ":authority", "example.com:443" } };
 
@@ -6949,6 +7137,231 @@ static void t_h1_silence(void) {
     xc_set_host(&HOST);
 }
 
+static void t_settings_timeout(void) {
+    struct pl p;
+    struct xs s;
+    unsigned char pre[128];
+    size_t got;
+    for (int64_t ka = -1; ka <= 0; ka++) {
+        open_bare(&p, 1, ka, 0, 5000);
+        xs_open(p.x, &RQ_GET, 5, &s);
+        g_wk_n = 0;
+        check("settings: none for 9999 ms", 0, xconn_tick(p.x, 14999));
+        check("settings: none for 10 s ends the link", XC_EPING, xconn_tick(p.x, 15000));
+        check("settings: the flow is woken", XC_EPING, wake_rc(5, XW_READ));
+        check("settings: and reads the error", XC_EPING, xs_read(&s, g_pb, 64, &got));
+        xs_close(&s);
+        close_plain(&p);
+    }
+    open_bare(&p, 1, 0, 0, 5000);
+    pw(p.pfd, FR_SETTINGS, FLAG_ACK, 0, NULL, 0);
+    io_in(p.x, 14000);
+    check("settings: an ACK is not the server's own", XC_EPING, xconn_tick(p.x, 15000));
+    close_plain(&p);
+    open_bare(&p, 1, 0, 0, 5000);
+    pw(p.pfd, FR_SETTINGS, 0, 0, NULL, 0);
+    io_in(p.x, 14999);
+    check("settings: in time, the link lives", 0, xconn_tick(p.x, 60000));
+    close_plain(&p);
+    open_tt(&p, pre);
+    check("settings: a TrustTunnel link is not judged", 0, xconn_tick(p.x, 60000));
+    close_plain(&p);
+}
+
+static int ping_at(int k, int i, unsigned char id) {
+    static const unsigned char z[7];
+    return i < k && g_fv[i].type == FR_PING && !g_fv[i].flags && !g_fv[i].sid && g_fv[i].len == 8 &&
+           !memcmp(g_fv[i].p, z, 7) && g_fv[i].p[7] == id;
+}
+
+static int sent(struct pl *p) {
+    xconn_flush(p->x);
+    return peer_frames(p->pfd, 10);
+}
+
+static void t_preface_ping(void) {
+    struct pl p;
+    struct xs s[4], u;
+    open_plain(&p, 1, 0, 0, 1000);
+    p.x->now_ms = 11000;
+    xs_open(p.x, &RQ_GET, 1, &s[0]);
+    int k = sent(&p);
+    check("preface ping: 10 s of silence is not enough", 1, k == 1 && g_fv[0].type == FR_HEADERS);
+    p.x->now_ms = 11001;
+    xs_open(p.x, &RQ_GET, 2, &s[1]);
+    k = sent(&p);
+    check("preface ping: past 10 s one follows the HEADERS", 1, k == 2 && g_fv[0].type == FR_HEADERS && ping_at(k, 1, 1));
+    p.x->now_ms = 12000;
+    xs_open(p.x, &RQ_POST, 3, &u);
+    xs_send(&u, g_big, 40000, 0);
+    k = sent(&p);
+    check("preface ping: one at a time", 1, k == 4 && !count_type(k, FR_PING, -1));
+    check("preface ping: 9999 ms are allowed", 0, xconn_tick(p.x, 21000));
+    pw_u32(p.pfd, FR_WINDOW_UPDATE, 0, 1);
+    io_in(p.x, 21000);
+    check("preface ping: any frame answers it", 0, xconn_tick(p.x, 21001));
+    check("preface ping: silence alone is no fault", 0, xconn_tick(p.x, 60000));
+    check("preface ping: nor does it send", 0, sent(&p));
+    xs_send(&u, g_big, 20000, 0);
+    k = sent(&p);
+    check("preface ping: the second goes ahead of the DATA", 1, k == 3 && ping_at(k, 0, 2) && g_fv[1].type == FR_DATA &&
+          g_fv[2].type == FR_DATA);
+    g_wk_n = 0;
+    check("preface ping: 69999 waits", 0, xconn_tick(p.x, 69999));
+    check("preface ping: 10 s without a byte end the link", XC_EPING, xconn_tick(p.x, 70000));
+    check("preface ping: every flow is woken", 1, wake_rc(1, XW_READ) == XC_EPING && wake_rc(2, XW_READ) == XC_EPING &&
+          wake_rc(3, XW_READ) == XC_EPING);
+    size_t got;
+    check("preface ping: a flow reads the error", XC_EPING, xs_read(&s[1], g_pb, 64, &got));
+    check("preface ping: three streams cut", 3, p.x->cut_n);
+    xs_close(&s[0]);
+    xs_close(&s[1]);
+    xs_close(&u);
+    close_plain(&p);
+
+    open_plain(&p, 1, 20, 0, 0);
+    p.x->now_ms = 19999;
+    xs_open(p.x, &RQ_GET, 1, &s[0]);
+    k = sent(&p);
+    check("preface ping: none where a period is set", 1, k == 1 && g_fv[0].type == FR_HEADERS);
+    xs_close(&s[0]);
+    close_plain(&p);
+
+    unsigned char pre[128];
+    open_tt(&p, pre);
+    p.x->now_ms = 60000;
+    xs_open_fields(p.x, TT_XREQ, 2, 1, &s[0]);
+    k = sent(&p);
+    check("preface ping: none on a TrustTunnel link", 1, k == 1 && g_fv[0].type == FR_HEADERS);
+    xs_close(&s[0]);
+    close_plain(&p);
+}
+
+static void t_preface_ping_paused(void) {
+    xc_budget_set(65536, 131072, 122880);
+    struct pl p1, p2;
+    struct xs a, b, c;
+    ceiling_at(&p2, 1, &b, 2, 0);
+    p2.x->now_ms = 20000;
+    xs_open(p2.x, &RQ_GET, 3, &c);
+    check("preface ping paused: out at 20000", 1, pings(sent(&p2), NULL));
+    paused_at(&p1, 0, &a, 20000);
+    pw_u32(p2.pfd, FR_WINDOW_UPDATE, 0, 1);
+    wait_pending(p2.x->link.fd);
+    xconn_io(p2.x, EPOLLIN, 21000);
+    check("preface ping paused: we stopped reading", 0, xconn_wants_in(p2.x));
+    check("preface ping paused: our pause is no silence", 0, xconn_tick(p2.x, 40000));
+    xs_close(&a);
+    close_plain(&p1);
+    check("preface ping paused: read again", 1, xconn_wants_in(p2.x));
+    check("preface ping paused: the wait starts over", 0, xconn_tick(p2.x, 49999));
+    check("preface ping paused: and ends", XC_EPING, xconn_tick(p2.x, 50000));
+    xs_close(&b);
+    xs_close(&c);
+    close_plain(&p2);
+
+    ceiling_at(&p2, 1, &b, 2, 0);
+    paused_at(&p1, 0, &a, 0);
+    xconn_io(p2.x, EPOLLIN, 1000);
+    p2.x->now_ms = 25000;
+    xs_open(p2.x, &RQ_GET, 3, &c);
+    check("preface ping paused: none while we do not read", 0, pings(sent(&p2), NULL));
+    xs_close(&a);
+    xs_close(&b);
+    xs_close(&c);
+    close_plain(&p1);
+    close_plain(&p2);
+
+    open_bare(&p2, 1, 0, 0, 0);
+    paused_at(&p1, 0, &a, 0);
+    xconn_io(p2.x, EPOLLIN, 1000);
+    check("settings paused: our pause is no silence", 0, xconn_tick(p2.x, 20000));
+    xs_close(&a);
+    close_plain(&p1);
+    check("settings paused: the wait starts over", 0, xconn_tick(p2.x, 29999));
+    check("settings paused: and ends", XC_EPING, xconn_tick(p2.x, 30000));
+    close_plain(&p2);
+    budget_off();
+}
+
+static void t_preface_ping_private(void) {
+    struct pl p;
+    struct xs a, b;
+    open_plain(&p, 0, 0, 0, 0);
+    xs_open(p.x, &RQ_GET, 1, &a);
+    int k = sent(&p);
+    check("preface ping private: a new link sends none", 1, k == 1 && g_fv[0].type == FR_HEADERS);
+    p.x->last_rx_ms -= 20000;
+    xs_open(p.x, &RQ_GET, 2, &b);
+    k = sent(&p);
+    check("preface ping private: by the real clock", 1, k == 2 && ping_at(k, 1, 1));
+    pw(p.pfd, FR_HEADERS, FLAG_END_HEADERS, 1, ST200, 1);
+    wait_pending(p.x->link.fd);
+    size_t got;
+    xs_read(&a, g_pb, 64, &got);
+    check("preface ping private: a read answers it", 0, (long)p.x->hung_at_ms);
+    xs_close(&a);
+    xs_close(&b);
+    close_plain(&p);
+}
+
+static void t_late_updates_clock(void) {
+    struct pl p;
+    struct xs s;
+    size_t got;
+    open_plain(&p, 1, 0, 0, 100000);
+    p.x->now_ms = 101000;
+    xs_open(p.x, &RQ_GET, 1, &s);
+    sent(&p);
+    pw(p.pfd, FR_HEADERS, FLAG_END_HEADERS, 1, ST200, 1);
+    pw(p.pfd, FR_DATA, 0, 1, NULL, 100);
+    io_in(p.x, 104999);
+    xs_read(&s, g_pb, 100, &got);
+    check("late updates: held for 5 s from the start", 0, sent(&p));
+    pw(p.pfd, FR_DATA, 0, 1, NULL, 50);
+    io_in(p.x, 105000);
+    int k = sent(&p);
+    check("late updates: the connection's at 5 s", 1, k == 1 && wu_is(k, 0, 0, 150));
+    p.x->now_ms = 106000;
+    xs_read(&s, g_pb, 100, &got);
+    k = sent(&p);
+    check("late updates: the stream's 5 s from its open, as it is read", 1, k == 1 && wu_is(k, 0, 1, 150));
+    xs_close(&s);
+    close_plain(&p);
+}
+
+static void t_browser_of_a_node(void) {
+    static const struct { const char *security, *fp; enum h2_browser want; } V[] = {
+        { "reality", "firefox", H2B_FIREFOX }, { "tls", "Firefox", H2B_FIREFOX }, { "tls", "chrome", H2B_CHROMIUM },
+        { "reality", "safari", H2B_CHROMIUM }, { "tls", "", H2B_CHROMIUM }, { "tls", NULL, H2B_CHROMIUM },
+        { "none", "firefox", H2B_CHROMIUM }, { NULL, "firefox", H2B_CHROMIUM },
+    };
+    char what[96];
+    for (size_t i = 0; i < sizeof V / sizeof *V; i++) {
+        struct tr_node n = { .security = V[i].security, .fp = V[i].fp };
+        snprintf(what, sizeof what, "browser: security %s, fp %s", V[i].security ? V[i].security : "-", V[i].fp ? V[i].fp : "-");
+        check(what, V[i].want, tr_browser(&n));
+    }
+}
+
+static void t_h2_silence(void) {
+    struct pl p;
+    unsigned char pre[128];
+    open_plain(&p, 1, -1, 0, 0);
+    check("h2 silence: 45 s without a threshold", 45000, opt_of(p.x->link.fd, TCP_USER_TIMEOUT));
+    close_plain(&p);
+    struct xc_host h = HOST;
+    h.silence_s = 20;
+    xc_set_host(&h);
+    open_plain(&p, 1, 0, 0, 0);
+    check("h2 silence: the loop's threshold", 20000, opt_of(p.x->link.fd, TCP_USER_TIMEOUT));
+    close_plain(&p);
+    open_tt(&p, pre);
+    check("h2 silence: not a TrustTunnel link", 0, opt_of(p.x->link.fd, TCP_USER_TIMEOUT));
+    close_plain(&p);
+    xc_set_host(&HOST);
+}
+
 static void t_h1(void) {
     xc_http1 = g_http1;
     t_h1_version();
@@ -6969,6 +7382,13 @@ int main(void) {
     b64url(g_rs_pub, 32, g_pbk);
 
     t_h1();
+    t_h2_silence();
+    t_settings_timeout();
+    t_preface_ping();
+    t_preface_ping_paused();
+    t_preface_ping_private();
+    t_late_updates_clock();
+    t_browser_of_a_node();
     t_tt_link();
     t_tt_end_behind_queue();
     t_tt_reset_before_status();
@@ -7004,7 +7424,7 @@ int main(void) {
     t_alpn_any();
     t_pend_one_frame();
     t_pend_flush_write_fails();
-    t_cancel_ping_ceiling();
+    t_cancel_ceiling();
     t_send_never_blocks();
     t_room_sum_fits();
     t_post_room_no_share();
@@ -7040,6 +7460,10 @@ int main(void) {
     t_credit_held_while_blocked();
     t_keepalive();
     t_h2_params_conf();
+    t_h2_params_firefox();
+    t_fp_picks_the_conf();
+    t_firefox_idle_ping();
+    t_firefox_stalled_clients();
     t_h2_params_times();
     t_h2_params_write_timeout();
     t_idle_close();
@@ -7099,8 +7523,8 @@ int main(void) {
     t_stall_holder_fills_late();
     t_fm_x55_xconn_plain();
     t_fm_x55_xconn_tls();
-    t_fm_sd_xconn_plain();
-    t_fm_sd_xconn_tls();
+    t_fm_ts_xconn_plain();
+    t_fm_ts_xconn_tls();
     t_ccs_fin_one_write();
     t_frag_ccs_count();
     t_xconn_gap();
@@ -7110,12 +7534,12 @@ int main(void) {
     t_xconn_gap_shared();
     t_transport_due();
     t_xconn_piece_cost();
-    t_sd_xconn_window_once();
-    t_sd_pend_flush_gate();
+    t_ts_xconn_window_once();
+    t_ts_pend_flush_gate();
     t_count_of_a_masked_link();
-    t_sd_pend_kick_on_fail();
+    t_ts_pend_kick_on_fail();
     t_private_send_delivers_wakes();
-    t_sd_window_floor();
+    t_ts_window_floor();
     t_handshake_no_memory();
     t_xconn_adopt_no_scratch();
     t_xconn_seal_no_scratch();

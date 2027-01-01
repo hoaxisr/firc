@@ -127,7 +127,7 @@ int fm_link_open(const char *fm, struct fm_link **out) {
             case FM_FILTER: continue;
             case FM_FRAGMENT: ops[k] = &fm_frag_ops; break;
             case FM_HEADER: ops[k] = &fm_hc_ops; break;
-            case FM_SUDOKU: ops[k] = &fm_sd_ops; break;
+            case FM_TSUDOKU: ops[k] = &fm_ts_ops; break;
             default: goto out;
         }
         ms[k++] = &c->m[i];

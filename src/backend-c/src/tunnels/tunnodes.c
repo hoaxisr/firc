@@ -112,7 +112,7 @@ static bool filtered_out(const build_t *b, const firc_tun_src_t *src, const char
 
 static void fm_types(const char *fm, char *out, size_t cap)
 {
-    static const char *const names[] = {"", "filter", "fragment", "header-custom", "sudoku"};
+    static const char *const names[] = {"", "filter", "fragment", "header-custom", "tsudoku"};
     struct fm_cfg cfg = {0};
     char why[8];
     if (fm == NULL || fm_parse(fm, strlen(fm), &cfg, why, sizeof why) != 0) {

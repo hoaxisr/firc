@@ -34,16 +34,10 @@ struct vless_node {
      * early data parameter is cut from the path when the request is built, as Xray does
      * (src/proto/transport/trpath.h). */
     char path[128];
-    char service[64];      /* grpc serviceName */
-    char mode[16];         /* grpc: multi/gun; xhttp: auto/packet-up… */
-    /* ws and httpupgrade: the Host header — the link's `host` parameter, or `host` in wsSettings or
-     * httpupgradeSettings of an Xray config. Empty — sni, then the node address (Xray's rule). */
+    char service[64];
+    uint32_t grpc_ping, grpc_wait, grpc_win;
+    char mode[16];
     char http_host[128];
-    /* ws and httpupgrade: extra request headers, as "Name: value\n" lines. Xray's link format has no
-     * such field; only config subscriptions and firc's private `headers=` link key carry them.
-     * Xray config headers are checked when parsed: the name is HTTP token characters and the value
-     * has no line break (otherwise one header would become two request lines). sing-box and Clash
-     * headers are checked only for size. */
     char headers[192];
     /* A config header did not fit into headers or is invalid: the node is unusable (skip_reason)
      * rather than sent without that header. */

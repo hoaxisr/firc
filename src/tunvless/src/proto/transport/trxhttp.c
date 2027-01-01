@@ -1,11 +1,3 @@
-/* The xhttp transport: the protocol stream in HTTP/2 request bodies, on HTTP/2 connections of
- * the flow's own (xconn.h), or on connections the flows of a node share (trxmux.c).
- *
- * In stream-one mode xhttp wraps nothing: the request body is the stream up, the response body
- * the stream down. But it needs padding: the server checks the x_padding length in Referer and
- * answers 400 without it (see Xray hub.go). The stream-up and packet-up modes are described at
- * enum xhttp_mode in transport.h.
- */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,12 +19,6 @@
 #include "trxmux.h"
 #include "ua.h"
 
-/* The node's xhttp mode. Empty and "auto" resolve as in Xray's client (splithttp/dialer.go):
- * with reality stream-one, or stream-up when the download goes to its own endpoint; packet-up
- * otherwise (tls, none). A server may accept only the mode it was set to, and a packet-up server
- * answers 400 to stream-one, so auto must pick what Xray's client would. Other modes are named
- * in the link, and the node parser has dropped what we do not support (sl_link_usable_post in
- * sublink.c), so only these three arrive here. */
 static enum xhttp_mode xhttp_mode_of(const struct tr_node *n) {
     if (!strcmp(n->mode, "packet-up")) return XH_PACKET_UP;
     if (!strcmp(n->mode, "stream-up")) return XH_STREAM_UP;
@@ -223,7 +209,7 @@ static void trim_sp(const char **v, size_t *vn) {
     while (*vn && ((*v)[*vn - 1] == ' ' || (*v)[*vn - 1] == '\t')) (*vn)--;
 }
 
-static int ua_look(const char *v, size_t vn) {
+int xh_ua_look(const char *v, size_t vn) {
     static const struct { const char *w; int look; } W[] = {
         { "chrome", H2L_CHROME }, { "edge", H2L_EDGE }, { "firefox", H2L_FIREFOX },
         { "safari", H2L_SAFARI }, { "curl", H2L_CURL }, { "golang", H2L_GOLANG },
@@ -246,7 +232,7 @@ static void rq_custom(struct xh_rq *q, const char *h) {
             trim_sp(&v, &vn);
             int host = kn == 4 && !strncasecmp(h, "Host", 4);
             int ua = kn == 10 && !strncasecmp(h, "User-Agent", 10);
-            if (ua && !seen_ua) q->r.look = ua_look(v, vn);
+            if (ua && !seen_ua) q->r.look = xh_ua_look(v, vn);
             seen_ua |= ua;
             int drop = host || (ua && q->r.look != H2L_NONE);
             if (!drop) rq_field(q, ar_str(&q->a, h, kn), ar_str(&q->a, v, vn));
@@ -308,6 +294,7 @@ static int rq_build(struct transport *t, enum xh_kind k, const char *seq, int wo
     struct xh_rq *q = rq_get();
     if (!q) return TR_EIO;
     memset(&q->r, 0, sizeof q->r);
+    q->r.look = h2m_browser(x->browser)->look;
     q->main_n = q->ck_n = q->dat_n = q->kv_n = q->lead = 0;
     q->a = (struct xh_ar){ rq_held()->arena, 0, sizeof rq_held()->arena, 0 };
     rq_custom(q, x->headers);
@@ -397,6 +384,10 @@ static uint32_t post_day(const struct transport *t) {
     return m ? m->h2.day : ua_day();
 }
 
+static const struct h2w_order *post_order(const struct transport *t) {
+    return h2m_browser(t->xh.main_side.browser)->order;
+}
+
 static size_t meta_budget(const struct transport *t) {
     const struct xconn *m = x_post(t);
     uint32_t b = m ? h2m_header_budget(&m->h2, t->xh.main_side.opts.max_hdr) : 8192;
@@ -407,7 +398,7 @@ static size_t packet_cap(struct transport *t) {
     struct xh_state *x = &t->xh;
     if (!x->worst_base) {
         if (rq_build(t, XK_PACKET, XH_SEQ_WORST, 1)) return 0;
-        size_t s = h2w_list_size(&rq_held()->q.r, post_day(t));
+        size_t s = h2w_list_size(&rq_held()->q.r, post_day(t), post_order(t));
         if (s == SIZE_MAX) return 0;
         x->worst_base = s;
     }
@@ -434,7 +425,7 @@ static int rq_data(struct transport *t, const unsigned char *d, size_t n, size_t
     if (os_getrandom(r, sizeof r, 0) != (ssize_t)sizeof r) memset(r, 0, sizeof r);
     for (size_t i = 0; i < XH_PIECES; i++) cs[i] = o->chunk_from + (span ? r[i] % span : 0);
     size_t hi = x->post_max && x->post_max < n ? x->post_max : n;
-    size_t m = data_fit(o, h2w_list_size(&q->r, post_day(t)), meta_budget(t), hi, cs);
+    size_t m = data_fit(o, h2w_list_size(&q->r, post_day(t), post_order(t)), meta_budget(t), hi, cs);
     if (!m) {
         t->why = "xhttp: the server's header limit leaves no room for data";
         return TR_EIO;
@@ -466,9 +457,6 @@ static int rq_data(struct transport *t, const unsigned char *d, size_t n, size_t
 }
 
 static int side_init(struct xh_side *s, const struct tr_node *n, const char *mode) {
-    /* :authority as Xray's client builds the URL: the node's host setting, else the SNI (the
-     * camouflage domain the server hides behind), else the address. A server with host set
-     * compares it with :authority and answers 404 to anything else (hub.go). */
     char hostbuf[160];
     const char *authority = n->http_host && n->http_host[0] ? n->http_host
                           : n->sni[0] ? n->sni : tr_host_literal(n->host, hostbuf, sizeof(hostbuf));
@@ -492,17 +480,19 @@ static int side_init(struct xh_side *s, const struct tr_node *n, const char *mod
     s->pad_from = n->pad_from;
     s->pad_to = n->pad_to;
     s->plain = (uint8_t)tr_plain(n->security);
+    s->browser = (uint8_t)tr_browser(n);
     return 0;
 }
 
 static int xh_init(struct transport *t, const struct tr_node *n) {
     struct xh_state *x = &t->xh;
+    x->grpc = (uint8_t)tr_is_grpc(n);
+    if (x->grpc) return gr_side(&x->main_side, n);
     x->mode = xhttp_mode_of(n);
     int rc = side_init(&x->main_side, n, n->mode);
     if (!rc) rc = side_init(&x->down_side, n->dl ? n->dl : n, n->dl ? "packet-up" : n->mode);
     if (rc) return rc;
     x->worst_base = 0;
-    /* One value per connection from the node's range, as Xray's client picks it (dialer.go). */
     x->post_max = 0;
     if (n->post_to) {
         uint32_t r = 0;
@@ -558,7 +548,8 @@ static int xh_err(struct transport *t) {
 }
 
 static int sent(int rc, const struct xs *s) {
-    if (rc == H2_ESTATUS || rc == H2_ERESET) h2_note_end(rc, xs_status(s));
+    if (rc == H2_ESTATUS) h2_note_end(rc, xs_status(s));
+    if (rc == H2_EGRPCST) h2_note_end(rc, xs_warn(s));
     return rc;
 }
 
@@ -638,6 +629,7 @@ void xh_posts_drop(struct transport *t) {
 
 int xh_flow_start(struct transport *t, struct xconn *main, struct xconn *down, uint16_t owner) {
     struct xh_state *x = &t->xh;
+    memset(&x->f.de, 0, sizeof x->f.de);
     memset(&x->f.one, 0, sizeof x->f.one);
     memset(&x->f.down, 0, sizeof x->f.down);
     memset(&x->f.up, 0, sizeof x->f.up);
@@ -646,16 +638,13 @@ int xh_flow_start(struct transport *t, struct xconn *main, struct xconn *down, u
     x->f.owner = owner;
     x->seq = 0;
     x->err = 0;
-    /* stream-one sends its one POST on main. Otherwise the GET goes on down, and its request is a
-     * GET without a body. The method matters: the server tells the upload from the download by it
-     * (hub.go: a GET without a chunk number is stream-down). The server would take a bodiless POST
-     * for an upload, wait for bytes that never come, and send nothing down.
-     *
-     * stream-up opens its POST at once and keeps it open for the life of the flow: the body of that
-     * request is the upstream channel. packet-up opens NOTHING in advance. A request there lives
-     * for exactly one chunk; opening it before the chunk exists would hold an empty upload on the
-     * server, with number 0, which would then have to be skipped. The first request opens on the
-     * first send. */
+    if (x->grpc) {
+        struct h2_req r;
+        struct h2_field f[2];
+        gr_request(&x->main_side, &r, f);
+        int rc = xs_open(main, &r, owner, &x->f.one);
+        return rc ? rc : out_wait(t, main);
+    }
     int one = x->mode == XH_STREAM_ONE;
     int rc = rq_build(t, one ? XK_ONE : XK_DOWN, NULL, 0);
     if (!rc) rc = xs_open(one ? main : down, &rq_held()->q.r, owner, one ? &x->f.one : &x->f.down);
@@ -668,7 +657,7 @@ int xh_flow_start(struct transport *t, struct xconn *main, struct xconn *down, u
 static void xhttp_close(struct transport *t);
 
 int xh_attach(struct transport *t, const struct tr_node *n, uint16_t owner) {
-    t->fr = &tr_xhttp;
+    t->fr = tr_is_grpc(n) ? &tr_grpc : &tr_xhttp;
     memset((char *)t + offsetof(struct transport, enc), 0, transport_used(t) - offsetof(struct transport, enc));
     t->xh.wait_ms = 1000;
     t->xh.f.owner = owner;
@@ -924,6 +913,15 @@ int xh_post_feed(struct transport *t) {
     return !f->feed;
 }
 
+int xh_send_q(struct transport *t, struct xc_q *q) {
+    struct xh_flow *f = &t->xh.f;
+    if (f->shared && f->again && f->wait) return H2_EWINDOW;
+    int rc = sent(xs_send_q(&f->one, q, q->n, 0), &f->one);
+    if (!rc) rc = out_wait(t, f->one.x);
+    if (!rc && f->shared) f->wrote = 1;
+    return rc;
+}
+
 static int xhttp_write_mode(struct transport *t, const unsigned char *d, size_t n);
 
 static int xhttp_write(struct transport *t, const unsigned char *d, size_t n) {
@@ -1043,6 +1041,7 @@ static int xhttp_dial(struct transport *t, const struct tr_node *n, int timeout_
 
 static void xhttp_close(struct transport *t) {
     if (t->xh.f.shared) tr_xmux_detach(t);
+    else if (t->xh.grpc) xs_finish(&t->xh.f.one);
     for (int i = 0; i < 2; i++) {
         xconn_free(t->xh.priv[i]);
         t->xh.priv[i] = NULL;
@@ -1097,4 +1096,10 @@ const struct transport_ops tr_xhttp = {
     .name = "xhttp", .alpn = "h2", .zc = 0,
     .open = xhttp_open, .write = xhttp_write, .read = xhttp_read, .dial = xhttp_dial, .fd = xhttp_fd,
     .close = xhttp_close, .pending = xhttp_pending, .room = xhttp_room,
+};
+
+const struct transport_ops tr_grpc = {
+    .name = "grpc", .alpn = "h2", .zc = 0,
+    .open = xhttp_open, .write = gr_write, .read = gr_read, .dial = xhttp_dial, .fd = xhttp_fd,
+    .close = xhttp_close, .pending = xhttp_pending, .room = gr_room,
 };

@@ -1,13 +1,6 @@
 #!/bin/sh
 # VLESS against a REAL Xray-core, one case per transport setting: the node probe, and load both ways.
 #
-# tests/grpcmatch.c and tests/h2match.c check frames written by hand. What a gRPC server puts in
-# one TLS record depends on how grpc-go flushes and on how fast the target answers, and that is
-# where h2_read used to drop the data read in the same call as the end of the stream (RST_STREAM
-# after the closing HEADERS). Against Xray 26.3.27 that broke three things: the node probe failed
-# on a working node (14 of 30 in gun mode, 21 of 30 in multi), the pool declared the node dead and
-# reset every connection, and about 20% of short connections lost the end of the response.
-#
 # Checks (a failure exits 1, the reason on the last line):
 #   1. the node probe (tunvless --probe) 30 times in a row: no failure;
 #   2. DUR seconds (default 60) of load through the tunnel: two long flows down, two up and short
@@ -32,7 +25,7 @@ cd "$(dirname "$0")/.."
 
 BIN="${TUNVLESS:-./out/tunvless}"
 DUR="${DUR:-60}"
-ALL_CASES="grpc-gun grpc-multi xhttp-auto xhttp-stream-one xhttp-stream-up xhttp-packet-up xhttp-tls
+ALL_CASES="grpc-gun grpc-multi grpc-reality-firefox grpc-tls grpc-tls-firefox grpc-none xhttp-auto xhttp-stream-one xhttp-stream-up xhttp-packet-up xhttp-tls
            xhttp-auto-tls xhttp-auto-one xhttp-padding xhttp-host xhttp-path xhttp-up-secs
            xhttp-no-sse xhttp-post-max
            xhttp-sess-header xhttp-sess-cookie xhttp-sess-query xhttp-seq-header xhttp-seq-cookie-key
@@ -46,21 +39,25 @@ ALL_CASES="grpc-gun grpc-multi xhttp-auto xhttp-stream-one xhttp-stream-up xhttp
            xhttp-dl-name xhttp-dl-route xhttp-dl-neg-path xhttp-dl-neg-sess
            xmux-count-one xmux-count-packet xmux-count-up xmux-concurrency xmux-requests xmux-reuse
            xmux-kill xmux-ping xmux-up-parallel xmux-dl xmux-kernel-inbound xmux-stall xmux-post-size
-           h2-wire-reality h2-wire-tls h2-credit h2-speed rec-raw rec-vision rec-ws vis-dl vis-dl-tls
+           h2-wire-reality h2-wire-tls h2-wire-up h2-wire-firefox-one h2-wire-firefox-up h2-wire-firefox-packet
+           h2-wire-grpc h2-wire-grpc-firefox h2-ping h2-ping-firefox h2-credit h2-credit-firefox h2-speed
+           ws-wire ws-wire-firefox upg-wire ws-deflate uuid-route grpc-udp grpc-many grpc-restart xhttp-restart xmux-silent
+           rec-raw rec-vision rec-ws vis-dl vis-dl-tls
            ua-golang ua-edge ua-firefox ua-safari ua-curl ua-empty
            fm-frag-hello-tls fm-frag-hello-reality fm-frag-range fm-frag-loop fm-frag-xhttp
            fm-hc-raw fm-hc-vision fm-hc-xhttp fm-hc-ws fm-hc-neg fm-filter-ok fm-filter-neg
            fm-chain-hf fm-chain-fh fm-dl-same fm-dl-noinherit fm-dl-frag fm-refuse-xmc
-           fm-sd-raw fm-sd-tls fm-sd-none fm-sd-vision fm-sd-xhttp fm-sd-xhttp-packet fm-sd-ws fm-sd-upg fm-sd-grpc
-           fm-sd-ascii fm-sd-custom fm-sd-ascii-table fm-sd-pad0 fm-sd-neg fm-sd-badcfg fm-chain-sf fm-chain-fs
-           fm-sd-dl-same fm-sd-dl-noinherit fm-sd-dl-own
+           fm-ts-raw fm-ts-tls fm-ts-none fm-ts-vision fm-ts-xhttp fm-ts-xhttp-packet fm-ts-ws fm-ts-upg fm-ts-grpc
+           fm-ts-low fm-ts-pad0 fm-ts-neg fm-refuse-badcfg fm-refuse-sudoku fm-chain-tf fm-chain-ft
+           fm-ts-dl-same fm-ts-dl-noinherit fm-ts-dl-own
            vis-up vis-up-tls vis-up-shapes vis-up-tls12 vis-up-ccm8 vis-plain-end vis-wait vis-reshape
-           fm-frag-vision-up fm-hc-vision-up fm-sd-vision-up
+           fm-frag-vision-up fm-hc-vision-up fm-ts-vision-up
            xhttp-enc-one xhttp-enc-up xhttp-enc-packet h1-one h1-up h1-packet h1-enc-one h1-enc-up h1-enc-packet
            h1-tls-one h1-tls-up h1-tls-packet h1-nginx-up h1-nginx-packet h1-close-n h1-dl-block h1-dl-main xhttp-nginx-packet"
-VCASES="vis-up vis-up-tls vis-up-shapes vis-up-tls12 vis-up-ccm8 vis-plain-end vis-wait vis-reshape fm-frag-vision-up fm-hc-vision-up fm-sd-vision-up"
+VCASES="vis-up vis-up-tls vis-up-shapes vis-up-tls12 vis-up-ccm8 vis-plain-end vis-wait vis-reshape fm-frag-vision-up fm-hc-vision-up fm-ts-vision-up"
 CASES="${CASES:-$ALL_CASES}"
 XRAY="${XRAY:-$(command -v xray 2>/dev/null || true)}"
+XRAYC="${XRAYC:-$XRAY}"
 NGINX="${NGINX:-$(command -v nginx 2>/dev/null || true)}"
 
 [ "$(id -u)" = 0 ] || { echo "run-xray: SKIPPED — needs root (ip netns). Not a failure."; exit 0; }
@@ -77,7 +74,7 @@ NSC="grpcc$$"; NSS="grpcs$$"
 S_IP=10.93.0.1; C_IP=10.93.0.2; S_IP2=10.93.0.3; TARGET=203.0.113.9
 C_IP6=2001:db8:93::2; S_IP6=2001:db8:93::1
 TARGET6=2001:db8:9::9; CHK6A=2606:4700:4700::1111; CHK6B=2001:4860:4860::8888
-PORT=18443; MASK=mask.grpc.test; SVC=grpcsvc
+PORT=18443; MASK=mask.grpc.test
 UUID=8f7d3b1a-2c4e-4f60-9a81-b5d7e6c30124
 SID=0123456789abcdef
 W="$(mktemp -d)"
@@ -101,6 +98,7 @@ trap cleanup EXIT INT TERM
 bg_in() { ns="$1"; log="$2"; shift 2; ip netns exec "$ns" "$@" > "$log" 2>&1 & PIDS="$PIDS $!"; }
 
 echo "run-xray: server — $("$XRAY" version 2>/dev/null | head -1)"
+echo "run-xray: client — $("$XRAYC" version 2>/dev/null | head -1)"
 
 ip netns add "$NSC"; ip netns add "$NSS"
 ip -n "$NSC" link set lo up; ip -n "$NSS" link set lo up
@@ -153,7 +151,7 @@ is_v() { case " $VCASES " in *" $1 "*) return 0 ;; esac; return 1; }
 TPID=""; OPID=""; VPID=""; OWANT=""; NOLD=""; NNEW=""
 for m in $CASES; do if is_v "$m"; then NNEW=1; else NOLD=1; fi; done
 [ -z "$NOLD" ] || { bg_in "$NSS" "$W/target.log" python3 tests/grpc-target.py "$TARGET" 8080; TPID=$!; }
-case " $CASES " in *" vis-dl"*|*" fm-hc-vision "*|*" fm-sd-vision "*) OWANT=1; bg_in "$NSS" "$W/origin.log" python3 tests/vision-origin.py "$TARGET" 8443 "$W/mask.pem" "$W/mask.key" 0; OPID=$! ;; esac
+case " $CASES " in *" vis-dl"*|*" fm-hc-vision "*|*" fm-ts-vision "*) OWANT=1; bg_in "$NSS" "$W/origin.log" python3 tests/vision-origin.py "$TARGET" 8443 "$W/mask.pem" "$W/mask.key" 0; OPID=$! ;; esac
 if [ -n "$NNEW" ]; then
     printf '%s\n' 'openssl_conf = c' '[c]' 'ssl_conf = s' '[s]' 'system_default = d' '[d]' 'CipherString = DEFAULT@SECLEVEL=0' > "$W/ccm8.cnf"
     bg_in "$NSS" "$W/vorigin.log" python3 tests/vision-origin.py "$TARGET" 9443 "$W/mask.pem" "$W/mask.key" 0
@@ -219,27 +217,41 @@ HCX='{"type":"header-custom","settings":{"clients":[[{"packet":"GET /x HTTP/1.1\
 HCH=474554202f20485454502f312e310d0a0d0a
 FR10='{"type":"fragment","settings":{"packets":"tlshello","length":10}}'
 FR100='{"type":"fragment","settings":{"packets":"1-1","length":100,"delay":10}}'
-sdj() { echo "{\"type\":\"sudoku\",\"settings\":{\"password\":\"$1\",\"paddingMin\":${3:-5},\"paddingMax\":${3:-20}${2:-}}}"; }
-SD=$(sdj p); SDQ=$(sdj q)
-sdm() { CFM="{\"tcp\":[$1]}"; SFM="{\"tcp\":[${2:-$1}]}"; }
-fmvis() { case "$MODE" in fm-hc-vision|fm-sd-vision) return 0 ;; esac; return 1; }
+tsj() { echo "{\"type\":\"${4:-tsudoku}\",\"settings\":{\"password\":\"$1\",\"paddingRate\":${2:-0.1},\"lowEntropy\":${3:-false}}}"; }
+TSID=7d1f3c62-90ab-4e55-8c17-2b6f0e9d4a31
+TSM=$(tsj $TSID); TSQ=$(tsj 7d1f3c62-90ab-4e55-8c17-2b6f0e9d4a32)
+tsm() { CFM="{\"tcp\":[$1]}"; SFM="{\"tcp\":[${2:-$1}]}"; }
+fmvis() { case "$MODE" in fm-hc-vision|fm-ts-vision) return 0 ;; esac; return 1; }
 fmtls() { SEC=tls; TUN_ARGS="--ca $W/mask.pem"; XALPN=${1:-http/1.1}; }
 fmraw() { NET='"network":"tcp"'; Q="type=tcp"; XCNET="$NET"; }
 fmfrag() { fmraw; CFM="{\"tcp\":[{\"type\":\"fragment\",\"settings\":$1}]}"; LPORT=18444; TAPLENS=1; }
 fmxh() { XP="{\"path\":\"/xp/\",\"mode\":\"$1\"}"; Q="type=xhttp&path=%2Fxp%2F&mode=$1"; }
+grpc() {
+    multi=false; [ "$1" != multi ] || multi=true
+    NET="\"network\":\"grpc\",\"grpcSettings\":{\"serviceName\":\"$SVC\",\"multiMode\":$multi}"
+    Q="type=grpc&serviceName=$(enc "$SVC")&mode=$1${2:-}"; XCNET="$NET"
+}
+OWNH='"headers":{"Upgrade":"h2c","Connection":"close","X-Own":"v1"}'
+own() {
+    fmtls; KEYLOG=1
+    NET="\"network\":\"$1\",\"$1Settings\":{\"path\":\"/own\"}"; XCNET="\"network\":\"$1\",\"$1Settings\":{\"path\":\"/own\",$OWNH}"
+    Q="type=$1&path=%2Fown&headers=$(printf 'Upgrade: h2c\nConnection: close\nX-Own: v1\n' | python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.stdin.read(), safe=""))')"
+}
 neg() { EXPECT=fail; XP="{\"path\":\"/xp/\",\"mode\":\"packet-up\",$1}"; Q="type=xhttp&path=%2Fxp%2F&mode=packet-up"; }
 case_cfg() {
     SLOG="${XLOG:-warning}"
     SEC=reality; TUN_ARGS=""; TUN_ENV=""; FP=chrome; SCERT=mask; SKEY=mask; EXPECT=ok; V6=""; NODE=v4; XMODE=""; XMUX=""; KEYLOG=""; LPORT=""; TAPCAP=1048576
-    XCNET=""; FLOW=""; XALPN=h2; DL=""; DH="$S_IP2"; BP=/xp/
-    CFM=""; SFM=""; BFM=""; DPORT=""; TAPLENS=""; TAP2=""; SDL=""; FMLOAD=""; DOKO=""; XCLOG=warning
+    XCNET=""; SVC=grpcsvc; FLOW=""; XALPN=h2; DL=""; DH="$S_IP2"; BP=/xp/
+    CFM=""; SFM=""; BFM=""; DPORT=""; TAPLENS=""; TAP2=""; TSL=""; FMLOAD=""; DOKO=""; LUUID=$UUID; OUT0=""; RULES=""; DEFLATE=""
     ENC=none; DEC=none; SSEC=""; SALPN='"h2","http/1.1"'; H1TAP=""; H1SIDE=""; NGX=""; IPORT=$PORT
     XP='{"path":"/xp/"}'
     case "$1" in
-    grpc-gun|grpc-multi)
-        m=${1#grpc-}; multi=false; [ "$m" = multi ] && multi=true
-        NET="\"network\":\"grpc\",\"grpcSettings\":{\"serviceName\":\"$SVC\",\"multiMode\":$multi}"
-        Q="type=grpc&serviceName=$SVC&mode=$m" ;;
+    grpc-gun)          grpc gun ;;
+    grpc-multi)        grpc multi ;;
+    grpc-reality-firefox) FP=firefox; grpc multi ;;
+    grpc-tls)          fmtls h2; grpc gun "&authority=grpc.test&idle_timeout=10&health_check_timeout=5&initial_windows_size=1048576" ;;
+    grpc-tls-firefox)  FP=firefox; fmtls h2; grpc gun ;;
+    grpc-none)         SEC=none; SVC="/a/b c/One|Two"; grpc multi ;;
     xhttp-auto)        Q="type=xhttp&path=%2Fxp%2F" ;;
     xhttp-reality-firefox) FP=firefox; Q="type=xhttp&path=%2Fxp%2F" ;;
     xhttp-tls-p384)    SEC=tls; TUN_ENV="SSL_CERT_FILE=$W/root384.pem"; SCERT=chain384; SKEY=leaf384
@@ -328,6 +340,21 @@ case_cfg() {
     xmux-ping)               SEC=tls; TUN_ARGS="--ca $W/mask.pem"; xm stream-one '{"hKeepAlivePeriod":2}' ;;
     xmux-dl)                 dl reality stream-up "" "" ;;
     h2-wire-reality|h2-credit) xm stream-one ""; KEYLOG=1 ;;
+    h2-wire-firefox-one|h2-credit-firefox) xm stream-one ""; KEYLOG=1 ;;
+    h2-wire-up|h2-wire-firefox-up) fmtls h2; xm stream-up ""; KEYLOG=1 ;;
+    h2-wire-firefox-packet)  fmtls h2; xm packet-up ""; KEYLOG=1 ;;
+    h2-wire-grpc)            fmtls h2; grpc gun; KEYLOG=1 ;;
+    h2-wire-grpc-firefox)    grpc multi; KEYLOG=1 ;;
+    h2-ping|h2-ping-firefox) xm stream-one '{"maxConnections":1}'; KEYLOG=1 ;;
+    ws-wire|ws-wire-firefox) own ws ;;
+    upg-wire)                own httpupgrade ;;
+    ws-deflate)              SEC=none; NET='"network":"ws","wsSettings":{"path":"/ws"}'; Q="type=ws&path=%2Fws"; XCNET="$NET"
+                             LPORT=18444; DEFLATE=1 ;;
+    uuid-route)              fmraw; LUUID="$UUID%3A1f2e"; OUT0='{"protocol":"blackhole","tag":"hole"},'
+                             RULES=',"routing":{"rules":[{"type":"field","vlessRoute":"7982","outboundTag":"direct"}]}' ;;
+    grpc-udp|grpc-many|grpc-restart) grpc gun ;;
+    xhttp-restart)           xm stream-one "" ;;
+    xmux-silent)             xm stream-one '{"maxConnections":1}' ;;
     h2-wire-tls)             SEC=tls; TUN_ARGS="--ca $W/mask.pem"; xm packet-up ""; KEYLOG=1 ;;
     h2-speed)                xm stream-one "" ;;
     ua-golang)               ua '{"User-Agent":"golang"}' ;;
@@ -367,29 +394,27 @@ case_cfg() {
     vis-up-tls)              fmtls; fmraw; vcfg ;;
     fm-frag-vision-up)       fmfrag '{"packets":"1-3","length":"10-20"}'; vcfg ;;
     fm-hc-vision-up)         fmtls; fmraw; CFM="{\"tcp\":[$HCJ]}"; SFM=$CFM; vcfg ;;
-    fm-sd-raw)               fmraw; sdm "$SD"; LPORT=18444; SDL=entropy; FMLOAD=1 ;;
-    fm-sd-tls)               fmtls; fmraw; sdm "$SD" ;;
-    fm-sd-none)              SEC=none; fmraw; sdm "$SD" ;;
-    fm-sd-vision)            fmraw; Q="type=tcp&flow=xtls-rprx-vision"; FLOW=xtls-rprx-vision; sdm "$SD" ;;
-    fm-sd-vision-up)         fmraw; sdm "$SD"; vcfg ;;
-    fm-sd-xhttp)             fmxh stream-up; sdm "$SD"; LPORT=18444; SDL=entropy ;;
-    fm-sd-xhttp-packet)      fmtls h2; fmxh packet-up; sdm "$SD"; LPORT=18444; SDL=entropy ;;
-    fm-sd-ws)                fmtls; NET='"network":"ws","wsSettings":{"path":"/ws"}'; Q="type=ws&path=%2Fws"; XCNET="$NET"; sdm "$SD" ;;
-    fm-sd-upg)               fmtls; NET='"network":"httpupgrade","httpupgradeSettings":{"path":"/hu"}'; Q="type=httpupgrade&path=%2Fhu"
-                             XCNET="$NET"; sdm "$SD" ;;
-    fm-sd-grpc)              fmtls h2; NET="\"network\":\"grpc\",\"grpcSettings\":{\"serviceName\":\"$SVC\",\"multiMode\":false}"
-                             Q="type=grpc&serviceName=$SVC&mode=gun"; XCNET="$NET"; sdm "$SD" ;;
-    fm-sd-ascii)             fmraw; sdm "$(sdj p ',"ascii":"prefer_ascii"')"; LPORT=18444; SDL=ascii ;;
-    fm-sd-custom)            fmraw; sdm "$(sdj p ',"customTables":["xpxvvpvv","vxpvxvvp"]')"; FMLOAD=1 ;;
-    fm-sd-ascii-table)       fmraw; sdm "$(sdj p ',"ascii":"ascii","customTable":"bad"')" ;;
-    fm-sd-pad0)              fmraw; sdm "$(sdj p "" 0)"; LPORT=18444 ;;
-    fm-sd-neg)               fmraw; sdm "$SDQ" "$SD"; EXPECT=fail ;;
-    fm-sd-badcfg)            fmraw; sdm "$(sdj p ',"ascii":"bogus"')" "$SD"; XCLOG=info ;;
-    fm-chain-sf)             fmraw; CFM="{\"tcp\":[$SD,$FR100]}"; SFM="{\"tcp\":[$SD]}"; LPORT=18444; TAPLENS=1 ;;
-    fm-chain-fs)             fmraw; CFM="{\"tcp\":[$FR10,$SD]}"; SFM="{\"tcp\":[$SD]}" ;;
-    fm-sd-dl-same)           fmtls h2; dl tls packet-up packet-up ""; sdm "$SD"; BFM=$CFM ;;
-    fm-sd-dl-noinherit)      fmtls h2; dl tls packet-up packet-up ""; sdm "$SD"; EXPECT=fail ;;
-    fm-sd-dl-own)            dl reality packet-up packet-up ""; BFM="{\"tcp\":[$SDQ]}"; LPORT=18444; DPORT=18444; TAP2=1; DOKO=1 ;;
+    fm-ts-raw)               fmraw; tsm "$TSM"; LPORT=18444; TSL=dense; FMLOAD=1 ;;
+    fm-ts-tls)               fmtls; fmraw; tsm "$TSM" ;;
+    fm-ts-none)              SEC=none; fmraw; tsm "$TSM" ;;
+    fm-ts-vision)            fmraw; Q="type=tcp&flow=xtls-rprx-vision"; FLOW=xtls-rprx-vision; tsm "$TSM" ;;
+    fm-ts-vision-up)         fmraw; tsm "$TSM"; vcfg ;;
+    fm-ts-xhttp)             fmxh stream-up; tsm "$TSM"; LPORT=18444; TSL=dense ;;
+    fm-ts-xhttp-packet)      fmtls h2; fmxh packet-up; tsm "$TSM"; LPORT=18444; TSL=dense ;;
+    fm-ts-ws)                fmtls; NET='"network":"ws","wsSettings":{"path":"/ws"}'; Q="type=ws&path=%2Fws"; XCNET="$NET"; tsm "$TSM" ;;
+    fm-ts-upg)               fmtls; NET='"network":"httpupgrade","httpupgradeSettings":{"path":"/hu"}'; Q="type=httpupgrade&path=%2Fhu"
+                             XCNET="$NET"; tsm "$TSM" ;;
+    fm-ts-grpc)              fmtls h2; grpc gun; tsm "$TSM" ;;
+    fm-ts-low)               fmraw; tsm "$(tsj $TSID 0.5 true)"; LPORT=18444; TSL=low; FMLOAD=1 ;;
+    fm-ts-pad0)              fmraw; tsm "$(tsj $TSID 0)"; LPORT=18444 ;;
+    fm-ts-neg)               fmraw; tsm "$TSQ" "$TSM"; EXPECT=fail ;;
+    fm-refuse-badcfg)        fmraw; tsm "$(tsj p)" "$TSM" ;;
+    fm-refuse-sudoku)        fmraw; tsm "$(tsj p 0 false sudoku)" "$TSM" ;;
+    fm-chain-tf)             fmraw; CFM="{\"tcp\":[$TSM,$FR100]}"; SFM="{\"tcp\":[$TSM]}"; LPORT=18444; TAPLENS=1 ;;
+    fm-chain-ft)             fmraw; CFM="{\"tcp\":[$FR10,$TSM]}"; SFM="{\"tcp\":[$TSM]}" ;;
+    fm-ts-dl-same)           fmtls h2; dl tls packet-up packet-up ""; tsm "$TSM"; BFM=$CFM ;;
+    fm-ts-dl-noinherit)      fmtls h2; dl tls packet-up packet-up ""; tsm "$TSM"; EXPECT=fail ;;
+    fm-ts-dl-own)            dl reality packet-up packet-up ""; BFM="{\"tcp\":[$TSQ]}"; LPORT=18444; DPORT=18444; TAP2=1; DOKO=1 ;;
     fm-refuse-xmc)           fmtls; fmraw; CFM='{"tcp":[{"type":"xmc","settings":{"password":"p","profiles":[{"username":"Steve_1","uuid":"00112233-4455-6677-8899-aabbccddeeff","texturesValue":"v","texturesSignature":"s"}]}}]}'; SFM=$CFM ;;
     xhttp-enc-one)           h1mode one; enc_on ;;
     xhttp-enc-up)            fmtls h2; h1mode up; enc_on ;;
@@ -404,11 +429,12 @@ case_cfg() {
     h1-*)                    SEC=none; h1mode "${1#h1-}"; H1TAP=1 ;;
     *) echo "run-xray: unknown case $1"; exit 2 ;;
     esac
+    case "$1" in h2-*firefox*|ws-wire-firefox) FP=firefox ;; esac
     [ -z "$DL" ] || dl_cfg
-    case "$1" in xhttp-*|xmux-*|h1-*|h2-*|ua-*|v6-carry-xhttp|node6-xhttp|fm-*xhttp|fm-*xhttp-packet|fm-dl-*|fm-sd-dl-*) NET="\"network\":\"xhttp\",\"xhttpSettings\":$XP" ;; esac
+    case "$1" in h2-wire-grpc*) ;; xhttp-*|xmux-*|h1-*|h2-*|ua-*|v6-carry-xhttp|node6-xhttp|fm-*xhttp|fm-*xhttp-packet|fm-dl-*|fm-ts-dl-*) NET="\"network\":\"xhttp\",\"xhttpSettings\":$XP" ;; esac
     case "$1" in
     fm-*xhttp|fm-*xhttp-packet) XCNET="$NET" ;;
-    fm-dl-*|fm-sd-dl-*) XCNET="\"network\":\"xhttp\",\"xhttpSettings\":{\"path\":\"/xp/\",\"mode\":\"$XM\",\"downloadSettings\":$XBLK}" ;;
+    fm-dl-*|fm-ts-dl-*) XCNET="\"network\":\"xhttp\",\"xhttpSettings\":{\"path\":\"/xp/\",\"mode\":\"$XM\",\"downloadSettings\":$XBLK}" ;;
     esac
     [ -z "$SFM" ] || NET="$NET,\"finalmask\":$SFM"
     [ -z "$CFM" ] || { Q="$Q&fm=$(enc "$CFM")"; XCNET="$XCNET,\"finalmask\":$CFM"; }
@@ -573,7 +599,7 @@ h1_case() {
     done
     return $XR
 }
-sub_write() { printf '%s\n' "vless://$UUID@$HOST:${LPORT:-$PORT}?encryption=$ENC&$Q&$LSEC#$MODE" > "$W/sub.txt"; }
+sub_write() { printf '%s\n' "vless://$LUUID@$HOST:${LPORT:-$PORT}?encryption=$ENC&$Q&$LSEC#$MODE" > "$W/sub.txt"; }
 est() { ip netns exec "$NSS" ss -Htn state established "( sport = :$PORT )" | wc -l; }
 est_samp() {
     i=0; : > "$2"
@@ -594,6 +620,12 @@ want() {
     if [ "$2" -"$3" "$4" ] 2>/dev/null; then echo "run-xray: $1: $2 (expected $3 $4)"
     else echo "run-xray: FAIL — $1: ${2:-none}, expected $3 $4"; XR=1; fi
 }
+xray_up() {
+    ip netns exec "$NSS" "$XRAY" run -c "$W/xray.json" >> "$W/xray-$MODE.log" 2>&1 &
+    XPID=$!; PIDS="$PIDS $XPID"
+    for _ in $(seq 40); do ip netns exec "$NSS" ss -ltn 2>/dev/null | grep -q ":$IPORT " && return 0; sleep 0.25; done
+    echo "run-xray: Xray did not start:"; tail -5 "$W/xray-$MODE.log"; return 1
+}
 tun_up() {
     ip netns exec "$NSC" env ${TUN_TRACE:+STEER_TUN_TRACE=1} "$1" $TUN_ARGS "$W/sub.txt" -d vl -n 0 --interval 3600 > "$W/tun-$MODE-$2.log" 2>&1 &
     SPID=$!; PIDS="$PIDS $SPID"
@@ -611,19 +643,19 @@ tun_down() {
 }
 xc_up() {
     case "$SEC" in
-    reality) CS="\"security\":\"reality\",\"realitySettings\":{\"serverName\":\"$MASK\",\"publicKey\":\"$PUB\",\"shortId\":\"$SID\",\"fingerprint\":\"chrome\"}" ;;
-    tls)     CS="\"security\":\"tls\",\"tlsSettings\":{\"serverName\":\"$MASK\",\"alpn\":[\"$XALPN\"],\"fingerprint\":\"chrome\",\"certificates\":[{\"certificateFile\":\"$W/mask.pem\",\"usage\":\"verify\"}]}" ;;
+    reality) CS="\"security\":\"reality\",\"realitySettings\":{\"serverName\":\"$MASK\",\"publicKey\":\"$PUB\",\"shortId\":\"$SID\",\"fingerprint\":\"$FP\"}" ;;
+    tls)     CS="\"security\":\"tls\",\"tlsSettings\":{\"serverName\":\"$MASK\",\"alpn\":[\"$XALPN\"],\"fingerprint\":\"$FP\",\"certificates\":[{\"certificateFile\":\"$W/mask.pem\",\"usage\":\"verify\"}]}" ;;
     *)       CS='"security":"none"' ;;
     esac
     XMJ=""; [ -z "$XMUX" ] || XMJ=",\"xmux\":$XMUX"
     XN=${XCNET:-"\"network\":\"xhttp\",\"xhttpSettings\":{\"path\":\"/xp/\",\"mode\":\"$XMODE\"$XMJ}"}
     cat > "$W/xc-$MODE.json" <<JSON
-{"log":{"loglevel":"$XCLOG"},
+{"log":{"loglevel":"warning"},
  "inbounds":[{"listen":"127.0.0.1","port":18080,"protocol":"dokodemo-door","settings":{"address":"$TARGET","port":${XC_TPORT:-8080},"network":"tcp"}}],
  "outbounds":[{"protocol":"vless","settings":{"address":"$S_IP","port":${LPORT:-$PORT},"id":"$UUID","encryption":"$ENC"$FJ},
    "streamSettings":{$XN,$CS}}]}
 JSON
-    ip netns exec "$NSC" "$XRAY" run -c "$W/xc-$MODE.json" > "$W/xc-$MODE.log" 2>&1 &
+    ip netns exec "$NSC" "$XRAYC" run -c "$W/xc-$MODE.json" > "$W/xc-$MODE.log" 2>&1 &
     CPID=$!; PIDS="$PIDS $CPID"
     for _ in $(seq 40); do ip netns exec "$NSC" ss -ltn 2>/dev/null | grep -q "127.0.0.1:18080 " && break; sleep 0.25; done
     ip netns exec "$NSC" ss -ltn 2>/dev/null | grep -q "127.0.0.1:18080 " || {
@@ -710,8 +742,10 @@ print("holders: %d connections held unread" % len(ss))
 }
 tap_up() {
     TAPD="$W/tap-$MODE-$1"
-    ip netns exec "$NSS" python3 tests/tlstap.py --listen "$S_IP:$LPORT" --to "$S_IP:$PORT" --dir "$TAPD" \
-        --cap "$TAPCAP" ${TAPLENS:+--lens} > "$W/tap-$MODE-$1.log" 2>&1 &
+    set -- "$1" tests/tlstap.py --listen "$S_IP:$LPORT" --to "$S_IP:$PORT" --dir "$TAPD" --cap "$TAPCAP" ${TAPLENS:+--lens}
+    [ -z "$DEFLATE" ] || set -- "$1" tests/wsdeflate.py "$S_IP:$LPORT" "$S_IP:$PORT"
+    lg=$1; shift
+    ip netns exec "$NSS" python3 "$@" > "$W/tap-$MODE-$lg.log" 2>&1 &
     RPID=$!; PIDS="$PIDS $RPID"
     for _ in $(seq 40); do ip netns exec "$NSS" ss -ltn | grep -q "$S_IP:$LPORT " && break; sleep 0.25; done
     ip netns exec "$NSS" ss -ltn | grep -q "$S_IP:$LPORT " || { echo "run-xray: FAIL — the relay did not start"; return 1; }
@@ -720,10 +754,10 @@ tap_down() { [ -z "$RPID" ] || { kill "$RPID" 2>/dev/null || true; wait "$RPID" 
 tap_conns() { ls "$1" 2>/dev/null | sed -n 's/\.c2s$//p' | sort -n; }
 h2t() { "$H2TAP" "$1" "$W/keys.log" "$2/$3.c2s" "$2/$3.s2c" ${4:+"$4"}; }
 tap_check() {
-    nc=0; NA=0
+    nc=0; NA=0; bro=""; [ "$FP" = chrome ] || bro=$FP
     for n in $(tap_conns "$1"); do
         nc=$((nc + 1))
-        o=$(h2t check "$1" "$n" 2>&1) && r=0 || r=$?
+        o=$(h2t check "$1" "$n" $bro 2>&1) && r=0 || r=$?
         f=$(h2t first "$1" "$n" 2>/dev/null) || f=?
         a=$(h2t afterack "$1" "$n" 2>/dev/null) || a=?
         hb=$(h2t dump "$1" "$n" 2>/dev/null | grep -o '\[hb=[0-9a-f]*' | sed 's/\[hb=//' | tr '\n' ' ') || hb=
@@ -734,7 +768,7 @@ tap_check() {
         [ "$a" = none ] || NA=$((NA + 1))
         [ -n "${3:-}" ] || continue
         [ "$f" = "$3" ] || { echo "run-xray: FAIL — $2 connection $n: $f, expected $3"; XR=1; }
-        [ "$a" = none ] || [ "$a" = 3fe11f ] || { echo "run-xray: FAIL — $2 connection $n: the first block after the ACK starts $a, expected 3fe11f"; XR=1; }
+        [ "$a" = none ] || [ "$a" = "$TSIZE" ] || { echo "run-xray: FAIL — $2 connection $n: the first block after the ACK starts $a, expected $TSIZE"; XR=1; }
     done
     want "$2 connections through the tap" "$nc" ge 1
 }
@@ -885,7 +919,7 @@ rec_case() {
             want "$c record 0, its longest" "${l%% *}" le 2320
         done ;;
     rec-ws)
-        e="4104 4104 32 4104 4104 4104"
+        e="8200 32 8200 8200 8200 8200"
         for c in x t; do
             eval "l=\$L_$c"
             want "$c record 0, the upgrade" "${l%% *}" le 1186
@@ -897,8 +931,9 @@ rec_case() {
 h2_load() {
     case "$MODE" in
     h2-wire-reality) lrun "$1" --dur 3 --down 0 --up 0 --rate 1 ;;
-    h2-wire-tls|ua-*) lrun "$1" --dur 3 --down 0 --up 0 --rate 1 && up200 ;;
-    h2-credit)       lrun "$1" --dur 5 --down 1 --up 0 --rate 0 --report 5 ;;
+    h2-ping*)        lrun "$1" --dur 3 --down 0 --up 0 --rate 6 && sleep 12 && lrun "$1" --dur 3 --down 0 --up 0 --rate 6 ;;
+    h2-wire-*|ws-wire*|upg-wire|ua-*) lrun "$1" --dur 3 --down 0 --up 0 --rate 1 && up200 ;;
+    h2-credit*)      lrun "$1" --dur 5 --down 1 --up 0 --rate 0 --report 5 ;;
     xmux-post-size)  lrun "$1" --dur 4 --down 0 --up 2 --rate 0 --report 1 ;;
     esac
 }
@@ -912,12 +947,110 @@ h2_run() {
 tap_fields() { for n in $(tap_conns "$1"); do h2t fields "$1" "$n" "$2" 2>/dev/null && return 0; done; return 1; }
 fl_names() { sed 's/: .*//' "$1" | tr '\n' ' '; }
 fl_vals() { sed -n "s/^$2: //p" "$1" | sort | tr '\n' '|'; }
+browser_ver() { grep -o -E '(Chrome/|Firefox/|curl/8\.)[0-9]+' "$1" | head -1 | grep -o '[0-9]*$' || true; }
+same_browser() {
+    bt=$(browser_ver "$1"); bx=$(browser_ver "$2")
+    [ -n "$bt" ] && [ -n "$bx" ] && [ "$bt" != "$bx" ] || return 0
+    want "browser versions, $bt here and $bx in Xray, apart" "$((bt > bx ? bt - bx : bx - bt))" le 3
+    sed -i "s/\\b$bt\\.0/VER.0/g; s/\\(sec-ch-ua: \\)[^|]*/\\1BY-VERSION/" "$1"
+    sed -i "s/\\b$bx\\.0/VER.0/g; s/\\(sec-ch-ua: \\)[^|]*/\\1BY-VERSION/" "$2"
+}
+fl_norm() {
+    sed 's/[0-9a-f]\{8\}-[0-9a-f]\{4\}-[0-9a-f]\{4\}-[0-9a-f]\{4\}-[0-9a-f]\{12\}/ID/g; s/x_padding=X*/x_padding=X/; s/^content-length: .*/content-length: N/' "$1"
+}
+wire_case() {
+    for c in t x; do
+        d="$W/tap-$MODE-$c"
+        case "$MODE.$c" in
+        *firefox*.t) cr=6160384 ;;
+        *firefox*.x) cr=12451840 ;;
+        *)           cr=0 ;;
+        esac
+        for n in $(tap_conns "$d"); do
+            same "$c connection $n, credit behind HEADERS" "$(h2t credit "$d" "$n" 2>&1)" "$cr"
+            same "$c connection $n, PINGs" "$(h2t pings "$d" "$n" 2>&1)" none
+        done
+    done
+    wt="weight=219"; case "$MODE" in *firefox*) wt="weight=21" ;; esac
+    ms="GET POST"; case "$MODE" in *reality|*-one|*grpc*) ms=POST ;; esac
+    for me in $ms; do
+        for c in t x; do
+            nm=$(tap_names "$W/tap-$MODE-$c" "$me"); same "$c $me weight" "${nm%% *}" "$wt"
+            tap_fields "$W/tap-$MODE-$c" "$me" > "$W/f-$c-$me" || { echo "run-xray: FAIL — no $me block ($c)"; XR=1; }
+            fl_norm "$W/f-$c-$me" > "$W/n-$c-$me"
+        done
+        same_browser "$W/n-t-$me" "$W/n-x-$me"
+        if [ -s "$W/n-x-$me" ] && diff "$W/n-x-$me" "$W/n-t-$me" > "$W/n-d"; then
+            echo "run-xray: the $me fields are Xray's, $(wc -l < "$W/n-t-$me"):"; sed 's/^/run-xray:   /' "$W/n-t-$me" | cut -c1-160
+        else echo "run-xray: FAIL — the $me fields are not Xray's (< Xray, > tunvless):"; sed 's/^/    /' "$W/n-d"; XR=1; fi
+    done
+}
+heads_of() {
+    for n in $(tap_conns "$1"); do
+        h2t raw "$1" "$n" > "$1/$n.raw" 2>/dev/null || continue
+        python3 -c '
+import re, sys
+b = open(sys.argv[1], "rb").read().split(b"\r\n\r\n", 1)
+if len(b) == 2:
+    print(re.sub(rb"(?i)(\nsec-websocket-key: )[A-Za-z0-9+/]{22}==", rb"\1KEY", b[0]).decode("latin1").replace("\r\n", "|"))' "$1/$n.raw"
+    done
+}
+upg_case() {
+    h2_run t || return 1
+    h2_run x || return 1
+    for c in t x; do
+        heads_of "$W/tap-$MODE-$c" > "$W/hd-$c"
+        want "$c requests" "$(wc -l < "$W/hd-$c")" ge 2
+        want "$c requests that differ" "$(sort -u "$W/hd-$c" | wc -l)" eq 1
+    done
+    same_browser "$W/hd-t" "$W/hd-x"
+    hx=$(head -1 "$W/hd-x"); printf '%s\n' "$hx" | tr '|' '\n' | sed 's/^/run-xray:   /'
+    same "tunvless request as Xray's" "$(head -1 "$W/hd-t")" "$hx"
+    case "$hx" in *"|X-Own: v1"*) ;; *) echo "run-xray: FAIL — the own header is not in the request"; XR=1 ;; esac
+    case "$hx" in *h2c*|*": close"*) echo "run-xray: FAIL — the own Upgrade or Connection left"; XR=1 ;; esac
+}
+deflate_case() {
+    bg_in "$NSS" "$W/echo-$MODE.log" python3 tests/tcp-echo.py serve "$TARGET" 9001; EPID=$!
+    for c in t x; do
+        tap_down; tap_up "$c" || return 1
+        if [ "$c" = t ]; then
+            tun_up "$BIN" t || return 1
+            ip netns exec "$NSC" timeout 60 python3 tests/tcp-echo.py both "$TARGET" 9001 5000000 || XR=1
+        else xc_up || return 1; fi
+        lrun "$c" --dur 10 --down 2 --up 1 --rate 10 --report 5 || XR=1
+        tun_down; xc_down; sleep 0.5; tap_down
+        set -- $(awk '/packed/ { k += $5; p += $7; w += $10 } END { print k + 0, p + 0, w + 0 }' "$W/tap-$MODE-$c.log")
+        echo "run-xray: $c: the relay packed $1 messages, $2 B into $3 B"
+        want "$c packed messages" "$1" ge 100
+        want "$c B in packed messages" "$2" ge 10000000
+    done
+    kill "$EPID" 2>/dev/null || true
+}
+burst() { ip netns exec "$NSC" timeout 120 python3 tests/burst.py "$@"; }
+restart_case() {
+    tun_up "$BIN" t || return 1
+    lrun a --dur 3 --down 0 --up 0 --rate 5 || XR=1
+    ip netns exec "$NSC" python3 tests/grpc-load.py --target "$TGT" --dur 12 --down 3 --up 2 --rate 5 --page-timeout 5 --stall 30 \
+        > "$W/load-$MODE-k.log" 2>&1 & LPID=$!; PIDS="$PIDS $LPID"
+    sleep 4
+    kill -9 "$XPID"; wait "$XPID" 2>/dev/null || true
+    sleep 4
+    xray_up || return 1
+    burst recover "$TARGET" 8080 30 && rr=0 || rr=1
+    want "new flows after the restart (0 is yes)" "$rr" eq 0
+    wait "$LPID" || true; LPID=""
+    sed 's/^/    /' "$W/load-$MODE-k.log"
+    want "long flows broken by the kill" "$(sed -n 's/.*long flows broke (\([0-9]*\)).*/\1/p' "$W/load-$MODE-k.log")" eq 5
+    lrun b --dur 8 --down 2 --up 2 --rate 10 --report 4 || XR=1
+    kill -0 "$SPID" 2>/dev/null || { echo "run-xray: FAIL — tunvless did not outlive the restart"; XR=1; }
+}
 ua_case() {
     for me in GET POST; do
         for c in t x; do
             tap_fields "$W/tap-$MODE-$c" "$me" > "$W/f-$c-$me" || { echo "run-xray: FAIL — no $me block ($c)"; XR=1; : > "$W/f-$c-$me"; }
             echo "run-xray: $me fields, $c:"; sed 's/^/run-xray:   /' "$W/f-$c-$me" | cut -c1-160
         done
+        same_browser "$W/f-t-$me" "$W/f-x-$me"
         same "$me names" "$(fl_names "$W/f-t-$me")" "$(fl_names "$W/f-x-$me")"
         [ -s "$W/f-x-$me" ] || { echo "run-xray: FAIL — empty $me block"; XR=1; }
         for f in user-agent accept-language priority dnt accept cache-control pragma sec-fetch-mode sec-fetch-dest sec-fetch-site sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform; do
@@ -932,7 +1065,7 @@ ua_case() {
             case "$1" in
             ua-golang) same "$me user-agent ($c)" "$u" "Go-http-client/2.0|" ;;
             ua-empty) same "$me user-agent ($c)" "$u" "" ;;
-            ua-firefox) same "$me dnt ($c)" "$d" "0|1|" ;;
+            ua-firefox) same "$me dnt ($c)" "$d" "0|" ;;
             esac
         done
     done
@@ -973,6 +1106,48 @@ xmux_case() {
         xcount t "$d" 0 0 2; set -- $CNT
         echo "run-xray: pages: $(lres t 1) ok, $(lres t 2) failed"
         want "TCP connections opened during the pages" "$4" eq "$w" ;;
+    ws-wire*|upg-wire) upg_case || return 1 ;;
+    ws-deflate) deflate_case || return 1 ;;
+    *-restart) restart_case || return 1; return $XR ;;
+    uuid-route)
+        tun_up "$BIN" t || return 1
+        lrun t --dur 5 --down 1 --up 1 --rate 5 || XR=1
+        tun_down; LUUID=$UUID; sub_write
+        tun_up "$BIN" plain || return 1
+        out=$(burst many "$TARGET" 8080 3 1 2>&1) && { echo "run-xray: FAIL — the rule let the id without the suffix through"; XR=1; }
+        echo "run-xray: without the suffix: $out"
+        want "pages without the suffix" "$(echo "$out" | sed -n 's/.*, \([0-9]*\) pages ok.*/\1/p')" eq 0
+        LUUID="$UUID%3A1f2e" ;;
+    grpc-udp)
+        bg_in "$NSS" "$W/echo-$MODE.log" python3 tests/burst.py udp-serve "$TARGET" 9000; EPID=$!
+        tun_up "$BIN" t || return 1
+        burst udp "$TARGET" 9000 6 40 || XR=1
+        lrun t --dur 5 --down 2 --up 1 --rate 0 > /dev/null 2>&1 & LPID=$!
+        sleep 1; burst udp "$TARGET" 9000 6 40 || XR=1
+        wait "$LPID" || XR=1; LPID=""
+        kill "$EPID" 2>/dev/null || true ;;
+    grpc-many)
+        tun_up "$BIN" t || return 1
+        s0=$(syns); burst many "$TARGET" 8080 100 10 || XR=1
+        want "TCP connections for 10 rounds of 100 flows" "$(($(syns) - s0))" le "${LOOPS:-2}"
+        s0=$(syns); burst many "$TARGET" 8080 400 2 || XR=1
+        want "TCP connections for 2 rounds of 400 flows" "$(($(syns) - s0))" le "${LOOPS:-2}"
+        want "connections at the end" "$(est)" le "${LOOPS:-2}" ;;
+    xmux-silent)
+        tun_up "$BIN" t || return 1
+        lrun a --dur 2 --down 0 --up 0 --rate 1 || XR=1
+        want "connections before the silence" "$(est)" ge 1
+        cps=$(ip netns exec "$NSS" ss -Htn state established "( sport = :$PORT )" | awk '{ sub(/.*:/, "", $4); printf "%s%s", s, $4; s = ", " }')
+        sleep 12
+        ip netns exec "$NSS" nft -f - <<NFT
+table inet xsilent {
+    chain in { type filter hook input priority -300; policy accept; tcp dport $PORT tcp sport { $cps } drop; }
+    chain out { type filter hook output priority -300; policy accept; tcp sport $PORT tcp dport { $cps } drop; }
+}
+NFT
+        t0=$(date +%s); burst recover "$TARGET" 8080 40 || XR=1; t1=$(date +%s)
+        ip netns exec "$NSS" nft delete table inet xsilent
+        want "seconds until new flows work" "$((t1 - t0))" le 20 ;;
     xmux-kill)
         tun_up "$BIN" t || return 1
         s0=$(syns); a0=$(wc -l < "$W/xray-access-$MODE.log")
@@ -1120,30 +1295,40 @@ NFT
         done
         want "tunvless median POST, percent of Xray's $md_x" "$((md_t * 100 / (md_x > 0 ? md_x : 1)))" ge 90
         want "tunvless p10 POST, percent of its median $md_t" "$((pt_t * 100 / (md_t > 0 ? md_t : 1)))" ge 50 ;;
-    h2-wire-reality|h2-wire-tls)
+    h2-wire-*)
         tap_down; tap_up q || return 1
         out=$(probe); tap_down
         is_ok "$out" || { echo "run-xray: FAIL — the probe through the tap: $out"; XR=1; }
         h2_run t || return 1
         h2_run x || return 1
+        TSIZE=3fe11f
+        case "$MODE" in *grpc*)
+            TSIZE=$(for n in $(tap_conns "$W/tap-$MODE-x"); do h2t afterack "$W/tap-$MODE-x" "$n"; done | grep -v none | head -1)
+            echo "run-xray: the first block of Xray's client after the ACK starts $TSIZE" ;;
+        esac
         tap_check "$W/tap-$MODE-q" "tunvless probe"
         tap_check "$W/tap-$MODE-t" tunvless headers-first
         [ "$m" != h2-wire-tls ] || want "tunvless connections with a block after the ACK" "$NA" ge 1
         tap_check "$W/tap-$MODE-x" "Xray client"
-        ms=POST; [ "$m" = h2-wire-tls ] && ms="GET POST"
-        for me in $ms; do
-            nt=$(tap_names "$W/tap-$MODE-t" "$me"); nx=$(tap_names "$W/tap-$MODE-x" "$me")
-            echo "run-xray: $me names, tunvless:    $nt"
-            echo "run-xray: $me names, Xray client: $nx"
-            [ "$nt" != none ] && [ "$nt" = "$nx" ] || { echo "run-xray: FAIL — the $me names differ"; XR=1; }
-        done
-        if [ "$m" = h2-wire-tls ]; then
-            for c in t x; do
-                case " $(tap_names "$W/tap-$MODE-$c" POST) " in *" content-length "*) ;;
-                *) echo "run-xray: FAIL — no content-length in the first POST ($c)"; XR=1 ;; esac
+        wire_case ;;
+    h2-ping*)
+        h2_run t || return 1
+        h2_run x || return 1
+        tap_check "$W/tap-$MODE-t" tunvless
+        tap_check "$W/tap-$MODE-x" "Xray client"
+        e=HEADERS:0000000000000001; [ "$FP" = chrome ] || e=none
+        for c in t x; do
+            k=0
+            for n in $(tap_conns "$W/tap-$MODE-$c"); do
+                fl=$(h2t posts "$W/tap-$MODE-$c" "$n" 2>/dev/null | wc -l)
+                echo "run-xray: $c connection $n, flows: $fl"
+                [ "$fl" -ge 2 ] || continue
+                k=$((k + 1))
+                same "$c connection $n, PINGs" "$(h2t pings "$W/tap-$MODE-$c" "$n")" "$e"
             done
-        fi ;;
-    h2-credit)
+            want "$c connections with flows on both sides of the pause" "$k" ge 1
+        done ;;
+    h2-credit*)
         h2_run t || return 1
         h2_run x || return 1
         tap_check "$W/tap-$MODE-t" tunvless
@@ -1154,6 +1339,11 @@ NFT
                 w=$(h2t wu "$W/tap-$MODE-$c" "$n" 2>&1) || { echo "run-xray: FAIL — $c connection $n: h2tap wu: $w"; XR=1; continue; }
                 set -- $w
                 pa=$((pa + $2)); l0=$((l0 + $4)); ls=$((ls + $6))
+                echo "run-xray: $c connection $n: $w"
+                [ "$m" != h2-credit-firefox ] || [ $(($2 + $6)) -eq 0 ] || {
+                    e=4194304; [ "$c" = x ] || e=2097152
+                    want "$c connection $n, the least update of a stream" "${10}" ge "$e"
+                    want "$c connection $n, the least update of the connection" "$8" ge 4194304; }
             done
             mb=$(lres "$c" 3); d=${mb:-0}; [ "$d" -gt 0 ] || d=1
             echo "run-xray: $c: ${mb:-?} MB down, pairs $pa, lone0 $l0, lonestream $ls"
@@ -1161,6 +1351,7 @@ NFT
         done
         want "tunvless connection updates per 10000 MB against Xray's $c0_x (x/1.5)" "$c0_t" ge "$((c0_x * 2 / 3))"
         want "tunvless connection updates per 10000 MB against Xray's $c0_x (x*1.5)" "$c0_t" le "$((c0_x * 3 / 2))"
+        [ "$m" != h2-credit-firefox ] || { cs_x=$((cs_x * 2)); echo "run-xray: half Xray's stream window, twice its updates"; }
         want "tunvless stream updates per 10000 MB against Xray's $cs_x (x/1.5)" "$cs_t" ge "$((cs_x * 2 / 3))"
         want "tunvless stream updates per 10000 MB against Xray's $cs_x (x*1.5)" "$cs_t" le "$((cs_x * 3 / 2))" ;;
     h2-speed)
@@ -1246,19 +1437,20 @@ def check(n, b):
         return hello(b, int(a[2]), int(a[0]), int(a[1]))
     if mode == "uncut":
         return hello(b, int(a[0]), 1, 1 << 30, True)
-    if mode == "sdalpha":
-        if a[0] == "ascii":
+    if mode == "tsalpha":
+        if a[0] == "dense":
             good = set(range(0x20, 0x7f)) | {10}
         else:
-            good = {x for x in range(256) if x & 0x90 == 0} | set(range(0x80, 0x88)) | set(range(0x10, 0x18))
+            good = {x for x in range(256) if x & 0x90 == 0 or x & 0xf8 in (0x10, 0x80) or 0x30 <= x <= 0x3c}
         rl = len(b) >= 5 and b[3] << 8 | b[4]
         if rl and 0x14 <= b[0] <= 0x17 and b[1] == 3 and b[2] <= 4 and rl <= 16640 and (
                 b[0] != 22 or len(b) >= 9 and b[5] == 1 and (b[6] << 16 | b[7] << 8 | b[8]) == rl - 4):
             return "starts with a TLS record header %s" % b[:5].hex()
-        bad = [i for i, x in enumerate(b) if x not in good]
+        m = min(len(b), 256) if a[0] == "dense" else len(b)
+        bad = [i for i, x in enumerate(b[:m]) if x not in good]
         if bad:
             return "byte %d of %d is %02x, outside the %s alphabet" % (bad[0], len(b), b[bad[0]], a[0])
-        return "ok: %d B, every byte in the %s alphabet, starts %s" % (len(b), a[0], b[:3].hex())
+        return "ok: %d B, the first %d in the %s alphabet, starts %s" % (len(b), m, a[0], b[:3].hex())
     if mode == "first":
         e, m = int(a[0]), int(a[1])
         sp = spans(n)
@@ -1382,8 +1574,8 @@ fm_drive() {
     h=$TARGET; p=8080; [ "$1" = x ] && { h=127.0.0.1; p=18080; }
     case "$MODE" in
     fm-frag-loop) fm_loop_drive "$h" "$p" ;;
-    fm-hc-vision|fm-sd-vision) [ "$1" = t ] && p=8443; fm_vis "$h:$p" ;;
-    fm-sd-pad0) up200 ;;
+    fm-hc-vision|fm-ts-vision) [ "$1" = t ] && p=8443; fm_vis "$h:$p" ;;
+    fm-ts-pad0) up200 ;;
     *) rec_drive plain "$h" "$p" first ;;
     esac
 }
@@ -1414,8 +1606,9 @@ fm_warm() {
     tap_down; tap2_down
 }
 fm_refuse() {
-    kind=${MODE#fm-refuse-}; txt="finalmask: $kind is not supported yet"; xo=ok
-    [ "$MODE" != fm-sd-badcfg ] || { kind=sudoku; txt="finalmask: sudoku: invalid sudoku ascii mode: bogus"; xo=fail; }
+    kind=${MODE#fm-refuse-}; txt="finalmask: $kind is not supported yet"; xt=""
+    [ "$kind" != badcfg ] || { txt="finalmask: tsudoku: password must be a UUID"; xt='"password" must be a UUID'; }
+    [ "$kind" != sudoku ] || { txt="finalmask: sudoku is gone since Xray 26.12.31, use tsudoku"; xt="unknown config id: sudoku"; }
     if [ -z "${FMX:-}" ]; then
         s0=$(nft_val dlcnt packets syn1)
         rm -f "$W/kin"; mkfifo "$W/kin"; : > "$W/kev"
@@ -1430,17 +1623,20 @@ fm_refuse() {
         ! is_ok "$out" || { echo "run-xray: FAIL — the probe passed on a refused link"; XR=1; }
         want "TCP connections from tunvless to $S_IP" "$(($(nft_val dlcnt packets syn1) - s0))" eq 0
     fi
+    if [ -n "$xt" ]; then
+        if xc_up > /dev/null; then echo "run-xray: FAIL — the Xray client took the config"; XR=1; fi
+        xc_down
+        grep -F "$xt" "$W/xc-$MODE.log" | head -1 | grep . || { echo "run-xray: FAIL — the Xray client log does not say '$xt'"; XR=1; }
+        return 0
+    fi
     xc_up || return 1
     O=fail; for _ in 1 2 3; do rec_drive plain 127.0.0.1 18080 first && { O=ok; break; }; sleep 1; done
     xc_down
-    same "Xray client with $kind" "$O" "$xo"
-    [ "$xo" = ok ] || if grep -F "invalid sudoku ascii mode: bogus" "$W/xc-$MODE.log" | head -1 | grep .; then
-        echo "run-xray: Xray's client failed at dial"
-    else echo "run-xray: FAIL — the Xray client log does not name the ascii mode"; XR=1; fi
+    same "Xray client with $kind" "$O" ok
 }
 fm_case() {
     XR=0; O_t=skip; O_x=skip; R2PID=""
-    case "$MODE" in fm-refuse-*|fm-sd-badcfg) fm_refuse; return $XR ;; esac
+    case "$MODE" in fm-refuse-*) fm_refuse; return $XR ;; esac
     [ "$EXPECT" = fail ] || fm_warm || return 1
     for c in t x; do
         [ "$c" = t ] && [ -n "${FMX:-}" ] && continue
@@ -1452,7 +1648,7 @@ $(dl_delta "$a" "$(dl_snap)")
 EOF
             want "$c: TCP connections to the download address $S_IP2" "$s2" gt 0
         fi
-        if [ "$MODE" = fm-sd-neg ] && [ "$c" = t ]; then
+        if [ "$MODE" = fm-ts-neg ] && [ "$c" = t ]; then
             read -r _ _ _ _ s1 _ <<EOF
 $(dl_delta "$a" "$(dl_snap)")
 EOF
@@ -1482,13 +1678,13 @@ EOF
         fm-chain-hf)       fmpy head "$d" "$HCH" && fmpy uncut "$d" 18 ;;
         fm-chain-fh)       fmpy head "$d" "$HCH" && fmpy hello "$d" 10 10 18 ;;
         fm-dl-frag)        fmpy hello "$W/tap2-$MODE-$c" 10 10 0 && fmpy uncut "$d" 0 ;;
-        fm-sd-raw|fm-sd-xhttp|fm-sd-xhttp-packet|fm-sd-ascii) fmpy sdalpha "$d" "$SDL" ;;
-        fm-chain-sf)       fmpy first "$d" 4864 100 ;;
-        fm-sd-dl-own)      fmpy sdalpha "$W/tap2-$MODE-$c" entropy ;;
+        fm-ts-raw|fm-ts-xhttp|fm-ts-xhttp-packet|fm-ts-low) fmpy tsalpha "$d" "$TSL" ;;
+        fm-chain-tf)       fmpy first "$d" 1696 100 ;;
+        fm-ts-dl-own)      fmpy tsalpha "$W/tap2-$MODE-$c" dense ;;
         *) echo "run-xray:   none" ;;
         esac || { echo "run-xray: FAIL — $c: the tap does not show the mask"; XR=1; }
     done
-    if [ "$MODE" = fm-sd-pad0 ] && [ -z "${FMX:-}" ]; then
+    if [ "$MODE" = fm-ts-pad0 ] && [ -z "${FMX:-}" ]; then
         nt=$(rec_conn "$W/tap-$MODE-t" largest) && nx=$(rec_conn "$W/tap-$MODE-x" largest) &&
             bt=$(wc -c < "$W/tap-$MODE-t/$nt.c2s") && bx=$(wc -c < "$W/tap-$MODE-x/$nx.c2s") || { bt=0; bx=1; }
         r=$(awk -v t="$bt" -v x="$bx" 'BEGIN { printf "%.3f", t / x }')
@@ -1544,7 +1740,7 @@ vxc_up() {
  "outbounds":[{"protocol":"vless","settings":{"address":"$S_IP","port":$LPORT,"id":"$UUID","encryption":"$ENC"$FJ},
    "streamSettings":{$XCNET,$CS}}]}
 JSON
-    ip netns exec "$NSC" "$XRAY" run -c "$W/xc-$MODE.json" > "$W/xc-$MODE-$1.log" 2>&1 &
+    ip netns exec "$NSC" "$XRAYC" run -c "$W/xc-$MODE.json" > "$W/xc-$MODE-$1.log" 2>&1 &
     CPID=$!; PIDS="$PIDS $CPID"
     for _ in $(seq 40); do ip netns exec "$NSC" ss -ltn 2>/dev/null | grep -q "127.0.0.1:18084 " && break; sleep 0.25; done
     ip netns exec "$NSC" ss -ltn 2>/dev/null | grep -q "127.0.0.1:18084 " || {
@@ -1639,8 +1835,8 @@ vshape_check() {
     same "$(vcn) $G commands" "$(fld "$VF" 3)" "0 2"
     same "$(vcn) $G contents" "$(fld "$VF" 1)" "$e"
     s=$(fsum "$VF")
-    if [ "$MODE" = fm-sd-vision-up ]; then
-        fmpy sdalpha "$W/tap-$MODE-$C-$G" entropy || { echo "run-xray: FAIL — $(vcn) $G: the tap does not show the mask"; XR=1; }
+    if [ "$MODE" = fm-ts-vision-up ]; then
+        fmpy tsalpha "$W/tap-$MODE-$C-$G" dense || { echo "run-xray: FAIL — $(vcn) $G: the tap does not show the mask"; XR=1; }
         [ "$C" != t ] || want "tunvless traces the client switch" "$(grep -c 'client switched to direct copy' "$W/tun-$MODE-$G.log")" ge 1
     else vtail "$s"; fi
     want "$(vcn) $G origin bytes after S" "$(($(wc -c < "$VOC") - s))" ge 1000000
@@ -1688,7 +1884,7 @@ v_case() {
             want "$(vcn) frames with command 2" "$(fld "$VF" 3 | tr ' ' '\n' | grep -c '^2$')" eq 0 ;;
         vis-up-shapes)
             for m in split joined nocss; do VP=8443; vgo "$m" dshape "$m" || return 1; vshape_check; done ;;
-        fm-frag-vision-up|fm-hc-vision-up|fm-sd-vision-up)
+        fm-frag-vision-up|fm-hc-vision-up|fm-ts-vision-up)
             VP=8443; vgo split dshape split || return 1; vshape_check ;;
         vis-plain-end)
             VP=8080; VPROBE=1 vgo plain ddrive plain 8080 0 1000 10 50 || return 1
@@ -1750,7 +1946,7 @@ v_case() {
     done
     [ -z "${FMX:-}" ] || return $XR
     case "$MODE" in
-    vis-up-shapes|fm-frag-vision-up|fm-hc-vision-up|fm-sd-vision-up)
+    vis-up-shapes|fm-frag-vision-up|fm-hc-vision-up|fm-ts-vision-up)
         ms="split"; [ "$MODE" = vis-up-shapes ] && ms="split joined nocss"
         for m in $ms; do
             eval "a=\$SK_t_$m b=\$SK_x_$m c=\$SC_t_$m d=\$SC_x_$m"
@@ -1789,7 +1985,7 @@ for MODE in $CASES; do
         echo "run-xray: case $MODE — SKIPPED (no TUNVLESS_BASE binary; not passed)"
         SKIPPED="$SKIPPED $MODE"; continue
     fi
-    case "$MODE" in h1-tls-*|h2-*|rec-*|ua-*|xmux-post-size)
+    case "$MODE" in h1-tls-*|h2-*|rec-*|ua-*|ws-wire*|upg-wire|xmux-post-size)
         if [ ! -x "${H2TAP:-}" ]; then
             echo "run-xray: case $MODE — SKIPPED (no H2TAP binary; not passed)"
             SKIPPED="$SKIPPED $MODE"; continue
@@ -1803,13 +1999,13 @@ for MODE in $CASES; do
         echo "run-xray: case $MODE — SKIPPED (no TUNVLESS_BASE binary; not passed)"
         SKIPPED="$SKIPPED $MODE"; continue
     fi
-    case "$MODE" in xmux-*|kernel6)
+    case "$MODE" in xmux-*|kernel6|grpc-many)
         if [ -z "$DLNFT" ]; then
             echo "run-xray: case $MODE — SKIPPED (no nft counters in the server namespace; not passed)"
             SKIPPED="$SKIPPED $MODE"; continue
         fi ;;
     esac
-    case "$MODE" in fm-refuse-*|fm-sd-badcfg)
+    case "$MODE" in fm-refuse-*)
         if [ -z "$DLNFT" ]; then
             echo "run-xray: case $MODE — SKIPPED (no nft counters in the server namespace; not passed)"
             SKIPPED="$SKIPPED $MODE"; continue
@@ -1852,14 +2048,11 @@ for MODE in $CASES; do
     cat > "$W/xray.json" <<JSON
 {"log":{"loglevel":"$SLOG","access":"$W/xray-access-$MODE.log"},
  "inbounds":[$INB],
- "outbounds":[{"protocol":"freedom","tag":"direct","settings":{"finalRules":[$FR]}}]}
+ "outbounds":[$OUT0{"protocol":"freedom","tag":"direct","settings":{"finalRules":[$FR]}}]$RULES}
 JSON
-    ip netns exec "$NSS" "$XRAY" run -c "$W/xray.json" > "$W/xray-$MODE.log" 2>&1 &
-    XPID=$!; PIDS="$PIDS $XPID"
-    for _ in $(seq 40); do ip netns exec "$NSS" ss -ltn 2>/dev/null | grep -q ":$IPORT " && break; sleep 0.25; done
-    ip netns exec "$NSS" ss -ltn 2>/dev/null | grep -q ":$IPORT " || { echo "run-xray: Xray did not start:"; tail -5 "$W/xray-$MODE.log"; exit 1; }
+    xray_up || exit 1
     [ -z "$DL" ] || D0=$(dl_snap)
-    RPID=""; [ -z "$KEYLOG$H1TAP" ] || tap_up p || { FAIL=1; kill "$XPID" 2>/dev/null || true; continue; }
+    RPID=""; [ -z "$KEYLOG$H1TAP$DEFLATE" ] || tap_up p || { FAIL=1; kill "$XPID" 2>/dev/null || true; continue; }
     [ -z "$NGX" ] || ngx_up || { FAIL=1; kill "$XPID" 2>/dev/null || true; continue; }
 
     sub_write
@@ -1929,7 +2122,7 @@ EOF
         if [ "$rc" -ne 0 ]; then FAIL=1; echo "run-xray: case $MODE — FAIL"; else echo "run-xray: case $MODE — ok"; fi
         continue ;;
     esac
-    case "$MODE" in xmux-*|h2-*|rec-*|vis-*|ua-*|kernel6)
+    case "$MODE" in xmux-*|h2-*|rec-*|vis-*|ua-*|kernel6|ws-wire*|upg-wire|ws-deflate|uuid-route|grpc-udp|grpc-many|*-restart)
         SPID=""; CPID=""; LPID=""
         rc=0; xmux_case "$MODE" || rc=1
         tun_down; xc_down; tap_down

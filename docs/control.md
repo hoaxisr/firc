@@ -195,9 +195,14 @@ anything else is unusable. HOST: a name, an IPv4 address or `[IPv6]`.
 | `encryption` | `none` or a VLESS encryption value | `none` | bad: unusable |
 | `path` | ws, httpupgrade, xhttp path; a missing leading `/` is added | `/` | 127 bytes; ws, httpupgrade: a control byte, `#`, a leading `//`, a `:` before the first `/`, (ws) a bad `%XX`: unusable; `?ed=N` is taken out as early data |
 | `host` | ws, httpupgrade: the Host header; xhttp: `:authority`; gRPC ignores it | `sni`, else the address | 127 bytes |
-| `serviceName` | gRPC path `/NAME/Tun` (`/NAME/TunMulti` with `mode=multi`); starting with `/`: the whole path | empty: `//Tun` | 63 bytes |
+| `authority` | gRPC: `:authority` | `tls`: `sni`; without REALITY a domain HOST; else HOST:PORT | 127 bytes; a blank or a control byte: unusable |
+| `serviceName` | gRPC path `/NAME/Tun` (`/NAME/TunMulti` with `mode=multi`); starting with `/`: the whole path, its last part `NAME` or `NAME\|MULTINAME`; what a path cannot hold is sent as `%XX` | empty: `//Tun` | 63 bytes |
 | `mode` | gRPC: `multi`, else gun; xhttp: `auto`, `stream-one`, `stream-up`, `packet-up` | gun; xhttp `auto` | another xhttp mode: unusable |
-| `headers` | ws, httpupgrade, xhttp: `Name: value` lines, each ended by `\n`, one space after the colon | none | values under 192 bytes; `Host`, (ws) `Upgrade`, `Connection`, `Sec-WebSocket-*`, a bad line: unusable; tcp, grpc ignore it |
+| `headers` | ws, httpupgrade, xhttp, gRPC: `Name: value` lines, each ended by `\n`, one space after the colon | none | values under 192 bytes; `Host`, a bad line: unusable; gRPC sends only `User-Agent` (`chrome`, `firefox`, `edge`, `safari`, `curl`, `golang` name a look); tcp ignores it |
+| `idle_timeout` | gRPC: seconds of silence before a PING | no PING | 10 at least |
+| `health_check_timeout` | gRPC: seconds to wait for the answer to a PING; alone it sets `idle_timeout=10` | 15 | |
+| `permit_without_stream` | gRPC: `1`, `true`, `yes`; alone it sets `idle_timeout=10` | off | |
+| `initial_windows_size` | gRPC: the stream window in bytes | the browser's | 65535 and less: the default |
 | `headerType` | `http` | none | with `tcp`: unusable |
 | `extra` | xhttp: Xray's xhttp settings as JSON; unknown keys ignored | | unusable values: unusable |
 | `pcs` | `tls`: certificate pins | | 16 |

@@ -1129,7 +1129,79 @@ static void t_tr_nodes(void) {
     check_n("tr nodes: no block, no dl", 1, t.dl == NULL);
 }
 
+static const char *gr_shown(const struct vless_node *n) {
+    static char b[512];
+    snprintf(b, sizeof b, "%s|%s|%s|%s|%u %u %u", n->service, n->mode, n->http_host, n->headers, n->grpc_ping, n->grpc_wait,
+             n->grpc_win);
+    return b;
+}
+
+static const char *gr_xray(const char *stream) {
+    static struct vless_node out[4];
+    static struct vless_sub_stats st;
+    char js[2048];
+    snprintf(js, sizeof js,
+             "{\"outbounds\":[{\"protocol\":\"vless\",\"tag\":\"j\",\"settings\":{\"vnext\":[{\"address\":\"example.org\","
+             "\"port\":443,\"users\":[{\"id\":\"" XHU "\"}]}]},\"streamSettings\":{%s}}]}", stream);
+    memset(&st, 0, sizeof st);
+    size_t n = vless_parse_sub(js, out, 4, &st);
+    return n ? gr_shown(&out[0]) : xhx_reason(n, &st);
+}
+
+#define GR_X(o) "\"network\":\"grpc\",\"grpcSettings\":{\"serviceName\":\"s\"" o "}"
+
+static const char *gr_agent(int n) {
+    static char b[512];
+    snprintf(b, sizeof b, "\"network\":\"grpc\",\"grpcSettings\":{\"user_agent\":\"%0*d\"}", n, 0);
+    return b;
+}
+
+static void t_grpc_options_from_xray(void) {
+    check("grpc xray: nothing set", "s||||0 0 0", gr_xray(GR_X("")));
+    check("grpc xray: every option", "s|multi|a.example|User-Agent: agent/1 (x)\n|30 7 100000",
+          gr_xray(GR_X(",\"authority\":\"a.example\",\"multiMode\":true,\"user_agent\":\"agent/1 (x)\",\"idle_timeout\":30,"
+                       "\"health_check_timeout\":7,\"permit_without_stream\":true,\"initial_windows_size\":100000")));
+    check("grpc xray: settings before the network", "s|multi|a||0 0 0",
+          gr_xray("\"grpcSettings\":{\"multiMode\":true,\"serviceName\":\"s\",\"authority\":\"a\"},\"network\":\"grpc\""));
+    check("grpc xray: idle_timeout below 10", "s||||10 0 0", gr_xray(GR_X(",\"idle_timeout\":3")));
+    check("grpc xray: health_check_timeout alone pings", "s||||10 4 0", gr_xray(GR_X(",\"health_check_timeout\":4")));
+    check("grpc xray: permit_without_stream alone pings", "s||||10 0 0", gr_xray(GR_X(",\"permit_without_stream\":true")));
+    check("grpc xray: permit_without_stream false", "s||||0 0 0", gr_xray(GR_X(",\"permit_without_stream\":false")));
+    check("grpc xray: negative numbers", "s||||0 0 0",
+          gr_xray(GR_X(",\"idle_timeout\":-5,\"health_check_timeout\":-1,\"initial_windows_size\":-1")));
+    check("grpc xray: a window of 65535 is the default", "s||||0 0 0", gr_xray(GR_X(",\"initial_windows_size\":65535")));
+    check("grpc xray: a window of 65536 is not", "s||||0 0 65536", gr_xray(GR_X(",\"initial_windows_size\":65536")));
+    check("grpc xray: a user agent with a line break", "invalid headers for grpc", gr_xray(GR_X(",\"user_agent\":\"a\\nb\"")));
+    check_n("grpc xray: a user agent of 178 bytes", 3 + 12 + 178 + 1 + 6, (long)strlen(gr_xray(gr_agent(178))));
+    check("grpc xray: of 179 does not fit", "invalid headers for grpc", gr_xray(gr_agent(179)));
+    check("grpc xray: an authority with a blank", "invalid host for grpc", gr_xray(GR_X(",\"authority\":\"a b\"")));
+    check("grpc xray: another network takes none of it", "s||||0 0 0",
+          gr_xray("\"network\":\"tcp\",\"grpcSettings\":{\"serviceName\":\"s\",\"multiMode\":true,\"authority\":\"a\"}"));
+}
+
+static const char *gr_link(const char *query) {
+    static struct vless_node n;
+    char url[1024];
+    snprintf(url, sizeof url, "vless://" XHU "@example.org:443?type=grpc&security=none&serviceName=s%s#g", query);
+    return vless_parse_url(url, &n) ? n.skip_reason : gr_shown(&n);
+}
+
+static void t_grpc_options_from_a_link(void) {
+    check("grpc link: authority, not host", "s|multi|a.example||0 0 0", gr_link("&mode=multi&host=h.example&authority=a.example"));
+    check("grpc link: authority before host", "s|multi|a.example||0 0 0", gr_link("&authority=a.example&host=h.example&mode=multi"));
+    check("grpc link: host alone names nothing", "s||||0 0 0", gr_link("&host=h.example"));
+    check("grpc link: the numbers", "s||||30 7 100000",
+          gr_link("&idle_timeout=30&health_check_timeout=7&initial_windows_size=100000&permit_without_stream=1"));
+    check("grpc link: permit_without_stream alone", "s||||10 0 0", gr_link("&permit_without_stream=true"));
+    check("grpc link: permit_without_stream off", "s||||0 0 0", gr_link("&permit_without_stream=0"));
+    check("grpc link: a number that is none", "s||||0 0 0", gr_link("&idle_timeout=abc"));
+    check("grpc link: a header line of no name", "invalid headers for grpc", gr_link("&headers=bad"));
+    check("grpc link: an authority with a blank", "invalid host for grpc", gr_link("&authority=a%20b"));
+}
+
 static void t_dl_all(void) {
+    t_grpc_options_from_xray();
+    t_grpc_options_from_a_link();
     t_intern_node_hook();
     t_dl_link_extra();
     t_h2_params_read_as_xray_reads_them();
@@ -1245,7 +1317,8 @@ static void t_xmux_all(void) {
 
 #define FM_FRAG "{\"tcp\":[{\"type\":\"fragment\",\"settings\":{\"packets\":\"tlshello\",\"length\":\"10-20\"}}]}"
 #define FM_FRAG_WS "{ \"tcp\" : [ { \"type\" : \"fragment\" ,\n \"settings\" : { \"packets\" : \"tlshello\" , \"length\" : \"10-20\" } } ] }"
-#define FM_SUDOKU "{\"tcp\":[{\"type\":\"sudoku\",\"settings\":{\"ascii\":\"bogus\"}}]}"
+#define FM_TSUDOKU "{\"tcp\":[{\"type\":\"tsudoku\",\"settings\":{\"password\":\"bogus\"}}]}"
+#define FM_SUDOKU "{\"tcp\":[{\"type\":\"sudoku\",\"settings\":{\"password\":\"p\"}}]}"
 #define FM_XMC "{\"tcp\":[{\"type\":\"xmc\",\"settings\":{}}]}"
 #define FM_FILTER "{\"tcp\":[{\"type\":\"filter\",\"settings\":{\"allowedSourceIPs\":[\"10.0.0.1\"]}}]}"
 #define FM_HC "{\"tcp\":[{\"type\":\"header-custom\",\"settings\":{\"clients\":[[{\"packet\":\"GET / HTTP/1.1\\r\\n\\r\\n\",\"type\":\"str\"}]]}}]}"
@@ -1305,8 +1378,10 @@ static void t_fm_link(void) {
     check_n("fm link: spaced usable", 0, fm_link(&n, "type=tcp&security=tls&sni=h.example&fm=%s", fm_pct(FM_FRAG_WS)));
     check("fm link: spaced compacted", FM_FRAG, fm_of(&n));
     check_n("fm link: spaced interned once", 1, n.fm == first);
+    check_n("fm link: tsudoku skipped", 1, fm_link(&n, "type=tcp&security=tls&sni=h.example&fm=%s", fm_pct(FM_TSUDOKU)));
+    check("fm link: tsudoku reason", "finalmask: tsudoku: password must be a UUID", n.skip_reason);
     check_n("fm link: sudoku skipped", 1, fm_link(&n, "type=tcp&security=tls&sni=h.example&fm=%s", fm_pct(FM_SUDOKU)));
-    check("fm link: sudoku reason", "finalmask: sudoku: invalid sudoku ascii mode: bogus", n.skip_reason);
+    check("fm link: sudoku reason", "finalmask: sudoku is gone since Xray 26.12.31, use tsudoku", n.skip_reason);
     check_n("fm link: %7B skipped", 1, fm_link(&n, "type=tcp&security=tls&sni=h.example&fm=%%7B"));
     check("fm link: %7B reason", "finalmask: does not parse", n.skip_reason);
     check_n("fm link: empty tcp usable", 0, fm_link(&n, "type=tcp&security=tls&sni=h.example&fm=%s", fm_pct("{\"tcp\":[]}")));
@@ -1316,7 +1391,7 @@ static void t_fm_link(void) {
     check_n("fm link: no fm, no mask", 0, fm_link(&n, "type=tcp&security=tls&sni=h.example"));
     check("fm link: no fm carries nothing", "(null)", fm_of(&n));
     check_n("fm link: bad then good, last wins", 0,
-            fm_link(&n, "type=tcp&security=tls&sni=h.example&fm=%s&fm=%s", fm_pct(FM_SUDOKU), fm_pct(FM_FRAG)));
+            fm_link(&n, "type=tcp&security=tls&sni=h.example&fm=%s&fm=%s", fm_pct(FM_TSUDOKU), fm_pct(FM_FRAG)));
     check("fm link: bad then good, the good mask", FM_FRAG, fm_of(&n));
     check("fm link: bad then good, no stale reason", "", n.skip_reason);
     check_n("fm link: good then bad, last wins", 1,
@@ -1336,19 +1411,19 @@ static void t_fm_xray_json(void) {
     check("fm xray: before network, carried", FM_FRAG, fm_of(&g_dl_last));
     check("fm xray: string value", "finalmask: invalid finalmask",
           fm_xray("\"network\":\"tcp\",\"finalmask\":\"x\""));
-    check("fm xray: finalMask key", "finalmask: sudoku: invalid sudoku ascii mode: bogus",
-          fm_xray("\"network\":\"tcp\",\"finalMask\":" FM_SUDOKU));
-    check("fm xray: FINALMASK key", "finalmask: sudoku: invalid sudoku ascii mode: bogus",
-          fm_xray("\"network\":\"tcp\",\"FINALMASK\":" FM_SUDOKU));
+    check("fm xray: finalMask key", "finalmask: tsudoku: password must be a UUID",
+          fm_xray("\"network\":\"tcp\",\"finalMask\":" FM_TSUDOKU));
+    check("fm xray: FINALMASK key", "finalmask: tsudoku: password must be a UUID",
+          fm_xray("\"network\":\"tcp\",\"FINALMASK\":" FM_TSUDOKU));
     check("fm xray: FinalMask key carried", "(usable)", fm_xray("\"network\":\"tcp\",\"FinalMask\":" FM_FRAG));
     check("fm xray: FinalMask key, mask", FM_FRAG, fm_of(&g_dl_last));
-    check("fm xray: block finalMask key", "downloadSettings: finalmask: sudoku: invalid sudoku ascii mode: bogus",
+    check("fm xray: block finalMask key", "downloadSettings: finalmask: tsudoku: password must be a UUID",
           fm_xray("\"network\":\"xhttp\",\"xhttpSettings\":{\"path\":\"/x\",\"downloadSettings\":{\"address\":"
-                  "\"d.example\",\"port\":443,\"network\":\"xhttp\",\"finalMask\":" FM_SUDOKU "}}"));
+                  "\"d.example\",\"port\":443,\"network\":\"xhttp\",\"finalMask\":" FM_TSUDOKU "}}"));
 }
 
 static void t_fm_dl(void) {
-    static const char *const blocks[3] = { DL_FM("{}"), DL_FM(FM_FRAG), DL_FM(FM_SUDOKU) };
+    static const char *const blocks[3] = { DL_FM("{}"), DL_FM(FM_FRAG), DL_FM(FM_TSUDOKU) };
     struct vless_node n;
     char js[1024], name[96];
     /* catches: the download block inheriting the main mask */
@@ -1382,8 +1457,8 @@ static void t_fm_dl(void) {
                 snprintf(name, sizeof name, "fm dl %s: fragment on the block", pn[path]);
                 check(name, FM_FRAG, fm_of(d[1]));
             } else {
-                snprintf(name, sizeof name, "fm dl %s: sudoku refused", pn[path]);
-                check(name, "downloadSettings: finalmask: sudoku: invalid sudoku ascii mode: bogus", why[2]);
+                snprintf(name, sizeof name, "fm dl %s: tsudoku refused", pn[path]);
+                check(name, "downloadSettings: finalmask: tsudoku: password must be a UUID", why[2]);
             }
         }
     }
@@ -1432,9 +1507,9 @@ static void fm_own_case(const char *what, const char *main, const char *block, c
 
 static void t_fm_reason_own_node(void) {
     /* catches: a shared reason buffer overwritten by the other node */
-    fm_own_case("both bad", FM_SUDOKU, FM_XMC, "finalmask: sudoku: invalid sudoku ascii mode: bogus",
+    fm_own_case("both bad", FM_TSUDOKU, FM_XMC, "finalmask: tsudoku: password must be a UUID",
                 "finalmask: xmc is not supported yet");
-    fm_own_case("main bad", FM_SUDOKU, FM_FRAG, "finalmask: sudoku: invalid sudoku ascii mode: bogus", "");
+    fm_own_case("main bad", FM_TSUDOKU, FM_FRAG, "finalmask: tsudoku: password must be a UUID", "");
     fm_own_case("block bad", FM_FRAG, FM_XMC, "downloadSettings: finalmask: xmc is not supported yet",
                 "finalmask: xmc is not supported yet");
 }
@@ -1446,12 +1521,12 @@ static void t_fm_clash_singbox(void) {
     /* catches: a stray key read as finalmask */
     memset(&st, 0, sizeof st);
     got = vless_parse_sub("{\"outbounds\":[{\"type\":\"vless\",\"tag\":\"s\",\"server\":\"h.example\",\"server_port\":443,"
-                          "\"uuid\":\"" XHU "\",\"finalmask\":" FM_SUDOKU ",\"fm\":" FM_XMC "}]}", out, 4, &st);
+                          "\"uuid\":\"" XHU "\",\"finalmask\":" FM_TSUDOKU ",\"fm\":" FM_XMC "}]}", out, 4, &st);
     check_n("fm sing-box: usable", 1, (long)got);
     check("fm sing-box: no mask", "(null)", got ? fm_of(&out[0]) : "");
     memset(&st, 0, sizeof st);
     got = vless_parse_sub("proxies:\n  - name: c\n    type: vless\n    server: h.example\n    port: 443\n"
-                          "    uuid: " XHU "\n    fm: '" FM_SUDOKU "'\n    finalmask: '" FM_XMC "'\n", out, 4, &st);
+                          "    uuid: " XHU "\n    fm: '" FM_TSUDOKU "'\n    finalmask: '" FM_XMC "'\n", out, 4, &st);
     check_n("fm clash: usable", 1, (long)got);
     check("fm clash: no mask", "(null)", got ? fm_of(&out[0]) : "");
 }
@@ -1470,24 +1545,23 @@ static void t_fm_full(void) {
     sl_intern_reset();
 }
 
-static void t_fm_sudoku_per_list(void) {
-    static const char sd[] = "{\"tcp\":[{\"type\":\"sudoku\",\"settings\":{\"password\":\"p\"}}]}";
-    static const char two[] = "{\"tcp\":[{\"type\":\"sudoku\"},{\"type\":\"sudoku\"}]}";
+static void t_fm_tsudoku_per_list(void) {
+    static const char ts[] = "{\"tcp\":[{\"type\":\"tsudoku\",\"settings\":{\"password\":\"00010203-0405-0607-0809-0a0b0c0d0e0f\"}}]}";
+    static const char two[] = "{\"tcp\":[{\"type\":\"tsudoku\",\"settings\":{\"password\":\"00010203-0405-0607-0809-0a0b0c0d0e0f\"}},{\"type\":\"tsudoku\"}]}";
     struct vless_node n;
     static char q[16384], blk[1024];
-    /* catches: stacked sudoku accepted (Vision's room closes for good), or the check counted across main and block */
-    snprintf(blk, sizeof blk, "{\"downloadSettings\":" DL_FM("%s") "}", sd);
-    snprintf(q, sizeof q, FM_MAIN_Q "&fm=%s&extra=%s", fm_pct(sd), fm_pct(blk));
-    check("fm sudoku link: main and block usable", "(usable)", fm_link(&n, "%s", q) ? n.skip_reason : "(usable)");
-    check("fm sudoku link: main carried", sd, fm_of(&n));
-    check("fm sudoku link: block carried", sd, fm_of(dl_of(&n)));
+    snprintf(blk, sizeof blk, "{\"downloadSettings\":" DL_FM("%s") "}", ts);
+    snprintf(q, sizeof q, FM_MAIN_Q "&fm=%s&extra=%s", fm_pct(ts), fm_pct(blk));
+    check("fm tsudoku link: main and block usable", "(usable)", fm_link(&n, "%s", q) ? n.skip_reason : "(usable)");
+    check("fm tsudoku link: main carried", ts, fm_of(&n));
+    check("fm tsudoku link: block carried", ts, fm_of(dl_of(&n)));
     snprintf(q, sizeof q, "\"network\":\"xhttp\",\"finalmask\":%s,\"xhttpSettings\":{\"path\":\"/x\","
-             "\"downloadSettings\":" DL_FM("%s") "}", sd, sd);
-    check("fm sudoku xray: main and block usable", "(usable)", fm_xray(q));
-    check("fm sudoku xray: main carried", sd, fm_of(&g_dl_last));
-    check("fm sudoku xray: block carried", sd, fm_of(dl_of(&g_dl_last)));
+             "\"downloadSettings\":" DL_FM("%s") "}", ts, ts);
+    check("fm tsudoku xray: main and block usable", "(usable)", fm_xray(q));
+    check("fm tsudoku xray: main carried", ts, fm_of(&g_dl_last));
+    check("fm tsudoku xray: block carried", ts, fm_of(dl_of(&g_dl_last)));
     snprintf(q, sizeof q, "\"network\":\"tcp\",\"finalmask\":%s", two);
-    check("fm sudoku xray: two in one list", "finalmask: sudoku: more than one sudoku mask is not supported", fm_xray(q));
+    check("fm tsudoku xray: two in one list", "finalmask: tsudoku: more than one tsudoku mask is not supported", fm_xray(q));
 }
 
 static void t_fm_all(void) {
@@ -1497,7 +1571,7 @@ static void t_fm_all(void) {
     t_fm_dl();
     t_fm_reason_own_node();
     t_fm_clash_singbox();
-    t_fm_sudoku_per_list();
+    t_fm_tsudoku_per_list();
 }
 
 #define HY2_RANGES8 "60000-60001,60002-60003,60004-60005,60006-60007,60008-60009,60010-60011,60012-60013,60014-60015"
@@ -3858,7 +3932,7 @@ int main(void) {
         check("httpupgrade Host header: reason", "invalid headers for httpupgrade", st.reasons_n ? st.reasons[0].reason : "");
         n = vless_parse_sub(XO("{\"network\":\"ws\",\"wsSettings\":{\"headers\":{\"Upgrade\":\"x\"}}}"),
                             nodes, 4, &st);
-        check_n("ws config with Upgrade in headers: skipped", 0, (long)n);
+        check_n("ws config with Upgrade in headers: usable", 1, (long)n);
         /* sing-box and Clash headers get the same checks: a raw line break in a value would
          * add a header of its own to the request. */
         n = vless_parse_sub("{\"outbounds\":[{\"type\":\"vless\",\"tag\":\"sb\",\"server\":\"h\","

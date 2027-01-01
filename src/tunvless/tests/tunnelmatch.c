@@ -190,7 +190,7 @@ int transport_write(struct transport *c, const unsigned char *d, size_t n) {
         g_send_sz[g_send_szn++] = n;
     }
     if (g_grpc_win >= 0) {
-        long cost = (long)n + 6 + (n < 128 ? 1 : n < 16384 ? 2 : 3);
+        long cost = (long)n + ((long)n + 8191) / 8192 * 8;
         if (cost > g_grpc_win) return H2_EWINDOW;
         g_grpc_win -= cost;
     }
@@ -243,7 +243,7 @@ static int g_held_on;
 int transport_has_data(const struct transport *c) { (void)c; return g_held_on && g_recv_n > 0; }
 long transport_room(struct transport *c) {
     (void)c;
-    if (g_grpc_win >= 0) return g_grpc_win > 9 ? g_grpc_win - 9 : 0;
+    if (g_grpc_win >= 0) return g_grpc_win / 8200 * 8192 + (g_grpc_win % 8200 > 8 ? g_grpc_win % 8200 - 8 : 0);
     return g_room;
 }
 void transport_close(struct transport *c) {
@@ -251,7 +251,6 @@ void transport_close(struct transport *c) {
         close(c->link.fd);
     c->link.fd = -1;
 }
-void transport_moved(struct transport *c) { (void)c; }
 void transport_set_loop(struct transport *c) { (void)c; }
 static int g_full, g_mask = 1, g_tail;
 int transport_full(const struct transport *c, int udp) { (void)c; return g_full >> !!udp & 1; }
@@ -2065,7 +2064,6 @@ static void t_vision_filter_down_xudp(void) {
 }
 
 static void t_up_cut_grpc_room(void) {
-    /* catches: a gather sized to the gRPC room refused in part once each piece is a message of its own */
     up_stream_fill();
     struct conn *c = up_open();
     if (!c) { check(0, "up cut gRPC: test connection did not open"); up_close(NULL); return; }
@@ -2088,7 +2086,7 @@ static void t_up_cut_grpc_room(void) {
     up_flush(&g_tun);
     check(room > 8192 && got == (uint32_t)room && g_send_szn == 2 && g_send_sz[0] == 8192 &&
               g_send_sz[1] == (size_t)room - 8192 && c->client_seq == seq + got &&
-              !memcmp(g_wire, g_up_stream, got),
+              !memcmp(g_wire, g_up_stream, got) && !g_grpc_win,
           "up cut gRPC: a gather of the whole room goes as two messages, all taken");
     vs->t.fr = NULL;
     up_close(c);
@@ -2169,24 +2167,19 @@ static void t_first_write_room_edge(void) {
 }
 
 static void t_first_write_room_grpc(void) {
-    /* catches: the first write's room on gRPC checked without the second message's overhead, so half a request goes out */
     up_stream_fill();
     struct conn *c = first_open("");
     if (!c) { check(0, "first write room gRPC: test connection did not open"); up_close(NULL); return; }
     struct vl_sess *vs = SESS(c);
     vs->t.fr = &tr_grpc;
-    g_grpc_win = 9 + 8218;
+    g_grpc_win = 8200 + 26 + 7;
     int sr = upstream_send(c, g_up_stream, 8192);
     check(sr == SEND_AGAIN && g_send_szn == 0 && !vs->header_sent,
-          "first write room gRPC: room 8218 for 8218 in two messages refuses with no write");
-    g_grpc_win = 9 + 8218 + 8;
+          "first write room gRPC: a window one byte short of two messages refuses with no write");
+    g_grpc_win = 8200 + 26 + 8;
     sr = upstream_send(c, g_up_stream, 8192);
-    check(sr == SEND_AGAIN && g_send_szn == 0 && !vs->header_sent,
-          "first write room gRPC: room 8226 refuses with no write");
-    g_grpc_win = 9 + 8218 + 9;
-    sr = upstream_send(c, g_up_stream, 8192);
-    check(sr == SEND_OK && g_send_szn == 2 && g_send_sz[0] == 8192 && g_send_sz[1] == 26 && vs->header_sent,
-          "first write room gRPC: room 8227 gives 8192, 26");
+    check(sr == SEND_OK && g_send_szn == 2 && g_send_sz[0] == 8192 && g_send_sz[1] == 26 && vs->header_sent && !g_grpc_win,
+          "first write room gRPC: a window of exactly two messages takes 8192, 26");
     vs->t.fr = NULL;
     up_close(c);
 }

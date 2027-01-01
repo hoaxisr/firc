@@ -2981,7 +2981,7 @@ definitions:
         type: string
       obfs:
         description: 'Hysteria2 obfuscation type, or the finalmask types joined by ", "'
-        example: fragment, sudoku
+        example: fragment, tsudoku
         type: string
       path:
         description: 'Without its query; any part that holds the node''s uuid or password reads •••, as in every field here'

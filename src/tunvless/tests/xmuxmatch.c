@@ -452,7 +452,7 @@ unsigned tr_xmux_awake(void);
 struct pc {
     int fd, eof, rst, pre, kill, pings, mcs_sent, ep, wu0;
     uint32_t wu0_first, pad_sid;
-    int noread;
+    int noread, mute;
     long wu0_sum, wus_sum, pad_left, pad_sent, upb;
     uint64_t uph;
     uint32_t sid[PS_MAX], rsid[PS_MAX], rcode[PS_MAX];
@@ -661,10 +661,14 @@ static void p_frames(struct pc *c) {
         uint32_t sid = p_be32(h + 5) & 0x7fffffffu;
         const unsigned char *body = h + 9;
         if (c->ordn + 16 < sizeof c->ord) {
-            char tag = type == 4 ? ((flags & 1) ? 'A' : 'S') : type == 8 ? 'W' : type == 1 ? 'H' : '?';
+            char tag = type == 4 ? ((flags & 1) ? 'A' : 'S') : type == 8 ? 'W' : type == 1 ? 'H' : type == 6 ? 'P' : type ? '?' : 'D';
             int w = type == 4 ? snprintf(c->ord + c->ordn, sizeof c->ord - c->ordn, "%c ", tag)
                               : snprintf(c->ord + c->ordn, sizeof c->ord - c->ordn, "%c%u ", tag, (unsigned)sid);
             if (w > 0) c->ordn += (size_t)w;
+        }
+        if (c->mute) {
+            i += 9 + len;
+            continue;
         }
         if (type == 0 && c->dln + 16 < sizeof c->dl) {
             int w = snprintf(c->dl + c->dln, sizeof c->dl - c->dln, "%u:%u ", (unsigned)len, flags);
@@ -1038,10 +1042,10 @@ static uint64_t p_sess_hash(int ci, const char *key, long *bytes) {
     return h;
 }
 
-static int p_ord_starts(int ci, const char *want) {
+static int p_ord_next(int ci, int at, const char *want) {
     pthread_mutex_lock(&g_p.mu);
-    int ok = ci < g_p.n && !strncmp(g_p.c[ci].ord, want, strlen(want));
-    if (!ok && ci < g_p.n) printf("     order: \"%s\"\n", g_p.c[ci].ord);
+    int ok = ci < g_p.n && g_p.c[ci].ordn >= (size_t)at && !strncmp(g_p.c[ci].ord + at, want, strlen(want));
+    if (!ok && ci < g_p.n) printf("     order from %d: \"%s\"\n", at, g_p.c[ci].ord);
     pthread_mutex_unlock(&g_p.mu);
     return ok;
 }
@@ -1051,6 +1055,20 @@ static int p_ord_len(int ci) {
     int n = ci < g_p.n ? (int)g_p.c[ci].ordn : 0;
     pthread_mutex_unlock(&g_p.mu);
     return n;
+}
+
+static int p_ord_from(int ci, int at, const char *want) {
+    pthread_mutex_lock(&g_p.mu);
+    int ok = ci < g_p.n && g_p.c[ci].ordn >= (size_t)at && !strcmp(g_p.c[ci].ord + at, want);
+    if (!ok && ci < g_p.n) printf("     order from %d: \"%s\"\n", at, g_p.c[ci].ord);
+    pthread_mutex_unlock(&g_p.mu);
+    return ok;
+}
+
+static void p_mute(int ci) {
+    pthread_mutex_lock(&g_p.mu);
+    if (ci >= 0 && ci < g_p.n) g_p.c[ci].mute = 1;
+    pthread_mutex_unlock(&g_p.mu);
 }
 
 static void p_noread(int ci) {
@@ -1098,6 +1116,7 @@ static void p_ping_sent(int ci) {
 }
 
 static void p_cmd(int ci, int kill, int goaway, uint32_t last) {
+    for (int i = 0; i < 3000 && ci >= (int)P_ACCEPTS(); i++) usleep(1000);
     pthread_mutex_lock(&g_p.mu);
     if (ci < g_p.n) {
         if (kill) g_p.c[ci].kill = 1;
@@ -1306,7 +1325,7 @@ static void t_first_headers_before_ack(void) {
     while (P_ACCEPTS() < 1 && ms_now() < dl) usleep(1000);
     check("first headers: peer accepted and wrote SETTINGS", 1, P_ACCEPTS());
     UNTIL(gl_ready(0) && p_ord_len(0) >= 10);
-    check("first headers: SETTINGS, WINDOW_UPDATE(0), HEADERS(1), ACK", 1, p_ord_starts(0, "S W0 H1 A "));
+    check("first headers: SETTINGS, WINDOW_UPDATE(0), HEADERS(1), ACK", 1, p_ord_next(0, 0, "S W0 H1 A "));
     gl_end();
 }
 
@@ -1891,6 +1910,50 @@ static void t_ping_wired(void) {
     g_now = t0 + 2000;
     UNTIL(P_PINGS(0) == 1);
     check("glue ping: one at 2 s", 1, P_PINGS(0));
+    gl_end();
+}
+
+static void t_dead_link_found(void) {
+    gl_begin(1);
+    struct tr_node n = gl_node(g_p.port, "xmux.maxConnections=1\n");
+    gl_attach(0, &n, g_key);
+    UNTIL(gl_ready(0) && P_NSID(0) == 1);
+    check("dead link: served at first", 1, gl_echo(0, "alive"));
+    gl_close(0);
+    turns(20);
+    p_mute(0);
+    int at = p_ord_len(0);
+    for (uint64_t t0 = g_now; g_now < t0 + 11000;) {
+        g_now += 250;
+        turn();
+    }
+    check("dead link: 11 s idle, no PING", at, p_ord_len(0));
+    check("dead link: a flow takes it", XA_READY, gl_attach(1, &n, g_key));
+    uint64_t sent = g_now;
+    UNTIL(p_ord_len(0) >= at + 6);
+    check("dead link: one PING, after the HEADERS", 1, p_ord_from(0, at, "H3 P0 "));
+    for (int i = 0; i < 20; i++) {
+        g_now += 250;
+        turn();
+    }
+    tr_xmux_links_cap = 1;
+    check("dead link: a flow waits for its slot", XA_WAIT, gl_attach(2, &n, g_key));
+    check("dead link:   on that link", 1, g_t[2].xh.f.wait && g_t[2].xh.f.wait == g_t[1].xh.f.one.x);
+    tr_xmux_links_cap = XC_MAX;
+    int rc = 0;
+    while (!(rc = gl_read(1)) && g_now < sent + 15000) {
+        g_now += 250;
+        turn();
+    }
+    long took = (long)(g_now - sent);
+    check("dead link: the flow ends unanswered", XC_EPING, rc);
+    check("dead link:   10 to 11 s after its HEADERS", 1, took >= 10000 && took <= 11000);
+    check("dead link:   and counts as cut", 1, tr_xmux_cut(&g_t[1]));
+    check("dead link: nothing more was sent on it", 1, p_ord_from(0, at, "H3 P0 "));
+    UNTIL(gl_ready(2) && P_ACCEPTS() == 2);
+    check("dead link: the waiting flow is on a new link", 1, gl_ready(2) && g_t[2].xh.f.one.x != g_t[1].xh.f.one.x);
+    check("dead link:   and is served", 1, gl_echo(2, "moved"));
+    check("dead link:   alone there", 1, P_NSID(1));
     gl_end();
 }
 
@@ -5012,6 +5075,258 @@ static void t_h2_params_on_the_link(void) {
     gl_end();
 }
 
+static void t_firefox_link(void) {
+    gl_begin(0);
+    struct tr_node n = gl_node(g_p.port, "xmux.maxConnections=1\n");
+    n.security = "reality";
+    n.fp = "firefox";
+    g_hold = 1;
+    gl_attach(0, &n, g_key);
+    check("firefox link: one to dial", 1, g_job_n);
+    struct xconn *x = g_job[0].link;
+    x->node.security = "none";
+    g_hold = 0;
+    UNTIL(gl_ready(0) && P_NSID(0) == 1);
+    check("firefox link: WINDOW_UPDATE of 12 MiB - 65535 in the preface", 12517377, p_get(18, 0, 0));
+    check("firefox link: its first stream is 3", 3, P_SID(0, 0));
+    check("firefox link: a PING after 58 s of silence", 58000, (long)x->keepalive_ms);
+    gl_end();
+}
+
+static struct tr_node gl_grpc(void) {
+    struct tr_node n = gl_node(g_p.port, "");
+    n.type = "grpc";
+    n.path = "";
+    n.mode = "";
+    n.service = "s";
+    return n;
+}
+
+static long gr_window(const struct xconn *x) { return (long)x->h2.in_conn.avail + x->h2.in_conn.unsent; }
+
+static long gr_drain(int i, unsigned char *out, long want) {
+    long n = 0;
+    for (uint64_t dl = ms_now() + 5000; n < want && ms_now() < dl;) {
+        size_t got = 0;
+        turn();
+        if (transport_read(&g_t[i], out + n, (size_t)(want - n), &got)) break;
+        n += (long)got;
+    }
+    return n;
+}
+
+static void t_grpc_two_flows(void) {
+    gl_begin(0);
+    struct tr_node n = gl_grpc();
+    check("grpc link: first waits", XA_WAIT, gl_attach(0, &n, g_key));
+    check("grpc link: second waits", XA_WAIT, gl_attach(1, &n, g_key));
+    UNTIL(gl_ready(0) && gl_ready(1) && P_NSID(0) == 2);
+    check("grpc link: one dial", 1, g_jobs);
+    check("grpc link: one accept", 1, P_ACCEPTS());
+    check("grpc link: sid 1", 1, P_SID(0, 0));
+    check("grpc link: sid 3", 3, P_SID(0, 1));
+    check("grpc link: both ask for the service", 1, p_paths_is(0, 0, 1) && !strcmp(g_p.c[0].paths, "/s/Tun /s/Tun "));
+    check("grpc link: flow 0 echo", 1, gl_echo(0, "alpha"));
+    check("grpc link: flow 1 echo", 1, gl_echo(1, "bravo-two"));
+    check("grpc link: messages on the wire", 1, p_dl_is(0, "12:0 16:0 ", 1));
+    check("grpc link: a third joins at once", XA_READY, gl_attach(2, &n, g_key));
+    check("grpc link: third echo", 1, gl_echo(2, "charlie"));
+    check("grpc link: still one accept", 1, P_ACCEPTS());
+    gl_end();
+}
+
+static void t_grpc_stalled_reader(void) {
+    static unsigned char got[3 << 20];
+    gl_begin(0);
+    struct tr_node n = gl_grpc();
+    gl_attach(0, &n, g_key);
+    gl_attach(1, &n, g_key);
+    UNTIL(gl_ready(0) && gl_ready(1) && P_NSID(0) == 2);
+    struct xconn *x = g_t[0].xh.f.one.x;
+    long win = gr_window(x), sent = 0, run = 0;
+    int same = 1;
+    for (uint64_t dl = ms_now() + 20000; sent < (long)sizeof got && ms_now() < dl;) {
+        size_t k = 65536, at = (size_t)sent % (sizeof gl_big - k);
+        if (transport_write(&g_t[0], gl_big + at, k) == 0) sent += (long)k;
+        turn();
+        if (sent % (1 << 19) || !same) continue;
+        same = gl_echo(1, "the other flow runs");
+        run++;
+    }
+    check("grpc stall: 3 MiB written and never read", 3 << 20, sent);
+    check("grpc stall: the other flow ran", 1, same && run >= 6);
+    check("grpc stall: 3 MiB come back", 3 << 20, gr_drain(0, got, sizeof got));
+    int ok = 1;
+    for (size_t o = 0; ok && o < sizeof got; o += 65536) ok = !memcmp(got + o, gl_big + o % (sizeof gl_big - 65536), 65536);
+    check("grpc stall: the bytes", 1, ok);
+    check("grpc stall: the window is whole again", win, gr_window(x));
+    check("grpc stall: nothing held", 0, (long)xc_held());
+    gl_end();
+}
+
+static void t_grpc_streams_run_out(void) {
+    gl_begin(2);
+    struct tr_node n = gl_grpc();
+    gl_attach(0, &n, g_key);
+    gl_attach(1, &n, g_key);
+    UNTIL(gl_ready(0) && gl_ready(1) && P_NSID(0) == 2);
+    turns(5);
+    check("grpc full: two streams on one connection", 1, P_ACCEPTS());
+    gl_attach(2, &n, g_key);
+    UNTIL(gl_ready(2) && P_ACCEPTS() == 2 && P_NSID(1) == 1);
+    check("grpc full: the third opens another", 2, P_ACCEPTS());
+    check("grpc full: which carries it", 1, P_NSID(1));
+    check("grpc full: echo", 1, gl_echo(2, "c") && gl_echo(0, "a"));
+    gl_end();
+}
+
+static void t_grpc_close(int ends) {
+    gl_begin(0);
+    struct tr_node n = gl_grpc();
+    gl_attach(0, &n, g_key);
+    gl_attach(1, &n, g_key);
+    UNTIL(gl_ready(0) && gl_ready(1) && P_NSID(0) == 2);
+    check("grpc close: echo", 1, gl_echo(0, "abc") && gl_echo(1, "abc"));
+    turns(5);
+    struct xconn *x = g_t[0].xh.f.one.x;
+    long win = gr_window(x);
+    check("grpc close: written", 0, transport_write(&g_t[0], (const unsigned char *)"unread", 6));
+    UNTIL(xc_held() > 0);
+    check("grpc close: an answer unread", 13, (long)xc_held());
+    gl_close(0);
+    UNTIL(p_dl_is(0, "10:0 10:0 13:0 0:1 ", 0));
+    check("grpc close: END_STREAM at once", 1, p_dl_is(0, "10:0 10:0 13:0 0:1 ", 1));
+    check("grpc close: its bytes let go", 0, (long)xc_held());
+    static const unsigned char late[14] = { 0, 0, 0, 0, 9, 0x0a, 7, 'l', 'a', 't', 'e', 'r', '-', '-' };
+    p_frame_bin(0, 0, ends ? 1 : 0, 1, late, sizeof late);
+    turns(20);
+    check("grpc close: late data dropped", 0, (long)xc_held());
+    check("grpc close: and its credit given back", win, gr_window(x));
+    gl_attach(0, &n, g_key);
+    check("grpc close: its slot serves the next flow", 1, gl_echo(0, "next"));
+    g_now += 999;
+    turns(10);
+    check("grpc close: no reset for a second", 0, P_NRST(0));
+    g_now += 1;
+    turns(10);
+    check("grpc close: then CANCEL, unless the server ended", !ends, P_NRST(0));
+    if (!ends) check("grpc close:   on its stream", 1, P_RSID(0, 0) == 1 && P_RCODE(0, 0) == 8);
+    check("grpc close: the neighbours run", 1, gl_echo(1, "still") && gl_echo(0, "here"));
+    check("grpc close: on one connection", 1, P_ACCEPTS());
+    gl_end();
+}
+
+static void t_grpc_close_due(void) {
+    gl_begin(0);
+    struct tr_node n = gl_grpc();
+    gl_attach(0, &n, g_key);
+    gl_attach(1, &n, g_key);
+    UNTIL(gl_ready(0) && gl_ready(1) && P_NSID(0) == 2);
+    turns(5);
+    gl_close(0);
+    g_now += 400;
+    int due = tr_xmux_pass(g_now, MUXP_LATE);
+    check("grpc close due: asks to be called in 600 ms", 1, due > 0 && due <= 600);
+    gl_close(1);
+    g_now += 600;
+    turns(10);
+    check("grpc close due: the first is reset", 1, P_NRST(0));
+    g_now += 400;
+    turns(10);
+    check("grpc close due: the second in its own time", 2, P_NRST(0));
+    gl_end();
+}
+
+static void t_grpc_ping(void) {
+    gl_begin(0);
+    struct tr_node n = gl_grpc();
+    gl_attach(0, &n, g_key);
+    UNTIL(gl_ready(0) && P_NSID(0) == 1);
+    for (int i = 0; i < 300; i++) {
+        g_now += 1000;
+        turn();
+    }
+    turns(5);
+    check("grpc ping: none in five minutes", 0, P_PINGS(0));
+    check("grpc ping: the flow still runs", 1, gl_echo(0, "after a while"));
+    check("grpc ping: none ahead of its data either", 0, P_PINGS(0));
+    gl_end();
+    gl_begin(0);
+    n = gl_grpc();
+    n.grpc_ping = 30;
+    gl_attach(0, &n, g_key);
+    UNTIL(gl_ready(0) && P_NSID(0) == 1);
+    check("grpc ping: waits 15 s when told nothing", 15000, (long)g_t[0].xh.f.one.x->ping_wait_ms);
+    gl_end();
+    gl_begin(0);
+    n = gl_grpc();
+    n.grpc_ping = 30;
+    n.grpc_wait = 7;
+    gl_attach(0, &n, g_key);
+    UNTIL(gl_ready(0) && P_NSID(0) == 1);
+    turns(20);
+    struct xconn *x = g_t[0].xh.f.one.x;
+    check("grpc ping: waits 7 s for the answer", 7000, (long)x->ping_wait_ms);
+    uint64_t t0 = x->last_rx_ms;
+    while (g_now + 1000 < t0 + 30000) {
+        g_now += 1000;
+        turn();
+    }
+    turns(5);
+    check("grpc ping: none before 30 s", 0, P_PINGS(0));
+    g_now += 2000;
+    UNTIL(P_PINGS(0) == 1);
+    check("grpc ping: one after 30 s", 1, P_PINGS(0));
+    gl_end();
+}
+
+static void t_grpc_refused_moves(void) {
+    gl_begin(0);
+    P_SET(early, 1);
+    P_SET(lim, 1);
+    P_SET(over, 1);
+    struct tr_node n = gl_grpc();
+    gl_attach(0, &n, g_key);
+    gl_attach(1, &n, g_key);
+    jobs_run();
+    uint64_t dl = ms_now() + 3000;
+    while (P_ACCEPTS() < 1 && ms_now() < dl) usleep(1000);
+    UNTIL(gl_ready(0) && gl_ready(1) && read_wakes(1) > 0);
+    check("grpc refused: the server refused sid 3", 2, P_NSID(0));
+    check("grpc refused: the read reports no error", 0, gl_read(1));
+    UNTIL(gl_ready(1) && P_ACCEPTS() == 2 && P_NSID(1) == 1);
+    check("grpc refused: asked again on a second connection", 2, P_ACCEPTS());
+    check("grpc refused: both run", 1, gl_echo(1, "bravo") && gl_echo(0, "alpha"));
+    gl_end();
+}
+
+static void t_grpc_status_one_flow(void) {
+    static const unsigned char st5[16] = { 0x88, 0x40, 11, 'g', 'r', 'p', 'c', '-', 's', 't', 'a', 't', 'u', 's', 1, '5' };
+    static const unsigned char again[2] = { 0x88, 0xbe };
+    gl_begin(0);
+    P_SET(split, 2);
+    struct tr_node n = gl_grpc();
+    for (int i = 0; i < 3; i++) gl_attach(i, &n, g_key);
+    UNTIL(gl_ready(0) && gl_ready(1) && gl_ready(2) && P_NSID(0) == 3);
+    turns(5);
+    p_frame_bin(0, 1, 5, 1, st5, sizeof st5);
+    UNTIL(gl_read(0));
+    check("grpc status: 5 ends the flow", H2_EGRPCST, gl_read(0));
+    check("grpc status: named", 0, strcmp(transport_strerror(H2_EGRPCST), "server answered grpc-status 5"));
+    p_frame_bin(0, 1, 5, 3, again, sizeof again);
+    UNTIL(gl_read(1));
+    check("grpc status: the same by its table index", H2_EGRPCST, gl_read(1));
+    gl_got[2] = 0;
+    p_frame_bin(0, 1, 4, 5, again, 1);
+    p_frame_bin(0, 0, 0, 5, "\0\0\0\0\6\n\4four", 11);
+    UNTIL(gl_got[2] >= 4 || gl_read(2));
+    check("grpc status: the third runs", 1, gl_got[2] == 4 && !memcmp(gl_buf[2], "four", 4));
+    turns(5);
+    check("grpc status: both told NO_ERROR", 1, P_NRST(0) == 2 && !P_RCODE(0, 0) && !P_RCODE(0, 1));
+    check("grpc status: one connection", 1, P_ACCEPTS());
+    gl_end();
+}
+
 static void t_budget_per_loop(void) {
     gl_begin(0);
     struct mux_host h = GL_HOST;
@@ -5254,6 +5569,7 @@ static void glue(void) {
     t_mgrs_cap();
     t_stale_node_closes();
     t_ping_wired();
+    t_dead_link_found();
     t_encryption_shares();
     t_encryption_split("stream-up", 1);
     t_encryption_split("packet-up", 2);
@@ -5282,6 +5598,7 @@ static void glue(void) {
     t_wake_after_all_flushes();
     t_paused_link_disarmed();
     t_h2_params_on_the_link();
+    t_firefox_link();
     t_budget_per_loop();
     t_close_frees_wakes();
     t_wake_no_double();
@@ -5356,6 +5673,15 @@ static void glue(void) {
     t_dl_post_400_body_fails_the_write();
     t_dl_no_eviction_without_both_slots();
     t_dl_shared_block_outlives_one_stale_node();
+    t_grpc_two_flows();
+    t_grpc_stalled_reader();
+    t_grpc_streams_run_out();
+    t_grpc_close(0);
+    t_grpc_close(1);
+    t_grpc_close_due();
+    t_grpc_ping();
+    t_grpc_refused_moves();
+    t_grpc_status_one_flow();
     h1_all();
     close(g_ep);
 }
@@ -5780,6 +6106,35 @@ static void t_h1_after_the_handshake(void) {
     h_end();
 }
 
+static void t_own_h2_link_pings_in_time(void) {
+    struct tr_node n = h_begin("stream-one");
+    n.port = g_p.port;
+    n.security = g_by_alpn;
+    n.xhx = "xmux.maxConnections=1\n";
+    g_alpn = 1;
+    gl_attach(0, &n, g_key);
+    jobs_run();
+    tr_xmux_pass(g_now, MUXP_EARLY);
+    g_alpn = 0;
+    UNTIL(gl_ready(0) && P_ACCEPTS() == 2);
+    check("own h2 link: the flow has one", 1, g_t[0].xh.f.solo == 1 && g_t[0].xh.f.own[0] != NULL);
+    check("own h2 link: echo", 1, gl_echo(0, "abc"));
+    turns(20);
+    struct xconn *x = g_t[0].xh.f.one.x;
+    while (g_now < x->last_rx_ms + 10000) {
+        g_now += 1000;
+        turn();
+    }
+    check("own h2 link: asleep between ticks", XC_MAX, tr_xmux_awake());
+    int at = p_ord_len(1);
+    g_now = x->last_rx_ms + 10500;
+    tr_xmux_pass(g_now, MUXP_EARLY);
+    transport_write(&g_t[0], (const unsigned char *)"de", 2);
+    UNTIL(P_PINGS(1) == 1 && P_UPN(1) == 0 && p_ord_len(1) >= at + 6);
+    check("own h2 link: PING before the DATA at 10.5 s", 1, p_ord_next(1, at, "P0 D1 "));
+    h_end();
+}
+
 static void t_h1_one_side(void) {
     struct tr_node n = h_begin("packet-up");
     n.dl = &g_dn;
@@ -5953,6 +6308,7 @@ static void h1_all(void) {
     t_h1_get_ends();
     t_h1_closed_flow();
     t_h1_after_the_handshake();
+    t_own_h2_link_pings_in_time();
     t_h1_one_side();
     t_h1_refused_job();
     t_h1_many();

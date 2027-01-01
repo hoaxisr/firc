@@ -40,9 +40,9 @@ TRANSPORT_SRC := src/proto/transport/transport.c src/proto/transport/trdial.c sr
                  src/proto/transport/trvenc.c src/proto/transport/xhopts.c src/proto/transport/xhreq.c \
                  src/proto/transport/xconn.c src/proto/transport/trxmux.c src/proto/transport/xmux.c \
                  src/proto/transport/fmlink.c src/proto/transport/fmfrag.c src/proto/transport/fmhc.c \
-                 src/proto/transport/fmsd.c src/proto/transport/fmsdtab.c src/lib/gorand.c
+                 src/proto/transport/fmts.c
 TLS_SRC       := src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/reality.c \
-                 src/proto/tls/h2.c src/proto/tls/h2wire.c src/proto/tls/ua.c src/proto/tls/h2mux.c src/proto/tls/h1mux.c src/proto/tls/hpack.c src/proto/tls/ech.c \
+                 src/proto/tls/h2wire.c src/proto/tls/ua.c src/proto/tls/h2mux.c src/proto/tls/h1mux.c src/proto/tls/hpack.c src/proto/tls/ech.c \
                  src/proto/tls/roots.c
 LIB_SRC       := src/lib/atomicfile.c src/lib/osrand.c src/lib/tscratch.c src/lib/portpick.c src/lib/ckcode.c
 REGDOMAIN_SRC := ../backend-c/src/autolist/regdomain.c
@@ -60,6 +60,7 @@ ZSTD_LIB      := $(O)/zstd/libzstd.a
 CERTZIP_LIBS  := $(ZLIB_LIB) $(BROTLI_LIB) $(ZSTD_LIB)
 NGTCP2_LIB    := $(O)/ngtcp2/libngtcp2.a
 CERTZIP_FLAGS  = $(foreach l,$(CERTZIP_LIBS),$(shell cat $(l).cflags 2>/dev/null))
+ZLIB_FLAGS     = $(shell cat $(ZLIB_LIB).cflags 2>/dev/null)
 
 .PHONY: all fetch licenses test unit-test crypto-test e2e interop speed install clean distclean
 
@@ -95,6 +96,10 @@ $(ZSTD_LIB): $(ZSTD_SRC)/.steer-zstd build/zstd/build.sh build/archive.sh FORCE
 
 $(NGTCP2_LIB): $(NGTCP2_SRC)/.steer-ngtcp2 build/ngtcp2/build.sh build/archive.sh $(WOLFSSL_LIB) FORCE
 	@$(LIB_ENV) FIRC_CFLAGS="$(WARN)" sh build/ngtcp2/build.sh $(NGTCP2_SRC) $@ $(WOLFSSL_LIB)
+
+$(O)/wsinfl.o: src/proto/transport/wsinfl.c src/proto/transport/wsinfl.h $(ZLIB_LIB)
+	@mkdir -p $(O)
+	$(CC) $(ALL_CFLAGS) $(ZLIB_FLAGS) -c $< -o $@
 
 $(O)/certzip.o: src/lib/certzip.c src/lib/certzip.h $(CERTZIP_LIBS)
 	@mkdir -p $(O)
@@ -155,9 +160,9 @@ $(O)/hy2loss.o: src/proto/hysteria2/hy2loss.c src/proto/hysteria2/hy2loss.h
 	@mkdir -p $(O)
 	$(CC) $(ALL_CFLAGS) -c $< -o $@
 
-$(O)/tunvless: $(SRC) $(HDR) $(HY2_OBJS) $(O)/scrypto.o $(O)/certzip.o $(NGTCP2_LIB) $(WOLFSSL_LIB) $(CERTZIP_LIBS)
+$(O)/tunvless: $(SRC) $(HDR) $(HY2_OBJS) $(O)/scrypto.o $(O)/certzip.o $(O)/wsinfl.o $(NGTCP2_LIB) $(WOLFSSL_LIB) $(CERTZIP_LIBS)
 	@mkdir -p $(O)
-	$(CC) $(ALL_CFLAGS) $(HY2_CFLAGS) $(DEFS) -o $@ $(SRC) $(HY2_OBJS) $(O)/scrypto.o $(O)/certzip.o $(NGTCP2_LIB) $(WOLFSSL_LIB) \
+	$(CC) $(ALL_CFLAGS) $(HY2_CFLAGS) $(DEFS) -o $@ $(SRC) $(HY2_OBJS) $(O)/scrypto.o $(O)/certzip.o $(O)/wsinfl.o $(NGTCP2_LIB) $(WOLFSSL_LIB) \
 		$(CERTZIP_LIBS) $(LDFLAGS) -Wl,--gc-sections -lm -lpthread
 
 install: $(O)/tunvless
@@ -169,8 +174,6 @@ licenses: fetch
 	install -d $(LICENSES)
 	install -m 0644 ../../LICENSE $(LICENSES)/LICENSE
 	install -m 0644 src/desync/NOTICE $(LICENSES)/desync.NOTICE
-	sed -n '1,/\*\//p' src/lib/gorand.c > $(LICENSES)/go.LICENSE
-	chmod 0644 $(LICENSES)/go.LICENSE
 	install -m 0644 $(WOLFSSL_SRC)/COPYING $(LICENSES)/wolfssl.COPYING
 	install -m 0644 $(WOLFSSL_SRC)/LICENSING $(LICENSES)/wolfssl.LICENSING
 	install -m 0644 $(NGTCP2_SRC)/COPYING $(LICENSES)/ngtcp2.COPYING
@@ -196,10 +199,10 @@ $(DESYNC_TESTS:%=$(T)/%): $(wildcard src/desync/*.h)
 DESYNC_SRC := src/desync/dsyhello.c src/desync/dsyblob.c src/desync/dsyblobs.c src/desync/dsystage.c src/desync/dsygolden.c src/desync/dsyuser.c src/desync/dsystrat.c src/desync/dsyqgold.c src/desync/dsyplan.c src/desync/dsyframe.c src/desync/dsyflow.c src/desync/dsyudp.c src/desync/dsyttl.c src/desync/dsyhs.c src/desync/dsywait.c
 
 FMLINK_SRC := src/proto/transport/fmlink.c src/proto/transport/fmask.c src/proto/transport/fmfrag.c src/proto/transport/fmhc.c src/lib/osrand.c \
-              src/proto/transport/fmsd.c src/proto/transport/fmsdtab.c src/lib/gorand.c
+              src/proto/transport/fmts.c
 
-UNIT := uamatch h2match h2muxmatch h1muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch oooqmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlnopinsmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch gorandmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyusermatch dsydescmatch dsystratmatch dsypinmatch dsyplanmatch dsyframematch dsyudpmatch dsyvoicematch dsyhsmatch dsyttlmatch dsyflowmatch dsyconfmatch regdommatch dsymemmatch dsycatmatch dsydsmmatch svcurlmatch urlcheckmatch optsmatch bwmemmatch
-CRYPTO_TESTS := scryptomatch vencmatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch probematch ckmatch probetgtmatch xconnmatch fmsdmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch qinitmatch dsyqplaymatch dsylearnmatch dsycheckmatch dsyfindmatch tlsiomatch svciomatch svcsharedmatch bwtestmatch
+UNIT := uamatch h2match h2muxmatch h1muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch oooqmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlnopinsmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyusermatch dsydescmatch dsystratmatch dsypinmatch dsyplanmatch dsyframematch dsyudpmatch dsyvoicematch dsyhsmatch dsyttlmatch dsyflowmatch dsyconfmatch regdommatch dsymemmatch dsycatmatch dsydsmmatch svcurlmatch urlcheckmatch optsmatch bwmemmatch
+CRYPTO_TESTS := scryptomatch vencmatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch probematch ckmatch probetgtmatch xconnmatch fmtsmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch qinitmatch dsyqplaymatch dsylearnmatch dsycheckmatch dsyfindmatch tlsiomatch svciomatch svcsharedmatch bwtestmatch
 
 test: unit-test crypto-test $(O)/tunvless
 	sh tests/tlssize.sh $(O)/tunvless
@@ -217,7 +220,7 @@ $(T)/uamatch: tests/uamatch.c src/proto/tls/ua.c src/proto/tls/ua.h
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/uamatch.c src/proto/tls/ua.c
 
-$(T)/h2match: tests/h2match.c tests/hpackread.h src/proto/tls/h2.c src/proto/tls/h2wire.c src/proto/tls/ua.c $(SCRATCH_SRC) $(HDR)
+$(T)/h2match: tests/h2match.c tests/hpackread.h src/proto/tls/h2wire.c src/proto/tls/ua.c $(SCRATCH_SRC) $(HDR)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/h2match.c src/proto/tls/h2wire.c src/proto/tls/ua.c $(SCRATCH_SRC) -lpthread
 
@@ -225,8 +228,8 @@ $(T)/hpackmatch: tests/hpackmatch.c tests/hpackread.h src/proto/tls/hpack.c $(HD
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/hpackmatch.c src/proto/tls/hpack.c
 
-H2MUX_SRC := src/proto/tls/h2mux.c src/proto/tls/h1mux.c src/proto/tls/hpack.c src/proto/tls/h2wire.c src/proto/tls/ua.c src/proto/tls/h2.c $(SCRATCH_SRC)
-$(T)/h2muxmatch: tests/h2muxmatch.c tests/hpackread.h tests/wrapday.h $(H2MUX_SRC) $(HDR)
+H2MUX_SRC := src/proto/tls/h2mux.c src/proto/tls/h1mux.c src/proto/tls/hpack.c src/proto/tls/h2wire.c src/proto/tls/ua.c $(SCRATCH_SRC)
+$(T)/h2muxmatch: tests/h2muxmatch.c tests/hpackread.h tests/ffref.h tests/wrapday.h $(H2MUX_SRC) $(HDR)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) $(DAY_WRAP) -Wl,--wrap=calloc -o $@ tests/h2muxmatch.c $(H2MUX_SRC) -lpthread
 
@@ -234,40 +237,40 @@ $(T)/h1muxmatch: tests/h1muxmatch.c tests/h1ref.h tests/wrapday.h $(H2MUX_SRC) $
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) $(DAY_WRAP) -o $@ tests/h1muxmatch.c $(H2MUX_SRC) -lpthread
 
-XHUP_SRC := src/proto/tls/h2.c src/proto/tls/h2wire.c src/proto/tls/ua.c src/proto/transport/transport.c src/proto/transport/trsec.c \
+XHUP_SRC := src/proto/tls/h2wire.c src/proto/tls/ua.c src/proto/transport/transport.c src/proto/transport/trsec.c \
             src/proto/transport/trdial.c src/proto/transport/sockmark.c src/proto/transport/trgrpc.c src/proto/tls/roots.c \
             src/proto/transport/trws.c src/proto/transport/trupgrade.c src/proto/transport/trpath.c \
             src/proto/transport/xhopts.c src/proto/transport/xhreq.c src/lib/osrand.c \
             src/proto/transport/xconn.c src/proto/tls/h2mux.c src/proto/tls/h1mux.c src/proto/tls/hpack.c src/proto/transport/trxmux.c src/proto/transport/xmux.c \
             src/proto/transport/fmlink.c src/proto/transport/fmfrag.c src/proto/transport/fmhc.c src/proto/transport/fmask.c \
-            src/proto/transport/fmsd.c src/proto/transport/fmsdtab.c src/lib/gorand.c \
+            src/proto/transport/fmts.c \
             src/lib/ckcode.c $(SCRATCH_SRC)
-$(T)/xhupmatch: tests/xhupmatch.c tests/hpackread.h tests/wrapday.h tests/trvenc-stub.c src/proto/transport/trxhttp.c $(XHUP_SRC) $(T)/scrypto.o $(HDR)
+$(T)/xhupmatch: tests/xhupmatch.c tests/fmrelay.h tests/tspeer.h tests/hpackread.h tests/ffref.h tests/wrapday.h tests/trvenc-stub.c src/proto/transport/trxhttp.c $(XHUP_SRC) $(T)/scrypto.o $(T)/wsinfl.o $(HDR)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) $(DAY_WRAP) -Wl,--wrap=calloc -Wl,--wrap=xconn_io -o $@ tests/xhupmatch.c tests/trvenc-stub.c $(XHUP_SRC) $(T_FMCRYPTO) -lpthread
 
 WS_SRC := src/proto/transport/trws.c src/proto/transport/trupgrade.c src/proto/transport/trpath.c \
           src/proto/transport/transport.c src/proto/transport/trsec.c src/proto/transport/trdial.c src/proto/transport/sockmark.c \
-          src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c src/proto/tls/h2.c \
+          src/proto/transport/trgrpc.c src/proto/transport/trxhttp.c \
           src/proto/tls/h2wire.c src/proto/tls/ua.c src/proto/transport/xhopts.c src/proto/transport/xhreq.c src/proto/tls/roots.c src/lib/osrand.c \
           src/proto/transport/xconn.c src/proto/tls/h2mux.c src/proto/tls/h1mux.c src/proto/tls/hpack.c src/proto/transport/trxmux.c src/proto/transport/xmux.c \
           src/proto/transport/fmlink.c src/proto/transport/fmfrag.c src/proto/transport/fmhc.c src/proto/transport/fmask.c \
-          src/proto/transport/fmsd.c src/proto/transport/fmsdtab.c src/lib/gorand.c \
+          src/proto/transport/fmts.c \
           src/lib/ckcode.c $(SCRATCH_SRC)
-$(T)/wsmatch: tests/wsmatch.c tests/wrapday.h tests/trvenc-stub.c $(WS_SRC) $(T)/scrypto.o $(HDR)
+$(T)/wsmatch: tests/wsmatch.c tests/ws-vectors.h tests/wrapday.h tests/trvenc-stub.c $(WS_SRC) $(T)/scrypto.o $(T)/wsinfl.o $(HDR)
 	@mkdir -p $(T)
-	$(CC) $(T_CFLAGS) $(DAY_WRAP) -o $@ tests/wsmatch.c tests/trvenc-stub.c $(WS_SRC) $(T_FMCRYPTO) -lpthread
+	$(CC) $(T_CFLAGS) $(DAY_WRAP) -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free -o $@ tests/wsmatch.c tests/trvenc-stub.c $(WS_SRC) $(T_FMCRYPTO) -lpthread
 
 $(T)/xhoptsmatch: tests/xhoptsmatch.c src/proto/transport/xhopts.c src/proto/transport/xhreq.c src/lib/osrand.c $(HDR)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/xhoptsmatch.c src/proto/transport/xhopts.c src/proto/transport/xhreq.c src/lib/osrand.c
 
 XMUX_SRC := $(XHUP_SRC) src/proto/transport/trxhttp.c
-$(T)/xmuxmatch: tests/xmuxmatch.c tests/hpackread.h tests/trvenc-stub.c $(XMUX_SRC) $(T)/scrypto.o $(HDR)
+$(T)/xmuxmatch: tests/xmuxmatch.c tests/hpackread.h tests/trvenc-stub.c $(XMUX_SRC) $(T)/scrypto.o $(T)/wsinfl.o $(HDR)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/xmuxmatch.c tests/trvenc-stub.c $(XMUX_SRC) $(T_FMCRYPTO) -lpthread
 
-$(T)/pqfallbackmatch: tests/pqfallbackmatch.c src/proto/transport/trsec.c $(FMLINK_SRC) $(T)/scrypto.o $(HDR)
+$(T)/pqfallbackmatch: tests/pqfallbackmatch.c src/proto/transport/trsec.c $(FMLINK_SRC) $(T)/scrypto.o $(T)/wsinfl.o $(HDR)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/pqfallbackmatch.c src/proto/transport/trsec.c $(FMLINK_SRC) $(T_FMCRYPTO) -lpthread
 
@@ -313,7 +316,7 @@ $(T)/fmaskmatch: tests/fmaskmatch.c src/proto/transport/fmask.c $(HDR)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/fmaskmatch.c src/proto/transport/fmask.c
 
-$(T)/fmlinkmatch: tests/fmlinkmatch.c tests/sdpeer.h $(FMLINK_SRC) $(T)/scrypto.o $(HDR)
+$(T)/fmlinkmatch: tests/fmlinkmatch.c tests/tspeer.h $(FMLINK_SRC) $(T)/scrypto.o $(HDR)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/fmlinkmatch.c $(filter-out src/proto/transport/fmlink.c src/lib/osrand.c,$(FMLINK_SRC)) $(T_CRYPTO)
 
@@ -321,11 +324,9 @@ $(T)/tunnamematch: tests/tunnamematch.c src/tunnel/tun.c $(HDR)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/tunnamematch.c src/tunnel/tun.c
 
-# grpcmatch includes trgrpc.c (its framing functions are static) and links the rest for real.
-GRPC_TEST_SRC := $(filter-out src/proto/transport/trgrpc.c,$(XHUP_SRC)) src/proto/transport/trxhttp.c
-$(T)/grpcmatch: tests/grpcmatch.c tests/trvenc-stub.c src/proto/transport/trgrpc.c $(GRPC_TEST_SRC) $(T)/scrypto.o $(HDR)
+$(T)/grpcmatch: tests/grpcmatch.c tests/grpcref.h tests/wrapday.h tests/trvenc-stub.c $(XMUX_SRC) $(T)/scrypto.o $(T)/wsinfl.o $(HDR)
 	@mkdir -p $(T)
-	$(CC) $(T_CFLAGS) -Wl,--wrap=calloc -o $@ tests/grpcmatch.c tests/trvenc-stub.c $(GRPC_TEST_SRC) $(T_FMCRYPTO) -lpthread
+	$(CC) $(T_CFLAGS) $(DAY_WRAP) -o $@ tests/grpcmatch.c tests/trvenc-stub.c $(XMUX_SRC) $(T_FMCRYPTO) -lpthread
 
 $(T)/ctlmatch: tests/ctlmatch.c src/control.c src/control.h src/lib/ckcode.c src/lib/ckcode.h src/desync/dsymem.h
 	@mkdir -p $(T)
@@ -346,10 +347,6 @@ $(T)/ratelogmatch: tests/ratelogmatch.c src/lib/ratelog.h
 $(T)/tstackmatch: tests/tstackmatch.c src/lib/tstack.h
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/tstackmatch.c -lpthread
-
-$(T)/gorandmatch: tests/gorandmatch.c src/lib/gorand.c src/lib/gorand.h tests/unit.h
-	@mkdir -p $(T)
-	$(CC) $(T_CFLAGS) -o $@ tests/gorandmatch.c src/lib/gorand.c
 
 $(T)/brutalmatch: tests/brutalmatch.c src/proto/quic/qcbrutal.c src/proto/quic/qcbrutal.h tests/unit.h
 	@mkdir -p $(T)
@@ -547,15 +544,19 @@ $(T)/quicmatch: tests/quicmatch.c tests/hoppair.h tests/certgen.h tests/unit.h $
 	$(CC) $(T_CFLAGS) $(QC_TFLAGS) -Wl,--wrap=wolfSSL_provide_quic_data -Wl,--wrap=connect -Wl,--wrap=getsockopt -Wl,--wrap=sendmsg -Wl,--wrap=sendmmsg -Wl,--wrap=recvmmsg \
 		-Wl,--wrap=__getsockopt64 -Wl,--wrap=__sendmsg64 -Wl,--wrap=__sendmmsg64 -Wl,--wrap=__recvmmsg64 -o $@ tests/quicmatch.c $(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o src/lib/portpick.c $(SCRATCH_SRC) $(TN_LIB) $(T_CRYPTO)
 
-T_FMCRYPTO = -Wl,--wrap=sc_wipe $(T)/scrypto.o $(TW_LIB)
+T_FMCRYPTO = -Wl,--wrap=sc_wipe $(T)/scrypto.o $(T)/wsinfl.o $(TW_LIB) $(ZLIB_LIB)
+
+$(T)/wsinfl.o: src/proto/transport/wsinfl.c src/proto/transport/wsinfl.h $(ZLIB_LIB)
+	@mkdir -p $(T)
+	$(CC) $(T_CFLAGS) $(ZLIB_FLAGS) -c $< -o $@
 
 $(T)/certzip.o: src/lib/certzip.c src/lib/certzip.h $(CERTZIP_LIBS)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) $(CERTZIP_FLAGS) -c $< -o $@
 
-T_CERTZIP = $(T)/certzip.o $(CERTZIP_LIBS)
+T_CERTZIP = $(T)/certzip.o $(T)/wsinfl.o $(CERTZIP_LIBS)
 
-$(T)/certzipmatch: tests/certzipmatch.c tests/certzip-samples.h $(T)/certzip.o
+$(T)/certzipmatch: tests/certzipmatch.c tests/certzip-samples.h $(T)/certzip.o $(T)/wsinfl.o
 	$(CC) $(T_CFLAGS) -Wl,--wrap=malloc -o $@ tests/certzipmatch.c $(T_CERTZIP)
 CLIENT_SRC := src/proto/svcurl.c src/proto/svcget.c src/proto/vless/client.c src/proto/vless/vless_proto.c src/proto/vless/vision.c \
               src/proto/vless/sub.c src/proto/vless/sublink.c src/proto/vless/hy2link.c src/proto/vless/ttlink.c src/proto/vless/vlink.c src/proto/transport/fmask.c \
@@ -565,14 +566,13 @@ CLIENT_SRC := src/proto/svcurl.c src/proto/svcget.c src/proto/vless/client.c src
               src/proto/transport/xhopts.c src/proto/transport/xhreq.c src/proto/transport/xconn.c \
               src/proto/transport/trxmux.c src/proto/transport/xmux.c \
               src/proto/transport/fmlink.c src/proto/transport/fmfrag.c src/proto/transport/fmhc.c \
-              src/proto/transport/fmsd.c src/proto/transport/fmsdtab.c src/lib/gorand.c \
-              src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/reality.c src/proto/tls/h2.c \
+              src/proto/transport/fmts.c \
+              src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/reality.c \
               src/proto/tls/h2wire.c src/proto/tls/ua.c src/proto/tls/h2mux.c src/proto/tls/h1mux.c src/proto/tls/hpack.c src/proto/tls/ech.c \
               src/lib/ckcode.c $(SCRATCH_SRC)
 
-FMSD_SRC := src/proto/transport/fmsd.c src/proto/transport/fmsdtab.c src/proto/transport/fmask.c src/lib/gorand.c
-$(T)/fmsdmatch: tests/fmsdmatch.c tests/sdpeer.h $(FMSD_SRC) src/proto/transport/fmsd.h src/lib/gorand.h $(T)/scrypto.o $(HDR)
-	$(CC) $(T_CFLAGS) -Wl,--wrap=go_rand_seed -o $@ tests/fmsdmatch.c $(FMSD_SRC) $(T_CRYPTO)
+$(T)/fmtsmatch: tests/fmtsmatch.c src/proto/transport/fmts.c src/proto/transport/fmts.h $(T)/scrypto.o $(HDR)
+	$(CC) $(T_CFLAGS) -Wl,--wrap=os_rand_seed -Wl,--wrap=malloc -o $@ tests/fmtsmatch.c src/proto/transport/fmts.c $(T_CRYPTO)
 
 $(T)/hy2wirematch: tests/hy2wirematch.c tests/hy2-frozen.h tests/unit.h src/proto/hysteria2/hy2wire.c src/proto/tls/hpack.c $(T)/scrypto.o $(HDR)
 	$(CC) $(T_CFLAGS) -Isrc/proto/hysteria2 -o $@ tests/hy2wirematch.c src/proto/hysteria2/hy2wire.c src/proto/tls/hpack.c $(T_CRYPTO)
@@ -588,13 +588,13 @@ HY2CHK_WRAP := -Wl,--wrap=tr_sock_prepare -Wl,--wrap=connect -Wl,--wrap=timerfd_
                -Wl,--wrap=timerfd_create \
                -Wl,--wrap=qcssl_ctx_client -Wl,--wrap=os_rand_seed -Wl,--wrap=qc_open
 $(T)/hy2checkmatch: tests/hy2checkmatch.c tests/hy2peer.h tests/hy2-frozen.h tests/certgen.h tests/svcpeer.h tests/unit.h $(HY2CHK_SRC) \
-                    src/proto/transport/trdial.c $(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o $(T)/svcpeer.o $(T)/scrypto.o $(T)/certzip.o $(HDR)
+                    src/proto/transport/trdial.c $(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o $(T)/svcpeer.o $(T)/scrypto.o $(T)/certzip.o $(T)/wsinfl.o $(HDR)
 	$(CC) $(T_CFLAGS) $(QC_TFLAGS) -Isrc/proto/hysteria2 $(HY2CHK_WRAP) -o $@ tests/hy2checkmatch.c $(HY2CHK_SRC) \
 		$(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o $(T)/svcpeer.o $(T_CERTZIP) $(TN_LIB) $(T_CRYPTO)
 
 HY2DIAL_SRC := src/proto/hysteria2/hy2dial.c src/proto/hysteria2/hy2loss.c $(filter-out src/proto/hysteria2/hy2run.c src/proto/hysteria2/hy2check.c,$(HY2CHK_SRC))
 $(T)/hy2dialmatch: tests/hy2dialmatch.c tests/hy2peer.h tests/hy2-frozen.h tests/certgen.h tests/unit.h $(HY2DIAL_SRC) \
-                   src/proto/transport/trdial.c $(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o $(T)/scrypto.o $(T)/certzip.o $(HDR)
+                   src/proto/transport/trdial.c $(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o $(T)/scrypto.o $(T)/certzip.o $(T)/wsinfl.o $(HDR)
 	$(CC) $(T_CFLAGS) $(QC_TFLAGS) -Isrc/proto/hysteria2 -Wl,--wrap=tr_sock_prepare -Wl,--wrap=connect \
 		-Wl,--wrap=qc_stream_consumed -Wl,--wrap=qc_conn_consumed -o $@ tests/hy2dialmatch.c \
 		$(HY2DIAL_SRC) $(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o $(T_CERTZIP) $(TN_LIB) $(T_CRYPTO)
@@ -612,10 +612,10 @@ $(T)/dsyqplaymatch: tests/dsyqplaymatch.c tests/unit.h $(DSYQ_SRC) src/desync/ds
 DSYL_SRC := src/desync/dsylearn.c src/desync/dsytry.c src/desync/dsylprobe.c src/desync/dsyquic.c src/desync/dsyqhdr.c src/desync/dsyqplay.c src/desync/dsymem.c src/lib/atomicfile.c src/desync/dsycat.c $(DESYNC_SRC) src/proto/transport/sockmark.c src/proto/tls/reality.c src/proto/tls/tls13.c src/proto/tls/certverify.c src/proto/tls/roots.c $(filter-out src/lib/osrand.c,$(FMLINK_SRC)) $(SCRATCH_SRC) $(REGDOMAIN_SRC)
 
 DSYC_SRC := src/desync/dsycheck.c src/desync/dsyfind.c src/desync/dsyfindcat.c $(DSYL_SRC)
-$(T)/dsycheckmatch $(T)/dsyfindmatch: $(T)/%: tests/%.c tests/unit.h src/desync/dsycheck.h src/desync/dsyfind.h $(DSYC_SRC) src/desync/dsylearn.h src/desync/dsytry.h $(T)/scrypto.o $(T)/certzip.o $(HDR)
+$(T)/dsycheckmatch $(T)/dsyfindmatch: $(T)/%: tests/%.c tests/unit.h src/desync/dsycheck.h src/desync/dsyfind.h $(DSYC_SRC) src/desync/dsylearn.h src/desync/dsytry.h $(T)/scrypto.o $(T)/certzip.o $(T)/wsinfl.o $(HDR)
 	$(CC) $(T_CFLAGS) -o $@ $< $(DSYC_SRC) $(T_CERTZIP) $(T_CRYPTO) -lm
 
-$(T)/dsylearnmatch: tests/dsylearnmatch.c tests/unit.h $(DSYL_SRC) src/desync/dsylearn.h src/desync/dsylprobe.h src/desync/dsyquic.h src/desync/dsymem.h src/proto/tls/reality.h tests/certgen.h $(T)/certgen.o $(T)/scrypto.o $(T)/certzip.o $(HDR)
+$(T)/dsylearnmatch: tests/dsylearnmatch.c tests/unit.h $(DSYL_SRC) src/desync/dsylearn.h src/desync/dsylprobe.h src/desync/dsyquic.h src/desync/dsymem.h src/proto/tls/reality.h tests/certgen.h $(T)/certgen.o $(T)/scrypto.o $(T)/certzip.o $(T)/wsinfl.o $(HDR)
 	$(CC) $(T_CFLAGS) $(TW_FLAGS) -Wl,--wrap=dsyl_tls_hello -o $@ tests/dsylearnmatch.c $(DSYL_SRC) $(T)/certgen.o $(T_CERTZIP) $(T_CRYPTO) -lm
 
 $(T)/hellofreeze: tests/hellofreeze.c tests/chello-frozen.h tests/chello-frozen-pq.h tests/chello-frozen-firefox.h src/proto/tls/reality.c src/proto/tls/reality.h src/lib/scrypto.h $(T)/scrypto.o
@@ -627,15 +627,15 @@ $(T)/echmatch: tests/echmatch.c src/proto/tls/ech.c src/proto/tls/reality.c $(T)
 # vlessmatch includes trdial.c, roots.c and trsec.c (it reaches their static seams).
 VLM_SRC := $(filter-out src/proto/transport/trsec.c src/proto/transport/trvenc.c src/proto/tls/certverify.c,$(CLIENT_SRC)) src/proto/transport/sockmark.c
 VENCM_SRC := $(filter-out src/proto/transport/trvenc.c,$(CLIENT_SRC)) src/proto/transport/trdial.c src/proto/transport/sockmark.c src/proto/tls/roots.c
-$(T)/vencmatch: tests/vencmatch.c tests/unit.h src/proto/transport/trvenc.c $(VENCM_SRC) $(T)/scrypto.o $(T)/certzip.o $(HDR)
+$(T)/vencmatch: tests/vencmatch.c tests/unit.h src/proto/transport/trvenc.c $(VENCM_SRC) $(T)/scrypto.o $(T)/certzip.o $(T)/wsinfl.o $(HDR)
 	$(CC) $(T_CFLAGS) -o $@ tests/vencmatch.c $(VENCM_SRC) $(T_CERTZIP) $(T_CRYPTO)
 
-$(T)/vlessmatch: tests/vlessmatch.c tests/fmrelay.h tests/sdpeer.h $(CLIENT_SRC) src/proto/transport/trdial.c src/proto/transport/sockmark.c src/proto/tls/roots.c \
-                 $(T)/certgen.o $(T)/scrypto.o $(T)/certzip.o $(HDR)
+$(T)/vlessmatch: tests/vlessmatch.c tests/fmrelay.h tests/tspeer.h $(CLIENT_SRC) src/proto/transport/trdial.c src/proto/transport/sockmark.c src/proto/tls/roots.c \
+                 $(T)/certgen.o $(T)/scrypto.o $(T)/certzip.o $(T)/wsinfl.o $(HDR)
 	$(CC) $(T_CFLAGS) -DSTEER_HAVE_X509WRITE -Wl,--wrap=sc_wipe -Wl,--wrap=time -Wl,--wrap=__time64 -o $@ tests/vlessmatch.c $(VLM_SRC) $(T)/certgen.o $(T_CERTZIP) $(T_CRYPTO)
 
-$(T)/xconnmatch: tests/xconnmatch.c tests/vlessmatch.c src/proto/vless/ttdial.c tests/fmrelay.h tests/sdpeer.h tests/svcpeer.h $(CLIENT_SRC) src/proto/transport/trdial.c src/proto/transport/sockmark.c \
-                 src/proto/tls/roots.c $(T)/certgen.o $(T)/svcpeer.o $(T)/scrypto.o $(T)/certzip.o $(HDR)
+$(T)/xconnmatch: tests/xconnmatch.c tests/vlessmatch.c src/proto/vless/ttdial.c tests/fmrelay.h tests/tspeer.h tests/svcpeer.h $(CLIENT_SRC) src/proto/transport/trdial.c src/proto/transport/sockmark.c \
+                 src/proto/tls/roots.c $(T)/certgen.o $(T)/svcpeer.o $(T)/scrypto.o $(T)/certzip.o $(T)/wsinfl.o $(HDR)
 	$(CC) $(T_CFLAGS) -DSTEER_HAVE_X509WRITE -Wl,--wrap=sc_wipe -Wl,--wrap=send -Wl,--wrap=fm_grow -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=time -Wl,--wrap=__time64 -o $@ tests/xconnmatch.c \
 		$(VLM_SRC) src/proto/vless/ttdial.c $(T)/certgen.o $(T)/svcpeer.o $(T_CERTZIP) $(T_CRYPTO)
 
@@ -657,25 +657,25 @@ $(T)/optsmatch: tests/optsmatch.c src/opts.c src/opts.h src/tunnel/urlcheck.c sr
 
 $(T)/svciomatch: tests/svciomatch.c tests/hy2peer.h tests/certgen.h tests/svcpeer.h tests/unit.h $(HY2CHK_SRC) \
                  src/proto/vless/ttdial.c src/proto/transport/trdial.c src/tunnel/urlcheck.c \
-                 $(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o $(T)/svcpeer.o $(T)/scrypto.o $(T)/certzip.o $(HDR)
+                 $(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o $(T)/svcpeer.o $(T)/scrypto.o $(T)/certzip.o $(T)/wsinfl.o $(HDR)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) $(TW_FLAGS) $(QC_TFLAGS) -Isrc/proto/hysteria2 -o $@ tests/svciomatch.c $(HY2CHK_SRC) \
 		src/proto/vless/ttdial.c src/proto/transport/trdial.c src/tunnel/urlcheck.c \
 		$(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o $(T)/svcpeer.o $(T_CERTZIP) $(TN_LIB) $(T_CRYPTO)
-$(T)/svcsharedmatch: tests/svcsharedmatch.c tests/unit.h $(CLIENT_SRC) src/proto/vless/ttdial.c src/proto/transport/trdial.c src/proto/transport/sockmark.c \
-                     src/proto/tls/roots.c $(T)/scrypto.o $(T)/certzip.o $(HDR)
+$(T)/svcsharedmatch: tests/svcsharedmatch.c tests/svcpeer.h tests/unit.h $(CLIENT_SRC) src/proto/vless/ttdial.c src/proto/transport/trdial.c src/proto/transport/sockmark.c \
+                     src/proto/tls/roots.c $(T)/scrypto.o $(T)/certzip.o $(T)/wsinfl.o $(T)/certgen.o $(T)/svcpeer.o $(HDR)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -o $@ tests/svcsharedmatch.c $(CLIENT_SRC) src/proto/vless/ttdial.c src/proto/transport/trdial.c \
-		src/proto/transport/sockmark.c src/proto/tls/roots.c $(T_CERTZIP) $(T_CRYPTO)
+		src/proto/transport/sockmark.c src/proto/tls/roots.c $(T)/svcpeer.o $(T)/certgen.o $(T_CERTZIP) $(T_CRYPTO)
 $(T)/bwtestmatch: tests/bwtestmatch.c tests/certgen.h tests/unit.h $(HY2CHK_SRC) \
                   src/proto/vless/ttdial.c src/proto/transport/trdial.c src/tunnel/urlcheck.c src/tunnel/bwtest.c \
-                  $(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o $(T)/svcpeer.o $(T)/scrypto.o $(T)/certzip.o $(HDR)
+                  $(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o $(T)/svcpeer.o $(T)/scrypto.o $(T)/certzip.o $(T)/wsinfl.o $(HDR)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) $(TW_FLAGS) $(QC_TFLAGS) -Isrc/proto/hysteria2 -Wl,--wrap=reality_build_hello_carry -Wl,--wrap=tls13_handshake_io -o $@ tests/bwtestmatch.c $(HY2CHK_SRC) \
 		src/proto/vless/ttdial.c src/proto/transport/trdial.c src/tunnel/urlcheck.c src/tunnel/bwtest.c \
 		$(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o $(T)/svcpeer.o $(T_CERTZIP) $(TN_LIB) $(T_CRYPTO)
 $(T)/tlsiomatch: tests/tlsiomatch.c tests/certgen.h tests/unit.h $(CLIENT_SRC) src/proto/transport/trdial.c src/proto/transport/sockmark.c src/proto/tls/roots.c \
-                 $(T)/certgen.o $(T)/scrypto.o $(T)/certzip.o $(HDR)
+                 $(T)/certgen.o $(T)/scrypto.o $(T)/certzip.o $(T)/wsinfl.o $(HDR)
 	$(CC) $(T_CFLAGS) $(TW_FLAGS) -o $@ tests/tlsiomatch.c $(CLIENT_SRC) src/proto/transport/trdial.c src/proto/transport/sockmark.c src/proto/tls/roots.c \
 		$(T)/certgen.o $(T_CERTZIP) $(T_CRYPTO)
 
@@ -683,31 +683,31 @@ $(T)/svcpeer.o: tests/svcpeer.c tests/svcpeer.h tests/certgen.h $(TW_LIB)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) $(TW_FLAGS) -c $< -o $@
 
-$(T)/probematch: tests/probematch.c tests/svcpeer.h $(CLIENT_SRC) src/proto/transport/trdial.c src/proto/transport/sockmark.c src/proto/tls/roots.c $(T)/scrypto.o $(T)/certzip.o $(T)/certgen.o $(T)/svcpeer.o $(HDR)
+$(T)/probematch: tests/probematch.c tests/svcpeer.h $(CLIENT_SRC) src/proto/transport/trdial.c src/proto/transport/sockmark.c src/proto/tls/roots.c $(T)/scrypto.o $(T)/certzip.o $(T)/wsinfl.o $(T)/certgen.o $(T)/svcpeer.o $(HDR)
 	$(CC) $(T_CFLAGS) -Wl,--wrap=transport_open -Wl,--wrap=transport_read -o $@ tests/probematch.c $(CLIENT_SRC) src/proto/transport/sockmark.c src/proto/tls/roots.c $(T)/svcpeer.o $(T)/certgen.o $(T_CERTZIP) $(T_CRYPTO)
 
 CK_WRAP := -Wl,--wrap=tr_h1_last_status -Wl,--wrap=h2_last_status -Wl,--wrap=tls13_verify_code
-$(T)/ckmatch: tests/ckmatch.c $(CLIENT_SRC) src/proto/transport/trdial.c src/proto/transport/sockmark.c src/proto/tls/roots.c $(T)/scrypto.o $(T)/certzip.o $(HDR)
+$(T)/ckmatch: tests/ckmatch.c $(CLIENT_SRC) src/proto/transport/trdial.c src/proto/transport/sockmark.c src/proto/tls/roots.c $(T)/scrypto.o $(T)/certzip.o $(T)/wsinfl.o $(HDR)
 	$(CC) $(T_CFLAGS) -Isrc/proto/hysteria2 -Isrc/proto/quic $(CK_WRAP) -o $@ tests/ckmatch.c $(CLIENT_SRC) src/proto/transport/trdial.c src/proto/transport/sockmark.c src/proto/tls/roots.c $(T_CERTZIP) $(T_CRYPTO)
 
-$(T)/probetgtmatch: tests/probetgtmatch.c ../backend-c/tests/unit/checkurl_vectors.h src/desync/dsyhello.c $(CLIENT_SRC) src/proto/transport/trdial.c src/proto/transport/sockmark.c src/proto/tls/roots.c $(T)/scrypto.o $(T)/certzip.o $(HDR)
+$(T)/probetgtmatch: tests/probetgtmatch.c ../backend-c/tests/unit/checkurl_vectors.h src/desync/dsyhello.c $(CLIENT_SRC) src/proto/transport/trdial.c src/proto/transport/sockmark.c src/proto/tls/roots.c $(T)/scrypto.o $(T)/certzip.o $(T)/wsinfl.o $(HDR)
 	$(CC) $(T_CFLAGS) -o $@ tests/probetgtmatch.c src/desync/dsyhello.c $(CLIENT_SRC) src/proto/transport/trdial.c src/proto/transport/sockmark.c src/proto/tls/roots.c $(T_CERTZIP) $(T_CRYPTO)
 
-$(T)/takematch: tests/takematch.c src/proto/vless/vldial.c $(CLIENT_SRC) src/proto/transport/sockmark.c $(T)/scrypto.o $(T)/certzip.o $(HDR)
+$(T)/takematch: tests/takematch.c src/proto/vless/vldial.c $(CLIENT_SRC) src/proto/transport/sockmark.c $(T)/scrypto.o $(T)/certzip.o $(T)/wsinfl.o $(HDR)
 	$(CC) $(T_CFLAGS) -o $@ tests/takematch.c src/proto/vless/vldial.c $(TUNNEL_SRC) src/lib/atomicfile.c src/desync/dsyqhdr.c $(CLIENT_SRC) \
 		src/ctlinb.c src/ctlnodes.c src/proto/transport/trdial.c src/proto/transport/sockmark.c src/proto/tls/roots.c $(T_CERTZIP) $(T_CRYPTO)
 
-$(T)/xudpmatch: tests/xudpmatch.c src/proto/vless/vldial.c $(CLIENT_SRC) src/proto/transport/sockmark.c $(T)/scrypto.o $(T)/certzip.o $(HDR)
+$(T)/xudpmatch: tests/xudpmatch.c src/proto/vless/vldial.c $(CLIENT_SRC) src/proto/transport/sockmark.c $(T)/scrypto.o $(T)/certzip.o $(T)/wsinfl.o $(HDR)
 	$(CC) $(T_CFLAGS) -o $@ tests/xudpmatch.c $(TUNNEL_SRC) src/lib/atomicfile.c src/desync/dsyqhdr.c $(CLIENT_SRC) \
 		src/ctlinb.c src/ctlnodes.c src/proto/transport/trdial.c src/proto/transport/sockmark.c src/proto/tls/roots.c $(T_CERTZIP) $(T_CRYPTO)
 
 # -- probes for the interop scripts (a real server on the other side) --
 
-$(T)/vencprobe: tests/vencprobe.c $(CLIENT_SRC) src/proto/transport/sockmark.c $(T)/scrypto.o $(T)/certzip.o $(HDR)
+$(T)/vencprobe: tests/vencprobe.c $(CLIENT_SRC) src/proto/transport/sockmark.c $(T)/scrypto.o $(T)/certzip.o $(T)/wsinfl.o $(HDR)
 	$(CC) $(T_CFLAGS) -o $@ tests/vencprobe.c $(CLIENT_SRC) src/proto/transport/trdial.c src/proto/transport/sockmark.c \
 		src/proto/tls/roots.c $(T_CERTZIP) $(T_CRYPTO)
 
-$(T)/xudpprobe: tests/xudpprobe.c src/proto/vless/vldial.c $(CLIENT_SRC) src/proto/transport/sockmark.c $(T)/scrypto.o $(T)/certzip.o $(HDR)
+$(T)/xudpprobe: tests/xudpprobe.c src/proto/vless/vldial.c $(CLIENT_SRC) src/proto/transport/sockmark.c $(T)/scrypto.o $(T)/certzip.o $(T)/wsinfl.o $(HDR)
 	$(CC) $(T_CFLAGS) -o $@ tests/xudpprobe.c src/proto/vless/vldial.c $(CLIENT_SRC) \
 		src/proto/transport/trdial.c src/proto/transport/sockmark.c src/proto/tls/roots.c $(T_CERTZIP) $(T_CRYPTO)
 

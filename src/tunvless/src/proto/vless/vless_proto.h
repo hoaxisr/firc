@@ -10,24 +10,17 @@
 enum vless_cmd { VLESS_CMD_TCP = 1, VLESS_CMD_UDP = 2, VLESS_CMD_MUX = 3 };
 enum { VLESS_ADDR_IPV4 = 1, VLESS_ADDR_DOMAIN = 2, VLESS_ADDR_IPV6 = 3 };
 
-/* Forms of the user id. The rule is Xray's (common/uuid/uuid.go, ParseString) and depends on
- * the string's length, not on whether it looks like hex: Xray derives a UUID from a string of
- * 15 hex digits rather than parsing it. A client that decides otherwise sends the wrong 16
- * bytes: the server finds no such user and just closes the connection. */
 enum {
-    VLESS_UUID_HEX     =  1,   /* 32..36 characters: a hex UUID, hyphens optional */
-    VLESS_UUID_DERIVED =  2,   /* 1..30 characters: the UUID is derived (sha1, version 5) */
+    VLESS_UUID_HEX     =  1,
+    VLESS_UUID_DERIVED =  2,
     VLESS_UUID_EMPTY   = -1,
-    VLESS_UUID_GAP     = -2,   /* exactly 31: too long to derive, too short for a UUID */
-    VLESS_UUID_TOOLONG = -3,   /* longer than 36 */
-    VLESS_UUID_NOTHEX  = -4    /* UUID length, but not hex */
+    VLESS_UUID_GAP     = -2,
+    VLESS_UUID_TOOLONG = -3,
+    VLESS_UUID_NOTHEX  = -4,
+    VLESS_UUID_ROUTE   = -5
 };
 
-/* Classification only, no derivation: the subscription parser uses it to reject an unusable
- * node with a readable reason. The reason texts live in sub.c. */
 int vless_uuid_form(const char *s);
-
-/* The 16 bytes of the id from its text form. 0 on success, -1 if the form is unusable. */
 int vless_uuid_parse(const char *s, unsigned char out[16]);
 
 /* ip: 4 or 16 bytes (ip_len), used when host is empty.

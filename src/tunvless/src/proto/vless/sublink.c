@@ -643,7 +643,19 @@ int sl_hdr_valid(const char *key, const char *val) {
     return 1;
 }
 
-static int hdr_lines_ok(const char *s, int ws) {
+void sl_grpc_opt(struct vless_node *n, const char *key, size_t kn, unsigned long v) {
+    if (v > INT32_MAX) v = INT32_MAX;
+    uint32_t ping = v ? 10 : 0;
+    if (kn == 20 && !strncmp(key, "initial_windows_size", kn)) {
+        n->grpc_win = v > 65535 ? (uint32_t)v : 0;
+        return;
+    }
+    if (kn == 20 && !strncmp(key, "health_check_timeout", kn)) n->grpc_wait = (uint32_t)v;
+    else if (kn == 12 && !strncmp(key, "idle_timeout", kn)) ping = v > ping ? (uint32_t)v : ping;
+    if (ping > n->grpc_ping) n->grpc_ping = ping;
+}
+
+static int hdr_lines_ok(const char *s) {
     while (*s) {
         const char *e = strchr(s, '\n'), *c = strchr(s, ':');
         if (!e || !c || c > e || c[1] != ' ') return 0;
@@ -653,21 +665,25 @@ static int hdr_lines_ok(const char *s, int ws) {
         memcpy(k, s, kn); k[kn] = '\0';
         memcpy(v, c + 2, vn); v[vn] = '\0';
         if (!sl_hdr_valid(k, v) || !strcasecmp(k, "host")) return 0;
-        if (ws && (!strcasecmp(k, "upgrade") || !strcasecmp(k, "connection") || !strcasecmp(k, "sec-websocket-key") ||
-                   !strcasecmp(k, "sec-websocket-version") || !strcasecmp(k, "sec-websocket-extensions")))
-            return 0;
         s = e + 1;
     }
     return 1;
 }
 
-/* A ws or httpupgrade node: what Xray itself would fail on, caught in advance with a reason.
- * 1 — unusable (reason in skip_reason).
- *
- *   - a path Xray would not parse unambiguously, or ws would not open at all (trpath.h): the same
- *     rule as the transport, so "usable" here means "opens" there;
- *   - host is the Host header: no blanks or control characters, or the request line breaks;
- *   - config headers that did not fit or are invalid (headers_bad, see xray_headers in sub.c). */
+static int head_bad(struct vless_node *n) {
+    for (const char *p = n->http_host; *p; p++) {
+        if ((unsigned char)*p <= 0x20 || *p == 0x7f) {
+            snprintf(n->skip_reason, sizeof(n->skip_reason), "invalid host for %s", n->type);
+            return 1;
+        }
+    }
+    if (n->headers_bad || !hdr_lines_ok(n->headers)) {
+        snprintf(n->skip_reason, sizeof(n->skip_reason), "invalid headers for %s", n->type);
+        return 1;
+    }
+    return 0;
+}
+
 static int upg_node_bad(struct vless_node *n, int ws) {
     char tgt[1024];
     const char *why = "";
@@ -675,17 +691,7 @@ static int upg_node_bad(struct vless_node *n, int ws) {
         snprintf(n->skip_reason, sizeof(n->skip_reason), "%s", why);
         return 1;
     }
-    for (const char *p = n->http_host; *p; p++) {
-        if ((unsigned char)*p <= 0x20 || *p == 0x7f) {
-            snprintf(n->skip_reason, sizeof(n->skip_reason), "invalid host for %s", n->type);
-            return 1;
-        }
-    }
-    if (n->headers_bad || !hdr_lines_ok(n->headers, ws)) {
-        snprintf(n->skip_reason, sizeof(n->skip_reason), "invalid headers for %s", n->type);
-        return 1;
-    }
-    return 0;
+    return head_bad(n);
 }
 
 
@@ -723,7 +729,7 @@ int sl_link_param(struct vless_node *n, const char *k, size_t klen, const char *
     }
     else if (klen == 7 && !strncmp(k, "headers", 7)) {
         char *d = sl_param_dup(v, vlen);
-        if (d && strlen(d) < sizeof(n->headers) && hdr_lines_ok(d, 0)) snprintf(n->headers, sizeof(n->headers), "%s", d);
+        if (d && strlen(d) < sizeof(n->headers) && hdr_lines_ok(d)) snprintf(n->headers, sizeof(n->headers), "%s", d);
         else n->headers_bad = 1;
         free(d);
     }
@@ -745,6 +751,14 @@ int sl_link_param(struct vless_node *n, const char *k, size_t klen, const char *
     else if (klen == 11 && !strncmp(k, "serviceName", 11)) sl_set_pct(n->service, sizeof(n->service), v, vlen);
     else if (klen == 4 && !strncmp(k, "mode", 4)) sl_set_pct(n->mode, sizeof(n->mode), v, vlen);
     else if (klen == 4 && !strncmp(k, "host", 4)) sl_set_pct(n->http_host, sizeof(n->http_host), v, vlen);
+    else if ((klen == 12 && !strncmp(k, "idle_timeout", 12)) || (klen == 20 && !strncmp(k, "health_check_timeout", 20)) ||
+             (klen == 20 && !strncmp(k, "initial_windows_size", 20)))
+        sl_grpc_opt(n, k, klen, hy2_digits(v, vlen, INT32_MAX));
+    else if (klen == 21 && !strncmp(k, "permit_without_stream", 21)) {
+        char *d = sl_param_dup(v, vlen);
+        sl_grpc_opt(n, k, klen, d && sl_truthy(d));
+        free(d);
+    }
     else return 0;
     return 1;
 }
@@ -763,7 +777,7 @@ int sl_link_parse(const char *url, const char *scheme, struct vless_node *n, sl_
     } else at = strchr(p, '@');
     if (!at && !(flags & SL_LINK_ANON)) return -1;
     size_t sn = at ? (size_t)(at - p) : 0;
-    sl_set_field(n->uuid, sizeof(n->uuid), p, sn);
+    sl_set_pct(n->uuid, sizeof(n->uuid), p, sn);
     if (secret) *secret = p;
     if (secret_n) *secret_n = sn;
 
@@ -828,8 +842,8 @@ int sl_link_parse(const char *url, const char *scheme, struct vless_node *n, sl_
     /* Defaults VLESS implies for omitted fields: type=tcp here, security=none in
      * sl_link_usable_pre. */
     snprintf(n->type, sizeof(n->type), "tcp");
-    const char *ex = NULL;
-    size_t exn = 0;
+    const char *ex = NULL, *au = NULL;
+    size_t exn = 0, aun = 0;
     if (qmark) {
         const char *end = hash && hash > qmark ? hash : qmark + strlen(qmark);
         const char *k = qmark + 1;
@@ -841,6 +855,7 @@ int sl_link_parse(const char *url, const char *scheme, struct vless_node *n, sl_
                 size_t klen = (size_t)(eq - k), vlen = (size_t)(stop - eq - 1);
                 const char *v = eq + 1;
                 if (klen == 5 && !strncmp(k, "extra", 5)) ex = v, exn = vlen;
+                else if (klen == 9 && !strncmp(k, "authority", 9)) au = v, aun = vlen;
                 else if (!own || !own(n, k, klen, v, vlen)) sl_link_param(n, k, klen, v, vlen);
             }
             if (!amp) break;
@@ -848,6 +863,10 @@ int sl_link_parse(const char *url, const char *scheme, struct vless_node *n, sl_
         }
     }
 
+    if (!strcmp(n->type, "grpc")) {
+        n->http_host[0] = '\0';
+        if (au) sl_set_pct(n->http_host, sizeof(n->http_host), au, aun);
+    }
     if (ex && !strcmp(n->type, "xhttp")) {
         char *d = sl_param_dup(ex, exn);
         if (d) { sl_parse_extra(n, d); free(d); } else n->xhx = SL_BAD_XHX_JSON;
@@ -886,7 +905,7 @@ int sl_link_usable_pre(struct vless_node *n) {
             snprintf(n->skip_reason, sizeof(n->skip_reason), "too many distinct keys");
             return 1;
         }
-        if (n->headers_bad || !hdr_lines_ok(n->headers, 0)) {
+        if (n->headers_bad || !hdr_lines_ok(n->headers)) {
             snprintf(n->skip_reason, sizeof(n->skip_reason), "invalid headers for xhttp");
             return 1;
         }
@@ -987,6 +1006,7 @@ int sl_link_usable_post(struct vless_node *n) {
         return 1;
     }
     if (upg && upg_node_bad(n, upg_ws)) return 1;
+    if (!strcmp(n->type, "grpc") && head_bad(n)) return 1;
 
     /* A node that leads nowhere gets a reason of its own rather than failing to connect. Panels
      * that bind a subscription to devices answer an unknown client with a stub: valid vless://

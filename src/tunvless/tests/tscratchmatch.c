@@ -64,8 +64,8 @@ static void run(void *(*f)(void *), void *a) {
 
 static void *same_one(void *a) {
     void **r = a;
-    r[0] = ts_get(TS_H2, 64);
-    r[1] = ts_get(TS_H2, 64);
+    r[0] = ts_get(TS_XCONN, 64);
+    r[1] = ts_get(TS_XCONN, 64);
     return NULL;
 }
 
@@ -203,10 +203,10 @@ static void t_ts_freed_at_exit(void) {
 static void *retry_one(void *a) {
     void **r = a;
     g_fail = 128;
-    r[0] = ts_get(TS_GRPC, 128);
+    r[0] = ts_get(TS_WS, 128);
     g_fail = 0;
-    r[1] = ts_get(TS_GRPC, 128);
-    r[2] = ts_get(TS_GRPC, 128);
+    r[1] = ts_get(TS_WS, 128);
+    r[2] = ts_get(TS_WS, 128);
     return NULL;
 }
 

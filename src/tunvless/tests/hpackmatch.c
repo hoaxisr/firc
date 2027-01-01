@@ -611,11 +611,42 @@ static void t_hpd_table(void) {
     free(in);
 }
 
+static void t_firefox_style(void) {
+    static const struct { const char *name, *value, *first, *again; } F[] = {
+        { ":path", "/", "84", "84" },
+        { ":path", "/index.html", "05 88 60 d5 48 5f 2b ce 9a 68", "05 88 60 d5 48 5f 2b ce 9a 68" },
+        { ":path", "/<<<<", "05 89 63 ff e7 ff cf ff 9f ff 3f", "05 89 63 ff e7 ff cf ff 9f ff 3f" },
+        { "authorization", "Bearer x", "1f 08 86 ba 51 d8 5b 14 f3", "1f 08 86 ba 51 d8 5b 14 f3" },
+        { "cookie", "aaaaaaaaaaaaaaaaaaa", "1f 11 8c 18 c6 31 8c 63 18 c6 31 8c 63 18 c7",
+          "1f 11 8c 18 c6 31 8c 63 18 c6 31 8c 63 18 c7" },
+        { "cookie", "aaaaaaaaaaaaaaaaaaaa", "60 8d 18 c6 31 8c 63 18 c6 31 8c 63 18 c6 3f", "be" },
+        { "x-a", "b", "40 03 78 2d 61 01 62", "be" },
+    };
+    char what[96];
+    hpe_init(&g_e);
+    g_e.style = (struct hpe_style){ .path = 5, .all_paths = 1, .secrets = 1 };
+    for (size_t i = 0; i < sizeof F / sizeof *F; i++) {
+        const struct h2_field f = { F[i].name, F[i].value };
+        for (int k = 0; k < 2; k++) {
+            snprintf(what, sizeof what, "firefox: %s %s%s", F[i].name, F[i].value, k ? ", again" : "");
+            size_t n = enc(&g_e, &f, 1);
+            check_bytes(what, k ? F[i].again : F[i].first, g_out, n);
+        }
+    }
+    static const struct h2_field lt = { ":path", "/<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<" };
+    check("firefox: the bound covers a path longer in Huffman", 0, (long)hpe_block(&g_e, &lt, 1, g_out, 80));
+    hpe_init(&g_e);
+    static const struct h2_field auth = { "authorization", "Bearer x" };
+    size_t n = enc(&g_e, &auth, 1);
+    check_prefix("no style: authorization goes to the table", "57", g_out, n);
+}
+
 int main(void) {
     t_huffman_decode();
     t_rfc_c4();
     t_huffman();
     t_newest_static_name();
+    t_firefox_style();
     t_eviction_go();
     t_too_big_not_indexed();
     t_size_update_go();

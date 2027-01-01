@@ -460,8 +460,6 @@ const char *vless_strerror(int rc) {
 
 #define VSVC_PEND_INIT (VLESS_MIN_RECV_CAP + 512u)
 #define VSVC_PEND_MAX  (4u * 1024u * 1024u)
-#define VSVC_GRPC_MAX  (H2_MIN_READ_CAP + 7u)
-#define VSVC_UP_WRITE  8192u
 
 struct vsvc {
     struct transport c;
@@ -553,8 +551,7 @@ static int vsvc_stopped(const struct vsvc *s) {
 }
 
 static int vsvc_clean_eof(const struct vsvc *s, int rc) {
-    if (s->c.fr == &tr_grpc) return rc == H2_ERESET && s->c.h2.done && !s->c.h2.why[0];
-    if (s->c.fr == &tr_xhttp) {
+    if (transport_h2(&s->c)) {
         const struct xs *xs = s->c.xh.mode == XH_STREAM_ONE ? &s->c.xh.f.one : &s->c.xh.f.down;
         return rc == H2_ERESET && !xs_failed(xs);
     }
@@ -622,12 +619,7 @@ static long vsvc_wr(void *u, const unsigned char *b, size_t n) {
         if (!len) return -1;
     }
     if (n > TLS13_MAX_REC + 5) n = TLS13_MAX_REC + 5;
-    size_t cap = sizeof s->out - len;
-    if (s->c.fr == &tr_grpc) {
-        cap = VSVC_GRPC_MAX - len;
-        size_t max_in = s->vision ? VSVC_UP_WRITE : cap;
-        if (n > max_in) n = max_in;
-    }
+    const size_t cap = sizeof s->out - len;
     for (;;) {
         if (vsvc_stopped(s)) return SVC_ECANCEL;
         if (s->rx_err || s->rx_eof) return -1;
@@ -636,7 +628,7 @@ static long vsvc_wr(void *u, const unsigned char *b, size_t n) {
             long room = transport_room(&s->c) - (long)len;
             if (room > 0 && n > (size_t)room) n = (size_t)room;
         }
-        if (s->c.fr == &tr_xhttp) {
+        if (transport_h2(&s->c)) {
             s->c.xh.stop = s->stop;
             s->c.xh.stop_u = s->stop_u;
             s->c.xh.until_ms = s->stop ? (uint64_t)s->until : 0;
@@ -658,12 +650,9 @@ static long vsvc_wr(void *u, const unsigned char *b, size_t n) {
         }
         if (rc != H2_EWINDOW) return vsvc_stopped(s) ? SVC_ECANCEL : now_ms() >= s->until ? SVC_ETIMEOUT : -1;
         s->vis = saved;
-        if (s->c.fr == &tr_xhttp) {
+        if (transport_h2(&s->c)) {
             int64_t left = s->until - now_ms();
             if (xconn_wait_io(s->c.xh.priv[0], left < 200 ? (int)left : 200)) return -1;
-        } else if (s->c.fr == &tr_grpc) {
-            int prc = vsvc_pull(s);
-            if (prc < 0) return prc;
         } else {
             return -1;
         }
@@ -679,7 +668,8 @@ static void vsvc_close(void *u) {
 
 static size_t vsvc_unread(void *u) {
     struct vsvc *s = u;
-    return s->n - s->off + tls13_buffered(&s->c.link.tls) + svc_fd_unread(transport_fd(&s->c));
+    const struct xconn *x = transport_h2(&s->c) ? s->c.xh.priv[s->c.xh.priv[1] ? 1 : 0] : NULL;
+    return s->n - s->off + tls13_buffered(x ? &x->link.tls : &s->c.link.tls) + svc_fd_unread(transport_fd(&s->c));
 }
 
 static int vsvc_failed(void *u) { return ((struct vsvc *)u)->rejected; }

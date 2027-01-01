@@ -81,6 +81,7 @@ static unsigned token(const struct xl *l) { return solo(l) ? MUX_IDX_MAX + idx(l
 
 static void hot(void *ud) {
     struct xl *l = ud;
+    if (!l->dialing) l->x->now_ms = g_now;
     if (!solo(l) || l->hot) return;
     l->hot = 1;
     g_hot[g_hot_n++] = (uint16_t)idx(l);
@@ -825,13 +826,13 @@ static struct xmm *mgr_get(int found, int slot, const void *key, const struct xh
     mm->n = *n;
     mm->h2 = o->h2;
     mm->discard = (uint8_t)discard;
-    mm->h1 = xc_http1(n->security, NULL) > 0;
+    mm->h1 = !tr_is_grpc(n) && xc_http1(n->security, NULL) > 0;
     g_m[slot] = mm;
     return mm;
 }
 
 int tr_xmux_shares(const struct tr_node *n) {
-    return n->type && !strcmp(n->type, "xhttp");
+    return tr_is_grpc(n) || (n->type && !strcmp(n->type, "xhttp"));
 }
 
 int tr_xmux_attach(struct transport *t, const struct tr_node *n, const void *key, const void *dl_key,
@@ -876,7 +877,8 @@ static void flow_close(struct transport *t) {
         unsigned j = 0;
         while (j < k && xs[j] != x) j++;
         if (x && j == k) xs[k++] = x;
-        xs_close(st[i]);
+        if (t->xh.grpc) xs_finish(st[i]);
+        else xs_close(st[i]);
     }
     f->post_n = 0;
     post_drop(t);
@@ -1285,6 +1287,8 @@ int tr_xmux_pass(uint64_t now, int phase) {
         }
         if (l->x->state != XC_LIVE || quiet(l)) continue;
         l->x->now_ms = now;
+        int lg = phase == MUXP_LATE ? xconn_linger(l->x, now) : -1;
+        if (lg > 0 && (!due || lg < due)) due = lg;
         if (phase == MUXP_LATE) xconn_flush(l->x);
         after(l);
         if (phase != MUXP_LATE || !l->used || l->x->state != XC_LIVE || !l->x->out_due) continue;
@@ -1362,7 +1366,7 @@ void tr_xmux_redo(struct transport *t) { bat_on(t); }
 
 int tr_xmux_cut(const struct transport *t) {
     int e = t->xh.f.end;
-    if (!t->xh.f.shared || !e || e == H2_ERESET || e == H2_ESTATUS) return 0;
+    if (!t->xh.f.shared || !e || e == H2_ERESET || e == H2_ESTATUS || e == H2_EGRPCST || e == TR_EGRPC) return 0;
     return e == XC_EGOAWAY || e == XC_EREFUSED ? 2 : 1;
 }
 

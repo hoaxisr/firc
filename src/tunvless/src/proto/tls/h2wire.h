@@ -20,19 +20,7 @@
 #define FLAG_PADDED      0x08
 #define FLAG_PRIORITY    0x20
 
-/* Our receive window. Large on purpose: with the default 65535 every 64 KB of download waits
- * for a WINDOW_UPDATE, which on a 100 ms link caps speed at about 5 Mbit/s whatever the
- * bandwidth. A megabyte costs nothing: it only lets the server send; we hold no memory for it. */
-#define OUR_WINDOW       (1024 * 1024)
-/* Refill every 32 KB, not every frame: a refill per frame is an extra TLS record per 16 KB of
- * data, a visible pattern in the stream. */
-#define WINDOW_REFILL    (32 * 1024)
-
-/* The largest frame a server must accept by default (RFC 7540 §4.2); more only if the server
- * allows it in SETTINGS. */
 #define DEFAULT_MAX_FRAME 16384
-
-#define H2_PREFACE_LEN (24 + 9 + 12 + 9 + 4)
 
 #define H2M_MIN_REFRESH 4096
 #define H2M_FRAME_IN    1048576
@@ -101,13 +89,19 @@ struct h2wire_scratch {
     uint8_t rank[H2W_FIELDS_MAX];
 };
 
-uint64_t h2w_rng(uint64_t *state);
-int h2w_fields(const struct h2_req *r, uint32_t day, struct h2w_list *out);
-size_t h2w_headers(unsigned char *out, size_t cap, const struct h2_req *r);
-uint8_t h2w_weight(const char *priority);
-size_t h2w_list_size(const struct h2_req *r, uint32_t day);
+struct h2w_order {
+    const char *pseudo;
+    const char *const *name;
+    uint8_t name_n;
+    const char *te;
+};
+
+extern const struct h2w_order H2W_CHROMIUM, H2W_FIREFOX;
+
+int h2w_fields(const struct h2_req *r, uint32_t day, const struct h2w_order *o, struct h2w_list *out);
+uint8_t h2w_weight(const char *priority, const uint8_t weight[8]);
+size_t h2w_list_size(const struct h2_req *r, uint32_t day, const struct h2w_order *o);
 int h2w_status(const unsigned char *block, size_t n);
-size_t h2w_preface(unsigned char *out, size_t cap, int conn_update);
 size_t h2w_settings_preface(unsigned char *out, size_t cap, const uint16_t *id, const uint32_t *val, size_t n,
                              uint32_t inc);
 

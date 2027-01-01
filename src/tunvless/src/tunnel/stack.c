@@ -1790,14 +1790,6 @@ static int early_hold(struct conn *c, const unsigned char *d, size_t n) {
 }
 
 /* ---- UDP -------------------------------------------------------------------- */
-/* A datagram to the server: the dialer's framing and the data in ONE piece.
- *
- * One piece because h2_write sends all or nothing: a datagram split across two calls could go out
- * half-way with the window closed, the server would read the length and wait for a tail that never
- * comes, and the next datagram would land inside the previous one.
- *
- * 64 bytes of room for the framing: for VLESS it is a two-byte length, but the stack's buffer
- * should not depend on whose framing it is. */
 static int udp_send_dgram(struct conn *c, const unsigned char *p, size_t n) {
     unsigned char *fr = g_ls->dgram;
     if (n > UDP_DGRAM_MAX) return SEND_FATAL;

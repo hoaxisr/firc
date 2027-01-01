@@ -79,12 +79,14 @@ static void transport_codes_follow_the_table(void) {
     row("TR_EUPTIMEOUT", TR_EUPTIMEOUT, NULL, "upgrade_timeout", "");
     row("TR_EUPTOOBIG", TR_EUPTOOBIG, NULL, "upgrade", "");
     row("TR_EWSFRAME", TR_EWSFRAME, NULL, "upgrade", "");
+    row("TR_EWSCLOSE", TR_EWSCLOSE, NULL, "closed", "");
     row("TR_EVENC", TR_EVENC, NULL, "venc", "");
     row("TR_EVENCAUTH", TR_EVENCAUTH, NULL, "venc_keys", "");
     row("TR_EVENC0RTT", TR_EVENC0RTT, NULL, "venc", "");
     row("H2_EIO", H2_EIO, NULL, "h2", "");
     row("H2_EPROTO", H2_EPROTO, NULL, "h2", "");
     g_h2 = 404;
+    row("H2_EGRPCST", H2_EGRPCST, NULL, "h2", "");
     row("H2_ESTATUS 404", H2_ESTATUS, NULL, "h2_status", "404");
     g_h2 = 0;
     row("H2_ESTATUS without a status", H2_ESTATUS, NULL, "h2_status", "");

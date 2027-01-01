@@ -1174,7 +1174,7 @@ TEST preview_info_names_the_node_and_never_a_secret(void)
              "vless://" SECRET_UUID "@m.example.invalid:443?type=tcp&security=tls&sni=m.sni.example"
              "&flow=xtls-rprx-vision&encryption=%s"
              "&fm={\"tcp\":[{\"type\":\"fragment\",\"settings\":{\"packets\":\"tlshello\",\"length\":\"10-20\"}},"
-             "{\"type\":\"sudoku\",\"settings\":{\"password\":\"5ecSUDOKUpw\"}}]}#M\n"
+             "{\"type\":\"tsudoku\",\"settings\":{\"password\":\"5ec70000-0000-4000-8000-000000000001\"}}]}#M\n"
              "hysteria2://5ecHY2pass@h.example.invalid:443,20000-20002/?sni=hs.example&obfs=salamander"
              "&obfs-password=5ecOBFSpw#H\n"
              "vless://" SECRET_UUID "@s.example.invalid:443?security=none&headerType=http#S\n",
@@ -1199,7 +1199,7 @@ TEST preview_info_names_the_node_and_never_a_secret(void)
     ASSERT(same_json(at(row_named(ans, "M"), "info"),
                      "{\"host\":\"m.example.invalid\",\"port\":443,\"proto\":\"vless\",\"transport\":\"tcp\","
                      "\"security\":\"tls\",\"sni\":\"m.sni.example\",\"flow\":\"xtls-rprx-vision\","
-                     "\"obfs\":\"fragment, sudoku\"}"));
+                     "\"obfs\":\"fragment, tsudoku\"}"));
     ASSERT(same_json(at(row_named(ans, "H"), "info"),
                      "{\"host\":\"h.example.invalid\",\"port\":443,\"proto\":\"hysteria2\",\"transport\":\"quic\","
                      "\"security\":\"tls\",\"sni\":\"hs.example\",\"alpn\":\"h3\",\"obfs\":\"salamander\","
@@ -1215,7 +1215,7 @@ TEST preview_info_names_the_node_and_never_a_secret(void)
     snprintf(enc_m, sizeof enc_m, "%.40s", ENC_MLKEM + 32);
     const char *const secrets[] = {"5ec0da7a", "5ecPBK",  "5ec1d05ec1d0", pqv,          enc_x,       enc_m,
                                    "mlkem768", "5ec55ec5", "5ec65ec6",    "DQBBNwAgACANG785", "5ecHDR0value",
-                                   "5ecHY2pass", "5ecOBFSpw", "5ecSUDOKUpw"};
+                                   "5ecHY2pass", "5ecOBFSpw", "5ec70000"};
     for (size_t i = 0; i < sizeof secrets / sizeof *secrets; i++) {
         ASSERTm(secrets[i], strstr(g_raw, secrets[i]) == NULL);
     }

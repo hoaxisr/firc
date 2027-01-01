@@ -24,7 +24,7 @@ struct h2mux_scratch {
 #define H2M_ST_LIVE      0x01
 #define H2M_ST_LOCAL_END 0x02
 
-struct h2m_in { uint32_t sid; int32_t avail, unsent, wh, hold; };
+struct h2m_in { uint32_t sid; int32_t avail, unsent, wh, hold; uint8_t late; uint64_t at; };
 
 struct h2m_cb {
     void *ctx;
@@ -37,6 +37,8 @@ struct h2m_cb {
     void (*room)(void *ctx, uint16_t slot);
     void (*field)(void *ctx, uint16_t slot, const unsigned char *name, size_t nl, const unsigned char *v,
                   size_t vl);
+    int  (*lead)(void *ctx);
+    const uint64_t *now_ms;
 };
 
 struct h2m_conf {
@@ -46,14 +48,22 @@ struct h2m_conf {
     uint32_t conn_inc;
     int32_t stream_win;
     uint32_t table;
-    uint8_t end_data, no_ping;
+    uint8_t end_data;
     int32_t stream_max;
     int32_t hold_conn, hold_stream;
+    int32_t (*hold)(int32_t window);
     uint8_t arrival, browser;
     uint32_t frame_in;
+    uint32_t first_sid, stream_set, data_max;
+    int32_t idle_ms;
+    uint8_t late, lead, look, excl;
+    const uint8_t *weight;
+    const struct h2w_order *order;
+    struct hpe_style hpack;
 };
 
-extern const struct h2m_conf H2M_CHROMIUM;
+extern const struct h2m_conf H2M_CHROMIUM, H2M_FIREFOX;
+const struct h2m_conf *h2m_browser(enum h2_browser b);
 
 struct h2m_stream {
     uint32_t sid;
@@ -97,10 +107,9 @@ struct h2m {
     uint8_t ping_out;
 
     uint32_t peer_max_frame;
-    uint64_t rng;
     uint32_t day;
-    uint32_t read_before_sid, resets_pending;
-    uint8_t rst_ping_block, up_end;
+    uint32_t lead_n;
+    uint8_t up_end;
     uint32_t up_sid, up_left, up_frame, up_max;
     struct hpe enc;
     const struct h2m_conf *conf;
@@ -112,8 +121,8 @@ struct h2m {
     uint32_t answered;
 };
 
-uint32_t h2m_in_add(struct h2m_in *f, uint32_t n);
-int  h2m_start_conf(struct h2m *m, const struct h2m_cb *cb, const struct h2m_conf *c, uint64_t seed);
+uint32_t h2m_in_add(struct h2m_in *f, uint32_t n, uint64_t now_ms);
+int  h2m_start_conf(struct h2m *m, const struct h2m_cb *cb, const struct h2m_conf *c);
 int  h2m_open_fields(struct h2m *m, const struct h2_field *f, size_t n, uint16_t *slot);
 int  h2m_raise(struct h2m *m, uint16_t slot, uint32_t inc);
 int  h2m_feed(struct h2m *m, const unsigned char *d, size_t n);

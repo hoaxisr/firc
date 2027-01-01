@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -10,6 +11,7 @@
 #include "h2mux.h"
 #include "ua.h"
 #include "wrapday.h"
+#include "ffref.h"
 
 void *__real_calloc(size_t k, size_t n);
 static size_t g_cfail;
@@ -42,6 +44,8 @@ struct rec {
     size_t body_n[4];
     int reset_on_data;
     struct h2m_in end_in;
+    int lead_yes, lead_asked;
+    uint64_t now;
 };
 
 static int r_out(void *ctx, const unsigned char *d, size_t n, unsigned flags) {
@@ -109,6 +113,12 @@ static void r_goaway(void *ctx, uint32_t last, uint32_t code) {
 
 static void r_ping_ack(void *ctx) { r_log(ctx, "P "); }
 
+static int r_lead(void *ctx) {
+    struct rec *r = ctx;
+    r->lead_asked++;
+    return r->lead_yes ? r->lead_yes-- : 0;
+}
+
 static void r_room(void *ctx, uint16_t slot) {
     char s[32];
     if (slot == UINT16_MAX) snprintf(s, sizeof s, "RC ");
@@ -118,6 +128,7 @@ static void r_room(void *ctx, uint16_t slot) {
 
 static struct h2m g_m;
 static struct rec g_r;
+static char g_huge[40001];
 
 static void r_clear(struct rec *r) {
     r->sent_n = 0;
@@ -128,19 +139,21 @@ static void r_clear(struct rec *r) {
     r->log[0] = '\0';
     r->last_kind = 0;
     memset(r->body_n, 0, sizeof r->body_n);
+    r->lead_yes = r->lead_asked = 0;
 }
 
 static const uint16_t READ_ID[4] = { 0x02, 0x04, 0x05, 0x06 };
 static const uint32_t READ_VAL[4] = { 0, 4194304, 1048576, 10485760 };
 static const struct h2m_conf READ_CONF = {
     .set_id = READ_ID, .set_val = READ_VAL, .set_n = 4, .conn_inc = 1073741824, .stream_win = 4194304,
+    .order = &H2W_CHROMIUM,
 };
 
 static int start_as(struct h2m *m, struct rec *r, const struct h2m_conf *c) {
     memset(r, 0, sizeof *r);
     r->m = m;
-    struct h2m_cb cb = { r, r_out, r_data, r_status, r_end, r_goaway, r_ping_ack, r_room, NULL };
-    return h2m_start_conf(m, &cb, c, 1);
+    struct h2m_cb cb = { r, r_out, r_data, r_status, r_end, r_goaway, r_ping_ack, r_room, NULL, r_lead, &r->now };
+    return h2m_start_conf(m, &cb, c);
 }
 
 static int start(struct h2m *m, struct rec *r) { return start_as(m, r, &READ_CONF); }
@@ -343,6 +356,116 @@ static void t_chromium_credit(void) {
     h2m_free(&g_m);
 }
 
+static int ends_with(const char *s, const char *tail) {
+    size_t n = strlen(s), k = strlen(tail);
+    return n >= k && !strcmp(s + n - k, tail);
+}
+
+static void t_firefox_preface(void) {
+    static const char want[] = FF_PREFACE;
+    check("firefox preface: started", 0, start_as(&g_m, &g_r, &H2M_FIREFOX));
+    check_str("firefox preface: one call, 70 B, END", "70:4 ", g_r.calls);
+    char hex[2 * 70 + 1];
+    for (size_t i = 0; i < 70; i++) snprintf(hex + 2 * i, 3, "%02x", g_r.sent[i]);
+    check_str("firefox preface: bytes", want, hex);
+    check("firefox preface: connection inflow 12 MiB", 12582912, (long)g_m.in_conn.avail);
+    h2m_free(&g_m);
+}
+
+static void t_firefox_headers(void) {
+    static const unsigned char wu3[13] = { 0, 0, 4, 0x08, 0, 0, 0, 0, 3, 0x00, 0x5e, 0x00, 0x00 };
+    static const struct h2_field nav = { "Priority", "u=0, i" };
+    struct h2_req top = REQ_POST;
+    top.fields = &nav;
+    top.fields_n = 1;
+    start_as(&g_m, &g_r, &H2M_FIREFOX);
+    r_clear(&g_r);
+    g_r.lead_yes = 1;
+    uint16_t a = open1(&g_m, &REQ_GET);
+    size_t hn = 9 + h2w_frame_len(g_r.sent);
+    check("firefox headers: the first stream is 3", 3, (long)get32(g_r.sent + 5));
+    check("firefox headers: END_STREAM, END_HEADERS, PRIORITY", 0x25, g_r.sent[4]);
+    check("firefox headers: alone it is not exclusive", 1, prio_at(0) == 0);
+    check("firefox headers: weight 22", 21, g_r.sent[13]);
+    check("firefox headers: 13 bytes behind it", (long)hn + 13, (long)g_r.sent_n);
+    check_mem("firefox headers: WINDOW_UPDATE(3, 6 MiB - 128 KiB)", wu3, g_r.sent + hn, 13);
+    check("firefox headers: in the record of the HEADERS", 1, ends_with(g_r.calls, ":0 13:4 "));
+    check("firefox headers: stream inflow 6 MiB", 6291456, (long)g_m.st[a].in.avail);
+    r_clear(&g_r);
+    g_r.lead_yes = 1;
+    a = open1(&g_m, &top);
+    check("firefox headers: then 5", 5, (long)g_m.st[a].in.sid);
+    check("firefox headers: u=0 is weight 42", 41, g_r.sent[13]);
+    check("firefox headers: never a PING", 0, (long)find_frame(&g_r, 0x06, 0, &hn));
+    unsigned char b[100] = { 0 };
+    r_clear(&g_r);
+    g_r.lead_yes = 1;
+    h2m_send(&g_m, a, b, sizeof b, 0);
+    check("firefox headers: nor before DATA", 109, (long)g_r.sent_n);
+    h2m_free(&g_m);
+}
+
+static void t_firefox_headers_records(void) {
+    static const struct { uint32_t frame; const char *tail; } F[] = {
+        { 4082, ":0 13:4 " }, { 4089, ":0 7:4 6:4 " }, { 4095, ":0 1:4 12:4 " }, { 4096, ":4 13:4 " },
+    };
+    for (size_t i = 0; i < sizeof F / sizeof *F; i++) {
+        struct h2_field f = { "x-big", g_huge };
+        struct h2_req r = REQ_GET;
+        r.fields = &f;
+        r.fields_n = 1;
+        size_t len = 3000;
+        char what[80];
+        for (int k = 0; k < 2; k++) {
+            memset(g_huge, 'X', len);
+            g_huge[len] = '\0';
+            start_as(&g_m, &g_r, &H2M_FIREFOX);
+            r_clear(&g_r);
+            open1(&g_m, &r);
+            h2m_free(&g_m);
+            if (!k) len += F[i].frame - 9 - h2w_frame_len(g_r.sent);
+        }
+        snprintf(what, sizeof what, "firefox records: a HEADERS of %u", (unsigned)F[i].frame);
+        check(what, (long)F[i].frame, 9 + (long)h2w_frame_len(g_r.sent));
+        snprintf(what, sizeof what, "firefox records: %u then%s", (unsigned)F[i].frame, F[i].tail);
+        check(what, 1, ends_with(g_r.calls, F[i].tail));
+    }
+    memset(g_huge, 'X', 20000);
+    g_huge[20000] = '\0';
+    const struct h2_field f = { "x-big", g_huge };
+    struct h2_req r = REQ_GET;
+    r.fields = &f;
+    r.fields_n = 1;
+    start_as(&g_m, &g_r, &H2M_FIREFOX);
+    r_clear(&g_r);
+    open1(&g_m, &r);
+    check("firefox records: HEADERS and CONTINUATION unbroken", 0x09, g_r.sent[9 + 16384 + 3]);
+    check("firefox records: the update behind the CONTINUATION, with it", 1, ends_with(g_r.calls, ":0 13:4 "));
+    h2m_free(&g_m);
+}
+
+static void t_firefox_credit(void) {
+    start_as(&g_m, &g_r, &H2M_FIREFOX);
+    g_r.now = 1000;
+    uint16_t a = open1(&g_m, &REQ_GET);
+    open1(&g_m, &REQ_GET);
+    r_clear(&g_r);
+    check("firefox credit: 2 MiB to A", 0, (long)data_to(3, 2097152));
+    g_r.now = 60000;
+    h2m_consumed(&g_m, a, NULL, 2097151, 1);
+    check("firefox credit: 2,097,151 read, nothing, however late", 0, (long)g_r.sent_n);
+    h2m_consumed(&g_m, a, NULL, 1, 1);
+    check_sent("firefox credit: one more, WU(3, 2 MiB) alone", 0, 3, 2097152);
+    check("firefox credit: A's window whole again", 6291456, (long)g_m.st[a].in.avail);
+    r_clear(&g_r);
+    check("firefox credit: 4,194,303 arrived in all", 0, (long)data_to(5, 4194303 - 2097152));
+    check("firefox credit: nothing sent", 0, (long)g_r.sent_n);
+    check("firefox credit: one more byte, nobody reads", 0, (long)data_to(5, 1));
+    check_sent("firefox credit: WU(0, 4 MiB) alone", 4194304, 0, 0);
+    check("firefox credit: the connection whole again", 12582912, (long)g_m.in_conn.avail);
+    h2m_free(&g_m);
+}
+
 static void t_chromium_credit_once_per_frame(void) {
     static unsigned char in[3 * (9 + 16384)];
     start_as(&g_m, &g_r, &H2M_CHROMIUM);
@@ -383,40 +506,20 @@ static void t_chromium_frame_in(void) {
     h2m_free(&g_m);
 }
 
-static void t_preface_bytes(void) {
-    static const unsigned char want[58] = {
-        'P', 'R', 'I', ' ', '*', ' ', 'H', 'T', 'T', 'P', '/', '2', '.', '0', '\r', '\n', '\r', '\n',
-        'S', 'M', '\r', '\n', '\r', '\n',
-        0x00, 0x00, 0x0c, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x04, 0x00, 0x10, 0x00, 0x00,
-        0x00, 0x00, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x0f, 0x00, 0x01,
-    };
-    /* catches: gRPC's preface changed by the xhttp one */
-    unsigned char out[64];
-    check("h2w_preface with WINDOW_UPDATE: 58", 58, (long)h2w_preface(out, sizeof out, 1));
-    check_mem("h2w_preface with WINDOW_UPDATE: bytes", want, out, 58);
-    check("h2w_preface without WINDOW_UPDATE: 45", 45, (long)h2w_preface(out, sizeof out, 0));
-    check_mem("h2w_preface without WINDOW_UPDATE: bytes", want, out, 45);
-    check("h2w_preface past cap: 0", 0, (long)h2w_preface(out, 57, 1));
-}
-
 static void t_inflow_rule(void) {
-    struct h2m_in f = { 1, 5000, 0, 0, 0 };
-    /* catches: the remainder rule missing, or a 32 KiB threshold */
+    struct h2m_in f = { .sid = 1, .avail = 5000 };
     f.avail -= 3000;
-    check("inflow: 2500 reaches the remainder 2000", 2500, (long)h2m_in_add(&f, 2500));
+    check("inflow: 2500 reaches the remainder 2000", 2500, (long)h2m_in_add(&f, 2500, 0));
     check("inflow: avail 4500", 4500, (long)f.avail);
     check("inflow: nothing unsent", 0, (long)f.unsent);
-    check("inflow: 100 kept", 0, (long)h2m_in_add(&f, 100));
+    check("inflow: 100 kept", 0, (long)h2m_in_add(&f, 100, 0));
     check("inflow: 100 unsent", 100, (long)f.unsent);
     check("inflow: avail still 4500", 4500, (long)f.avail);
-    check("inflow: 3996 more reaches 4096", 4096, (long)h2m_in_add(&f, 3996));
+    check("inflow: 3996 more reaches 4096", 4096, (long)h2m_in_add(&f, 3996, 0));
     check("inflow: avail 8596", 8596, (long)f.avail);
     check("inflow: unsent back to 0", 0, (long)f.unsent);
-    check("inflow: 4095 kept", 0, (long)h2m_in_add(&f, 4095));
-    check("inflow: add 0 sends nothing below both", 0, (long)h2m_in_add(&f, 0));
+    check("inflow: 4095 kept", 0, (long)h2m_in_add(&f, 4095, 0));
+    check("inflow: add 0 sends nothing below both", 0, (long)h2m_in_add(&f, 0, 0));
 }
 
 static void t_ids(void) {
@@ -1313,11 +1416,10 @@ static void t_reset_and_end_ours(void) {
     static const unsigned char rst[13] = { 0x00, 0x00, 0x04, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01,
                                            0x00, 0x00, 0x00, 0x08 };
     static const unsigned char end[9] = { 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03 };
-    /* catches: our reset or end not on the wire, or a stream ended twice */
     setup_two(&g_m, &g_r);
     r_clear(&g_r);
     check("ours: reset A", 0, h2m_reset(&g_m, 0, 8));
-    check("ours: RST_STREAM then the first cancel's PING", 30, (long)g_r.sent_n);
+    check("ours: RST_STREAM alone", 13, (long)g_r.sent_n);
     check_mem("ours: RST_STREAM(1, CANCEL)", rst, g_r.sent, 13);
     check("ours: RST is control", 1, g_r.last_control);
     check_str("ours: no callback for our own reset", "", g_r.log);
@@ -1377,7 +1479,6 @@ static void t_units(void) {
     static unsigned char in[64], buf[20000];
     unsigned char op[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
     memset(buf, 'u', sizeof buf);
-    /* catches: frames of one pass flushed as one record, or DATA split from its unit */
     start(&g_m, &g_r);
     check_str("units: preface one call, 70 B, END", "70:4 ", g_r.calls);
     r_clear(&g_r);
@@ -1412,7 +1513,7 @@ static void t_units(void) {
     check_str("units: empty END_STREAM DATA one piece END", "9:4 ", g_r.calls);
     r_clear(&g_r);
     check("units: reset", 0, h2m_reset(&g_m, g, 8));
-    check_str("units: RST_STREAM then PING, one unit", "13:1 17:5 ", g_r.calls);
+    check_str("units: RST_STREAM one call, 13 B, CTL|END", "13:5 ", g_r.calls);
     r_clear(&g_r);
     check("units: ping", 0, h2m_ping(&g_m, op));
     check_str("units: PING one call, 17 B, CTL|END", "17:5 ", g_r.calls);
@@ -1495,7 +1596,6 @@ static void t_size_update_from_settings(void) {
     h2m_free(&g_m);
 }
 
-static char g_huge[40001];
 
 static void t_continuation_one_block(void) {
     static unsigned char in[64];
@@ -1638,8 +1738,8 @@ static void big_start(int mfs, const struct h2m_conf *c) {
     static unsigned char in[64];
     memset(&g_b, 0, sizeof g_b);
     g_b.r.m = &g_m;
-    struct h2m_cb cb = { &g_b, b_out, r_data, r_status, r_end, r_goaway, r_ping_ack, r_room, NULL };
-    h2m_start_conf(&g_m, &cb, c, 1);
+    struct h2m_cb cb = { &g_b, b_out, r_data, r_status, r_end, r_goaway, r_ping_ack, r_room, NULL, NULL, NULL };
+    h2m_start_conf(&g_m, &cb, c);
     g_b.hn = g_b.left = g_b.torn = 0;
     unsigned char st[12] = { 0x00, 0x05, 0x00, 0x10, 0x00, 0x00, 0x00, 0x04, 0x7f, 0xff, 0xff, 0xff };
     size_t n = mfs ? fr(in, 12, 0x04, 0, 0, st) : fr(in, 6, 0x04, 0, 0, st + 6);
@@ -1678,30 +1778,36 @@ static void t_upload_frames(void) {
     h2m_free(&g_m);
 }
 
-static void cut(const char *what, int mfs, int64_t body_len, unsigned frames, uint32_t each, uint32_t last) {
+static void cut(const char *what, const struct h2m_conf *c, int mfs, int64_t body_len, unsigned frames, uint32_t each, uint32_t last) {
     static unsigned char buf[400000];
     char t[96];
     struct h2_req r = REQ_POST;
     r.body_len = body_len;
-    big_start(mfs, &H2M_CHROMIUM);
+    big_start(mfs, c);
     uint16_t a = open1(&g_m, &r);
     g_b.nf = g_b.units = g_b.data_units = 0;
     int rc = h2m_send(&g_m, a, buf, sizeof buf, 1);
-    snprintf(t, sizeof t, "chromium cut, %s: %u frames", what, frames);
+    snprintf(t, sizeof t, "cut, %s: %u frames", what, frames);
     check(t, frames, rc ? rc : (long)g_b.nf);
     long full = 0;
     for (unsigned i = 0; i + 1 < frames && i < g_b.nf; i++) full += g_b.fl[i] == each && !g_b.ff[i];
-    snprintf(t, sizeof t, "chromium cut, %s: all but the last of %u", what, (unsigned)each);
+    snprintf(t, sizeof t, "cut, %s: all but the last of %u", what, (unsigned)each);
     check(t, frames - 1, full);
-    snprintf(t, sizeof t, "chromium cut, %s: the last %u ends the stream", what, (unsigned)last);
+    snprintf(t, sizeof t, "cut, %s: the last %u ends the stream", what, (unsigned)last);
     check(t, last, g_b.nf == frames && g_b.ff[frames - 1] == 1 ? (long)g_b.fl[frames - 1] : -1);
     h2m_free(&g_m);
 }
 
 static void t_chromium_cut(void) {
-    cut("known length, 1 MiB frames", 1, 400000, 4, 131063, 6811);
-    cut("streamed, 1 MiB frames", 1, -1, 25, 16375, 7000);
-    cut("known length, 16 KiB frames", 0, 400000, 25, 16375, 7000);
+    cut("chromium, known length, 1 MiB frames", &H2M_CHROMIUM, 1, 400000, 4, 131063, 6811);
+    cut("chromium, streamed, 1 MiB frames", &H2M_CHROMIUM, 1, -1, 25, 16375, 7000);
+    cut("chromium, known length, 16 KiB frames", &H2M_CHROMIUM, 0, 400000, 25, 16375, 7000);
+}
+
+static void t_firefox_cut(void) {
+    cut("firefox, known length, 1 MiB frames", &H2M_FIREFOX, 1, 400000, 25, 16000, 16000);
+    cut("firefox, streamed, 1 MiB frames", &H2M_FIREFOX, 1, -1, 25, 16000, 16000);
+    cut("firefox, known length, 16 KiB frames", &H2M_FIREFOX, 0, 400000, 25, 16000, 16000);
 }
 
 static void t_send_begin_put(void) {
@@ -1749,77 +1855,145 @@ static void t_inbound_frame_size(void) {
 
 static const struct h2_req NL_GET = { .authority = "a.example", .path = "/c", .method = "GET",
                                       .end_stream = 1, .look = H2L_NONE };
-static const struct h2_req NL_POST = { .authority = "a.example", .path = "/c", .method = "POST",
-                                       .look = H2L_NONE };
-
-static size_t rst_ping(unsigned char *o, uint32_t sid, const unsigned char op[8]) {
-    size_t n = fr_u32(o, 0x03, sid, 8);
-    return n + fr(o + n, 8, 0x06, 0, 0, op);
+static void t_reset_alone(void) {
+    unsigned char want[13];
+    for (int k = 0; k < 2; k++) {
+        start_as(&g_m, &g_r, k ? &H2M_CHROMIUM : &READ_CONF);
+        for (uint32_t sid = 1; sid <= 5; sid += 2) {
+            uint16_t slot = open1(&g_m, &NL_GET);
+            r_clear(&g_r);
+            check("reset alone: taken", 0, h2m_reset(&g_m, slot, 8));
+            check_str("reset alone: one call of 13 bytes", "13:5 ", g_r.calls);
+            fr_u32(want, 0x03, sid, 8);
+            check_mem("reset alone: RST_STREAM CANCEL and nothing else", want, g_r.sent, 13);
+        }
+        h2m_free(&g_m);
+    }
 }
 
-static void reset_is(const char *what, uint16_t slot, uint32_t sid, const unsigned char *op) {
-    unsigned char want[30];
-    size_t n = op ? rst_ping(want, sid, op) : fr_u32(want, 0x03, sid, 8);
-    char w[64];
-    r_clear(&g_r);
-    check(what, 0, h2m_reset(&g_m, slot, 8));
-    check_str(what, op ? "13:1 17:5 " : "13:5 ", g_r.calls);
-    check(what, (long)n, (long)g_r.sent_n);
-    if (n == g_r.sent_n) check_mem(what, want, g_r.sent, n);
-    snprintf(w, sizeof w, "%s: log", what);
-    check_str(w, "", g_r.log);
-}
+static int has(const void *what, size_t n) { return memmem(g_r.sent, g_r.sent_n, what, n) != NULL; }
 
-static void t_cancel_ping(void) {
-    static unsigned char in[64];
-    static const unsigned char op1[8] = { 0x91, 0x0a, 0x2d, 0xec, 0x89, 0x02, 0x5c, 0xc1 };
-    static const unsigned char op2[8] = { 0xbe, 0xeb, 0x8d, 0xa1, 0x65, 0x8e, 0xec, 0x67 };
-    static const unsigned char op3[8] = { 0xf8, 0x93, 0xa2, 0xee, 0xfb, 0x32, 0x55, 0x5e };
-    unsigned char ka[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, s200 = 0x88, one = 'x';
-    /* catches: a PING with every reset, none at all, Go's suppressions missing, or a host-order opaque */
-    start(&g_m, &g_r);
-    uint16_t l = open1(&g_m, &NL_GET);
-    check("cancel ping: keepalive", 0, h2m_ping(&g_m, ka));
+static void t_path_literal(void) {
+    static const unsigned char lit[6] = { 0x04, 0x84, 0x62, 0x43, 0xf8, 0xab };
+    static const unsigned char inc[6] = { 0x45, 0x84, 0x62, 0x43, 0xf8, 0xab };
+    static struct hr_ctx c;
+    static struct hr_block b;
+    struct h2_req root = REQ_GET, idx = REQ_GET;
+    root.path = "/";
+    idx.path = "/index.html";
+    start_as(&g_m, &g_r, &H2M_CHROMIUM);
+    hr_ctx_init(&c, 4096);
+    for (int k = 0; k < 2; k++) {
+        r_clear(&g_r);
+        open1(&g_m, &REQ_GET);
+        check(k ? "path: literal again, not from the table" : "path: a literal without indexing", 1, has(lit, 6));
+        check("path: the block decodes", 0, hr_decode_ctx(&c, g_r.sent + 14, g_r.sent_n - 14, &b));
+        int i = hr_find(&b, ":path");
+        check_str("path: as asked", "/down", i >= 0 ? b.f[i].value : "");
+    }
     r_clear(&g_r);
-    check("cancel ping: keepalive ACK", 0, feed(&g_m, in, fr(in, 8, 0x06, 0x01, 0, ka)));
-    check_str("cancel ping: keepalive acked", "P ", g_r.log);
-    reset_is("cancel ping: A RST + PING", open1(&g_m, &NL_GET), 3, op1);
-    reset_is("cancel ping: B RST only, pending", open1(&g_m, &NL_GET), 5, NULL);
+    open1(&g_m, &root);
+    check("path: / is index 4", 1, memchr(g_r.sent + 14, 0x84, 5) != NULL);
     r_clear(&g_r);
-    check("cancel ping: peer ACK", 0, feed(&g_m, in, fr(in, 8, 0x06, 0x01, 0, op1)));
-    check_str("cancel ping: not the keepalive's", "", g_r.log);
-    check("cancel ping: an ACK sends nothing", 0, (long)g_r.sent_n);
-    reset_is("cancel ping: C RST only, blocked", open1(&g_m, &NL_GET), 7, NULL);
-    check("cancel ping: DATA on L", 0, feed(&g_m, in, fr(in, 1, 0x00, 0, g_m.st[l].sid, &one)));
-    uint16_t d = open1(&g_m, &NL_GET);
-    check("cancel ping: HEADERS on D", 0, feed(&g_m, in, fr(in, 1, 0x01, 0x04, 9, &s200)));
-    reset_is("cancel ping: D RST only, read since D", d, 9, NULL);
-    reset_is("cancel ping: E RST + PING", open1(&g_m, &NL_GET), 11, op2);
-    check("cancel ping: ACK of E's", 0, feed(&g_m, in, fr(in, 8, 0x06, 0x01, 0, op2)));
-    check("cancel ping: DATA on L again", 0, feed(&g_m, in, fr(in, 1, 0x00, 0, 1, &one)));
-    reset_is("cancel ping: F RST + PING, DATA lifted the block", open1(&g_m, &NL_GET), 13, op3);
-    check("cancel ping: ACK of F's", 0, feed(&g_m, in, fr(in, 8, 0x06, 0x01, 0, op3)));
-    check("cancel ping: DATA on L once more", 0, feed(&g_m, in, fr(in, 1, 0x00, 0, 1, &one)));
-    uint16_t f = open1(&g_m, &NL_GET);
-    unsigned char ga[8] = { 0, 0, 0, 99, 0, 0, 0, 0 };
-    check("cancel ping: GOAWAY 99", 0, feed(&g_m, in, fr(in, 8, 0x07, 0, 0, ga)));
-    reset_is("cancel ping: G RST only after GOAWAY", f, 15, NULL);
+    open1(&g_m, &idx);
+    check("path: /index.html is index 5", 1, memchr(g_r.sent + 14, 0x85, 5) != NULL);
     h2m_free(&g_m);
-
     start(&g_m, &g_r);
-    uint16_t p = open1(&g_m, &NL_POST);
     r_clear(&g_r);
-    check("cancel ping: NO_ERROR reset", 0, h2m_reset(&g_m, p, 0));
-    check_str("cancel ping: NO_ERROR RST only", "13:5 ", g_r.calls);
-    p = open1(&g_m, &NL_POST);
+    open1(&g_m, &REQ_GET);
+    check("path: outside a browser's profile it is indexed", 1, has(inc, 6));
     r_clear(&g_r);
-    check("cancel ping: FLOW_CONTROL reset", 0, h2m_reset(&g_m, p, 3));
-    check_str("cancel ping: FLOW_CONTROL RST only", "13:5 ", g_r.calls);
-    open1(&g_m, &NL_POST);
+    open1(&g_m, &REQ_GET);
+    check("path: and comes from the table next", 0, has(inc + 1, 5));
+    h2m_free(&g_m);
+}
+
+static void t_preface_ping(void) {
+    static const unsigned char p1[17] = { 0, 0, 8, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    static const unsigned char p2[17] = { 0, 0, 8, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+    static unsigned char buf[20000];
+    memset(g_huge, 'X', 20000);
+    g_huge[20000] = '\0';
+    const struct h2_field f = { "x-big", g_huge };
+    struct h2_req big = REQ_POST;
+    big.fields = &f;
+    big.fields_n = 1;
+    start_as(&g_m, &g_r, &H2M_CHROMIUM);
     r_clear(&g_r);
-    check("cancel ping: peer ends E", 0, feed(&g_m, in, fr(in, 1, 0x01, 0x05, 5, &s200)));
-    check_str("cancel ping: remote_end RST NO_ERROR only", "13:5 ", g_r.calls);
-    reset_is("cancel ping: a later CANCEL still pings", open1(&g_m, &NL_GET), 7, op1);
+    g_r.lead_yes = 1;
+    uint16_t a = open1(&g_m, &REQ_POST);
+    check("preface ping: asked once for a HEADERS", 1, g_r.lead_asked);
+    size_t hn = 9 + h2w_frame_len(g_r.sent);
+    check("preface ping: HEADERS first", 0x01, g_r.sent[3]);
+    check("preface ping: 17 bytes behind it", (long)hn + 17, (long)g_r.sent_n);
+    check_mem("preface ping: the counter from 1", p1, g_r.sent + hn, 17);
+    check_str("preface ping: a unit of its own", "4 17:5 ", g_r.calls + strlen(g_r.calls) - 7);
+    r_clear(&g_r);
+    g_r.lead_yes = 1;
+    check("preface ping: 20000 bytes", 0, h2m_send(&g_m, a, buf, sizeof buf, 0));
+    check_str("preface ping: ahead of the DATA it is asked for", "17:5 9:0 16375:6 9:0 3625:6 ", g_r.calls);
+    check_mem("preface ping: the counter goes on", p2, g_r.sent, 17);
+    check("preface ping: asked once a DATA frame", 2, g_r.lead_asked);
+    r_clear(&g_r);
+    g_r.lead_yes = 1;
+    check("preface ping: an empty end", 0, h2m_send(&g_m, a, NULL, 0, 1));
+    check_str("preface ping: none beside an empty end", "9:4 ", g_r.calls);
+    r_clear(&g_r);
+    g_r.lead_yes = 1;
+    open1(&g_m, &big);
+    check_str("preface ping: behind the last CONTINUATION", "4 17:5 ", g_r.calls + strlen(g_r.calls) - 7);
+    check("preface ping: HEADERS and CONTINUATION unbroken", 0x09, g_r.sent[9 + 16384 + 3]);
+    h2m_free(&g_m);
+}
+
+static void t_late_updates(void) {
+    static unsigned char in[256];
+    start_as(&g_m, &g_r, &H2M_CHROMIUM);
+    g_r.now = 1000;
+    uint16_t a = open1(&g_m, &REQ_GET);
+    r_clear(&g_r);
+    g_r.now = 4999;
+    feed(&g_m, in, fr(in, 100, 0x00, 0, 1, NULL));
+    h2m_consumed(&g_m, a, NULL, 100, 1);
+    check("late updates: under 5 s nothing", 0, (long)g_r.sent_n);
+    g_r.now = 5000;
+    feed(&g_m, in, fr(in, 50, 0x00, 0, 1, NULL));
+    check_sent("late updates: 5 s of the connection, all it held", 150, 0, 0);
+    r_clear(&g_r);
+    h2m_consumed(&g_m, a, NULL, 50, 1);
+    check("late updates: the stream counts from its open", 0, (long)g_r.sent_n);
+    g_r.now = 6000;
+    feed(&g_m, in, fr(in, 10, 0x00, 0, 1, NULL));
+    check("late updates: the connection counts from its update", 0, (long)g_r.sent_n);
+    h2m_consumed(&g_m, a, NULL, 10, 1);
+    check_sent("late updates: 5 s of the stream, all it held", 0, 1, 160);
+    r_clear(&g_r);
+    g_r.now = 30000;
+    h2m_hold(&g_m, 1);
+    h2m_hold(&g_m, 0);
+    check("late updates: time alone sends nothing", 0, (long)g_r.sent_n);
+    feed(&g_m, in, fr(in, 7, 0x00, 0x01, 1, NULL));
+    check_sent("late updates: the last DATA pays the connection", 17, 0, 0);
+    struct h2m_in end = g_r.end_in;
+    r_clear(&g_r);
+    h2m_consumed(&g_m, UINT16_MAX, &end, 7, 1);
+    check("late updates: not a stream that ended", 0, (long)g_r.sent_n);
+    a = open1(&g_m, &REQ_GET);
+    feed(&g_m, in, fr(in, 20, 0x00, 0, 3, NULL));
+    unsigned char s200 = 0x88;
+    feed(&g_m, in, fr(in, 1, 0x01, 0x05, 3, &s200));
+    end = g_r.end_in;
+    r_clear(&g_r);
+    g_r.now = 60000;
+    h2m_consumed(&g_m, UINT16_MAX, &end, 20, 1);
+    check("late updates: nor one ended by HEADERS", 0, (long)g_r.sent_n);
+    a = open1(&g_m, &REQ_GET);
+    r_clear(&g_r);
+    g_r.now = 65000;
+    fr(in, 30, 0x00, 0x09, 5, NULL);
+    in[9] = 10;
+    feed(&g_m, in, 39);
+    check("late updates: the padding of the last DATA is held", 0, (long)find_frame(&g_r, 0x08, 5, &(size_t){0}));
     h2m_free(&g_m);
 }
 
@@ -1878,8 +2052,8 @@ static void tw_op(int k, int i, unsigned char op[8]) {
 
 static void *tw_run(void *a) {
     struct tw *w = a;
-    struct h2m_cb cb = { w, tw_out, tw_data, tw_status, tw_end, tw_goaway, tw_ping_ack, tw_room, NULL };
-    w->rc = h2m_start_conf(&w->m, &cb, &READ_CONF, (uint64_t)w->k + 7);
+    struct h2m_cb cb = { w, tw_out, tw_data, tw_status, tw_end, tw_goaway, tw_ping_ack, tw_room, NULL, NULL, NULL };
+    w->rc = h2m_start_conf(&w->m, &cb, &READ_CONF);
     for (int i = 0; i < TW_N && !w->rc; i++) {
         char path[24];
         snprintf(path, sizeof path, "/%d/%d", w->k, i);
@@ -2031,7 +2205,7 @@ static const uint16_t TT_ID[5] = { 0x1, 0x2, 0x3, 0x4, 0x5 };
 static const uint32_t TT_VAL[5] = { 65536, 0, 1000, 131072, 16384 };
 static const struct h2m_conf TT_CONF = {
     .set_id = TT_ID, .set_val = TT_VAL, .set_n = 5, .conn_inc = 8388608 - 65535, .stream_win = 131072,
-    .table = 65536, .end_data = 1, .no_ping = 1,
+    .table = 65536, .end_data = 1,
 };
 
 static char g_tf[256];
@@ -2049,8 +2223,8 @@ static int tt_start(struct h2m *m, struct rec *r) {
     r->m = m;
     g_tf_n = 0;
     g_tf[0] = 0;
-    struct h2m_cb cb = { r, r_out, r_data, r_status, r_end, r_goaway, r_ping_ack, r_room, r_field };
-    return h2m_start_conf(m, &cb, &TT_CONF, 1);
+    struct h2m_cb cb = { r, r_out, r_data, r_status, r_end, r_goaway, r_ping_ack, r_room, r_field, NULL, NULL };
+    return h2m_start_conf(m, &cb, &TT_CONF);
 }
 
 static const struct h2_field TT_REQ[4] = { { ":method", "CONNECT" }, { ":authority", "example.com:443" },
@@ -2141,14 +2315,14 @@ static void t_tt_remote_end(void) {
     h2m_free(&g_m);
 }
 
-static void t_tt_no_ping(void) {
+static void t_tt_reset_alone(void) {
     size_t at = 0;
     tt_start(&g_m, &g_r);
     uint16_t a = tt_open(&g_m);
     r_clear(&g_r);
     h2m_reset(&g_m, a, 8);
     check("tt reset: RST_STREAM CANCEL", 1, find_frame(&g_r, 0x03, 1, &at));
-    check("tt reset: no PING of ours", 0, find_frame(&g_r, 0x06, 0, &at));
+    check("tt reset: alone", 13, (long)g_r.sent_n);
     h2m_free(&g_m);
 }
 
@@ -2208,7 +2382,11 @@ int main(void) {
     t_chromium_credit_once_per_frame();
     t_chromium_frame_in();
     t_chromium_cut();
-    t_preface_bytes();
+    t_firefox_preface();
+    t_firefox_headers();
+    t_firefox_headers_records();
+    t_firefox_credit();
+    t_firefox_cut();
     t_inflow_rule();
     t_ids();
     t_two_streams_demux();
@@ -2253,7 +2431,10 @@ int main(void) {
     t_upload_frames();
     t_send_begin_put();
     t_inbound_frame_size();
-    t_cancel_ping();
+    t_reset_alone();
+    t_path_literal();
+    t_preface_ping();
+    t_late_updates();
     t_h2mux_two_threads();
     t_h2mux_open_no_scratch();
     t_h2mux_start_no_scratch();
@@ -2261,7 +2442,7 @@ int main(void) {
     t_tt_request();
     t_tt_raise();
     t_tt_remote_end();
-    t_tt_no_ping();
+    t_tt_reset_alone();
     t_tt_status_decoded();
     t_tt_block_errors();
     return unit_done("h2muxmatch");

@@ -49,7 +49,7 @@ struct fm_layer {
     size_t idx;
 };
 
-extern const struct fm_ops fm_frag_ops, fm_hc_ops, fm_sd_ops;
+extern const struct fm_ops fm_frag_ops, fm_hc_ops, fm_ts_ops;
 
 const struct fm_cfg *fm_cfg_get(const char *json);
 int     fm_link_open(const char *fm, struct fm_link **out);

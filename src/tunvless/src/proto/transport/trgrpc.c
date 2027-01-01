@@ -1,188 +1,198 @@
-/* The grpc transport: the protocol stream in gRPC messages inside one HTTP/2 stream (the top
- * layer in transport.h).
- *
- * grpc is close to xhttp's stream-one mode: both open one HTTP/2 stream with a POST and carry the
- * bytes in its body. grpc has its own path (grpc_path) and wraps the data in gRPC messages;
- * xhttp sends the data bare, with padding in Referer (trxhttp.c).
- *
- * gRPC message format (gRPC over HTTP/2 spec plus Xray's schema from stream.proto):
- *
- *   compressed flag  1 byte  (0 — not compressed; compression is never offered or accepted)
- *   length           4 bytes big-endian
- *   body             protobuf message Hunk { bytes data = 1 }: 0x0A, length, bytes
- *
- * MultiHunk (mode=multi) differs only in that field 1 may repeat. On send a single field is a
- * valid MultiHunk, so it is the same as Hunk; on receive repeats are handled because fields are
- * read to the end of the message.
- */
-#define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 #include "transport.h"
-#include "tscratch.h"
+#include "xconn.h"
 
-/* The gRPC request path.
- *
- * Usual form: serviceName without a leading slash, the path is /<service>/Tun. Xray's newer form:
- * serviceName starts with a slash and ALREADY holds the full method name, so it is the path
- * itself. Mixing them up calls a method that does not exist, the server answers 404, and the node
- * looks broken. */
-static void grpc_path(const struct tr_node *n, char *out, size_t cap) {
-    int multi = !strcmp(n->mode, "multi");
-    if (n->service[0] == '/') {
-        /* "/a/b/MyTun" or "/a/b/MyTun|MyTunMulti": take the half the mode needs. */
-        const char *bar = strchr(n->service, '|');
-        size_t len = bar ? (size_t)(bar - n->service) : strlen(n->service);
-        if (multi && bar) {
-            const char *slash = strrchr(n->service, '/');
-            size_t head = slash ? (size_t)(slash - n->service) : 0;
-            snprintf(out, cap, "%.*s/%s", (int)head, n->service, bar + 1);
-            return;
+#define GR_DATA 8192
+#define GR_OVER 8
+#define GR_TAG  0x0a
+#define GR_PING_WAIT_S 15
+
+static int put(char *out, size_t cap, size_t *at, const char *s, size_t n) {
+    if (*at + n >= cap) return H2_ETOOBIG;
+    memcpy(out + *at, s, n);
+    *at += n;
+    out[*at] = '\0';
+    return 0;
+}
+
+static int escape(char *out, size_t cap, size_t *at, const char *s, size_t n) {
+    static const char hx[] = "0123456789ABCDEF";
+    int rc = 0;
+    for (size_t i = 0; i < n && !rc; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            (c && strchr("-_.~$&+=:@", c))) {
+            rc = put(out, cap, at, s + i, 1);
+        } else {
+            const char e[3] = { '%', hx[c >> 4], hx[c & 15] };
+            rc = put(out, cap, at, e, 3);
         }
-        snprintf(out, cap, "%.*s", (int)len, n->service);
-        return;
     }
-    snprintf(out, cap, "/%s/%s", n->service, multi ? "TunMulti" : "Tun");
+    return rc;
 }
 
-static size_t grpc_wrap(const unsigned char *d, size_t n, unsigned char *out, size_t cap) {
-    unsigned char pb[8];
-    size_t pb_n = 0;
-    pb[pb_n++] = 0x0A;                    /* field 1, wire type 2 (bytes) */
-    size_t v = n;
-    while (v >= 128) { pb[pb_n++] = (unsigned char)((v & 0x7F) | 0x80); v >>= 7; }
-    pb[pb_n++] = (unsigned char)v;
-
-    size_t msg = pb_n + n;
-    if (5 + msg > cap) return 0;
-    out[0] = 0;                            /* not compressed */
-    out[1] = (unsigned char)(msg >> 24); out[2] = (unsigned char)(msg >> 16);
-    out[3] = (unsigned char)(msg >> 8);    out[4] = (unsigned char)msg;
-    memcpy(out + 5, pb, pb_n);
-    memcpy(out + 5 + pb_n, d, n);
-    return 5 + msg;
+static int path_of(const char *service, int multi, char *out, size_t cap) {
+    size_t at = 0;
+    int rc = put(out, cap, &at, "/", 1);
+    if (service[0] != '/') {
+        const char *name = multi ? "/TunMulti" : "/Tun";
+        if (!rc) rc = escape(out, cap, &at, service, strlen(service));
+        return rc ? rc : put(out, cap, &at, name, strlen(name));
+    }
+    const char *last = strrchr(service, '/');
+    for (const char *p = service + 1; p < last && !rc;) {
+        const char *e = strchr(p, '/');
+        rc = escape(out, cap, &at, p, (size_t)(e - p));
+        if (!rc) rc = put(out, cap, &at, "/", 1);
+        p = e + 1;
+    }
+    if (last == service && !rc) rc = put(out, cap, &at, "/", 1);
+    const char *name = last + 1, *bar = strchr(name, '|');
+    if (multi && bar) {
+        name = bar + 1;
+        bar = strchr(name, '|');
+    }
+    return rc ? rc : escape(out, cap, &at, name, bar ? (size_t)(bar - name) : strlen(name));
 }
 
-/* Unwraps the data from a stream of gRPC messages, in chunks of any size: the state lives in
- * struct grpc_de, because message and record boundaries do not coincide. */
-static int grpc_unwrap(struct grpc_de *de, const unsigned char *in, size_t n,
-                       unsigned char *out, size_t cap, size_t *out_n) {
-    *out_n = 0;
-    size_t i = 0;
-    while (i < n) {
-        if (de->msg_left == 0) {
-            /* Message header: compressed flag and length. */
-            while (de->hdr_n < 5 && i < n) de->hdr[de->hdr_n++] = in[i++];
-            if (de->hdr_n < 5) break;
-            if (de->hdr[0] != 0) return TR_EGRPC;   /* compression was not offered */
-            de->msg_left = ((uint32_t)de->hdr[1] << 24) | ((uint32_t)de->hdr[2] << 16) |
-                           ((uint32_t)de->hdr[3] << 8) | de->hdr[4];
-            de->hdr_n = 0;
-            de->pb_n = 0;
-            de->field_left = 0;
-            /* An empty message is legal: the server uses it to check the stream is alive. */
-            continue;
+static int is_ip(const char *host) {
+    unsigned char a[16];
+    return inet_pton(AF_INET, host, a) == 1 || inet_pton(AF_INET6, host, a) == 1;
+}
+
+static int authority_of(const struct tr_node *n, char *out, size_t cap) {
+    const int reality = !tr_plain(n->security) && !strcmp(n->security, "reality");
+    const char *a = NULL;
+    if (n->http_host && n->http_host[0]) a = n->http_host;
+    else if (!tr_plain(n->security) && !reality && n->sni && n->sni[0]) a = n->sni;
+    else if (!reality && !is_ip(n->host)) a = n->host;
+    char lit[160];
+    int k = a ? snprintf(out, cap, "%s", a)
+              : snprintf(out, cap, "%s:%u", tr_host_literal(n->host, lit, sizeof lit), (unsigned)n->port);
+    return k < 0 || (size_t)k >= cap ? H2_ETOOBIG : 0;
+}
+
+static int agent_of(const char *h, char *out, size_t cap) {
+    out[0] = '\0';
+    while (h && *h) {
+        size_t n = strcspn(h, "\n");
+        if (n > 11 && !strncasecmp(h, "User-Agent:", 11)) {
+            const char *v = h + 11, *e = h + n;
+            while (v < e && (*v == ' ' || *v == '\t')) v++;
+            while (e > v && (e[-1] == ' ' || e[-1] == '\t')) e--;
+            size_t at = 0;
+            return put(out, cap, &at, v, (size_t)(e - v));
         }
-        if (de->field_left == 0) {
-            /* Tag and length of the protobuf field. Collected byte by byte: the tag and the
-             * varint can be split across records like everything else. */
-            int complete = 0;
-            while (i < n && de->msg_left > 0) {
-                unsigned char b = in[i++];
-                de->msg_left--;
-                /* The tag and at most 5 varint bytes: a 32-bit length needs no more, and a 6th
-                 * would be shifted past 32 bits below. */
-                if (de->pb_n >= 1 + 5) return TR_EGRPC;
-                if (de->pb_n == 0 && b != 0x0A) return TR_EGRPC;  /* only field 1 is expected */
-                de->pb[de->pb_n++] = b;
-                if (de->pb_n > 1 && !(b & 0x80)) { complete = 1; break; }
-            }
-            if (!complete) break;                  /* the rest comes next time */
-            uint32_t v = 0;
-            unsigned shift = 0;
-            for (unsigned k = 1; k < de->pb_n; k++) {
-                v |= (uint32_t)(de->pb[k] & 0x7F) << shift;
-                shift += 7;
-            }
-            de->field_left = v;
-            de->pb_n = 0;
-            /* An empty field is legal, there is just nothing to return. */
-            if (de->field_left == 0) continue;
-        }
-        size_t take = de->field_left;
-        if (take > n - i) take = n - i;
-        if (take > de->msg_left) take = de->msg_left;
-        if (*out_n + take > cap) return H2_ETOOBIG;
-        memcpy(out + *out_n, in + i, take);
-        *out_n += take;
-        i += take;
-        de->field_left -= (uint32_t)take;
-        de->msg_left -= (uint32_t)take;
+        h += n + (h[n] == '\n');
     }
     return 0;
 }
 
-static int grpc_open(struct transport *t, const struct tr_node *n, int timeout_s) {
-    (void)timeout_s;
-    struct h2_io io = { .ctx = &t->link, .write = tr_link_write, .read = tr_link_read };
-    /* :authority carries the cover domain, as SNI does: the server hides behind it, and a
-     * request for another name would give the client away at once. */
-    char hostbuf[160];
-    const char *authority = n->sni[0] ? n->sni : tr_host_literal(n->host, hostbuf, sizeof(hostbuf));
-    char path[320];
-    grpc_path(n, path, sizeof(path));
-    memset(&t->de, 0, sizeof(t->de));
-    return h2_start(&t->h2, &io, authority, path, "application/grpc", NULL);
+int gr_side(struct xh_side *s, const struct tr_node *n) {
+    memset(s, 0, sizeof *s);
+    s->plain = (uint8_t)tr_plain(n->security);
+    s->browser = (uint8_t)tr_browser(n);
+    s->opts.xmux.set = 1;
+    s->opts.xmux.max_conns = (struct xm_range){ 1, 1 };
+    s->opts.h2.ping_ns = n->grpc_ping ? n->grpc_ping * INT64_C(1000000000) : -1;
+    s->opts.h2.ping_wait_ns = (n->grpc_wait ? n->grpc_wait : GR_PING_WAIT_S) * INT64_C(1000000000);
+    s->opts.h2.stream = n->grpc_win;
+    int rc = authority_of(n, s->authority, sizeof s->authority);
+    if (!rc) rc = agent_of(n->headers, s->agent, sizeof s->agent);
+    return rc ? rc : path_of(n->service, n->mode && !strcmp(n->mode, "multi"), s->base_path, sizeof s->base_path);
 }
 
-struct grpc_scratch {
-    unsigned char msg[H2_MIN_READ_CAP + 16];
-    unsigned char raw[H2_MIN_READ_CAP];
-};
-
-static struct grpc_scratch *scratch(void) {
-    return ts_get(TS_GRPC, sizeof(struct grpc_scratch));
+void gr_request(const struct xh_side *s, struct h2_req *r, struct h2_field f[2]) {
+    memset(r, 0, sizeof *r);
+    r->authority = s->authority;
+    r->path = s->base_path;
+    r->method = "POST";
+    r->content_type = "application/grpc";
+    r->body_len = -1;
+    r->plain = s->plain;
+    r->no_encoding = 1;
+    r->look = s->agent[0] ? xh_ua_look(s->agent, strlen(s->agent)) : h2m_browser(s->browser)->look;
+    f[0] = (struct h2_field){ "te", "trailers" };
+    f[1] = (struct h2_field){ "user-agent", s->agent };
+    r->fields = f;
+    r->fields_n = s->agent[0] && r->look == H2L_NONE ? 2 : 1;
 }
 
-static int grpc_write(struct transport *t, const unsigned char *d, size_t n) {
-    struct grpc_scratch *s = scratch();
-    if (!s) return TR_EIO;
-    size_t mn = grpc_wrap(d, n, s->msg, sizeof s->msg);
-    if (!mn) return H2_ETOOBIG;
-    return h2_write(&t->h2, s->msg, mn);
+static size_t head_of(unsigned char h[GR_OVER], size_t n) {
+    size_t k = 6;
+    h[0] = 0;
+    h[5] = GR_TAG;
+    for (size_t v = n; ; v >>= 7) {
+        h[k++] = (unsigned char)(v >= 128 ? (v & 0x7f) | 0x80 : v);
+        if (v < 128) break;
+    }
+    put32(h + 1, (uint32_t)(k - 5 + n));
+    return k;
 }
 
-static int grpc_read(struct transport *t, unsigned char *d, size_t cap, size_t *got) {
-    /* One buffer per THREAD, not per connection: 16 KB per connection adds up on a router, and
-     * there are only a few threads. A buffer shared between threads would mix chunks of different
-     * connections. */
-    struct grpc_scratch *s = scratch();
-    if (!s) return TR_EIO;
-    size_t rn = 0;
-    int rc = h2_read(&t->h2, s->raw, sizeof s->raw, &rn);
-    if (rc) return rc;
-    if (!rn) return 0;
-    return grpc_unwrap(&t->de, s->raw, rn, d, cap, got);
+int gr_write(struct transport *t, const unsigned char *d, size_t n) {
+    struct xc_q q = { 0 };
+    int rc = 0;
+    if (!n) return 0;
+    for (size_t off = 0; off < n && !rc;) {
+        unsigned char h[GR_OVER];
+        size_t k = n - off < GR_DATA ? n - off : GR_DATA;
+        if (xc_q_push(&q, h, head_of(h, k)) || xc_q_push(&q, d + off, k)) rc = TR_EIO;
+        off += k;
+    }
+    if (!rc) rc = xh_send_q(t, &q);
+    xc_q_drop(&q);
+    return rc;
 }
 
-/* h2 keeps a pointer to the connection's link (io.ctx); once the struct moves it would point to
- * the old location. */
-static void grpc_moved(struct transport *t) { t->h2.io.ctx = &t->link; }
-
-/* The end of the stream is known (END_STREAM came with the last data, or an end waits for the
- * next h2_read: pend_err) but only the next read can report it. The socket stays silent once
- * the server has sent everything, so without this the client got no FIN until idle cleanup. */
-static int grpc_pending(const struct transport *t) { return t->h2.done || t->h2.pend_err; }
-
-/* A gRPC message adds 5 bytes of header and up to 4 of protobuf tag and length to each write. */
-static long grpc_room(struct transport *t) {
-    long r = h2_room(&t->h2) - 9;
-    return r > 0 ? r : 0;
+int gr_unwrap(struct grpc_de *de, unsigned char *d, size_t n, size_t *out_n) {
+    size_t o = 0;
+    *out_n = 0;
+    for (size_t i = 0; i < n;) {
+        if (de->skip) {
+            size_t k = de->skip < n - i ? de->skip : n - i;
+            de->skip = (uint8_t)(de->skip - k);
+            i += k;
+        } else if (de->field) {
+            unsigned char b = d[i++];
+            if (de->shift == 63 && b > 1) return TR_EGRPC;
+            de->left |= (uint64_t)(b & 0x7f) << de->shift;
+            de->shift = (uint8_t)(de->shift + 7);
+            de->field = b >> 7;
+        } else if (de->left) {
+            size_t k = de->left < n - i ? (size_t)de->left : n - i;
+            memmove(d + o, d + i, k);
+            de->left -= k;
+            o += k;
+            i += k;
+        } else if (d[i] == 0) {
+            de->skip = 4;
+            i++;
+        } else if (d[i] == GR_TAG) {
+            de->field = 1;
+            de->shift = 0;
+            i++;
+        } else {
+            return TR_EGRPC;
+        }
+    }
+    *out_n = o;
+    return 0;
 }
 
-const struct transport_ops tr_grpc = {
-    .name = "grpc", .alpn = "h2", .zc = 0,
-    .open = grpc_open, .write = grpc_write, .read = grpc_read,
-    .moved = grpc_moved, .close = NULL, .pending = grpc_pending, .room = grpc_room,
-};
+int gr_read(struct transport *t, unsigned char *d, size_t cap, size_t *got) {
+    size_t n = 0;
+    *got = 0;
+    int rc = tr_xhttp.read(t, d, cap, &n);
+    if (!rc && (rc = gr_unwrap(&t->xh.f.de, d, n, got))) t->xh.f.end = rc;
+    return rc;
+}
+
+long gr_room(struct transport *t) {
+    long r = tr_xhttp.room(t), rest = r % (GR_DATA + GR_OVER) - GR_OVER;
+    return r / (GR_DATA + GR_OVER) * GR_DATA + (rest > 0 ? rest : 0);
+}

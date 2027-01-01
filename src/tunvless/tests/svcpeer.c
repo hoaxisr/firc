@@ -62,7 +62,19 @@ static int sv_recv(WOLFSSL *s, char *b, int n, void *u) {
 
 static int sv_send(WOLFSSL *s, char *b, int n, void *u) {
     (void)s;
-    ssize_t w = send(*(int *)u, b, (size_t)n, MSG_NOSIGNAL);
+    struct svp *p = u;
+    if (p->glue) {
+        static unsigned char glued[20000];
+        static const unsigned char head[5] = { 23, 3, 3, 64, 0 };
+        size_t all = (size_t)n + sizeof head + p->cut;
+        if (all > sizeof glued) return WOLFSSL_CBIO_ERR_GENERAL;
+        memset(glued, 0, sizeof glued);
+        memcpy(glued, b, (size_t)n);
+        memcpy(glued + n, head, sizeof head);
+        p->glue = 0;
+        return send(p->fd, glued, all, MSG_NOSIGNAL) == (ssize_t)all ? n : WOLFSSL_CBIO_ERR_CONN_CLOSE;
+    }
+    ssize_t w = send(p->fd, b, (size_t)n, MSG_NOSIGNAL);
     if (w > 0) return (int)w;
     return errno == EINTR ? WOLFSSL_CBIO_ERR_ISR : WOLFSSL_CBIO_ERR_CONN_CLOSE;
 }
@@ -88,6 +100,30 @@ static void *serve_plain(struct svp *s) {
     return NULL;
 }
 
+static void serve_h2(struct svp *s, WOLFSSL *ssl) {
+    static const char settings[9] = { 0, 0, 0, 4 };
+    static unsigned char in[65536];
+    unsigned char out[1024] = { 0, 0, 1, 1, 4, 0, 0, 0, 0, 0x88 };
+    size_t n = 0, at = 24;
+    wolfSSL_write(ssl, settings, (int)sizeof settings);
+    for (;;) {
+        while (at + 9 <= n && in[at + 3] != 1) at += 9 + ((size_t)in[at] << 16 | (size_t)in[at + 1] << 8 | in[at + 2]);
+        if (at + 9 <= n) break;
+        int r = n < sizeof in ? wolfSSL_read(ssl, in + n, (int)(sizeof in - n)) : 0;
+        if (r <= 0) return;
+        n += (size_t)r;
+    }
+    memcpy(out + 5, in + at + 5, 4);
+    out[10] = 0;
+    out[11] = (unsigned char)(s->h2_n >> 8);
+    out[12] = (unsigned char)s->h2_n;
+    memcpy(out + 15, in + at + 5, 4);
+    memcpy(out + 19, s->h2, s->h2_n);
+    s->glue = s->cut > 0;
+    wolfSSL_write(ssl, out, (int)(19 + s->h2_n));
+    hold(s->fd);
+}
+
 static void *serve_tls(struct svp *s) {
     WOLFSSL_CTX *ctx = wolfSSL_CTX_new(wolfTLSv1_3_server_method());
     WOLFSSL *ssl = NULL;
@@ -99,7 +135,7 @@ static void *serve_tls(struct svp *s) {
     wolfSSL_CTX_SetIOSend(ctx, sv_send);
     if (!(ssl = wolfSSL_new(ctx))) goto out;
     wolfSSL_SetIOReadCtx(ssl, &s->fd);
-    wolfSSL_SetIOWriteCtx(ssl, &s->fd);
+    wolfSSL_SetIOWriteCtx(ssl, s);
     int hybrid[] = { WOLFSSL_X25519MLKEM768 };
     if (s->tls == SVP_TLS_HYBRID && wolfSSL_set_groups(ssl, hybrid, 1) != WOLFSSL_SUCCESS) goto out;
     char offer[] = "h2,http/1.1";
@@ -112,6 +148,10 @@ static void *serve_tls(struct svp *s) {
     if (wolfSSL_ALPN_GetProtocol(ssl, &proto, &proto_n) == WOLFSSL_SUCCESS && proto_n < sizeof s->alpn) {
         memcpy(s->alpn, proto, proto_n);
         s->alpn[proto_n] = 0;
+    }
+    if (s->h2) {
+        serve_h2(s, ssl);
+        goto out;
     }
     if (!strcmp(s->alpn, "h2")) {
         static const char settings[9] = { 0, 0, 0, 4 };
@@ -141,22 +181,35 @@ static void *serve(void *arg) {
     return NULL;
 }
 
-int svp_start(struct svp *s, int tls, const char *answer) {
-    memset(s, 0, sizeof *s);
+static int start(struct svp *s) {
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return -1;
     struct timeval tv = { 10, 0 };
     setsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     s->fd = sv[1];
     s->peer = sv[0];
-    s->tls = tls;
-    s->answer = answer;
     if (pthread_create(&s->th, NULL, serve, s) != 0) {
         close(sv[0]);
         close(sv[1]);
         return -1;
     }
     return s->peer;
+}
+
+int svp_start(struct svp *s, int tls, const char *answer) {
+    memset(s, 0, sizeof *s);
+    s->tls = tls;
+    s->answer = answer;
+    return start(s);
+}
+
+int svp_start_h2(struct svp *s, const unsigned char *data, size_t n, size_t cut) {
+    memset(s, 0, sizeof *s);
+    s->tls = 1;
+    s->h2 = data;
+    s->h2_n = n;
+    s->cut = cut;
+    return start(s);
 }
 
 void svp_join(struct svp *s) {

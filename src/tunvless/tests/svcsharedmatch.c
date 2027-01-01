@@ -13,6 +13,8 @@
 #include <unistd.h>
 
 #include "unit.h"
+#include "roots.h"
+#include "svcpeer.h"
 #include "xconn.h"
 #include "ckcode.h"
 #include "svcget.h"
@@ -849,6 +851,89 @@ static void t_a_failed_check_leaves_the_ck_it_left_before(void) {
     }
 }
 
+struct relay {
+    struct svp sv;
+    int lfd;
+    pthread_t th;
+};
+
+static void *relay_main(void *arg) {
+    struct relay *r = arg;
+    int fd = accept_in(r->lfd, 8000);
+    if (fd < 0) return NULL;
+    svp_relay(fd, r->sv.peer, 5000);
+    close(fd);
+    return NULL;
+}
+
+static void node_h2_tls(struct vless_node *n, struct relay *r, const char *type, const unsigned char *data, size_t data_n,
+                        size_t cut) {
+    uint16_t port = 0;
+    r->lfd = listen_lo(&port);
+    svp_start_h2(&r->sv, data, data_n, cut);
+    pthread_create(&r->th, NULL, relay_main, r);
+    node_vless(n, port, type);
+    strcpy(n->security, "tls");
+    strcpy(n->sni, SVP_HOST);
+    strcpy(n->fp, "chrome");
+    strcpy(n->path, "/xh");
+}
+
+static void relay_done(struct relay *r) {
+    shutdown(r->sv.peer, SHUT_RDWR);
+    pthread_join(r->th, NULL);
+    svp_join(&r->sv);
+    close(r->lfd);
+}
+
+static void t_unread_counts_the_cut_record_of_the_link_that_downloads(void) {
+    static const unsigned char plain[] = { 0, 0, 'A' };
+    static const unsigned char grpc[] = { 0, 0, 0, 0, 5, 0x0a, 3, 0, 0, 'A' };
+    static const struct {
+        const char *name, *type, *mode;
+        const unsigned char *data;
+        size_t data_n;
+        int two;
+    } c[] = {
+        { "xhttp", "xhttp", "stream-one", plain, sizeof plain, 0 },
+        { "xhttp with a download node", "xhttp", "stream-up", plain, sizeof plain, 1 },
+        { "grpc", "grpc", "gun", grpc, sizeof grpc, 0 },
+    };
+    check("unread over h2: certificates", 0, svp_init());
+    tls_set_cert_roots(svp_roots());
+    for (size_t i = 0; i < sizeof c / sizeof *c; i++) {
+        static struct relay main_side, down_side;
+        struct vless_node n, dl;
+        char what[96], why[128] = "";
+        node_h2_tls(&n, &main_side, c[i].type, c[i].two ? (const unsigned char *)"" : c[i].data, c[i].two ? 0 : c[i].data_n,
+                    c[i].two ? 0 : 1000);
+        strcpy(n.mode, c[i].mode);
+        if (c[i].two) {
+            node_h2_tls(&dl, &down_side, c[i].type, c[i].data, c[i].data_n, 1000);
+            strcpy(dl.mode, c[i].mode);
+            n.dl = &dl;
+        }
+        struct svc_stream st;
+        int rc = vless_svc_open(&n, "127.0.0.1", 80, 5, &st, why, sizeof why);
+        snprintf(what, sizeof what, "unread over h2, %s: open", c[i].name);
+        check(what, 0, rc);
+        if (!rc) {
+            unsigned char b[16] = { 0 };
+            check("unread over h2: sent", 0, wr_full(&st.io, (const unsigned char *)"GET", 3));
+            check("unread over h2: one byte", 1, st.io.rd(st.io.u, b, sizeof b) == 1 && b[0] == 'A');
+            snprintf(what, sizeof what, "unread over h2, %s: a header and 1000 B of a record", c[i].name);
+            check(what, 1005, (long)st.unread(st.u));
+            st.close(st.u);
+        } else {
+            printf("     why: %s\n", why);
+        }
+        relay_done(&main_side);
+        if (c[i].two) relay_done(&down_side);
+    }
+    tls_set_cert_roots(NULL);
+    svp_done();
+}
+
 static int h2_only(const char *security, const char *alpn) {
     (void)security;
     (void)alpn;
@@ -871,6 +956,7 @@ int main(int argc, char **argv) {
     RUN(t_a_slow_answer_inside_the_deadline_passes);
     RUN(t_an_ipv6_literal_url_sends_a_16_byte_address);
     RUN(t_a_tt_request_over_the_stream_room_is_sent_whole);
+    RUN(t_unread_counts_the_cut_record_of_the_link_that_downloads);
     RUN(t_a_failed_check_leaves_the_ck_it_left_before);
     return unit_done("svcsharedmatch");
 }

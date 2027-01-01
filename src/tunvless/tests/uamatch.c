@@ -46,6 +46,8 @@ static void t_a_past_clock_claims_the_floor(void) {
     yes("day 0 gives the floor's versions", !memcmp(&a, ua_get(0), sizeof a));
     ua_get(30000);
     yes("the day before the floor too", !memcmp(&a, ua_get(20816), sizeof a));
+    ua_get(30000);
+    yes("2026-11-30: Safari 27.1, the version of 1 December", strstr(ua_get(20787)->safari, "Version/27.1 ") != NULL);
 }
 
 static void t_brands_of_six_versions(void) {

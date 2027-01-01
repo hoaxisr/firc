@@ -612,7 +612,7 @@ int tr_venc_open(struct transport *t, const struct tr_node *node, int timeout_s)
         if (next >= 0) {
             poll(NULL, 0, next < left ? next : left);
         } else if (next == VENC_NEEDS_ROOM) {
-            rc = t->fr == &tr_xhttp ? 1 : H2_EWINDOW;
+            rc = transport_h2(t) ? 1 : H2_EWINDOW;
             if (rc < 0 || xconn_wait_io(t->xh.priv[0], left)) {
                 tr_venc_close(t);
                 return rc < 0 ? rc : TR_EIO;

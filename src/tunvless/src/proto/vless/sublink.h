@@ -68,6 +68,8 @@ void sl_xh_done(struct vless_node *n, const struct sl_xh *a);
 struct sl_dl { struct vless_node n; uint8_t bad, quic, h3, notls; };
 void sl_dl_done(struct vless_node *n, struct sl_dl *d);
 
+void sl_grpc_opt(struct vless_node *n, const char *key, size_t kn, unsigned long v);
+
 /* ---- the whole link -------------------------------------------------------------------------- */
 
 /* A protocol's own parameter: 1 — parsed (look no further), 0 — not its own. */
@@ -117,6 +119,9 @@ static inline void sl_tr_node(const struct vless_node *n, struct tr_node *t) {
     t->sid = n->sid;
     t->path = n->path;
     t->service = n->service;
+    t->grpc_ping = n->grpc_ping;
+    t->grpc_wait = n->grpc_wait;
+    t->grpc_win = n->grpc_win;
     t->mode = n->mode;
     t->pad_from = n->pad_from;
     t->pad_to = n->pad_to;

@@ -15,11 +15,11 @@
 #include <sys/socket.h>
 #include "fmlink.h"
 #include "transport.h"
-#include "sdpeer.h"
+#include "tspeer.h"
 
-enum { FMR_SD_PLAIN, FMR_SD_PAD, FMR_SD_DRIP };
+enum { FMR_TS_PLAIN, FMR_TS_HOLD, FMR_TS_DRIP };
 
-static const struct sd_set *g_fmr_sd;
+static const struct fm_ts *g_fmr_ts;
 static int g_fmr_mode;
 static int g_fmr_slow;
 
@@ -30,8 +30,8 @@ struct fmrelay {
     long n[2];
     int on;
     pthread_t th;
-    const struct sd_set *sd;
-    int sd_mode, sd_go, sd_padded, slow;
+    const struct fm_ts *ts;
+    int ts_mode, ts_go, ts_held, slow;
 };
 
 static uint64_t fmr_ms(void) {
@@ -51,37 +51,34 @@ static int fmr_put(int fd, const unsigned char *b, size_t n) {
     return 0;
 }
 
-static unsigned char fmr_pad(const struct sd_set *s) {
-    for (size_t i = 0; i < s->lay[0].pool_n; i++)
-        if (s->lay[0].pool[i] != s->lay[0].marker) return s->lay[0].pool[i];
-    return 0;
-}
-
 static int fmr_drained(int fd, uint64_t dl) {
     for (;;) {
         int q = 0;
         if (ioctl(fd, SIOCOUTQ, &q)) return -1;
         if (!q) return 0;
         struct pollfd p = { .fd = fd, .events = POLLIN, .revents = 0 };
-        if (poll(&p, 1, 0) > 0 && (p.revents & POLLIN)) return 0;
+        if (poll(&p, 1, 0) > 0 && (p.revents & POLLIN)) return 1;
         if (fmr_ms() >= dl) return -1;
         sched_yield();
     }
 }
 
-static int fmr_sd_put(struct fmrelay *r, int fd, const unsigned char *w, size_t n, uint64_t dl) {
-    unsigned char pad = fmr_pad(r->sd);
-    int m = __atomic_load_n(&r->sd_mode, __ATOMIC_SEQ_CST);
-    if (m == FMR_SD_PAD) {
-        __atomic_store_n(&r->sd_mode, FMR_SD_PLAIN, __ATOMIC_SEQ_CST);
-        if (fmr_put(fd, &pad, 1)) return -1;
-        __atomic_store_n(&r->sd_padded, 1, __ATOMIC_SEQ_CST);
-        while (!__atomic_load_n(&r->sd_go, __ATOMIC_SEQ_CST) && fmr_ms() < dl) poll(NULL, 0, 1);
-        return fmr_put(fd, w, n);
+static int fmr_ts_put(struct fmrelay *r, int fd, const unsigned char *w, size_t n, uint64_t dl) {
+    int m = __atomic_load_n(&r->ts_mode, __ATOMIC_SEQ_CST);
+    if (m == FMR_TS_HOLD) {
+        __atomic_store_n(&r->ts_mode, FMR_TS_PLAIN, __ATOMIC_SEQ_CST);
+        if (fmr_put(fd, w, 1)) return -1;
+        __atomic_store_n(&r->ts_held, 1, __ATOMIC_SEQ_CST);
+        while (!__atomic_load_n(&r->ts_go, __ATOMIC_SEQ_CST) && fmr_ms() < dl) poll(NULL, 0, 1);
+        return fmr_put(fd, w + 1, n - 1);
     }
-    if (m != FMR_SD_DRIP) return fmr_put(fd, w, n);
-    for (size_t i = 0; i < n; i++)
-        if (fmr_put(fd, w + i, 1) || fmr_drained(fd, dl) || fmr_put(fd, &pad, 1) || fmr_drained(fd, dl)) return -1;
+    if (m != FMR_TS_DRIP) return fmr_put(fd, w, n);
+    for (size_t i = 0; i < n; i++) {
+        if (fmr_put(fd, w + i, 1)) return -1;
+        int answered = fmr_drained(fd, dl);
+        if (answered < 0) return -1;
+        if (answered) return fmr_put(fd, w + i + 1, n - i - 1);
+    }
     return 0;
 }
 
@@ -89,14 +86,11 @@ static void fmr_loop(struct fmrelay *r) {
     int open[2] = { 1, 1 };
     uint64_t dl = fmr_ms() + 20000;
     static __thread unsigned char b[65536];
-    struct tdec dec;
-    memset(&dec, 0, sizeof dec);
-    struct tpk pk = { r->sd, 0, 0, 1 };
+    struct ts_dec dec = { 0 };
+    struct ts_enc enc;
     unsigned char *w = NULL;
-    if (r->sd && (tdec_init(&dec, r->sd) || !(w = malloc(2 * sizeof b + 16)))) {
-        tdec_free(&dec);
+    if (r->ts && (ts_dec_init(&dec, r->ts, TS_UP) || ts_enc_init(&enc, r->ts, TS_DOWN) || !(w = malloc(4 * sizeof b))))
         open[0] = open[1] = 0;
-    }
     while ((open[0] || open[1]) && fmr_ms() < dl) {
         struct pollfd p[2];
         for (int i = 0; i < 2; i++) {
@@ -115,11 +109,11 @@ static void fmr_loop(struct fmrelay *r) {
             }
             int bad;
             __atomic_add_fetch(&r->n[i], (long)got, __ATOMIC_SEQ_CST);
-            if (r->sd && !i) {
-                size_t k = tdec_run(&dec, b, (size_t)got, w);
-                bad = dec.bad || fmr_put(r->fd[1], w, k);
-            } else if (r->sd) {
-                bad = fmr_sd_put(r, r->fd[0], w, tpk_pack(&pk, b, (size_t)got, w), dl);
+            if (r->ts && !i) {
+                long k = ts_recv(&dec, b, (size_t)got, sizeof b);
+                bad = k < 0 || fmr_put(r->fd[1], b, (size_t)k);
+            } else if (r->ts) {
+                bad = fmr_ts_put(r, r->fd[0], w, tsp_pack(&enc, b, (size_t)got, w), dl);
             } else {
                 if (!__atomic_load_n(&r->off[i], __ATOMIC_SEQ_CST))
                     for (ssize_t k = 0; k < got; k++) b[k] ^= 0x55;
@@ -129,14 +123,13 @@ static void fmr_loop(struct fmrelay *r) {
                 open[i] = 0;
                 shutdown(r->fd[i], SHUT_RD);
             }
-            if (r->sd && !i && dec.bad) {
+            if (r->ts && !i && dec.bad) {
                 shutdown(r->fd[0], SHUT_WR);
                 shutdown(r->fd[1], SHUT_WR);
             }
             if (r->slow && !i) poll(NULL, 0, 1);
         }
     }
-    if (r->sd) tdec_free(&dec);
     free(w);
     close(r->fd[0]);
     close(r->fd[1]);
@@ -172,8 +165,8 @@ static int fmrelay_wrap(struct fmrelay *r, int server_fd) {
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, q)) return -1;
     r->fd[0] = q[1];
     r->fd[1] = server_fd;
-    r->sd = g_fmr_sd;
-    r->sd_mode = g_fmr_mode;
+    r->ts = g_fmr_ts;
+    r->ts_mode = g_fmr_mode;
     r->slow = g_fmr_slow;
     if (pthread_create(&r->th, NULL, fmr_run, r)) {
         close(q[0]);
@@ -188,27 +181,22 @@ static int fmrelay_listen(struct fmrelay *r, int lfd, uint16_t to_port) {
     memset(r, 0, sizeof *r);
     r->lfd = lfd;
     r->to = to_port;
-    r->sd = g_fmr_sd;
-    r->sd_mode = g_fmr_mode;
+    r->ts = g_fmr_ts;
+    r->ts_mode = g_fmr_mode;
     r->slow = g_fmr_slow;
     if (pthread_create(&r->th, NULL, fmr_listen_run, r)) return -1;
     r->on = 1;
     return 0;
 }
 
-static const struct sd_set *fmr_sd_of(const char *json) {
-    const struct fm_cfg *cf = fm_cfg_get(json);
-    return cf && cf->n == 1 && cf->m[0].kind == FM_SUDOKU ? sd_tables(&cf->m[0].u.sd) : NULL;
-}
-
-static void fmrelay_sd(struct fmrelay *r, int mode) {
-    __atomic_store_n(&r->sd_go, 0, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&r->sd_padded, 0, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&r->sd_mode, mode, __ATOMIC_SEQ_CST);
+static void fmrelay_ts(struct fmrelay *r, int mode) {
+    __atomic_store_n(&r->ts_go, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&r->ts_held, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&r->ts_mode, mode, __ATOMIC_SEQ_CST);
 }
 
 static void fmrelay_go(struct fmrelay *r) {
-    __atomic_store_n(&r->sd_go, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&r->ts_go, 1, __ATOMIC_SEQ_CST);
 }
 
 static void fmrelay_off(struct fmrelay *r, int dir) {

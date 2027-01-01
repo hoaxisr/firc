@@ -215,7 +215,13 @@ static void held_add(struct xconn *x, int64_t n) {
 }
 
 static void hot(struct xconn *x) {
+    if (!x->shared) x->now_ms = tr_mono_ms();
     if (x->ud && g_host.hot) g_host.hot(x->ud);
+}
+
+static void heard(struct xconn *x, uint64_t now) {
+    x->last_rx_ms = now;
+    x->hung_at_ms = 0;
 }
 
 static int bounded(const struct xconn *x) { return x->shared && !x->discard && !x->h2.h1; }
@@ -592,6 +598,10 @@ static void x_data(void *ctx, uint16_t slot, const unsigned char *d, size_t n) {
     wake(x, e, XW_READ, 0);
 }
 
+static int block_ends(const struct h2m *m) {
+    return m->f_type == FR_HEADERS ? m->f_flags & FLAG_END_STREAM : m->cont_end;
+}
+
 static void x_status(void *ctx, uint16_t slot, int status) {
     struct xconn *x = ctx;
     struct xc_st *e = by_slot(x, slot);
@@ -605,9 +615,9 @@ static void x_status(void *ctx, uint16_t slot, int status) {
         if (status != 200) ent_end(x, e, H2_ESTATUS);
         return;
     }
-    if (status == 200) return;
-    h2m_reset(&x->h2, slot, XC_CANCEL);
-    ent_end(x, e, H2_ESTATUS);
+    if (status == 200 && !(x->grpc && e->warn)) return;
+    if (!x->grpc || !block_ends(&x->h2)) h2m_reset(&x->h2, slot, XC_CANCEL);
+    ent_end(x, e, status == 200 ? H2_EGRPCST : H2_ESTATUS);
 }
 
 static void x_end(void *ctx, uint16_t slot, int code, const struct h2m_in *in) {
@@ -639,9 +649,24 @@ static void x_goaway(void *ctx, uint32_t last, uint32_t code) {
     x->retired = 1;
 }
 
+static int grpc_status(const unsigned char *v, size_t n) {
+    int w = 0;
+    if (!n || (n == 1 && v[0] == '0')) return 0;
+    for (size_t i = 0; i < n; i++) {
+        if (v[i] < '0' || v[i] > '9' || w > 99) return -1;
+        w = w * 10 + (v[i] - '0');
+    }
+    return w ? w : -1;
+}
+
 static void x_field(void *ctx, uint16_t slot, const unsigned char *name, size_t nl, const unsigned char *v,
                     size_t vl) {
-    struct xc_st *e = by_slot(ctx, slot);
+    struct xconn *x = ctx;
+    struct xc_st *e = by_slot(x, slot);
+    if (x->grpc) {
+        if (e && nl == 11 && !memcmp(name, "grpc-status", 11)) e->warn = grpc_status(v, vl);
+        return;
+    }
     if (!e || nl != 9 || memcmp(name, "x-warning", 9) || vl < 3) return;
     int w = 0;
     for (int i = 0; i < 3; i++) {
@@ -673,7 +698,14 @@ static void x_room(void *ctx, uint16_t slot) {
     }
 }
 
-static const struct h2m_cb XC_CB = { NULL, x_out, x_data, x_status, x_end, x_goaway, x_ping_ack, x_room, x_field };
+static int x_lead(void *ctx) {
+    struct xconn *x = ctx;
+    if (x->keepalive_ms || x->paused || x->hung_at_ms ||
+        x->now_ms <= x->last_rx_ms + XC_SILENT_MS)
+        return 0;
+    x->hung_at_ms = x->now_ms;
+    return 1;
+}
 
 static void list_add(struct xconn *x) {
     if (!x->shared || x->listed) return;
@@ -707,7 +739,8 @@ static void unpause(struct xconn *x) {
     hot(x);
     x->paused = 0;
     g_paused_n--;
-    x->last_rx_ms = x->now_ms;
+    x->last_rx_ms = x->up_ms = x->now_ms;
+    if (x->hung_at_ms) x->hung_at_ms = x->now_ms;
     if (x->h2.ping_out) x->ping_at_ms = x->now_ms;
 }
 
@@ -736,7 +769,7 @@ static void budget(void) {
 }
 
 struct xconn *xconn_new(const struct tr_node *n, int64_t keepalive_s, int shared) {
-    return xconn_new_conf(n, keepalive_s, shared, &H2M_CHROMIUM);
+    return xconn_new_conf(n, keepalive_s, shared, h2m_browser(tr_browser(n)));
 }
 
 struct xconn *xconn_new_conf(const struct tr_node *n, int64_t keepalive_s, int shared, const struct h2m_conf *c) {
@@ -748,37 +781,40 @@ struct xconn *xconn_new_conf(const struct tr_node *n, int64_t keepalive_s, int s
     x->link.fd = -1;
     x->state = XC_DIALING;
     x->shared = shared ? 1 : 0;
-    x->keepalive_ms = keepalive_s == 0 ? XC_KEEPALIVE_MS : keepalive_s < 0 ? -1 : keepalive_s * 1000;
+    x->grpc = (uint8_t)tr_is_grpc(n);
+    x->keepalive_ms = !keepalive_s ? c->idle_ms : keepalive_s < 0 ? -1 : keepalive_s < INT32_MAX ? keepalive_s * 1000 : INT32_MAX * INT64_C(1000);
     x->ping_wait_ms = XC_PING_TIMEOUT_MS;
     for (unsigned i = 0; i < H2M_STREAMS; i++) x->map[i] = XC_NONE;
     if (x->shared) g_links++;
     return x;
 }
 
-void h2m_conf_of(const struct xh_h2 *p, struct h2m_conf_own *o) {
+void h2m_conf_of(const struct xh_h2 *p, const struct h2m_conf *base, struct h2m_conf_own *o) {
     uint32_t table = (uint32_t)p->table, frame = (uint32_t)p->frame;
     int32_t conn = (int32_t)p->conn, stream = (int32_t)p->stream;
-    o->c = H2M_CHROMIUM;
+    o->c = *base;
     int32_t conn_max = 65535 + (int32_t)o->c.conn_inc;
     if (!frame) frame = o->c.frame_in;
     else if (frame < o->c.frame_in || frame > 16777215) frame = 1048576;
     if (stream >= 1 && stream < o->c.stream_win) {
         o->c.stream_win = stream;
-        o->c.hold_stream = stream / 2 - stream / 64;
+        o->c.hold_stream = base->hold(stream);
     }
     if (conn >= 65535) {
         o->c.conn_inc = (uint32_t)((conn < conn_max ? conn : conn_max) - 65535);
         o->c.hold_conn = 0;
         o->c.arrival = 0;
     }
+    const uint32_t win = (uint32_t)o->c.stream_win, set = base->stream_set;
+    int say_frame = frame != base->frame_in;
+    for (uint8_t i = 0; i < base->set_n; i++) say_frame |= base->set_id[i] == 5;
     uint8_t n = 0;
-    for (uint8_t i = 0; i < H2M_CHROMIUM.set_n; i++) {
-        o->id[n] = H2M_CHROMIUM.set_id[i];
-        o->val[n] = H2M_CHROMIUM.set_val[i];
-        if (o->id[n] == 1 && table) o->val[n] = table;
-        if (o->id[n] == 4) o->val[n] = (uint32_t)o->c.stream_win;
-        n++;
-        if (o->id[n - 1] != 4 || frame == o->c.frame_in) continue;
+    for (uint8_t i = 0; i < base->set_n; i++) {
+        const uint16_t id = base->set_id[i];
+        if (id == 5) continue;
+        o->id[n] = id;
+        o->val[n++] = id == 1 && table ? table : id == 4 ? (set && set < win ? set : win) : base->set_val[i];
+        if (id != 4 || !say_frame) continue;
         o->id[n] = 5;
         o->val[n++] = frame;
     }
@@ -791,9 +827,10 @@ void h2m_conf_of(const struct xh_h2 *p, struct h2m_conf_own *o) {
 static int64_t ms_of(int64_t ns) { return ns < 1000000000 ? 1000 : ns / 1000000; }
 
 void xconn_params(struct xconn *x, const struct xh_h2 *p) {
-    h2m_conf_of(p, &x->h2own);
+    h2m_conf_of(p, x->h2c, &x->h2own);
     x->h2c = &x->h2own.c;
-    if (p->ping_ns > 0) x->keepalive_ms = ms_of(p->ping_ns);
+    if (x->grpc) x->h2own.c.table = 65536;
+    if (p->ping_ns) x->keepalive_ms = p->ping_ns < 0 ? -1 : ms_of(p->ping_ns);
     if (p->ping_wait_ns > 0) x->ping_wait_ms = ms_of(p->ping_wait_ns);
     if (p->write_ns > 0) x->write_ms = ms_of(p->write_ns);
 }
@@ -808,20 +845,21 @@ static int http1(const char *security, const char *alpn) {
 
 int (*xc_http1)(const char *security, const char *alpn) = http1;
 
+static int grpc_alpn(const struct xconn *x) {
+    const char *a = x->link.tls.alpn, *s = x->node.security;
+    return tr_plain(s) || !strcmp(s, "reality") || !a[0] || !strcmp(a, "h2") ? 0 : TR_ENOH2;
+}
+
 int xconn_start(struct xconn *x) {
     if (x->state != XC_DIALING || x->link.fd < 0) return H2_EPROTO;
     int rc = 0;
     {
-        struct h2m_cb cb = XC_CB;
-        cb.ctx = x;
+        const struct h2m_cb cb = { x, x_out, x_data, x_status, x_end, x_goaway, x_ping_ack, x_room, x_field, x_lead,
+                                   &x->now_ms };
         x->in_dial = 1;
         x->pre_n = 0;
-        unsigned char sb[8];
-        if (os_rand_seed(sb, sizeof sb)) memset(sb, 0x5a, sizeof sb);
-        uint64_t seed = 0;
-        for (size_t i = 0; i < sizeof sb; i++) seed = seed << 8 | sb[i];
-        int h1 = x->h2c->browser ? xc_http1(x->node.security, x->link.tls.alpn) : 0;
-        rc = h1 < 0 ? h1 : h1 ? h1m_start(&x->h2, &cb, x->h2c) : h2m_start_conf(&x->h2, &cb, x->h2c, seed);
+        int h1 = x->grpc ? grpc_alpn(x) : x->h2c->browser ? xc_http1(x->node.security, x->link.tls.alpn) : 0;
+        rc = h1 < 0 ? h1 : h1 ? h1m_start(&x->h2, &cb, x->h2c) : h2m_start_conf(&x->h2, &cb, x->h2c);
         x->in_dial = 0;
         if (!rc && x->pre_n) rc = tr_link_write(&x->link, x->pre, x->pre_n);
         if (rc) {
@@ -830,8 +868,12 @@ int xconn_start(struct xconn *x) {
         }
     }
     x->rc = rc;
-    if (rc) x->state = XC_DEAD;
-    else if (!x->shared) x->state = XC_LIVE;
+    if (rc) {
+        x->state = XC_DEAD;
+    } else if (!x->shared) {
+        x->state = XC_LIVE;
+        x->now_ms = x->last_rx_ms = x->h2.in_conn.at = tr_mono_ms();
+    }
     return rc;
 }
 
@@ -876,9 +918,8 @@ int xconn_adopt(struct xconn *x, uint64_t now_ms) {
     }
     if (x->shared) setsockopt(x->link.fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &(int){ XC_NOTSENT }, sizeof(int));
     x->state = XC_LIVE;
-    if (x->shared && x->h2.h1)
-        sock_silence(x->link.fd, g_host.silence_s > 0 ? g_host.silence_s : (int)(x->keepalive_ms / 1000));
-    x->now_ms = x->last_rx_ms = x->idle_since_ms = g_now_ms = now_ms;
+    if (x->shared && x->h2c->browser) sock_silence(x->link.fd, g_host.silence_s > 0 ? g_host.silence_s : XC_SILENCE_S);
+    x->now_ms = x->last_rx_ms = x->up_ms = x->idle_since_ms = x->h2.in_conn.at = g_now_ms = now_ms;
     list_add(x);
     return 0;
 }
@@ -972,7 +1013,7 @@ static int read_pass(struct xconn *x, uint64_t now) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
                 return tr_lk_err(&x->link, r);
             }
-            x->last_rx_ms = now;
+            heard(x, now);
             total += (size_t)r;
             int rc = feed(x, s->rbuf, (size_t)r);
             if (rc) return rc;
@@ -986,10 +1027,10 @@ static int read_pass(struct xconn *x, uint64_t now) {
         if (rc) return rc;
         if (!n) {
             if (x->link.tls.rd_seq == seq && !buffered(x)) return 0;
-            x->last_rx_ms = now;
+            heard(x, now);
             continue;
         }
-        x->last_rx_ms = now;
+        heard(x, now);
         total += n;
         rc = feed(x, body, n);
         if (rc) return rc;
@@ -1010,19 +1051,23 @@ static int read_shared(struct xconn *x, uint64_t now) {
 }
 
 static int read_one(struct xconn *x) {
+    hot(x);
     if (x->link.plain) {
         struct xconn_scratch *s = scratch();
         if (!s) return H2_EIO;
         ssize_t r = tr_lk_recv(&x->link, s->rbuf, sizeof s->rbuf, MSG_DONTWAIT);
         if (r == 0) return TR_ECLOSED;
         if (r < 0) return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? 0 : tr_lk_err(&x->link, r);
+        heard(x, x->now_ms);
         return feed(x, s->rbuf, (size_t)r);
     }
     const unsigned char *body = NULL;
     size_t n = 0;
     int rc = tls13_read_ref(&x->link.tls, &body, &n);
     if (rc) return rc;
-    return n ? feed(x, body, n) : 0;
+    if (!n) return 0;
+    heard(x, x->now_ms);
+    return feed(x, body, n);
 }
 
 static void low_one(struct xconn *y) {
@@ -1177,12 +1222,32 @@ int xconn_io(struct xconn *x, uint32_t ev, uint64_t now_ms) {
 static void orphans(struct xconn *x) {
     for (uint16_t i = 0; i < x->st_cap; i++) {
         struct xc_st *e = &x->st[i];
-        if (!e->used || e->ended || !e->post || !e->local_end || e->h2slot == XC_NONE) continue;
+        if (!e->used || e->ended || e->linger || !e->post || !e->local_end || e->h2slot == XC_NONE) continue;
         if (e->seen && e->owner != XS_NOWNER) continue;
         if (x->now_ms < e->half_at + XC_ORPHAN_MS) continue;
         h2m_reset(&x->h2, e->h2slot, XC_CANCEL);
         ent_end(x, e, H2_ERESET);
     }
+}
+
+int xconn_linger(struct xconn *x, uint64_t now_ms) {
+    if (!x->linger_at || x->state != XC_LIVE) return -1;
+    if (now_ms < x->linger_at) return (int)(x->linger_at - now_ms);
+    uint64_t next = 0;
+    for (uint16_t i = 0; i < x->st_cap; i++) {
+        struct xc_st *e = &x->st[i];
+        if (!e->used || !e->linger || e->ended) continue;
+        uint64_t at = e->half_at + XC_LINGER_MS;
+        if (now_ms < at) {
+            if (!next || at < next) next = at;
+            continue;
+        }
+        h2m_reset(&x->h2, e->h2slot, XC_CANCEL);
+        ent_end(x, e, H2_ERESET);
+    }
+    x->linger_at = next;
+    check_dead(x, 0);
+    return next ? (int)(next - now_ms) : -1;
 }
 
 static int stall_reset(uint64_t now) {
@@ -1230,12 +1295,17 @@ int xconn_tick(struct xconn *x, uint64_t now_ms) {
             return TR_EIO;
         }
     }
+    if (!x->paused && ((x->hung_at_ms && now_ms >= x->hung_at_ms + XC_SILENT_MS) ||
+                       (x->h2c->browser && !x->h2.peer_settings_seen && now_ms >= x->up_ms + XC_SILENT_MS))) {
+        xconn_fail(x, XC_EPING);
+        return XC_EPING;
+    }
     if (x->h2.ping_out && !x->paused) {
         if (now_ms >= x->ping_at_ms + (uint64_t)x->ping_wait_ms) {
             xconn_fail(x, XC_EPING);
             return XC_EPING;
         }
-    } else if (!x->h2.h1 && !x->h2.ping_out && !x->paused && x->keepalive_ms >= 0 &&
+    } else if (!x->h2.h1 && !x->h2.ping_out && !x->paused && x->keepalive_ms > 0 &&
                now_ms >= x->last_rx_ms + (uint64_t)x->keepalive_ms) {
         unsigned char op[8];
         if (os_rand_seed(op, sizeof op)) memset(op, 0x5a, sizeof op);
@@ -1315,10 +1385,10 @@ static int open_any(struct xconn *x, const struct h2_req *r, const struct h2_fie
     uint16_t idx;
     int rc = ent_new(x, &idx);
     if (rc) return rc;
+    hot(x);
     uint16_t hs = XC_NONE;
     rc = r ? h2m_open(&x->h2, r, &hs) : h2m_open_fields(&x->h2, f, n, &hs);
     if (rc) return check_dead(x, rc);
-    hot(x);
     struct xc_st *e = &x->st[idx];
     memset(e, 0, sizeof *e);
     e->used = 1;
@@ -1604,6 +1674,30 @@ void xs_close_code(struct xs *s, uint32_t code) {
         check_dead(x, 0);
         if (!x->shared && x->state == XC_LIVE) flush_in(x);
     }
+    budget();
+    wq_run();
+}
+
+void xs_finish(struct xs *s) {
+    struct xc_st *e = ent(s);
+    struct xconn *x = s->x;
+    if (!e || x->state != XC_LIVE || e->ended || e->h2slot == XC_NONE ||
+        (!e->local_end && xs_send(s, NULL, 0, 1))) {
+        xs_close(s);
+        return;
+    }
+    s->x = NULL;
+    size_t n = e->rx.n;
+    q_clear(&e->rx);
+    held_add(x, -(int64_t)n);
+    credit(x, e, n, 1);
+    unstarve(x, e);
+    e->win_wait = 0;
+    e->owner = XS_NOWNER;
+    e->linger = 1;
+    e->half_at = x->now_ms;
+    if (!x->linger_at) x->linger_at = x->now_ms + XC_LINGER_MS;
+    check_dead(x, 0);
     budget();
     wq_run();
 }

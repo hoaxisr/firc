@@ -17,6 +17,15 @@ static const unsigned char want_preface[70] = {
     0x00, 0x00, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0x00, 0x01,
 };
 
+static const unsigned char firefox_preface[70] = {
+    0x50, 0x52, 0x49, 0x20, 0x2a, 0x20, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x32, 0x2e, 0x30, 0x0d, 0x0a,
+    0x0d, 0x0a, 0x53, 0x4d, 0x0d, 0x0a, 0x0d, 0x0a,
+    0x00, 0x00, 0x18, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x40, 0x00,
+    0x00, 0x00, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xbf, 0x00, 0x01,
+};
+
 struct rec { size_t off, len; };
 struct frm { size_t off; uint32_t len, sid; uint8_t type, flags; };
 struct unit { size_t off, end, frame; };
@@ -25,7 +34,8 @@ struct blk {
     size_t nupd;
     uint32_t upd0;
     unsigned char hb[3];
-    int pseudo_ok;
+    int pseudo_ok, path_ok;
+    uint32_t sid, dep, credit;
     char method[16];
     char *names;
     char *fields;
@@ -43,6 +53,7 @@ static struct blk *bv;
 static size_t bn, bcap;
 static size_t ack_rec = SIZE_MAX, open_rec = SIZE_MAX;
 static const char *g_cmd = "";
+static int firefox;
 static struct hr_ctx hctx;
 static struct hr_block hblk;
 static unsigned char hbuf[1 << 17];
@@ -228,7 +239,13 @@ static void block_done(size_t first, size_t last, size_t n) {
     }
     b->nupd = hblk.nupd;
     b->upd0 = hblk.nupd ? hblk.upd[0] : 0;
-    static const char *const want[4] = { ":method", ":authority", ":scheme", ":path" };
+    static const char *const orders[2][4] = { { ":method", ":authority", ":scheme", ":path" },
+                                              { ":method", ":path", ":authority", ":scheme" } };
+    const char *const *want = orders[firefox];
+    b->sid = fv[first].sid;
+    b->dep = fv[first].flags & 0x20 ? get32(st + fv[first].off + 9 + (fv[first].flags & 8 ? 1 : 0)) : 0;
+    if (last + 1 < fn && fv[last + 1].type == 8 && fv[last + 1].sid == b->sid && mid(fv[last + 1].off))
+        b->credit = get32(st + fv[last + 1].off + 9);
     size_t np = 0;
     int ok = 1;
     const char *nm[HR_MAX];
@@ -241,6 +258,9 @@ static void block_done(size_t first, size_t last, size_t n) {
         np++;
         if (!strcmp(hblk.f[i].name, ":method"))
             snprintf(b->method, sizeof b->method, "%s", hblk.f[i].value);
+        if (!strcmp(hblk.f[i].name, ":path"))
+            b->path_ok = hblk.f[i].kind == 'l' && hblk.f[i].index == (firefox ? 5 : 4) &&
+                         (hblk.f[i].hvalue || (!firefox && strlen(hblk.f[i].value) <= 4));
     }
     b->pseudo_ok = ok && np == 4;
     size_t ft = 1;
@@ -268,6 +288,7 @@ static void parse_fail(const char *why) {
 static void parse(void) {
     if (!rn) parse_fail("no application record");
     if (st_n < 24 || memcmp(st, want_preface, 24)) parse_fail("no h2 preface");
+    firefox = st_n >= sizeof firefox_preface && !memcmp(st, firefox_preface, sizeof firefox_preface);
     size_t p = 24;
     while (p + 9 <= st_n) {
         uint32_t len = get24(st + p);
@@ -320,8 +341,7 @@ static void parse(void) {
             }
             if (end) block_done(i, last, n);
             else if (open_rec == SIZE_MAX) open_rec = rec_of(f->off);
-        } else if (f->type == 3) {
-            if (j < fn && fv[j].type == 6 && !(fv[j].flags & 1) && mid(fv[j].off)) j++;
+            if (firefox && end && bv[bn - 1].credit) j++;
         } else if (f->type == 8 && f->sid == 0) {
             if (j < fn && fv[j].type == 8 && fv[j].sid != 0 && mid(fv[j].off)) j++;
         }
@@ -342,9 +362,14 @@ static const char *ukind(size_t u) {
     return tname(f->type);
 }
 
-static int cmd_check(void) {
-    if (rv[0].len != sizeof want_preface || memcmp(st, want_preface, sizeof want_preface)) {
-        printf("FAIL rec 0: not the 70 B preface (%zu B)\n", rv[0].len);
+static int cmd_check(const char *browser) {
+    const unsigned char *preface = !strcmp(browser, "firefox") ? firefox_preface : want_preface;
+    if (rv[0].len != sizeof want_preface || memcmp(st, preface, sizeof want_preface)) {
+        printf("FAIL rec 0: not the 70 B preface of %s (%zu B)\n", browser, rv[0].len);
+        return 1;
+    }
+    if (bn && (bv[0].sid != (firefox ? 3 : 1) || bv[0].dep != (firefox ? 0 : 0x80000000u))) {
+        printf("FAIL rec %zu: the first stream is %u with the dependency %#x\n", bv[0].rec, bv[0].sid, bv[0].dep);
         return 1;
     }
     for (size_t u = 0; u + 1 < un; u++) {
@@ -365,7 +390,15 @@ static int cmd_check(void) {
             return 1;
         }
         if (!bv[b].pseudo_ok) {
-            printf("FAIL rec %zu: pseudo order is not :method :authority :scheme :path (%s)\n", bv[b].rec, bv[b].names);
+            printf("FAIL rec %zu: the pseudo order is not that of %s (%s)\n", bv[b].rec, browser, bv[b].names);
+            return 1;
+        }
+        if (!bv[b].path_ok) {
+            printf("FAIL rec %zu: :path is not a literal under the name of %s\n", bv[b].rec, browser);
+            return 1;
+        }
+        if (firefox && !bv[b].credit) {
+            printf("FAIL rec %zu: no WINDOW_UPDATE of the stream in the record of its HEADERS\n", bv[b].rec);
             return 1;
         }
         if (bv[b].nupd && bv[b].rec < ack_rec) {
@@ -430,16 +463,40 @@ static int cmd_posts(void) {
     return 0;
 }
 
+static int cmd_credit(void) {
+    uint32_t c = bn ? bv[0].credit : 0;
+    for (size_t b = 1; b < bn; b++)
+        if (bv[b].credit != c) { printf("mixed\n"); return 0; }
+    printf("%u\n", c);
+    return 0;
+}
+
+static int cmd_pings(void) {
+    size_t n = 0;
+    for (size_t i = 1; i < fn; i++) {
+        if (fv[i].type != 6 || (fv[i].flags & 1)) continue;
+        printf("%s%s:", n++ ? " " : "", tname(fv[i - 1].type));
+        for (uint32_t k = 0; k < fv[i].len; k++) printf("%02x", st[fv[i].off + 9 + k]);
+    }
+    printf(n ? "\n" : "none\n");
+    return 0;
+}
+
 static int cmd_wu(void) {
     size_t pairs = 0, lone0 = 0, lones = 0;
+    uint32_t low = UINT32_MAX, low0 = UINT32_MAX;
     for (size_t u = 0; u < un; u++) {
         const struct frm *f = &fv[uv[u].frame];
         if (uv[u].frame == 0 || f->type != 8) continue;
+        for (const struct frm *w = f; w < fv + fn && w->off < uv[u].end; w++) {
+            uint32_t inc = get32(st + w->off + 9), *l = w->sid ? &low : &low0;
+            if (inc < *l) *l = inc;
+        }
         if (f->sid) lones++;
         else if (uv[u].end > f->off + 13) pairs++;
         else lone0++;
     }
-    printf("pairs %zu lone0 %zu lonestream %zu\n", pairs, lone0, lones);
+    printf("pairs %zu lone0 %zu lonestream %zu least0 %u leaststream %u\n", pairs, lone0, lones, low0, low);
     return 0;
 }
 
@@ -534,7 +591,7 @@ static int count_arg(const char *a, size_t *out) {
 
 int main(int argc, char **argv) {
     if (argc < 5 || ((!strcmp(argv[1], "names") || !strcmp(argv[1], "has") || !strcmp(argv[1], "fields")) && argc < 6)) {
-        fprintf(stderr, "usage: h2tap dump|check|first|wu|posts|afterack|names|fields|lens|recs|rec-units|raw|has KEYLOG C2S S2C [METHOD|N|TEXT]\n");
+        fprintf(stderr, "usage: h2tap dump|check|first|wu|credit|pings|posts|afterack|names|fields|lens|recs|rec-units|raw|has KEYLOG C2S S2C [METHOD|N|TEXT|BROWSER]\n");
         return 2;
     }
     size_t lens_n = 0;
@@ -554,11 +611,13 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "has")) return cmd_has(argv[5]);
     parse();
     if (!strcmp(argv[1], "rec-units")) return cmd_rec_units();
-    if (!strcmp(argv[1], "check")) return cmd_check();
+    if (!strcmp(argv[1], "check")) return cmd_check(argc > 5 ? argv[5] : "chrome");
     if (!strcmp(argv[1], "first")) return cmd_first();
     if (!strcmp(argv[1], "names")) return cmd_names(argv[5]);
     if (!strcmp(argv[1], "fields")) return cmd_fields(argv[5]);
     if (!strcmp(argv[1], "wu")) return cmd_wu();
+    if (!strcmp(argv[1], "credit")) return cmd_credit();
+    if (!strcmp(argv[1], "pings")) return cmd_pings();
     if (!strcmp(argv[1], "posts")) return cmd_posts();
     if (!strcmp(argv[1], "afterack")) return cmd_afterack();
     if (!strcmp(argv[1], "dump")) return cmd_dump();

@@ -26,6 +26,7 @@
 #include "hpackread.h"
 #include "fmrelay.h"
 #include "wrapday.h"
+#include "ffref.h"
 
 /* ---- TLS and Reality stubs: the test link is plain, they are never reached --------- */
 
@@ -908,7 +909,7 @@ static void t_ua_word_picks_look(void) {
         { "User-Agent: edge\n", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
           "Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0", 1, 1, 3, 1, "User-Agent edge: Edge's look" },
         { "User-Agent: firefox\n", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0",
-          1, 1, 3, 0, "User-Agent firefox: Firefox's look" },
+          1, 0, 3, 0, "User-Agent firefox: Firefox's look" },
         { "User-Agent: safari\n", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
           "(KHTML, like Gecko) Version/27.1 Safari/605.1.15", 1, 0, 3, 0, "User-Agent safari: Safari's look" },
         { "User-Agent: curl\n", "curl/8.22.0", 1, 0, 0, 0, "User-Agent curl: curl's user-agent only" },
@@ -1485,15 +1486,15 @@ static uint32_t hdr_sid(const unsigned char *d, size_t n, int k) {
     return 0;
 }
 
-#define SD_DP "{\"tcp\":[{\"type\":\"sudoku\",\"settings\":{\"password\":\"p\",\"paddingMin\":0,\"paddingMax\":0}}]}"
-#define SD_DQ "{\"tcp\":[{\"type\":\"sudoku\",\"settings\":{\"password\":\"q\",\"paddingMin\":0,\"paddingMax\":0}}]}"
+#define TS_DP "{\"tcp\":[{\"type\":\"tsudoku\",\"settings\":{\"password\":\"00010203-0405-0607-0809-0a0b0c0d0e0f\"}}]}"
+#define TS_DQ "{\"tcp\":[{\"type\":\"tsudoku\",\"settings\":{\"password\":\"00010203-0405-0607-0809-0a0b0c0d0e10\"}}]}"
 
 static int relay_lo(struct fmrelay *r, const char *fm, uint16_t to, uint16_t *port) {
     int l = listen_lo(port);
     if (l < 0) return -1;
-    g_fmr_sd = fmr_sd_of(fm);
-    int rc = g_fmr_sd ? fmrelay_listen(r, l, to) : -1;
-    g_fmr_sd = NULL;
+    g_fmr_ts = tsp_cfg(fm);
+    int rc = g_fmr_ts ? fmrelay_listen(r, l, to) : -1;
+    g_fmr_ts = NULL;
     if (rc) close(l);
     return rc;
 }
@@ -1507,13 +1508,13 @@ static void dl_own(const char *dfm, struct dlr *o) {
     struct fmrelay rp, rq;
     memset(&rp, 0, sizeof rp);
     memset(&rq, 0, sizeof rq);
-    int ok = la >= 0 && lb >= 0 && !relay_lo(&rp, SD_DP, pa, &ra) && !relay_lo(&rq, SD_DQ, pb, &rb);
+    int ok = la >= 0 && lb >= 0 && !relay_lo(&rp, TS_DP, pa, &ra) && !relay_lo(&rq, TS_DQ, pb, &rb);
     check(ok, "dl own mask: listeners and relays");
     struct tr_node n = xnode("packet-up", NULL, NULL), d = dnode();
     n.host = d.host = "127.0.0.1";
     n.port = ra;
     d.port = rb;
-    n.fm = SD_DP;
+    n.fm = TS_DP;
     d.fm = dfm;
     n.dl = &d;
     struct transport c;
@@ -1550,20 +1551,19 @@ static void dl_own(const char *dfm, struct dlr *o) {
     if (fb >= 0) close(fb);
     fmrelay_join(&rp);
     fmrelay_join(&rq);
-    o->carried = rp.n[0] >= 4 * (long)an && rq.n[0] >= 4 * (long)bn && rq.n[1] >= (long)sizeof f;
+    o->carried = rp.n[0] > (long)an * 5 / 4 && rq.n[0] > (long)bn * 5 / 4 && rq.n[1] >= (long)sizeof f;
     if (la >= 0) close(la);
     if (lb >= 0) close(lb);
 }
 
 static void t_dl_own_mask(void) {
-    /* catches: the download link using the main node's mask */
     struct dlr o;
-    dl_own(SD_DQ, &o);
+    dl_own(TS_DQ, &o);
     check(o.get, "dl own mask: the download peer decodes the preface and the GET");
     check(o.post, "dl own mask: the main peer decodes the upload");
     check(o.hello, "dl own mask: the download peer's data decoded");
     check(o.carried, "dl own mask: each relay carried its link");
-    dl_own(SD_DP, &o);
+    dl_own(TS_DP, &o);
     check(!o.get && !o.hello, "dl own mask: the main node's mask on the download link fails there");
 }
 
@@ -1838,7 +1838,7 @@ static void t_direct_keeps_the_flow(void) {
     xclose(fds);
 }
 
-#define SD_X100 "{\"tcp\":[{\"type\":\"sudoku\",\"settings\":{\"password\":\"p\",\"paddingMin\":100,\"paddingMax\":100}}]}"
+#define TS_X1 "{\"tcp\":[{\"type\":\"tsudoku\",\"settings\":{\"password\":\"00010203-0405-0607-0809-0a0b0c0d0e0f\",\"paddingRate\":1}}]}"
 
 static int g_io_n;
 int __real_xconn_io(struct xconn *x, uint32_t ev, uint64_t now_ms);
@@ -1847,7 +1847,7 @@ int __wrap_xconn_io(struct xconn *x, uint32_t ev, uint64_t now_ms) {
     return __real_xconn_io(x, ev, now_ms);
 }
 
-static void conn_init_sd(struct transport *c, enum xhttp_mode xh, int fd, const char *fm) {
+static void conn_init_ts(struct transport *c, enum xhttp_mode xh, int fd, const char *fm) {
     struct tr_node n;
     memset(&n, 0, sizeof n);
     n.host = "127.0.0.1";
@@ -1855,7 +1855,7 @@ static void conn_init_sd(struct transport *c, enum xhttp_mode xh, int fd, const 
     n.security = "none";
     n.sni = "";
     struct xconn *x = xconn_new(&n, 0, 0);
-    if (!x || fm_link_open(fm, &x->link.tls.fm) || !x->link.tls.fm) { perror("sudoku link"); exit(2); }
+    if (!x || fm_link_open(fm, &x->link.tls.fm) || !x->link.tls.fm) { perror("tsudoku link"); exit(2); }
     x->link.fd = fd;
     x->link.plain = 1;
     if (xconn_start(x)) { perror("xconn_start"); exit(2); }
@@ -1871,18 +1871,17 @@ static void conn_init_sd(struct transport *c, enum xhttp_mode xh, int fd, const 
     snprintf(c->xh.sid, sizeof(c->xh.sid), "0f1e2d3c");
 }
 
-static void t_sd_up_room_low(void) {
-    /* catches: UP_ROOM_LOW compared undivided */
+static void t_ts_up_room_low(void) {
     int fd;
     if (new_pair(&fd) != 0) { check(0, "socket pair created"); return; }
     struct transport c;
-    conn_init_sd(&c, XH_STREAM_UP, fd, SD_X100);
+    conn_init_ts(&c, XH_STREAM_UP, fd, TS_X1);
     int ro = up_open(&c, c.xh.priv[0]);
     srv_drain();
     g_io_n = 0;
     long r = transport_room(&c);
-    check(ro == 0 && r == 29127, "sd up room: an empty queue at g = 9 has 29,127");
-    check(g_io_n == 0, "sd up room: a room above 65,536 / 9 pulls nothing");
+    check(ro == 0 && r == 65535, "ts up room: the first window, under a third of the queue");
+    check(g_io_n == 0, "ts up room: a room above 65,536 / 3 pulls nothing");
     transport_close(&c);
 }
 
@@ -1890,6 +1889,162 @@ static int h2_only(const char *security, const char *alpn) {
     (void)security;
     (void)alpn;
     return 0;
+}
+
+static struct xconn *node_link(const struct tr_node *n, const struct xh_side *s, int fd) {
+    struct xconn *x = priv_new(n, s);
+    if (!x) exit(2);
+    x->link.fd = fd;
+    x->link.plain = 1;
+    if (xconn_start(x)) exit(2);
+    return x;
+}
+
+static int node_open(struct transport *c, const struct tr_node *n) {
+    int fd, down[2] = { -1, -1 };
+    if (new_pair(&fd)) exit(2);
+    memset(c, 0, sizeof *c);
+    c->fr = &tr_xhttp;
+    c->link.fd = -1;
+    c->xh.wait_ms = 1000;
+    int rc = xh_init(c, n);
+    snprintf(c->xh.sid, sizeof c->xh.sid, "0f1e2d3c-4b5a-4978-8695-a4b3c2d1e0f0");
+    c->xh.priv[0] = node_link(n, &c->xh.main_side, fd);
+    if (n->dl) {
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, down)) exit(2);
+        if (g_dsrv >= 0) close(g_dsrv);
+        g_dsrv = down[1];
+        g_down_n = 0;
+        c->xh.priv[1] = node_link(n->dl, &c->xh.down_side, down[0]);
+    }
+    return rc ? rc : xh_flow_start(c, c->xh.priv[0], c->xh.priv[1] ? c->xh.priv[1] : c->xh.priv[0], 0);
+}
+
+static struct tr_node fox(const char *mode, const char *headers) {
+    struct tr_node n = xnode(mode, NULL, headers);
+    n.security = "tls";
+    n.fp = "firefox";
+    n.pad_from = n.pad_to = 100;
+    return n;
+}
+
+static int seen_hex(const char *want) {
+    size_t n = strlen(want) / 2;
+    int same = n == g_seen_n;
+    for (size_t i = 0; i < n && i < g_seen_n; i++) {
+        unsigned v;
+        sscanf(want + 2 * i, "%2x", &v);
+        if (v == g_seen[i]) continue;
+        printf("     byte %zu: want %02x, got %02x\n", i, v, g_seen[i]);
+        return 0;
+    }
+    if (!same) printf("     want %zu bytes, got %zu\n", n, g_seen_n);
+    return same;
+}
+
+static void t_firefox_wire(void) {
+    static const struct { const char *what, *mode, *headers, *want; int body; } W[] = {
+        { "firefox: a GET and a POST of 13 bytes, as the reference", "packet-up", NULL,
+          FF_PREFACE FF_GET FF_PACKET FF_PACKET_DATA, 1 },
+        { "firefox: a GET and a streamed POST, as the reference", "stream-up", NULL,
+          FF_PREFACE FF_GET FF_STREAM FF_STREAM_DATA, 1 },
+        { "firefox: headers of the node, as the reference", "packet-up",
+          "Authorization: Bearer x\nCookie: a=b\nPriority: u=0, i\nTE: gzip\nX-Own: 1\n",
+          FF_PREFACE FF_OWN_GET FF_OWN_PACKET FF_PACKET_DATA, 1 },
+        { "firefox: the node's word golang, as the reference", "packet-up", "user-agent: golang\n",
+          FF_PREFACE FF_GOLANG_GET, 0 },
+    };
+    for (size_t i = 0; i < sizeof W / sizeof *W; i++) {
+        struct transport c;
+        struct tr_node n = fox(W[i].mode, W[i].headers);
+        int rc = node_open(&c, &n);
+        if (!rc && W[i].body) rc = transport_write(&c, piece, sizeof piece);
+        srv_drain();
+        check(!rc && seen_hex(W[i].want), W[i].what);
+        transport_close(&c);
+    }
+}
+
+static void t_firefox_header_data(void) {
+    struct transport c;
+    struct tr_node n = fox("packet-up", NULL);
+    n.xhx = "uplinkDataPlacement=header";
+    n.post_from = n.post_to = 1000000;
+    static unsigned char pl[16000], dec[20000];
+    for (size_t i = 0; i < sizeof pl; i++) pl[i] = (unsigned char)(i * 131 + 7);
+    int rc = node_open(&c, &n);
+    if (!rc) rc = transport_write(&c, pl, sizeof pl);
+    srv_drain();
+    int reqs = hr_count_frames(g_seen, g_seen_n, 0x01), bad;
+    size_t most = 0;
+    for (int k = 1; k < reqs; k++) {
+        if (up_block(k, &g_hb)) rc = -1;
+        else if (hr_list_size(&g_hb) > most) most = hr_list_size(&g_hb);
+    }
+    check(!rc && reqs > 2 && most <= 8192 && most > 8192 - 42, "firefox: data in headers fills 8192 bytes with te counted");
+    size_t dn = decode_reqs(1, reqs, dec, sizeof dec, &bad);
+    check(!bad && dn == sizeof pl && !memcmp(dec, pl, sizeof pl), "firefox: data in headers arrives whole");
+    transport_close(&c);
+}
+
+static int seen_ua(const char *ua) {
+    char want[300];
+    snprintf(want, sizeof want, "\r\nUser-Agent: %s\r\n", ua);
+    return memmem(g_seen, g_seen_n, want, strlen(want)) != NULL;
+}
+
+static int h1_only(const char *security, const char *alpn) {
+    (void)security;
+    (void)alpn;
+    return 1;
+}
+
+static void t_firefox_look(void) {
+    const struct ua_set *u = ua_get(T_DAY);
+    struct transport c;
+    struct tr_node n = fox("packet-up", "User-Agent: chrome\n");
+    int rc = node_open(&c, &n);
+    srv_drain();
+    const char *ua = up_block(0, &g_hb) ? NULL : fval(&g_hb, "user-agent");
+    check(!rc && ua && !strcmp(ua, u->chrome), "firefox look: the node's word chrome wins");
+    transport_close(&c);
+
+    n = fox("packet-up", NULL);
+    n.security = "none";
+    rc = node_open(&c, &n);
+    srv_drain();
+    ua = up_block(0, &g_hb) ? NULL : fval(&g_hb, "user-agent");
+    check(!rc && ua && !strcmp(ua, u->chrome) && hdr_sid(g_seen, g_seen_n, 0) == 1,
+          "firefox look: with security none it is Chrome, link and User-Agent");
+    transport_close(&c);
+
+    struct tr_node d = fox("packet-up", NULL);
+    n = fox("packet-up", NULL);
+    n.fp = "chrome";
+    n.dl = &d;
+    rc = node_open(&c, &n);
+    if (!rc) rc = transport_write(&c, piece, sizeof piece);
+    srv_drain();
+    slurp(g_dsrv, g_down, sizeof g_down, &g_down_n);
+    ua = down_block(&g_hb) ? NULL : fval(&g_hb, "user-agent");
+    check(!rc && ua && !strcmp(ua, u->firefox) && hdr_sid(g_down, g_down_n, 0) == 3,
+          "firefox look: the download side by its own fp");
+    ua = up_block(0, &g_hb) ? NULL : fval(&g_hb, "user-agent");
+    check(ua && !strcmp(ua, u->chrome) && hdr_sid(g_seen, g_seen_n, 0) == 1, "firefox look: and the main side by its own");
+    transport_close(&c);
+
+    xc_http1 = h1_only;
+    n = fox("stream-one", NULL);
+    rc = node_open(&c, &n);
+    srv_drain();
+    check(!rc && seen_ua(u->firefox) && !memmem(g_seen, g_seen_n, "\r\nTe:", 5), "firefox look: over HTTP/1.1 too, without te");
+    transport_close(&c);
+    n.security = "none";
+    rc = node_open(&c, &n);
+    srv_drain();
+    check(!rc && seen_ua(u->chrome), "firefox look: HTTP/1.1 with security none is Chrome");
+    transport_close(&c);
+    xc_http1 = h2_only;
 }
 
 int main(void) {
@@ -1954,7 +2109,10 @@ int main(void) {
     t_packet_up_rst();
     t_stream_up(0x8C, 1, "stream-up: 400 to the upload fails the write, naming 400");
     t_stream_up(0x88, 0, "stream-up: 200 to the upload is read and is not a refusal");
-    t_sd_up_room_low();
+    t_ts_up_room_low();
+    t_firefox_wire();
+    t_firefox_header_data();
+    t_firefox_look();
     printf(g_fail ? "\nxhupmatch: FAILED\n" : "\nall checks passed\n");
     return g_fail;
 }

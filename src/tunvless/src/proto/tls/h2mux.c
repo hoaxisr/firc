@@ -19,7 +19,6 @@
 
 #define E_FLOW_CONTROL 3
 #define E_NO_ERROR     0
-#define E_CANCEL       8
 #define E_COMPRESSION  9
 
 #define FRAME_MAX 16777215
@@ -29,15 +28,40 @@
 
 #define CR_CONN   15728640
 #define CR_STREAM 6291456
+#define LATE_MS   5000
 #define CR_HOLD(w) ((w) / 2 - (w) / 64)
 
+#define FF_CONN    12582912
+#define FF_STREAM  6291456
+#define FF_SET     131072
+#define FF_HOLD(w) ((w) / 3 - 1)
+#define BUFIO      4096
+
+static int32_t cr_hold(int32_t w) { return CR_HOLD(w); }
+static int32_t ff_hold(int32_t w) { return w < 3 ? 0 : FF_HOLD(w); }
+
+static const uint8_t CR_WEIGHT[8] = { 255, 219, 182, 146, 109, 73, 73, 73 };
 static const uint16_t CR_ID[4] = { 0x01, 0x02, 0x04, 0x06 };
 static const uint32_t CR_VAL[4] = { 65536, 0, CR_STREAM, 262144 };
 const struct h2m_conf H2M_CHROMIUM = {
     .set_id = CR_ID, .set_val = CR_VAL, .set_n = 4, .conn_inc = CR_CONN - 65535, .stream_win = CR_STREAM,
-    .hold_conn = CR_HOLD(CR_CONN), .hold_stream = CR_HOLD(CR_STREAM), .arrival = 1, .browser = 1,
-    .frame_in = DEFAULT_MAX_FRAME,
+    .hold_conn = CR_HOLD(CR_CONN), .hold_stream = CR_HOLD(CR_STREAM), .hold = cr_hold, .arrival = 1,
+    .browser = H2B_CHROMIUM, .frame_in = DEFAULT_MAX_FRAME, .late = 1, .lead = 1, .look = H2L_CHROME, .excl = 1,
+    .weight = CR_WEIGHT, .order = &H2W_CHROMIUM, .hpack = { .path = 4 },
 };
+
+static const uint8_t FF_WEIGHT[8] = { 41, 21, 21, 21, 21, 21, 21, 21 };
+static const uint16_t FF_ID[4] = { 0x01, 0x02, 0x04, 0x05 };
+static const uint32_t FF_VAL[4] = { 65536, 0, FF_SET, DEFAULT_MAX_FRAME };
+const struct h2m_conf H2M_FIREFOX = {
+    .set_id = FF_ID, .set_val = FF_VAL, .set_n = 4, .conn_inc = FF_CONN - 65535, .stream_win = FF_STREAM,
+    .hold_conn = FF_HOLD(FF_CONN), .hold_stream = FF_HOLD(FF_STREAM), .hold = ff_hold, .arrival = 1,
+    .browser = H2B_FIREFOX, .frame_in = DEFAULT_MAX_FRAME, .first_sid = 3, .stream_set = FF_SET, .data_max = 16000,
+    .idle_ms = 58000, .look = H2L_FIREFOX, .weight = FF_WEIGHT, .order = &H2W_FIREFOX,
+    .hpack = { .path = 5, .all_paths = 1, .secrets = 1 },
+};
+
+const struct h2m_conf *h2m_browser(enum h2_browser b) { return b == H2B_FIREFOX ? &H2M_FIREFOX : &H2M_CHROMIUM; }
 
 static struct h2mux_scratch *scratch(void) {
     return ts_get(TS_H2MUX, sizeof(struct h2mux_scratch));
@@ -83,11 +107,18 @@ static uint16_t slot_of(const struct h2m *m, uint32_t sid) {
     return NO_SLOT;
 }
 
-uint32_t h2m_in_add(struct h2m_in *f, uint32_t n) {
+static uint64_t clock_of(const struct h2m *m) { return m->cb.now_ms ? *m->cb.now_ms : 0; }
+
+uint32_t h2m_in_add(struct h2m_in *f, uint32_t n, uint64_t now_ms) {
     int64_t u = (int64_t)f->unsent + n;
     if (u + f->avail > WIN_MAX) u = (int64_t)WIN_MAX - f->avail;
     f->unsent = (int32_t)u;
-    if (f->hold ? f->unsent <= f->hold : f->unsent < H2M_MIN_REFRESH && f->unsent < f->avail) return 0;
+    if (!f->hold) {
+        if (f->unsent < H2M_MIN_REFRESH && f->unsent < f->avail) return 0;
+    } else {
+        if (f->unsent <= f->hold && (!f->late || !n || now_ms < f->at + LATE_MS)) return 0;
+        f->at = now_ms;
+    }
     f->avail += f->unsent;
     f->unsent = 0;
     return (uint32_t)u;
@@ -130,6 +161,7 @@ static void free_slot(struct h2m *m, uint16_t slot) {
 
 static void end_stream(struct h2m *m, uint16_t slot, int code) {
     struct h2m_in in = m->st[slot].in;
+    in.late = 0;
     free_slot(m, slot);
     m->cb.end(m->cb.ctx, slot, code, &in);
 }
@@ -165,7 +197,7 @@ static int grow(struct h2m *m) {
     return 0;
 }
 
-int h2m_start_conf(struct h2m *m, const struct h2m_cb *cb, const struct h2m_conf *c, uint64_t seed) {
+int h2m_start_conf(struct h2m *m, const struct h2m_cb *cb, const struct h2m_conf *c) {
     memset(m, 0, sizeof(*m));
     struct h2mux_scratch *s = scratch();
     if (!s) return H2_EIO;
@@ -176,10 +208,10 @@ int h2m_start_conf(struct h2m *m, const struct h2m_cb *cb, const struct h2m_conf
         if (!m->dec) return H2_EIO;
         hpd_init(m->dec, c->table);
     }
-    m->rng = seed;
     m->day = ua_day();
     m->peer_max_frame = DEFAULT_MAX_FRAME;
     hpe_init(&m->enc);
+    m->enc.style = c->hpack;
     m->st = calloc(ST_FIRST, sizeof(*m->st));
     if (!m->st) {
         free(m->dec);
@@ -187,11 +219,12 @@ int h2m_start_conf(struct h2m *m, const struct h2m_cb *cb, const struct h2m_conf
         return H2_EIO;
     }
     m->st_cap = ST_FIRST;
-    m->next_sid = 1;
+    m->next_sid = c->first_sid ? c->first_sid : 1;
     m->send_win_conn = m->send_win_top = 65535;
     m->peer_init_win = 65535;
     m->in_conn.avail = 65535 + (int32_t)c->conn_inc;
     m->in_conn.hold = c->hold_conn;
+    m->in_conn.late = c->late;
     m->f_slot = NO_SLOT;
     size_t n = h2w_settings_preface(s->frame, sizeof s->frame, c->set_id, c->set_val, c->set_n, c->conn_inc);
     int rc = m->cb.out(m->cb.ctx, s->frame, n, H2M_END);
@@ -225,8 +258,16 @@ uint32_t h2m_header_budget(const struct h2m *m, uint32_t server_max) {
 
 unsigned h2m_open_n(const struct h2m *m) { return m->open_n; }
 
+static int lead(struct h2m *m) {
+    unsigned char id[8] = { 0 };
+    if (!m->conf->lead || !m->cb.lead || !m->cb.lead(m->cb.ctx)) return 0;
+    put32(id + 4, ++m->lead_n);
+    return emit(m, FR_PING, 0, 0, id, 8);
+}
+
 static int headers_out(struct h2m *m, const unsigned char *block, size_t bn, int end_stream, int prio) {
-    size_t at = 0;
+    const uint32_t set = m->conf->stream_set, win = (uint32_t)m->conf->stream_win, more = set && win > set ? win - set : 0;
+    size_t at = 0, fit = more ? 13 : 0;
     unsigned char type = FR_HEADERS, es = end_stream ? FLAG_END_STREAM : 0;
     do {
         const size_t pn = prio == PRIO_NONE ? 0 : 5, top = m->peer_max_frame - pn;
@@ -240,14 +281,24 @@ static int headers_out(struct h2m *m, const unsigned char *block, size_t bn, int
             h[13] = (unsigned char)prio;
             prio = PRIO_NONE;
         }
+        const size_t left = 9 + pn + k < BUFIO ? BUFIO - (9 + pn + k) : 0;
+        if (last && fit > left) fit = left;
         int rc = m->cb.out(m->cb.ctx, h, 9 + pn, 0);
-        if (!rc) rc = m->cb.out(m->cb.ctx, block + at, k, last ? H2M_END : 0u);
+        if (!rc) rc = m->cb.out(m->cb.ctx, block + at, k, last && !fit ? H2M_END : 0u);
         if (rc) return die(m, rc);
         at += k;
         type = FR_CONTINUATION;
         es = 0;
     } while (at < bn);
-    return 0;
+    if (more) {
+        unsigned char u[13];
+        h2w_frame_hdr(u, 4, FR_WINDOW_UPDATE, 0, m->next_sid);
+        put32(u + 9, more);
+        int rc = fit ? m->cb.out(m->cb.ctx, u, fit, H2M_END) : 0;
+        if (!rc && fit < sizeof u) rc = m->cb.out(m->cb.ctx, u + fit, sizeof u - fit, H2M_END);
+        if (rc) return die(m, rc);
+    }
+    return lead(m);
 }
 
 static int open_slot(struct h2m *m, uint16_t *s) {
@@ -271,7 +322,8 @@ static int open_block(struct h2m *m, uint16_t s, const struct h2_field *f, size_
     struct h2m_stream *st = &m->st[s];
     st->sid = m->next_sid;
     st->send_win = m->peer_init_win;
-    st->in = (struct h2m_in){ m->next_sid, m->conf->stream_win, 0, 0, m->conf->hold_stream };
+    st->in = (struct h2m_in){ .sid = m->next_sid, .avail = m->conf->stream_win, .hold = m->conf->hold_stream,
+                                .late = m->conf->late, .at = clock_of(m) };
     st->state = (uint8_t)(ST_LIVE | (end ? ST_LOCAL_END : 0));
     m->next_sid += 2;
     m->open_n++;
@@ -290,14 +342,15 @@ int h2m_open(struct h2m *m, const struct h2_req *r, uint16_t *slot) {
     int rc = open_slot(m, &s);
     if (rc) return rc;
     struct h2mux_scratch *x = scratch();
-    rc = h2w_fields(r, m->day, &x->list);
+    rc = h2w_fields(r, m->day, m->h1 ? &H2W_CHROMIUM : m->conf->order, &x->list);
     if (rc) return rc;
     if (m->h1) {
         *slot = 0;
         return h1m_open(m, &x->list, r);
     }
     int prio = PRIO_NONE;
-    if (m->conf->browser) prio = h2w_weight(field(&x->list, "priority")) | (m->open_n ? 0 : PRIO_EXCL);
+    if (m->conf->weight)
+        prio = h2w_weight(field(&x->list, "priority"), m->conf->weight) | (m->conf->excl && !m->open_n ? PRIO_EXCL : 0);
     rc = open_block(m, s, x->list.f, x->list.n, r->end_stream, prio, slot);
     if (!rc && r->body_len >= 0) m->st[s].state |= ST_KNOWN_LEN;
     return rc;
@@ -332,6 +385,7 @@ long h2m_conn_room(const struct h2m *m) {
 }
 
 static uint32_t data_max(const struct h2m *m, const struct h2m_stream *s) {
+    if (m->conf->data_max) return m->conf->data_max;
     const uint32_t top = !m->conf->browser ? H2M_SEND_SCRATCH : s->state & ST_KNOWN_LEN ? DATA_KNOWN_MAX : DEFAULT_MAX_FRAME;
     return (m->peer_max_frame < top ? m->peer_max_frame : top) - (m->conf->browser ? 9 : 0);
 }
@@ -365,10 +419,12 @@ int h2m_send_put(struct h2m *m, const unsigned char *d, size_t k) {
     while (k) {
         if (!m->up_frame) {
             unsigned char h[9];
+            int rc = lead(m);
+            if (rc) return rc;
             m->up_frame = m->up_left < m->up_max ? m->up_left : m->up_max;
             int es = m->up_end && m->up_frame == m->up_left;
             h2w_frame_hdr(h, m->up_frame, FR_DATA, es ? FLAG_END_STREAM : 0, m->up_sid);
-            int rc = m->cb.out(m->cb.ctx, h, 9, 0);
+            rc = m->cb.out(m->cb.ctx, h, 9, 0);
             if (rc) return die(m, rc);
         }
         uint32_t c = k < m->up_frame ? (uint32_t)k : m->up_frame;
@@ -395,24 +451,10 @@ int h2m_reset(struct h2m *m, uint16_t slot, uint32_t code) {
     if (m->dead) return m->dead;
     if (m->h1) return h1m_reset(m);
     if (!live(m, slot)) return H2_ERESET;
-    uint32_t sid = m->st[slot].sid;
-    int ping = 0;
-    if (code == E_CANCEL && !m->conf->no_ping && !m->goaway && m->read_before_sid <= sid && !m->rst_ping_block)
-        ping = !m->resets_pending++;
-    unsigned char b[30];
-    h2w_frame_hdr(b, 4, FR_RST_STREAM, 0, sid);
+    unsigned char b[13];
+    h2w_frame_hdr(b, 4, FR_RST_STREAM, 0, m->st[slot].sid);
     put32(b + 9, code);
-    int rc;
-    if (ping) {
-        uint64_t v = h2w_rng(&m->rng);
-        h2w_frame_hdr(b + 13, 8, FR_PING, 0, 0);
-        put32(b + 22, (uint32_t)(v >> 32));
-        put32(b + 26, (uint32_t)v);
-        rc = m->cb.out(m->cb.ctx, b, 13, H2M_CTL);
-        if (!rc) rc = m->cb.out(m->cb.ctx, b + 13, 17, H2M_CTL | H2M_END);
-    } else {
-        rc = m->cb.out(m->cb.ctx, b, 13, H2M_CTL | H2M_END);
-    }
+    int rc = m->cb.out(m->cb.ctx, b, sizeof b, H2M_CTL | H2M_END);
     free_slot(m, slot);
     return rc ? die(m, rc) : 0;
 }
@@ -439,7 +481,7 @@ void h2m_consumed(struct h2m *m, uint16_t slot, struct h2m_in *ended, uint32_t n
         if (f && k) in_keep(f, k);
         return;
     }
-    uint32_t c = n ? h2m_in_add(&m->in_conn, n) : 0, s = f && k ? h2m_in_add(f, k) : 0;
+    uint32_t c = n ? h2m_in_add(&m->in_conn, n, clock_of(m)) : 0, s = f && k ? h2m_in_add(f, k, clock_of(m)) : 0;
     credit_out(m, c, f ? f->sid : 0, s);
 }
 
@@ -449,7 +491,7 @@ void h2m_conn_refund(struct h2m *m, uint32_t n) {
         in_keep(&m->in_conn, n);
         return;
     }
-    credit_out(m, h2m_in_add(&m->in_conn, n), 0, 0);
+    credit_out(m, h2m_in_add(&m->in_conn, n, clock_of(m)), 0, 0);
 }
 
 uint32_t h2m_stream_flush(struct h2m *m, uint16_t slot, struct h2m_in *ended) {
@@ -459,7 +501,7 @@ uint32_t h2m_stream_flush(struct h2m *m, uint16_t slot, struct h2m_in *ended) {
     in_keep(f, (uint32_t)f->wh);
     f->wh = 0;
     if (m->hold) return (uint32_t)f->unsent;
-    credit_out(m, 0, f->sid, h2m_in_add(f, 0));
+    credit_out(m, 0, f->sid, h2m_in_add(f, 0, clock_of(m)));
     return (uint32_t)f->unsent;
 }
 
@@ -550,10 +592,6 @@ static int frame_begin(struct h2m *m) {
     m->f_slot = NO_SLOT;
     m->ctl_n = 0;
     if (m->f_len > (m->conf->frame_in ? m->conf->frame_in : H2M_FRAME_IN)) return H2_EPROTO;
-    if (m->f_type == FR_DATA || m->f_type == FR_HEADERS) m->rst_ping_block = 0;
-    if (m->f_type == FR_DATA || m->f_type == FR_HEADERS || m->f_type == FR_RST_STREAM ||
-        (m->f_type == FR_WINDOW_UPDATE && m->f_sid))
-        m->read_before_sid = m->next_sid;
     m->pad_wait = m->pad_left = m->skip_left = 0;
     m->peek = m->paid = 0;
     m->f_drop = m->f_pad = 0;
@@ -578,6 +616,7 @@ static int frame_begin(struct h2m *m) {
                 m->f_drop = m->f_len;
             } else {
                 m->st[m->f_slot].in.avail -= (int32_t)m->f_len;
+                if (m->f_flags & FLAG_END_STREAM) m->st[m->f_slot].in.late = 0;
             }
             return 0;
         case FR_HEADERS:
@@ -610,8 +649,8 @@ static void refund(struct h2m *m, uint16_t s) {
         if (f) in_keep(f, m->f_pad);
         return;
     }
-    c = h2m_in_add(&m->in_conn, r);
-    if (f) k = h2m_in_add(f, m->f_pad);
+    c = h2m_in_add(&m->in_conn, r, clock_of(m));
+    if (f) k = h2m_in_add(f, m->f_pad, clock_of(m));
     credit_out(m, c, f ? f->sid : 0, k);
 }
 
@@ -701,10 +740,6 @@ static int frame_end(struct h2m *m) {
         case FR_PING:
             if (m->f_len != 8) return 0;
             if (!(m->f_flags & FLAG_ACK)) return emit(m, FR_PING, FLAG_ACK, 0, m->ctl, 8);
-            if (m->resets_pending) {
-                m->resets_pending = 0;
-                m->rst_ping_block = 1;
-            }
             if (m->ping_out && memcmp(m->ping_op, m->ctl, 8) == 0) {
                 m->ping_out = 0;
                 m->cb.ping_ack(m->cb.ctx);
@@ -823,10 +858,10 @@ void h2m_hold(struct h2m *m, int on) {
     if (!m->hold) return;
     m->hold = 0;
     if (m->dead) return;
-    uint32_t c = h2m_in_add(&m->in_conn, 0);
+    uint32_t c = h2m_in_add(&m->in_conn, 0, clock_of(m));
     for (uint16_t i = 0; i < m->st_cap && !m->dead; i++) {
         if (!live(m, i)) continue;
-        uint32_t k = h2m_in_add(&m->st[i].in, 0);
+        uint32_t k = h2m_in_add(&m->st[i].in, 0, clock_of(m));
         if (!k) continue;
         credit_out(m, c, m->st[i].sid, k);
         c = 0;

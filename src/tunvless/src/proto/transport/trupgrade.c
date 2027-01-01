@@ -1,74 +1,8 @@
-/* The HTTP/1.1 Upgrade request shared by ws and httpupgrade, and the httpupgrade transport.
- *
- * Both transports start the same way, a GET with `Connection: Upgrade` and `Upgrade: websocket`
- * and a 101 response, and part after it: ws continues with frames (trws.c), httpupgrade with the
- * stream as is. httpupgrade is an "upgrade without WebSocket" that Xray and sing-box added for
- * proxies (CDNs) that pass only WebSocket-like requests, without the cost of frames and masking.
- *
- * WE SEND WHAT XRAY SENDS, BYTE FOR BYTE, so as not to stand out: the Upgrade request is the
- * first thing after TLS (in clear text with security=none), and a middlebox that tells clients
- * apart by header set and order sees all of it. The model is the Xray client
- * (transport/internet/websocket/dialer.go, httpupgrade/dialer.go), not sing-box: Xray looks like
- * Chrome (common/utils/browser.go, applyMasqueradedHeaders with variant "ws"), sing-box sends
- * "Go-http-client/1.1", plainly not a browser. Checked against a capture of Xray 26.3.27 (client
- * in docker, server a listening socket):
- *
- *   GET /p/q?x=1 HTTP/1.1                         <- ws; httpupgrade sends `?` as %3F
- *   Host: cdn.example.com                         <- host, else sni, else the node address
- *   User-Agent: Mozilla/5.0 (Windows NT 10.0; …) Chrome/151.0.0.0 Safari/537.36
- *   Accept: * / *                                 <- no spaces (a C comment cannot hold it)
- *   Accept-Language: en-US,en;q=0.9
- *   Cache-Control: no-cache
- *   Connection: Upgrade
- *   DNT: 1
- *   Pragma: no-cache
- *   Sec-CH-UA: "Not=A?Brand";v="99", "Google Chrome";v="151", "Chromium";v="151"
- *   Sec-CH-UA-Mobile: ?0
- *   Sec-CH-UA-Platform: "Windows"
- *   Sec-Fetch-Dest: empty
- *   Sec-Fetch-Mode: websocket
- *   Sec-Fetch-Site: same-origin
- *   Sec-WebSocket-Key: U9ViAcDvC6DKctF7OLzaBA==   <- ws only
- *   Sec-WebSocket-Version: 13                     <- ws only
- *   Upgrade: websocket
- *
- * The order is Go's net/http, not Xray's choice: http.Request.Write prints Host, then User-Agent,
- * then ALL other headers sorted by key (bytewise: capitals before lowercase), each in its own
- * case. Key case comes from Go too: headers Xray sets by direct assignment (`Sec-CH-UA`, `DNT`,
- * gorilla's `Sec-WebSocket-Key`) stay as written; those set with Set and Add are canonicalized
- * (`Sec-Fetch-Mode`); the node's own headers are canonicalized for ws (header.Add) but not for
- * httpupgrade (AddHeader in dialer.go keeps the key as is, for those who want "WebSocket" with a
- * capital S). Below this is modelled as a map with exact keys printed in sorted order, not as a
- * fixed list of lines, so the result matches Xray also when a node header overrides the browser
- * look.
- *
- * Where Xray and sing-box differ we follow Xray: Xray-core is the reference for the bytes of
- * VLESS and its transports on the wire. In particular:
- *   - the other looks, picked by a word in the node's own User-Agent (firefox, safari, edge,
- *     curl, golang): try_default_ws below;
- *   - EARLY DATA (`?ed=N`, Xray's Ed, trpath.h). ws, as delayDialConn: the request waits for the
- *     first write, which goes in Sec-WebSocket-Protocol if no longer than Ed (unpadded
- *     base64url, tr_h1_send), otherwise as frames after the 101 (trws.c). httpupgrade, as
- *     ConnRF: the request goes out on open, but the response is not awaited; data follows, and
- *     the first read parses the response (hu_read_wait); over TLS or Reality only, see
- *     tr_h1_upgrade for security=none. sing-box differs (it cuts the first write at Ed and
- *     sends the tail separately); we do not follow it. Unlike Xray, the tunnel loop cannot
- *     wait for the ws response inside a write, so writes made before the 101 are
- *     queued and sent right after it: the wire order is the same, request, response, frames
- *     (frames must not precede the 101: gorilla on the server drops such a connection, "client
- *     sent data before handshake is complete"). The one cost: the deferred response has no
- *     deadline of its own (Xray: HandshakeTimeout 8 s); a silent server is left to the stack's
- *     idle cleanup of the connection (IDLE_EVICT_S in stack.c).
- *
- * ALPN is http/1.1 only, as in Xray (tls.WithNextProto("http/1.1"), and uTLS's
- * WebsocketHandshakeContext rewrites the fingerprint's ALPN extension to http/1.1 alone). With
- * "h2, http/1.1" the server behind TLS may pick h2, and then our HTTP/1.1 request is garbage to
- * it (see alpn_http11 in reality.h). Chrome itself does the same for WebSocket: a separate
- * connection with ALPN http/1.1. */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <errno.h>
 #include <poll.h>
@@ -188,8 +122,6 @@ void tr_ws_accept(const char *key, char out[29]) {
 struct hent { char k[48]; const char *v; size_t vn; };
 struct hmap { struct hent e[HM_MAX]; size_t n; int over; };
 
-/* textproto.CanonicalMIMEHeaderKey: the first letter and letters after `-` upper case, the rest
- * lower case; a key with a character not valid in a header name is returned as is. */
 static int token_char(unsigned char c) {
     if (c >= 'a' && c <= 'z') return 1;
     if (c >= 'A' && c <= 'Z') return 1;
@@ -229,7 +161,6 @@ static void hm_del(struct hmap *m, const char *k) {
     m->n = o;
 }
 
-/* Assignment by EXACT key: header.Set (the key is already canonical) and header["Sec-CH-UA"]. */
 static void hm_set(struct hmap *m, const char *k, const char *v) {
     hm_del(m, k);
     hm_add(m, k, v, strlen(v));
@@ -248,53 +179,40 @@ static void hm_set_empty(struct hmap *m, const char *k, const char *v) {
 
 enum browser { BR_CHROME, BR_EDGE, BR_FIREFOX, BR_SAFARI, BR_CURL, BR_GOLANG };
 
-static void masq_ws(struct hmap *m, enum browser b) {
+static int hm_has(const struct hent *e, const char *w) { return e && memmem(e->v, e->vn, w, strlen(w)); }
+
+static void masquerade(struct hmap *m, enum browser b, int tls) {
     const struct ua_set *u = ua_get(ua_day());
     switch (b) {
-    case BR_CHROME:
-    case BR_EDGE:
-        hm_set(m, "Sec-CH-UA", b == BR_EDGE ? u->ch_edge : u->ch_chrome);
-        hm_set(m, "Sec-CH-UA-Mobile", "?0");
-        hm_set(m, "Sec-CH-UA-Platform", "\"Windows\"");
-        hm_set(m, "DNT", "1");
-        hm_set(m, "User-Agent", b == BR_EDGE ? u->edge : u->chrome);
-        hm_set(m, "Accept-Language", "en-US,en;q=0.9");
-        break;
-    case BR_FIREFOX:
-        hm_set(m, "User-Agent", u->firefox);
-        hm_set(m, "DNT", "1");
-        hm_set(m, "Accept-Language", "en-US,en;q=0.5");
-        break;
-    case BR_SAFARI:
-        hm_set(m, "User-Agent", u->safari);
-        hm_set(m, "Accept-Language", "en-US,en;q=0.9");
-        break;
-    case BR_GOLANG:
-        hm_del(m, "User-Agent");
-        return;
-    case BR_CURL:
-        hm_set(m, "User-Agent", u->curl);
-        return;
+    case BR_CHROME: hm_set(m, "User-Agent", u->chrome); break;
+    case BR_EDGE: hm_set(m, "User-Agent", u->edge); break;
+    case BR_FIREFOX: hm_set(m, "User-Agent", u->firefox); break;
+    case BR_SAFARI: hm_set(m, "User-Agent", u->safari); break;
+    case BR_GOLANG: hm_del(m, "User-Agent"); return;
+    case BR_CURL: hm_set(m, "User-Agent", u->curl); return;
     }
+    hm_set(m, "Accept-Language", "en-US,en;q=0.9");
+    hm_set_empty(m, "Cache-Control", "no-cache");
+    hm_set_empty(m, "Pragma", "no-cache");
+    hm_set_empty(m, "Accept-Encoding", tls ? "gzip, deflate, br, zstd" : "gzip, deflate");
+    if (b == BR_CHROME || b == BR_EDGE) return;
+    hm_set_empty(m, "Accept", "*/*");
+    if (b == BR_SAFARI) hm_set_empty(m, "Priority", "u=3, i");
+    if (!tls) return;
     hm_set(m, "Sec-Fetch-Mode", "websocket");
     hm_set(m, "Sec-Fetch-Dest", b == BR_SAFARI ? "websocket" : "empty");
     hm_set(m, "Sec-Fetch-Site", "same-origin");
-    hm_set_empty(m, "Cache-Control", "no-cache");
-    hm_set_empty(m, "Pragma", "no-cache");
-    hm_set_empty(m, "Accept", "*/*");
 }
 
-/* TryDefaultHeadersWith(header, "ws"): no User-Agent of its own gets the Chrome look; one of
- * Xray's words gets that client's look; otherwise nothing, the User-Agent goes as written. */
-static void try_default_ws(struct hmap *m) {
-    const struct hent *ua = hm_get(m, "User-Agent");
-    if (!ua) { masq_ws(m, BR_CHROME); return; }
+static void default_look(struct hmap *m, enum browser own, int tls) {
     static const struct { const char *w; enum browser b; } W[] = {
         { "chrome", BR_CHROME }, { "firefox", BR_FIREFOX }, { "safari", BR_SAFARI },
         { "edge", BR_EDGE }, { "curl", BR_CURL }, { "golang", BR_GOLANG },
     };
+    const struct hent *ua = hm_get(m, "User-Agent");
+    if (!ua) { masquerade(m, own, tls); return; }
     for (size_t i = 0; i < sizeof(W) / sizeof(*W); i++)
-        if (ua->vn == strlen(W[i].w) && !strncmp(ua->v, W[i].w, ua->vn)) { masq_ws(m, W[i].b); return; }
+        if (ua->vn == strlen(W[i].w) && !memcmp(ua->v, W[i].w, ua->vn)) { masquerade(m, W[i].b, tls); return; }
 }
 
 struct wb { char *p; size_t n, cap; int over; };
@@ -306,115 +224,155 @@ static void w_s(struct wb *b, const char *s, size_t n) {
 }
 static void w_z(struct wb *b, const char *s) { w_s(b, s, strlen(s)); }
 
-/* textproto.TrimString: spaces and tabs at both ends. */
+static int is_blank(char c) { return c == ' ' || c == '\t' || c == '\r'; }
+
 static void trim(const char **v, size_t *vn) {
-    while (*vn && (**v == ' ' || **v == '\t')) { (*v)++; (*vn)--; }
-    while (*vn && ((*v)[*vn - 1] == ' ' || (*v)[*vn - 1] == '\t')) (*vn)--;
+    while (*vn && is_blank(**v)) { (*v)++; (*vn)--; }
+    while (*vn && is_blank((*v)[*vn - 1])) (*vn)--;
 }
 
-/* The name for Host: host, else sni, else the node address (Xray: wsSettings.Host,
- * tConfig.ServerName, dest.Address). An IPv6 address goes in brackets, as Xray prints it. */
+static int eqfold(const char *a, size_t an, const char *b) { return an == strlen(b) && !strncasecmp(a, b, an); }
+
+static void w_header(struct wb *b, const char *k, const char *v, size_t vn) {
+    trim(&v, &vn);
+    w_z(b, k);
+    w_z(b, ": ");
+    size_t at = b->n;
+    w_s(b, v, vn);
+    for (; at < b->n; at++) if (b->p[at] == '\r') b->p[at] = ' ';
+    w_z(b, "\r\n");
+}
+
+static const char *const CHROMIUM[] = {
+    "Host", "Connection", "Pragma", "Cache-Control", "User-Agent", "Upgrade", "Origin", "Sec-WebSocket-Version",
+    "Accept-Encoding", "Accept-Language", "", "Cookie", "Sec-WebSocket-Key", "Sec-WebSocket-Extensions",
+    "Sec-WebSocket-Protocol", NULL,
+};
+static const char *const FIREFOX[] = {
+    "Host", "User-Agent", "Accept", "Accept-Language", "Accept-Encoding", "Sec-WebSocket-Version", "Origin",
+    "Sec-WebSocket-Protocol", "Sec-WebSocket-Extensions", "", "Sec-WebSocket-Key", "Connection", "Cookie",
+    "Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site", "Pragma", "Cache-Control", "Upgrade", NULL,
+};
+static const char *const SAFARI[] = {
+    "Host", "Origin", "Pragma", "Sec-Fetch-Site", "Sec-WebSocket-Protocol", "Sec-WebSocket-Version", "Sec-Fetch-Mode",
+    "User-Agent", "Sec-WebSocket-Extensions", "Cache-Control", "Sec-Fetch-Dest", "Accept", "Accept-Language",
+    "Priority", "Accept-Encoding", "", "Cookie", "Sec-WebSocket-Key", "Connection", "Upgrade", NULL,
+};
+
+typedef int (*name_cmp)(const char *, const char *);
+
+static int in_order(const char *const *order, const char *k, name_cmp cmp) {
+    for (; *order; order++) if (!cmp(*order, k)) return 1;
+    return 0;
+}
+
+static size_t hm_sorted(const struct hmap *m, const char *const *skip, name_cmp cmp, size_t ord[HM_MAX]) {
+    size_t n = 0;
+    for (size_t i = 0; i < m->n; i++) {
+        const char *k = m->e[i].k;
+        if (in_order(skip, k, cmp)) continue;
+        size_t j = n++;
+        for (; j > 0 && strcmp(m->e[ord[j - 1]].k, k) > 0; j--) ord[j] = ord[j - 1];
+        ord[j] = i;
+    }
+    return n;
+}
+
+static void w_present(struct wb *b, const char *k, const struct hent *e) {
+    const char *v = e->v;
+    size_t vn = e->vn;
+    trim(&v, &vn);
+    if (vn) w_header(b, k, v, vn);
+}
+
+static void w_browser(struct wb *b, const struct hmap *m, const char *const *order) {
+    size_t ord[HM_MAX], n = hm_sorted(m, order, strcasecmp, ord);
+    for (const char *const *o = order; *o; o++) {
+        if (**o) {
+            for (size_t i = 0; i < m->n; i++) if (!strcasecmp(m->e[i].k, *o)) w_present(b, *o, &m->e[i]);
+        } else {
+            for (size_t j = 0; j < n; j++) w_present(b, m->e[ord[j]].k, &m->e[ord[j]]);
+        }
+    }
+}
+
+static void w_golang(struct wb *b, const struct hmap *m) {
+    static const char *const OWN[] = { "Host", "User-Agent", "Content-Length", "Transfer-Encoding", "Trailer", NULL };
+    size_t ord[HM_MAX], n = hm_sorted(m, OWN, strcmp, ord);
+    w_present(b, "Host", hm_get(m, "Host"));
+    w_present(b, "User-Agent", hm_get(m, "User-Agent"));
+    for (size_t j = 0; j < n; j++) w_header(b, m->e[ord[j]].k, m->e[ord[j]].v, m->e[ord[j]].vn);
+}
+
 static const char *host_of(const struct tr_node *n, char *buf, size_t cap) {
     if (n->http_host && n->http_host[0]) return n->http_host;
     if (n->sni && n->sni[0]) return n->sni;
     return tr_host_literal(n->host, buf, cap);
 }
 
-size_t tr_h1_request(const struct tr_node *n, int ws, const char *key, const char *proto,
-                     char *out, size_t cap) {
-    char target[1024];
-    if (tr_upgrade_target(n->path ? n->path : "", ws, target, sizeof(target), NULL) != 0) return 0;
+static void hm_set_absent(struct hmap *m, const char *k, const char *v) {
+    if (!hm_get(m, k)) hm_set(m, k, v);
+}
 
-    struct hmap m;
-    m.n = 0;
-    m.over = 0;
-    char hostbuf[160];
-    const char *host = host_of(n, hostbuf, sizeof(hostbuf));
-
-    /* The node's own headers. A Host among them Xray moves into host for ws (Build, with a
-     * "deprecated" warning) and rejects for httpupgrade; the subscription parser (sub.c) does
-     * that, so no Host arrives here. */
-    const char *h = n->headers ? n->headers : "";
+static void own_headers(struct hmap *m, const char *h, int ws) {
     while (*h) {
         const char *eol = strchr(h, '\n');
         size_t ln = eol ? (size_t)(eol - h) : strlen(h);
         const char *colon = memchr(h, ':', ln);
         if (colon) {
-            char key_raw[48], key_c[48];
-            size_t kn = (size_t)(colon - h);
-            snprintf(key_raw, sizeof(key_raw), "%.*s", (int)kn, h);
+            char k[sizeof(m->e[0].k)];
+            size_t kn = (size_t)(colon - h), vn = ln - kn - 1;
             const char *v = colon + 1;
-            size_t vn = ln - kn - 1;
             trim(&v, &vn);
-            if (ws) { canon(h, kn, key_c, sizeof(key_c)); hm_add(&m, key_c, v, vn); }
-            else hm_add(&m, key_raw, v, vn);
+            if (ws) canon(h, kn, k, sizeof(k));
+            else snprintf(k, sizeof(k), "%.*s", (int)kn, h);
+            hm_add(m, k, v, vn);
         }
         h += ln + (eol ? 1 : 0);
     }
+}
 
-    try_default_ws(&m);
+size_t tr_h1_request(const struct tr_node *n, int ws, const char *key, const char *proto,
+                     char *out, size_t cap, int *firefox) {
+    char target[1024], hostbuf[160], origin[320];
+    if (tr_upgrade_target(n->path ? n->path : "", ws, target, sizeof(target), NULL) != 0) return 0;
 
-    if (ws) {
-        /* Early data: Xray does header.Set("Sec-WebSocket-Protocol", ...), i.e. the canonical key
-         * Sec-Websocket-Protocol (replacing the node's own), and gorilla moves it under the key
-         * Sec-WebSocket-Protocol. The node's own value, without early data, goes under the moved
-         * key too. */
-        const struct hent *sp = hm_get(&m, "Sec-Websocket-Protocol");
-        if (proto) {
-            hm_del(&m, "Sec-Websocket-Protocol");
-            hm_set(&m, "Sec-WebSocket-Protocol", proto);
-        } else if (sp) {
-            struct hent e = *sp;
-            hm_del(&m, "Sec-Websocket-Protocol");
-            hm_add(&m, "Sec-WebSocket-Protocol", e.v, e.vn);
-        }
-        /* gorilla/websocket (client.go, DialContext): its four headers, exact keys. */
-        hm_set(&m, "Upgrade", "websocket");
-        hm_set(&m, "Connection", "Upgrade");
-        hm_set(&m, "Sec-WebSocket-Key", key ? key : "");
-        hm_set(&m, "Sec-WebSocket-Version", "13");
-    } else {
-        /* httpupgrade/dialer.go: req.Header.Set, canonical keys. */
-        hm_set(&m, "Connection", "Upgrade");
-        hm_set(&m, "Upgrade", "websocket");
-    }
-    if (m.over) return 0;
+    struct hmap m;
+    m.n = 0;
+    m.over = 0;
+    int tls = !tr_plain(n->security);
+    const char *host = host_of(n, hostbuf, sizeof(hostbuf));
+    own_headers(&m, n->headers ? n->headers : "", ws);
+    default_look(&m, ws && tr_browser(n) == H2B_FIREFOX ? BR_FIREFOX : BR_CHROME, tls);
+    hm_set(&m, "Host", host);
+    hm_set_absent(&m, "User-Agent", "Go-http-client/1.1");
+    hm_set(&m, "Connection", "Upgrade");
+    hm_set(&m, "Upgrade", "websocket");
 
-    /* http.Request.Write: request line, Host, User-Agent (none of its own: Go's default), then
-     * the rest sorted by key; equal keys in insertion order. */
     struct wb b = { out, 0, cap, 0 };
     w_z(&b, "GET ");
     w_z(&b, target);
-    w_z(&b, " HTTP/1.1\r\nHost: ");
-    w_z(&b, host);
-    w_z(&b, "\r\n");
+    w_z(&b, " HTTP/1.1\r\n");
     const struct hent *ua = hm_get(&m, "User-Agent");
-    const char *uav = ua ? ua->v : "Go-http-client/1.1";
-    size_t uan = ua ? ua->vn : strlen(uav);
-    if (uan) { w_z(&b, "User-Agent: "); w_s(&b, uav, uan); w_z(&b, "\r\n"); }
-
-    size_t ord[HM_MAX], no = 0;
-    for (size_t i = 0; i < m.n; i++) {
-        const char *k = m.e[i].k;
-        if (!strcmp(k, "Host") || !strcmp(k, "User-Agent") || !strcmp(k, "Content-Length") ||
-            !strcmp(k, "Transfer-Encoding") || !strcmp(k, "Trailer"))
-            continue;
-        size_t j = no++;
-        while (j > 0 && strcmp(m.e[ord[j - 1]].k, k) > 0) { ord[j] = ord[j - 1]; j--; }
-        ord[j] = i;
-    }
-    for (size_t j = 0; j < no; j++) {
-        const struct hent *e = &m.e[ord[j]];
-        const char *v = e->v;
-        size_t vn = e->vn;
-        trim(&v, &vn);
-        w_z(&b, e->k);
-        w_z(&b, ": ");
-        w_s(&b, v, vn);
-        w_z(&b, "\r\n");
+    *firefox = ws && hm_has(ua, "Firefox/");
+    if (ws) {
+        int safari = !*firefox && hm_has(ua, "Safari/") && !hm_has(ua, "Chrome/");
+        int on = snprintf(origin, sizeof(origin), "%s://%s", tls ? "https" : "http", host);
+        if (on < 0 || (size_t)on >= sizeof(origin)) return 0;
+        hm_set_absent(&m, "Origin", origin);
+        if (proto) hm_set(&m, "Sec-Websocket-Protocol", proto);
+        hm_set(&m, "Sec-Websocket-Key", key);
+        hm_set(&m, "Sec-Websocket-Version", "13");
+        hm_set(&m, "Sec-Websocket-Extensions",
+               *firefox || safari ? "permessage-deflate" : "permessage-deflate; client_max_window_bits");
+        w_browser(&b, &m, *firefox ? FIREFOX : safari ? SAFARI : CHROMIUM);
+    } else {
+        hm_set_absent(&m, "Sec-Websocket-Key", key);
+        hm_set_absent(&m, "Sec-Websocket-Version", "13");
+        w_golang(&b, &m);
     }
     w_z(&b, "\r\n");
-    if (b.over) return 0;
+    if (b.over || m.over) return 0;
     out[b.n] = '\0';
     return b.n;
 }
@@ -429,34 +387,6 @@ size_t tr_h1_request(const struct tr_node *n, int ws, const char *key, const cha
 #define SEEN_UP   1u
 #define SEEN_CONN 2u
 #define SEEN_ACC  4u
-
-static int eqfold(const char *a, size_t an, const char *b) {
-    size_t bn = strlen(b);
-    if (an != bn) return 0;
-    for (size_t i = 0; i < an; i++) {
-        char x = a[i], y = b[i];
-        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
-        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
-        if (x != y) return 0;
-    }
-    return 1;
-}
-
-/* Whether a word is in a comma-separated list (gorilla's tokenListContainsValue). */
-static int token_in(const char *v, size_t vn, const char *want) {
-    size_t i = 0;
-    while (i <= vn) {
-        const char *s = v + i;
-        const char *c = memchr(s, ',', vn - i);
-        size_t sl = c ? (size_t)(c - s) : vn - i;
-        const char *t = s;
-        size_t tn = sl;
-        trim(&t, &tn);
-        if (eqfold(t, tn, want)) return 1;
-        i += sl + 1;
-    }
-    return 0;
-}
 
 /* Status line by the http.ReadResponse rules: "HTTP/x.y CODE reason", CODE exactly three digits. */
 static int status_of(const char *l, size_t n) {
@@ -486,14 +416,10 @@ static void resp_line(struct h1_resp *r, int ws, const char *accept) {
     size_t vn = n - kn - 1;
     trim(&v, &vn);
     if (eqfold(l, kn, "Upgrade")) {
-        /* gorilla (ws) looks for the word in ALL Upgrade lines; Xray and sing-box (httpupgrade)
-         * compare the first value whole. */
-        if (ws) { if (token_in(v, vn, "websocket")) r->up_ok = 1; }
-        else if (!(r->seen & SEEN_UP)) r->up_ok = (uint8_t)eqfold(v, vn, "websocket");
+        if (!(r->seen & SEEN_UP)) r->up_ok = (uint8_t)eqfold(v, vn, "websocket");
         r->seen |= SEEN_UP;
     } else if (eqfold(l, kn, "Connection")) {
-        if (ws) { if (token_in(v, vn, "upgrade")) r->conn_ok = 1; }
-        else if (!(r->seen & SEEN_CONN)) r->conn_ok = (uint8_t)eqfold(v, vn, "upgrade");
+        if (!(r->seen & SEEN_CONN)) r->conn_ok = (uint8_t)eqfold(v, vn, "upgrade");
         r->seen |= SEEN_CONN;
     } else if (ws && eqfold(l, kn, "Sec-WebSocket-Accept") && !(r->seen & SEEN_ACC)) {
         r->acc_ok = (uint8_t)(accept && vn == strlen(accept) && !memcmp(v, accept, vn));
@@ -523,9 +449,8 @@ void tr_h1_resp_feed(struct h1_resp *r, int ws, const char *accept,
 int tr_h1_resp_verdict(const struct h1_resp *r, int ws) {
     if (r->bad || !r->done) return TR_EUPTOOBIG;
     if (r->status != 101) return TR_EUPSTATUS;
-    if (!r->up_ok || !r->conn_ok) return TR_ENOUPGRADE;
-    if (ws && !r->acc_ok) return TR_EWSACCEPT;
-    return 0;
+    if (ws) return r->acc_ok ? 0 : TR_EWSACCEPT;
+    return r->up_ok && r->conn_ok ? 0 : TR_ENOUPGRADE;
 }
 
 /* The status of the last TR_EUPSTATUS failure, for the text (transport_strerror). Per thread:
@@ -559,25 +484,34 @@ static size_t b64_url(const unsigned char *in, size_t n, char *out) {
 
 int tr_h1_send(struct transport *t, int ws, const unsigned char *ed, size_t ed_n) {
     struct h1_state *s = &t->h1;
-    char key[32] = "";
-    if (ws) {
-        unsigned char r[16];
-        if (tr_h1_random(r, sizeof(r)) != 0) return TR_EIO;
-        b64_std(r, sizeof(r), key);
-        tr_ws_accept(key, s->accept);
-    }
-    /* On the heap, not __thread: with early data the request carries up to the whole first
-     * write in base64, tens of kilobytes not worth keeping per thread. */
+    unsigned char r[16];
+    char key[32];
+    int firefox = 0;
+    if (tr_h1_random(r, sizeof(r)) != 0) return TR_EIO;
+    b64_std(r, sizeof(r), key);
+    if (ws) tr_ws_accept(key, s->accept);
     size_t bn = ed ? (ed_n + 2) / 3 * 4 + 1 : 0;
     size_t cap = 4096 + bn;
     char *req = malloc(cap + bn);
     if (!req) return TR_EIO;
     char *proto = NULL;
     if (ed) { proto = req + cap; b64_url(ed, ed_n, proto); }
-    size_t rn = tr_h1_request(&s->node, ws, ws ? key : NULL, proto, req, cap);
+    size_t rn = tr_h1_request(&s->node, ws, key, proto, req, cap, &firefox);
+    s->firefox = (uint8_t)firefox;
     int rc = rn ? tr_link_write(&t->link, (const unsigned char *)req, rn) : TR_EUPTOOBIG;
     free(req);
     return rc;
+}
+
+int tr_h1_keep(struct transport *t, const unsigned char *d, size_t n) {
+    struct h1_state *s = &t->h1;
+    if (!n) return 0;
+    s->stash = malloc(n);
+    if (!s->stash) return TR_EIO;
+    memcpy(s->stash, d, n);
+    s->stash_n = (uint32_t)n;
+    s->stash_off = 0;
+    return 0;
 }
 
 int tr_h1_lazy(struct transport *t, int ws, const unsigned char *in, size_t n, size_t *used) {
@@ -597,11 +531,9 @@ int tr_h1_lazy(struct transport *t, int ws, const unsigned char *in, size_t n, s
     return 1;
 }
 
-/* The 101 response synchronously: the path without early data. */
 static int h1_wait(struct transport *t, int ws, int timeout_s) {
     int rc;
     const char *accept = t->h1.accept;
-    /* Waiting here is fine: opening runs in a connector thread, within the connect timeout. */
     struct h1_resp r;
     memset(&r, 0, sizeof(r));
     int64_t deadline = mono_ms() + (int64_t)(timeout_s > 0 ? timeout_s : 8) * 1000;
@@ -644,15 +576,8 @@ static int h1_wait(struct transport *t, int ws, int timeout_s) {
         rc = tr_h1_resp_verdict(&r, ws);
         if (rc == TR_EUPSTATUS) g_last_status = r.status;
         if (rc) return rc;
-        /* What came after the response in the same chunk is already the stream: keep it
-         * (see h1_state). */
-        if (used < got) {
-            t->h1.stash = malloc(got - used);
-            if (!t->h1.stash) return TR_EIO;
-            memcpy(t->h1.stash, in + used, got - used);
-            t->h1.stash_n = (uint32_t)(got - used);
-            t->h1.stash_off = 0;
-        }
+        rc = tr_h1_keep(t, in + used, got - used);
+        if (rc) return rc;
         t->h1.upgraded = 1;
         return 0;
     }
@@ -762,5 +687,5 @@ static void hu_close(struct transport *t) { tr_h1_free(t); }
 const struct transport_ops tr_httpupgrade = {
     .name = "httpupgrade", .alpn = "http/1.1", .zc = 1,
     .open = hu_open, .write = hu_write, .read = hu_read,
-    .moved = NULL, .close = hu_close, .pending = hu_pending, .busy = hu_busy,
+    .close = hu_close, .pending = hu_pending, .busy = hu_busy,
 };

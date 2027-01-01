@@ -5,7 +5,7 @@
 #include "xhopts.h"
 
 #define XM_CLIENTS 16
-#define XM_OVER    4
+#define XM_OVER    8
 
 struct xm_client {
     void *conn[XM_OVER];

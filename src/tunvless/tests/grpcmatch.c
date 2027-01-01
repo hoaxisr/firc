@@ -1,41 +1,29 @@
-/* The grpc transport (src/proto/transport/trgrpc.c).
- *
- * Framing: what grpc_wrap writes grpc_unwrap reads back, in chunks of any size, and a malformed
- * stream is refused rather than misread. The file is included for these static functions.
- *
- * The end of a stream: Xray (grpc-go) ends a stream whose target has closed by flushing the last
- * data, the closing HEADERS with END_STREAM and RST_STREAM(NO_ERROR) in ONE TLS record. The data
- * must be returned, not dropped with the reset (h2match tests that at the frame level), and once
- * the end is known it must be visible through transport_has_data: the socket stays silent after
- * the server has sent everything, and without it the client got no FIN until idle cleanup.
- *
- * The transport and h2.c are real; the link is plain (security=none) over a socket pair whose
- * other end the test writes HTTP/2 frames to by hand, in one write so that h2_read sees one
- * record. TLS and Reality are stubbed out: they are never reached. */
+#include <arpa/inet.h>
 #include <errno.h>
-#include <pthread.h>
+#include <poll.h>
+#include <stdint.h>
 #include <stdio.h>
-#include <string.h>
 #include <stdlib.h>
-#include <unistd.h>
+#include <string.h>
 #include <sys/socket.h>
-#include <sys/time.h>
+#include <unistd.h>
 
-#include "../src/proto/transport/trgrpc.c"
+#include "ckcode.h"
+#include "grpcref.h"
 #include "reality.h"
-
-/* ---- TLS and Reality stubs: the test link is plain ---------------------------------- */
+#include "transport.h"
+#include "wrapday.h"
+#include "xconn.h"
 
 void __wrap_sc_wipe(void *p, size_t n) { memset(p, 0, n); }
-int reality_build_hello(const struct reality_cfg *cfg, struct reality_state *st,
-                        unsigned char *out, size_t out_n, size_t *out_len)
+int reality_build_hello(const struct reality_cfg *cfg, struct reality_state *st, unsigned char *out, size_t out_n,
+                        size_t *out_len)
     { (void)cfg; (void)st; (void)out; (void)out_n; *out_len = 0; return -1; }
 int reality_build_hello_carry(const struct reality_cfg *cfg, struct reality_state *st,
-                              const struct reality_carrier *car,
-                              unsigned char *out, size_t out_n, size_t *out_len)
+                              const struct reality_carrier *car, unsigned char *out, size_t out_n, size_t *out_len)
     { (void)cfg; (void)st; (void)car; (void)out; (void)out_n; *out_len = 0; return -1; }
-int tls13_handshake_auth(struct tls13 *t, int fd, const unsigned char *ch, size_t n,
-                         const unsigned char *ss, const struct tls13_auth *auth)
+int tls13_handshake_auth(struct tls13 *t, int fd, const unsigned char *ch, size_t n, const unsigned char *ss,
+                         const struct tls13_auth *auth)
     { (void)t; (void)fd; (void)ch; (void)n; (void)ss; (void)auth; return -1; }
 const char *tls13_verify_reason(void) { return ""; }
 int tls13_verify_code(void) { return 0; }
@@ -47,10 +35,7 @@ int tls13_has_record(const struct tls13 *t) { (void)t; return 0; }
 size_t tls13_buffered(const struct tls13 *t) { (void)t; return 0; }
 size_t tls13_take_pending(struct tls13 *t, unsigned char *out, size_t cap)
     { (void)t; (void)out; (void)cap; return 0; }
-int tls13_write(struct tls13 *t, const unsigned char *d, size_t n)
-    { (void)t; (void)d; (void)n; return -1; }
-int tls13_seal(struct tls13 *t, const unsigned char *d, size_t n, unsigned char *out, size_t cap,
-               size_t *out_n)
+int tls13_seal(struct tls13 *t, const unsigned char *d, size_t n, unsigned char *out, size_t cap, size_t *out_n)
     { (void)t; (void)d; (void)n; (void)out; (void)cap; *out_n = 0; return -1; }
 int tls13_read(struct tls13 *t, unsigned char *o, size_t cap, size_t *got)
     { (void)t; (void)o; (void)cap; *got = 0; return -1; }
@@ -58,294 +43,467 @@ int tls13_read_ref(struct tls13 *t, const unsigned char **b, size_t *bn)
     { (void)t; *b = NULL; *bn = 0; return -1; }
 void tls13_free(struct tls13 *t) { (void)t; }
 
+static unsigned char g_tls[4096];
+static size_t g_tls_n;
+
+int tls13_write(struct tls13 *t, const unsigned char *d, size_t n) {
+    (void)t;
+    if (n > sizeof g_tls - g_tls_n) return -1;
+    memcpy(g_tls + g_tls_n, d, n);
+    g_tls_n += n;
+    return 0;
+}
+
 static int fails;
 
-void *__real_calloc(size_t k, size_t n);
-static size_t g_cfail;
-static int g_cfail_tries;
-
-void *__wrap_calloc(size_t k, size_t n) {
-    if (g_cfail && k * n == g_cfail) {
-        g_cfail_tries++;
-        errno = ENOMEM;
-        return NULL;
+static void check(const char *what, long want, long got) {
+    printf("%-84s %s\n", what, want == got ? "ok" : "FAIL");
+    if (want != got) {
+        printf("    want %ld, got %ld\n", want, got);
+        fails++;
     }
-    return __real_calloc(k, n);
 }
 
-static void check(int ok, const char *what) {
-    printf("%-84s %s\n", what, ok ? "ok" : "FAIL");
-    if (!ok) fails++;
+static size_t unhex(const char *h, unsigned char *out, size_t cap) {
+    size_t n = 0;
+    unsigned v;
+    for (; h[0] && h[1] && n < cap && sscanf(h, "%2x", &v) == 1; h += 2) out[n++] = (unsigned char)v;
+    return n;
 }
 
-/* ---- framing ------------------------------------------------------------------------- */
+static void check_hex(const char *what, const char *want, const unsigned char *got, size_t n) {
+    static unsigned char w[8192];
+    size_t wn = unhex(want, w, sizeof w);
+    int ok = wn == n && !memcmp(w, got, n);
+    check(what, 1, ok);
+    if (ok) return;
+    printf("    want %s\n    got  ", want);
+    for (size_t i = 0; i < n && i < 600; i++) printf("%02x", got[i]);
+    printf("\n");
+}
 
-/* Feed in to a fresh decoder in pieces of step bytes; the decoded bytes go to out. */
-static int unwrap_steps(const unsigned char *in, size_t n, size_t step, unsigned char *out,
-                        size_t cap, size_t *out_n) {
-    struct grpc_de de;
-    memset(&de, 0, sizeof(de));
-    *out_n = 0;
-    for (size_t i = 0; i < n; i += step) {
-        size_t k = n - i < step ? n - i : step, got = 0;
-        int rc = grpc_unwrap(&de, in + i, k, out + *out_n, cap - *out_n, &got);
+static struct tr_node node_of(const char *host, const char *security, const char *sni) {
+    struct tr_node n;
+    memset(&n, 0, sizeof n);
+    n.host = host;
+    n.port = 8443;
+    n.type = "grpc";
+    n.security = security;
+    n.sni = sni;
+    n.fp = n.pbk = n.sid = n.path = n.mode = n.http_host = n.headers = "";
+    n.service = "svc";
+    return n;
+}
+
+static int g_lst = -1, g_srv = -1;
+static uint16_t g_port;
+
+static void listen_on(void) {
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t l = sizeof a;
+    g_lst = socket(AF_INET, SOCK_STREAM, 0);
+    if (g_lst < 0 || bind(g_lst, (struct sockaddr *)&a, sizeof a) || listen(g_lst, 4) ||
+        getsockname(g_lst, (struct sockaddr *)&a, &l)) {
+        perror("listen");
+        exit(2);
+    }
+    g_port = ntohs(a.sin_port);
+}
+
+static size_t srv_recv(unsigned char *b, size_t want, size_t cap) {
+    size_t n = 0;
+    struct pollfd p = { .fd = g_srv, .events = POLLIN };
+    while (n < cap && poll(&p, 1, n < want ? 2000 : 30) > 0) {
+        ssize_t r = recv(g_srv, b + n, cap - n, 0);
+        if (r <= 0) break;
+        n += (size_t)r;
+    }
+    return n;
+}
+
+static void srv_send(const char *hex) {
+    unsigned char b[4096];
+    size_t n = unhex(hex, b, sizeof b);
+    if (send(g_srv, b, n, MSG_NOSIGNAL) != (ssize_t)n) perror("send");
+}
+
+static int open_flow(struct transport *t, struct tr_node *n) {
+    n->port = g_port;
+    if (g_srv >= 0) close(g_srv);
+    int rc = transport_open(t, n, 5);
+    g_srv = rc ? -1 : accept(g_lst, NULL, NULL);
+    return rc;
+}
+
+static void drain(struct transport *t) {
+    unsigned char b[2048];
+    (void)t;
+    srv_recv(b, 100, sizeof b);
+}
+
+static int read_until(struct transport *t, unsigned char *out, size_t want, size_t *n) {
+    static unsigned char b[TRANSPORT_MIN_READ_CAP];
+    *n = 0;
+    for (int i = 0; i < 100 && *n < want; i++) {
+        size_t got = 0;
+        int rc = transport_read(t, b, sizeof b, &got);
         if (rc) return rc;
-        *out_n += got;
+        memcpy(out + *n, b, got);
+        *n += got;
+        struct pollfd p = { .fd = transport_fd(t), .events = POLLIN };
+        if (!got && !transport_has_data(t)) poll(&p, 1, 50);
     }
     return 0;
 }
 
-/* A message whose field length is written as a varint of exactly len_bytes bytes (padded with
- * continuation bytes, as protobuf allows for a non-minimal encoding). */
-static size_t msg_with_varint(unsigned char *out, const char *data, int len_bytes) {
-    size_t dn = strlen(data), o = 5;
-    out[o++] = 0x0A;
-    uint32_t v = (uint32_t)dn;
-    for (int b = 0; b < len_bytes; b++) {
-        unsigned char c = (unsigned char)(v & 0x7F);
-        v >>= 7;
-        if (b < len_bytes - 1) c |= 0x80;
-        out[o++] = c;
-    }
-    memcpy(out + o, data, dn);
-    o += dn;
-    size_t msg = o - 5;
-    out[0] = 0;
-    out[1] = (unsigned char)(msg >> 24); out[2] = (unsigned char)(msg >> 16);
-    out[3] = (unsigned char)(msg >> 8);  out[4] = (unsigned char)msg;
-    return o;
+#define SRV_SETTINGS "000000040000000000"
+#define SRV_200      "000001010400000001" "88"
+#define SRV_ABC      "00000a000000000001" "00000000050a03616263"
+#define CLI_ACK      "000000040100000000"
+#define CLI_HELLO    "00000c000000000001" "00000000070a0568656c6c6f"
+
+static void t_flow_on_the_wire(void) {
+    struct transport t;
+    struct tr_node n = node_of("127.0.0.1", "none", "");
+    n.http_host = "Auth.example:99";
+    n.mode = "multi";
+    check("h2c flow: opens", 0, open_flow(&t, &n));
+    unsigned char b[1024], want[1024];
+    size_t wn = unhex(GR_CR_START GR_AUTHORITY, want, sizeof want), k = 70 + 9 + 5 + 1;
+    check("h2c flow: the reference has :scheme https after :method and :authority", 0x87, want[k + 13]);
+    want[k + 13] = 0x86;
+    size_t got = srv_recv(b, wn, sizeof b);
+    check("h2c flow: the preface and the request are the reference's", 1, got == wn && !memcmp(b, want, wn));
+    check("h2c flow: a write", 0, transport_write(&t, (const unsigned char *)"hello", 5));
+    got = srv_recv(b, 21, sizeof b);
+    check_hex("h2c flow: one DATA frame, one message, one field", CLI_HELLO, b, got);
+    transport_close(&t);
+    got = srv_recv(b, 9, sizeof b);
+    check_hex("h2c flow: closing ends the request body", "000000000100000001", b, got);
 }
 
-static void t_framing(void) {
-    unsigned char wire[4096], back[4096], data[1000];
-    size_t got = 0;
-    for (size_t i = 0; i < sizeof(data); i++) data[i] = (unsigned char)(i * 7 + 3);
+static void t_headers_with_first_data(void) {
+    struct transport t;
+    struct tr_node n = node_of("127.0.0.1", "none", "");
+    unsigned char b[TRANSPORT_MIN_READ_CAP];
+    size_t got;
+    check("late headers: opens", 0, open_flow(&t, &n));
+    drain(&t);
+    check("late headers: writes go out before any answer", 0, transport_write(&t, (const unsigned char *)"hello", 5));
+    check("late headers: the server has them", 21, (long)srv_recv(b, 21, sizeof b));
+    srv_send(SRV_SETTINGS SRV_200 SRV_ABC);
+    check("late headers: the first data is read", 0, read_until(&t, b, 3, &got));
+    check("late headers: three bytes", 3, (long)got);
+    check("late headers: they are the server's", 0, memcmp(b, "abc", 3));
+    transport_close(&t);
+}
 
-    size_t wn = grpc_wrap(data, sizeof(data), wire, sizeof(wire));
-    check(wn == 5 + 1 + 2 + sizeof(data), "wrap: header, tag, 2-byte length, data");
+static unsigned char g_out[4096];
+static size_t g_out_n;
+
+static int cap_out(void *ctx, const unsigned char *d, size_t n, unsigned flags) {
+    (void)ctx; (void)flags;
+    if (n > sizeof g_out - g_out_n) return H2_EIO;
+    memcpy(g_out + g_out_n, d, n);
+    g_out_n += n;
+    return 0;
+}
+
+static void vec(const char *what, const struct tr_node *n, const char *start, const char *req, const char *second) {
+    struct xh_side s;
+    struct h2m_conf_own own;
+    struct h2m m;
+    struct h2_req r;
+    struct h2_field f[2];
+    const struct h2m_cb cb = { .out = cap_out };
+    uint16_t slot;
+    char name[160];
+    snprintf(name, sizeof name, "%s: the side", what);
+    check(name, 0, gr_side(&s, n));
+    h2m_conf_of(&s.opts.h2, h2m_browser(s.browser), &own);
+    g_out_n = 0;
+    if (h2m_start_conf(&m, &cb, &own.c)) exit(2);
+    snprintf(name, sizeof name, "%s: preface", what);
+    if (start) check_hex(name, start, g_out, g_out_n);
+    for (int i = 0; i < (second ? 2 : 1); i++) {
+        g_out_n = 0;
+        gr_request(&s, &r, f);
+        if (h2m_open(&m, &r, &slot)) exit(2);
+        snprintf(name, sizeof name, "%s: request %d", what, i + 1);
+        if (i || req) check_hex(name, i ? second : req, g_out, g_out_n);
+    }
+    h2m_free(&m);
+}
+
+static void t_vectors(void) {
+    struct tr_node n = node_of("192.0.2.7", "tls", "sni.example");
+    n.fp = "chrome";
+    vec("tls chrome", &n, GR_CR_START, GR_TLS, NULL);
+    n.fp = "firefox";
+    vec("tls firefox", &n, GR_FF_START, GR_TLS_FF, NULL);
+    n.fp = "chrome";
+    n.security = "reality";
+    vec("reality: host and port, not the name", &n, GR_CR_START, GR_REALITY, NULL);
+    n.host = "node.example";
+    vec("reality domain", &n, NULL, GR_REALITY_DOMAIN, NULL);
+    n.host = "192.0.2.7";
+    n.port = 443;
+    vec("reality 443", &n, NULL, GR_REALITY_443, NULL);
+    n.port = 8443;
+    n.http_host = "Auth.example:99";
+    n.mode = "multi";
+    vec("authority and multi", &n, NULL, GR_AUTHORITY, NULL);
+    n = node_of("192.0.2.7", "none", "");
+    n.fp = "firefox";
+    vec("h2c", &n, GR_CR_START, GR_H2C, NULL);
+    n.host = "2001:db8::7";
+    vec("h2c ipv6", &n, NULL, GR_H2C_IP6, NULL);
+    n.host = "node.example";
+    vec("h2c domain", &n, NULL, GR_H2C_DOMAIN, NULL);
+    n = node_of("node.example", "tls", "");
+    vec("tls domain without a name", &n, NULL, GR_TLS_DOMAIN_NO_SNI, NULL);
+    n.host = "192.0.2.7";
+    n.port = 443;
+    vec("tls address without a name", &n, NULL, GR_TLS_IP_NO_SNI, NULL);
+    n = node_of("192.0.2.7", "tls", "s");
+    vec("two flows", &n, NULL, GR_TWO_FIRST, GR_TWO_SECOND);
+    n.fp = "firefox";
+    vec("two flows, firefox", &n, NULL, NULL, GR_TWO_SECOND_FF);
+    n.fp = "chrome";
+    n.headers = "User-Agent: grpc-go/1.0\n";
+    vec("own user agent", &n, NULL, GR_UA_OWN, NULL);
+    n.fp = "firefox";
+    vec("own user agent, firefox", &n, NULL, GR_UA_OWN_FF, NULL);
+    n.fp = "chrome";
+    n.headers = "User-Agent: golang\n";
+    vec("user agent golang", &n, NULL, GR_UA_GOLANG, NULL);
+    n.headers = "User-Agent: firefox\n";
+    vec("user agent firefox", &n, NULL, GR_UA_FIREFOX, NULL);
+    n.headers = "";
+    n.grpc_win = 100000;
+    vec("window chrome", &n, GR_CR_START_100000, GR_TWO_FIRST, NULL);
+    n.fp = "firefox";
+    vec("window firefox", &n, GR_FF_START_100000, GR_FF_100000, NULL);
+}
+
+static void t_paths(void) {
+    static const struct { const char *service, *gun, *multi; } P[] = {
+        { "", "//Tun", "//TunMulti" },
+        { "/Foo", "//Foo", "//Foo" },
+        { "/a/One", "/a/One", "/a/One" },
+        { "/a b/c,d/E!|F$&+=:@;", "/a%20b/c%2Cd/E%21", "/a%20b/c%2Cd/F$&+=:@%3B" },
+        { "a/b?c", "/a%2Fb%3Fc/Tun", "/a%2Fb%3Fc/TunMulti" },
+        { "/hello /world!/a|b", "/hello%20/world%21/a", "/hello%20/world%21/b" },
+        { "tun\\_serv!ice", "/tun%5C_serv%21ice/Tun", "/tun%5C_serv%21ice/TunMulti" },
+        { "\xd0\xb6-_.~", "/%D0%B6-_.~/Tun", "/%D0%B6-_.~/TunMulti" },
+    };
+    struct xh_side s;
+    char what[120];
+    for (size_t i = 0; i < sizeof P / sizeof *P; i++)
+        for (int multi = 0; multi < 2; multi++) {
+            struct tr_node n = node_of("192.0.2.7", "tls", "s");
+            n.service = P[i].service;
+            n.mode = multi ? "multi" : "gun";
+            const char *want = multi ? P[i].multi : P[i].gun;
+            snprintf(what, sizeof what, "path of \"%s\", %s", P[i].service, n.mode);
+            int ok = !gr_side(&s, &n) && !strcmp(s.base_path, want);
+            check(what, 1, ok);
+            if (!ok) printf("    want %s\n    got  %s\n", want, s.base_path);
+        }
+    char big[101];
+    memset(big, '%', 100);
+    big[100] = '\0';
+    struct tr_node n = node_of("192.0.2.7", "tls", "s");
+    n.service = big;
+    check("path: one that does not fit is refused, not cut", H2_ETOOBIG, gr_side(&s, &n));
+}
+
+static void t_options(void) {
+    struct xh_side s;
+    struct tr_node n = node_of("192.0.2.7", "tls", "s");
+    gr_side(&s, &n);
+    check("options: no PING of its own", 1, s.opts.h2.ping_ns < 0);
+    check("options: one connection at a time", 1, s.opts.xmux.max_conns.from == 1 && s.opts.xmux.max_conns.to == 1);
+    struct xm_cfg eff;
+    xm_cfg_effective(&s.opts.xmux, &eff);
+    check("options: the pool's own defaults do not apply", 1,
+          eff.max_conns.from == 1 && eff.max_conns.to == 1 && !eff.h_reqs.to && !eff.h_secs.to);
+    n.grpc_ping = 60;
+    n.grpc_wait = 7;
+    gr_side(&s, &n);
+    struct xconn *x = xconn_new(&n, 0, 0);
+    if (!x) exit(2);
+    xconn_params(x, &s.opts.h2);
+    check("options: idle_timeout is the PING period", 60000, (long)x->keepalive_ms);
+    check("options: health_check_timeout is its wait", 7000, (long)x->ping_wait_ms);
+    xconn_free(x);
+}
+
+static void t_big_write(void) {
+    static unsigned char d[20000], body[20024], b[21000], w[21000];
+    struct transport t;
+    struct tr_node n = node_of("127.0.0.1", "none", "");
+    for (size_t i = 0; i < sizeof d; i++) d[i] = (unsigned char)(i * 7 + i / 251);
+    size_t at = 0;
+    at += unhex("0000002003" "0a8040", body + at, 8);
+    memcpy(body + at, d, 8192);
+    at += 8192;
+    at += unhex("0000002003" "0a8040", body + at, 8);
+    memcpy(body + at, d + 8192, 8192);
+    at += 8192;
+    at += unhex("0000000e23" "0aa01c", body + at, 8);
+    memcpy(body + at, d + 16384, 3616);
+    size_t wn = unhex("003ff7000000000001", w, 9);
+    memcpy(w + wn, body, 16375);
+    wn += 16375;
+    wn += unhex("000e41000000000001", w + wn, 9);
+    memcpy(w + wn, body + 16375, 3649);
+    wn += 3649;
+    check("20000 bytes: opens", 0, open_flow(&t, &n));
+    drain(&t);
+    check("20000 bytes: one write", 0, transport_write(&t, d, sizeof d));
+    size_t got = srv_recv(b, wn, sizeof b);
+    check("20000 bytes: three messages in two frames", 1, got == wn && !memcmp(b, w, wn));
+    transport_close(&t);
+}
+
+static void t_room(void) {
+    static unsigned char d[65472], b[70000];
+    struct transport t;
+    struct tr_node n = node_of("127.0.0.1", "none", "");
+    check("room: opens", 0, open_flow(&t, &n));
+    drain(&t);
+    check("room: a window of 65535 in bytes of data", 65471, transport_room(&t));
+    check("room: a byte more is refused whole", H2_EWINDOW, transport_write(&t, d, 65472));
+    check("room:   and nothing of it left", 0, (long)srv_recv(b, 0, sizeof b));
+    check("room: what it promises goes", 0, transport_write(&t, d, 65471));
+    check("room:   all of the window", 65535 + 5 * 9, (long)srv_recv(b, 65535 + 5 * 9, sizeof b));
+    check("room: then none", 0, transport_room(&t));
+    check("room: and one byte is refused", H2_EWINDOW, transport_write(&t, d, 1));
+    transport_close(&t);
+}
+
+static void t_unwrap(void) {
+    static const char in[] = "0000000009" "0a03616263" "0a026465" "0000000000" "00deadbeef" "0a00" "0a830078797a";
+    unsigned char w[64];
+    size_t n = unhex(in, w, sizeof w);
     int bad = 0;
-    for (size_t step = 1; step <= wn; step += (step < 16 ? 1 : 97)) {
-        if (unwrap_steps(wire, wn, step, back, sizeof(back), &got) != 0 || got != sizeof(data) ||
-            memcmp(back, data, sizeof(data)) != 0)
-            bad = 1;
+    for (size_t step = 1; step <= n; step++) {
+        struct grpc_de de = { 0 };
+        unsigned char out[64], piece[64];
+        size_t o = 0;
+        for (size_t at = 0; at < n; at += step) {
+            size_t k = n - at < step ? n - at : step, got = 0;
+            memcpy(piece, w + at, k);
+            if (gr_unwrap(&de, piece, k, &got)) bad++;
+            memcpy(out + o, piece, got);
+            o += got;
+        }
+        if (o != 8 || memcmp(out, "abcdexyz", 8)) bad++;
     }
-    check(!bad, "unwrap: the data back, in pieces of any size");
-
-    size_t mn = msg_with_varint(wire, "hello", 5);
-    check(unwrap_steps(wire, mn, mn, back, sizeof(back), &got) == 0 && got == 5 &&
-          !memcmp(back, "hello", 5), "a 5-byte length varint is read");
-    mn = msg_with_varint(wire, "hello", 6);
-    check(unwrap_steps(wire, mn, mn, back, sizeof(back), &got) == TR_EGRPC,
-          "a 6-byte length varint is refused, not shifted past 32 bits");
-    mn = msg_with_varint(wire, "hello", 7);
-    check(unwrap_steps(wire, mn, 1, back, sizeof(back), &got) == TR_EGRPC,
-          "a 7-byte varint is refused, byte by byte too");
-
-    mn = msg_with_varint(wire, "hello", 1);
-    wire[5] = 0x12;                                        /* field 2 */
-    check(unwrap_steps(wire, mn, mn, back, sizeof(back), &got) == TR_EGRPC,
-          "a field other than 1 is refused");
-    mn = msg_with_varint(wire, "hello", 1);
-    wire[0] = 1;                                           /* compressed */
-    check(unwrap_steps(wire, mn, mn, back, sizeof(back), &got) == TR_EGRPC,
-          "a compressed message is refused");
-
+    check("unwrap: the same data whatever the cut", 0, bad);
+    static const char *const no[] = { "01", "12", "0a0161" "7a", "0affffffffffffffffff02" };
+    for (size_t i = 0; i < sizeof no / sizeof *no; i++) {
+        struct grpc_de de = { 0 };
+        size_t got;
+        n = unhex(no[i], w, sizeof w);
+        check("unwrap: any other byte is an error", TR_EGRPC, gr_unwrap(&de, w, n, &got));
+    }
+    struct grpc_de de = { 0 };
+    size_t got;
+    n = unhex("0affffffffffffffffff01" "61", w, sizeof w);
+    check("unwrap: a length of 64 bits is taken", 0, gr_unwrap(&de, w, n, &got));
+    check("unwrap:   with its first byte", 1, (long)got);
 }
 
-/* ---- the end of a stream over the real transport -------------------------------------- */
+#define GSTATUS "400b677270632d737461747573"
+#define RST(code) "000004030000000001" "000000" code
 
-static int g_srv = -1;                /* the "server" end of the socket pair */
-
-static void srv_drain(void) {
-    unsigned char b[8192];
-    while (recv(g_srv, b, sizeof(b), MSG_DONTWAIT) > 0) {}
+static void answer(const char *what, const char *srv, int want_rc, const char *text, const char *wire,
+                   const char *closing) {
+    struct transport t;
+    struct tr_node n = node_of("127.0.0.1", "none", "");
+    unsigned char b[TRANSPORT_MIN_READ_CAP];
+    char name[160];
+    size_t got;
+    if (open_flow(&t, &n)) exit(2);
+    drain(&t);
+    srv_send(srv);
+    snprintf(name, sizeof name, "%s: the read says so", what);
+    check(name, want_rc, read_until(&t, b, 1, &got));
+    snprintf(name, sizeof name, "%s: in words", what);
+    check(name, 0, strcmp(text, transport_strerror(want_rc)));
+    size_t k = srv_recv(b, 22, sizeof b);
+    snprintf(name, sizeof name, "%s: the stream is reset", what);
+    check_hex(name, wire, b, k);
+    transport_close(&t);
+    snprintf(name, sizeof name, "%s: what closing adds", what);
+    k = srv_recv(b, strlen(closing) / 2, sizeof b);
+    check_hex(name, closing, b, k);
 }
 
-static void s_put32(unsigned char *p, uint32_t v) {
-    p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16);
-    p[2] = (unsigned char)(v >> 8);  p[3] = (unsigned char)v;
+static void t_answers(void) {
+    answer("502", SRV_SETTINGS "000005010400000001" "4803353032", H2_ESTATUS,
+           "server answered 502 instead of 200", CLI_ACK RST("08"), "");
+    answer("grpc-status 12", SRV_SETTINGS "000011010400000001" "88" GSTATUS "023132", H2_EGRPCST,
+           "server answered grpc-status 12", CLI_ACK RST("08"), "");
+    answer("grpc-status 12 that ends the stream", SRV_SETTINGS "000011010500000001" "88" GSTATUS "023132",
+           H2_EGRPCST, "server answered grpc-status 12", CLI_ACK RST("00"), "");
+    answer("a message of another shape", SRV_SETTINGS SRV_200 "000001000000000001" "12", TR_EGRPC,
+           "unexpected gRPC stream format", CLI_ACK, "000000000100000001");
 }
 
-static size_t frame(unsigned char *out, unsigned char type, unsigned char flags, uint32_t sid,
-                    const unsigned char *body, size_t n) {
-    out[0] = (unsigned char)(n >> 16); out[1] = (unsigned char)(n >> 8); out[2] = (unsigned char)n;
-    out[3] = type; out[4] = flags;
-    s_put32(out + 5, sid);
-    if (n) memcpy(out + 9, body, n);
-    return 9 + n;
+static void t_taken(void) {
+    struct transport t;
+    struct tr_node n = node_of("127.0.0.1", "none", "");
+    unsigned char b[TRANSPORT_MIN_READ_CAP];
+    size_t got;
+    if (open_flow(&t, &n)) exit(2);
+    drain(&t);
+    srv_send(SRV_SETTINGS "000010010400000001" "88" GSTATUS "0130" SRV_ABC
+             "000010010500000001" GSTATUS "023132");
+    check("grpc-status 0: taken", 0, read_until(&t, b, 3, &got));
+    check("grpc-status 0: the data", 0, got == 3 ? memcmp(b, "abc", 3) : -1);
+    check("trailers: the end of the stream, whatever they say", H2_ERESET, read_until(&t, b, 1, &got));
+    transport_close(&t);
 }
 
-/* A gRPC message holding Hunk { data = d }: [0][length u32][0x0A][varint length][data]. */
-static size_t grpc_msg(unsigned char *out, const char *d) {
-    size_t n = strlen(d);
-    out[0] = 0;
-    s_put32(out + 1, (uint32_t)(2 + n));      /* short data: the tag and a one-byte length */
-    out[5] = 0x0A;
-    out[6] = (unsigned char)n;
-    memcpy(out + 7, d, n);
-    return 7 + n;
-}
-
-#define FRH 0x01
-#define FRD 0x00
-#define FRR 0x03
-#define FEND_HEADERS 0x04
-#define FEND_STREAM  0x01
-
-static int open_stream(struct transport *c) {
-    int sp[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) return -1;
-    if (g_srv >= 0) close(g_srv);
-    g_srv = sp[1];
-    /* A read deadline: with the bug, a read nothing wakes would hang instead of failing. */
-    struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
-    setsockopt(sp[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    memset(c, 0, sizeof(*c));
-    c->fr = &tr_grpc;
-    c->link.fd = sp[0];
-    c->link.plain = 1;
-    struct tr_node n;
-    memset(&n, 0, sizeof(n));
-    n.host = "stand.example"; n.sni = "stand.example"; n.service = "svc"; n.mode = "gun";
-    int rc = tr_grpc.open(c, &n, 5);
-    srv_drain();
+static int start_alpn(const char *security, const char *alpn) {
+    struct tr_node n = node_of("192.0.2.7", security, "s");
+    int sv[2];
+    struct xconn *x = xconn_new(&n, 0, 0);
+    if (!x || socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) exit(2);
+    x->link.fd = sv[0];
+    snprintf(x->link.tls.alpn, sizeof x->link.tls.alpn, "%s", alpn);
+    g_tls_n = 0;
+    int rc = xconn_start(x);
+    xconn_free(x);
+    close(sv[1]);
     return rc;
 }
 
-static void t_authority_of_ipv6(const char *host, const char *want, const char *what) {
-    int sp[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) { check(0, "socket pair created"); return; }
-    struct transport c;
-    memset(&c, 0, sizeof(c));
-    c.fr = &tr_grpc;
-    c.link.fd = sp[0];
-    c.link.plain = 1;
-    struct tr_node n;
-    memset(&n, 0, sizeof(n));
-    n.host = host; n.sni = ""; n.service = "svc"; n.mode = "gun";
-    int rc = tr_grpc.open(&c, &n, 5);
-    unsigned char b[4096];
-    ssize_t got = recv(sp[1], b, sizeof(b), MSG_DONTWAIT);
-    size_t wl = strlen(want);
-    int found = 0;
-    for (ssize_t i = 0; got > 0 && i + (ssize_t)wl <= got; i++)
-        if (!memcmp(b + i, want, wl) && (i == 0 || b[i - 1] == wl)) found = 1;
-    check(rc == 0 && found, what);
-    transport_close(&c);
-    close(sp[1]);
-}
-
-static void t_end_in_one_record(int with_rst, int with_end_stream, const char *what) {
-    struct transport c;
-    check(open_stream(&c) == 0, "stream opened");
-    unsigned char w[512];
-    size_t n = 0;
-    static const unsigned char ok[1] = { 0x88 };
-    n += frame(w + n, FRH, FEND_HEADERS, 1, ok, 1);                       /* :status 200 */
-    unsigned char m[64];
-    size_t mn = grpc_msg(m, "hello");
-    n += frame(w + n, FRD, 0, 1, m, mn);
-    if (with_end_stream) n += frame(w + n, FRH, FEND_HEADERS | FEND_STREAM, 1, ok, 1);
-    if (with_rst) { unsigned char z[4] = { 0, 0, 0, 0 }; n += frame(w + n, FRR, 0, 1, z, 4); }
-    if (write(g_srv, w, n) != (ssize_t)n) { perror("write"); exit(2); }
-
-    unsigned char buf[TRANSPORT_MIN_READ_CAP];
-    size_t got = 0;
-    int rc = transport_read(&c, buf, sizeof(buf), &got);
-    char line[200];
-    snprintf(line, sizeof(line), "%s: 'hello' is returned, not lost", what);
-    check(rc == 0 && got == 5 && !memcmp(buf, "hello", 5), line);
-    if (with_rst || with_end_stream) {
-        snprintf(line, sizeof(line), "%s: the end is visible without a socket event", what);
-        check(transport_has_data(&c) == 1, line);
-        rc = transport_read(&c, buf, sizeof(buf), &got);
-        snprintf(line, sizeof(line), "%s: the next read is the end of the stream", what);
-        check(rc == H2_ERESET, line);
-    } else {
-        snprintf(line, sizeof(line), "%s: no end, has_data says nothing", what);
-        check(transport_has_data(&c) == 0, line);
-    }
-    transport_close(&c);
-}
-
-/* A response of closing HEADERS only (the server refused the method): no data, stream over. */
-static void t_trailers_only(const char *what) {
-    struct transport c;
-    check(open_stream(&c) == 0, "stream opened");
-    unsigned char w[64];
-    static const unsigned char ok[1] = { 0x88 };
-    size_t n = frame(w, FRH, FEND_HEADERS | FEND_STREAM, 1, ok, 1);
-    if (write(g_srv, w, n) != (ssize_t)n) { perror("write"); exit(2); }
-    unsigned char buf[TRANSPORT_MIN_READ_CAP];
-    size_t got = 0;
-    int rc = transport_read(&c, buf, sizeof(buf), &got);
-    int pend = transport_has_data(&c);
-    int rc2 = transport_read(&c, buf, sizeof(buf), &got);
-    char line[160];
-    snprintf(line, sizeof(line), "%s: first read, no error and no data", what);
-    check(rc == 0 && got == 0, line);
-    snprintf(line, sizeof(line), "%s: the end is announced through has_data", what);
-    check(pend == 1, line);
-    snprintf(line, sizeof(line), "%s: the next read is the end of the stream", what);
-    check(rc2 == H2_ERESET, line);
-    transport_close(&c);
-}
-
-struct ns { struct transport *c; int rc[2]; ssize_t peek; int peek_err; };
-
-static void *ns_write(void *a) {
-    struct ns *s = a;
-    unsigned char d[100];
-    for (int i = 0; i < 100; i++) d[i] = (unsigned char)(i + 1);
-    g_cfail_tries = 0;
-    g_cfail = sizeof(struct grpc_scratch);
-    s->rc[0] = grpc_write(s->c, d, sizeof d);
-    g_cfail = 0;
-    unsigned char b[1];
-    s->peek = recv(g_srv, b, 1, MSG_DONTWAIT | MSG_PEEK);
-    s->peek_err = errno;
-    s->rc[1] = grpc_write(s->c, d, sizeof d);
-    return NULL;
-}
-
-static void t_grpc_write_no_scratch(void) {
-    /* catches: writing through a NULL scratch, or a failure that sticks */
-    struct transport c;
-    check(open_stream(&c) == 0, "no scratch: stream opened");
-    struct ns s = { &c, { 1, 1 }, 0, 0 };
-    pthread_t th;
-    int up = pthread_create(&th, NULL, ns_write, &s) == 0;
-    if (up) pthread_join(th, NULL);
-    unsigned char want[9 + 107] = { 0, 0, 107, 0x00, 0, 0, 0, 0, 1, 0, 0, 0, 0, 102, 0x0A, 100 };
-    for (int i = 0; i < 100; i++) want[16 + i] = (unsigned char)(i + 1);
-    unsigned char got[sizeof want + 16];
-    struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
-    setsockopt(g_srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    size_t gn = 0;
-    ssize_t r;
-    while (gn < sizeof want && (r = recv(g_srv, got + gn, sizeof got - gn, 0)) > 0) gn += (size_t)r;
-    ssize_t more = recv(g_srv, got, sizeof got, MSG_DONTWAIT);
-    check(up, "no scratch: thread ran");
-    check(g_cfail_tries == 1, "no scratch: one scratch block asked for");
-    check(s.rc[0] == TR_EIO, "no scratch: the write fails with TR_EIO");
-    check(s.peek < 0 && s.peek_err == EAGAIN, "no scratch: the peer has nothing to read");
-    check(s.rc[1] == 0, "no scratch: the next write succeeds");
-    check(gn == sizeof want && !memcmp(got, want, sizeof want), "no scratch: the peer reads one DATA frame, one 100-byte message");
-    check(more < 0, "no scratch: nothing after it");
-    transport_close(&c);
+static void t_alpn(void) {
+    check("alpn: h2", 0, start_alpn("tls", "h2"));
+    check_hex("alpn:   and the preface is sent", GR_CR_START, g_tls, g_tls_n);
+    check("alpn: a server that names nothing is taken", 0, start_alpn("tls", ""));
+    check_hex("alpn:   with HTTP/2 too", GR_CR_START, g_tls, g_tls_n);
+    check("alpn: http/1.1 is refused", TR_ENOH2, start_alpn("tls", "http/1.1"));
+    check("alpn:   before anything is sent", 0, (long)g_tls_n);
 }
 
 int main(void) {
-    t_framing();
-    t_grpc_write_no_scratch();
-    t_authority_of_ipv6("2001:db8::1", "[2001:db8::1]", "IPv6 address as :authority: in brackets");
-    t_authority_of_ipv6("10.0.0.1", "10.0.0.1", "IPv4 address as :authority: as it is");
-    t_end_in_one_record(1, 1, "data + END_STREAM + RST_STREAM in one record");
-    t_end_in_one_record(0, 1, "data + END_STREAM without RST_STREAM");
-    t_end_in_one_record(1, 0, "data + RST_STREAM without END_STREAM");
-    t_end_in_one_record(0, 0, "data only");
-    t_trailers_only("closing HEADERS only");
-    if (fails) printf("\ngrpcmatch: %d FAILED\n", fails);
-    else printf("\ngrpcmatch: all checks passed\n");
+    listen_on();
+    t_flow_on_the_wire();
+    t_headers_with_first_data();
+    t_vectors();
+    t_paths();
+    t_options();
+    t_big_write();
+    t_room();
+    t_unwrap();
+    t_answers();
+    t_taken();
+    t_alpn();
+    printf(fails ? "\ngrpcmatch: %d FAILED\n" : "\ngrpcmatch: all checks passed\n", fails);
     return fails ? 1 : 0;
 }

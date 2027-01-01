@@ -63,13 +63,15 @@ static void r_goaway(void *ctx, uint32_t last, uint32_t code) {
 static struct h2m g_m;
 static struct rec g_r;
 
-static void begin(void) {
+static void begin_as(const struct h2m_conf *c) {
     h2m_free(&g_m);
     memset(&g_r, 0, sizeof g_r);
     g_r.m = &g_m;
-    struct h2m_cb cb = { &g_r, r_out, r_data, r_status, r_end, r_goaway, NULL, NULL, NULL };
-    if (h1m_start(&g_m, &cb, &H2M_CHROMIUM)) check("start", 0, 1);
+    struct h2m_cb cb = { &g_r, r_out, r_data, r_status, r_end, r_goaway, NULL, NULL, NULL, NULL, NULL };
+    if (h1m_start(&g_m, &cb, c)) check("start", 0, 1);
 }
+
+static void begin(void) { begin_as(&H2M_CHROMIUM); }
 
 static void clear(void) {
     g_r.sent_n = g_r.recs_n = g_r.log_n = g_r.body_n = g_r.rec_from = 0;
@@ -121,6 +123,19 @@ static void t_requests(void) {
         check(what, 0, h2m_send(&g_m, 0, (const unsigned char *)"hello", 5, 1));
         check_str(what, L[i].pkt, g_r.sent);
     }
+}
+
+static void t_firefox_conf(void) {
+    static const struct h2_field f[2] = { REFERER, { "TE", "gzip" } };
+    struct h2_req r = { .authority = "h.example", .path = "/p/SID", .method = "GET", .fields = f, .fields_n = 1,
+                        .end_stream = 1, .look = H2L_FIREFOX };
+    begin_as(&H2M_FIREFOX);
+    check("firefox over h1", 0, open_r(&r));
+    check_str("firefox over h1: no te of its own", REF_GET_FIREFOX, g_r.sent);
+    r.fields_n = 2;
+    begin_as(&H2M_FIREFOX);
+    check("firefox over h1, the user's te", 0, open_r(&r));
+    check("firefox over h1: the user's te stays", 1, strstr(g_r.sent, "\r\nTe: gzip\r\n") != NULL);
 }
 
 static void t_data_in_headers(void) {
@@ -422,6 +437,7 @@ static void t_reset(void) {
 
 int main(void) {
     t_requests();
+    t_firefox_conf();
     t_data_in_headers();
     t_own_gzip_and_range();
     t_bodies();

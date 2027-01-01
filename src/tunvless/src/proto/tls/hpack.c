@@ -129,6 +129,7 @@ void hpe_init(struct hpe *e) {
     e->size = 0;
     e->n = 0;
     e->pending = 0;
+    e->style = (struct hpe_style){ 0 };
 }
 
 static void evict(struct hpe *e, uint32_t limit) {
@@ -160,7 +161,8 @@ void hpe_set_max(struct hpe *e, uint32_t v) {
 size_t hpe_bound(const struct h2_field *f, size_t n) {
     size_t b = 6;
     for (size_t i = 0; i < n; i++) {
-        size_t s = 16 + strlen(f[i].name) + strlen(f[i].value);
+        size_t v = strlen(f[i].value), h = strcmp(f[i].name, ":path") ? 0 : hpe_huff_len(f[i].value, v);
+        size_t s = 16 + strlen(f[i].name) + (h > v ? h : v);
         if (s < 16 || b + s < b) return SIZE_MAX;
         b += s;
     }
@@ -203,12 +205,13 @@ static size_t put_int(unsigned char *out, size_t p, unsigned bits, unsigned char
     return p;
 }
 
+static size_t put_huff(unsigned char *out, size_t p, const char *s, size_t n) {
+    p = put_int(out, p, 7, 0x80, hpe_huff_len(s, n));
+    return p + hpe_huff(out + p, s, n);
+}
+
 static size_t put_str(unsigned char *out, size_t p, const char *s, size_t n) {
-    size_t h = hpe_huff_len(s, n);
-    if (h < n) {
-        p = put_int(out, p, 7, 0x80, h);
-        return p + hpe_huff(out + p, s, n);
-    }
+    if (hpe_huff_len(s, n) < n) return put_huff(out, p, s, n);
     p = put_int(out, p, 7, 0, n);
     memcpy(out + p, s, n);
     return p + n;
@@ -231,14 +234,29 @@ static void add(struct hpe *e, const char *name, size_t nl, const char *value, s
     e->size += sz;
 }
 
+static int path_literal(const struct hpe_style *s, const struct h2_field *f) {
+    return s->path && !strcmp(f->name, ":path") && strcmp(f->value, "/") &&
+           (s->all_paths || strcmp(f->value, "/index.html"));
+}
+
+static int secret(const struct hpe_style *s, const struct h2_field *f, size_t vl) {
+    return s->secrets && (!strcmp(f->name, "authorization") || (!strcmp(f->name, "cookie") && vl < 20));
+}
+
 static size_t field(struct hpe *e, const struct h2_field *f, unsigned char *out, size_t p) {
     size_t nl = strlen(f->name), vl = strlen(f->value);
+    if (path_literal(&e->style, f)) {
+        p = put_int(out, p, 4, 0x00, e->style.path);
+        return e->style.all_paths ? put_huff(out, p, f->value, vl) : put_str(out, p, f->value, vl);
+    }
+    const int never = secret(&e->style, f, vl);
     unsigned sname = 0;
     for (unsigned i = 1; i <= 61; i++) {
         if (strcmp(stable[i][0], f->name)) continue;
-        if (strcmp(stable[i][1], f->value) == 0) return put_int(out, p, 7, 0x80, i);
+        if (!never && strcmp(stable[i][1], f->value) == 0) return put_int(out, p, 7, 0x80, i);
         sname = i;
     }
+    if (never) return put_str(out, put_int(out, p, 4, 0x10, sname), f->value, vl);
     unsigned dname = 0;
     for (uint16_t k = 0; k < e->n; k++) {
         uint16_t i = (uint16_t)(e->n - 1 - k);

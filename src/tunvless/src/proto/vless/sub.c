@@ -104,11 +104,6 @@ static int node_usable(struct vless_node *n) {
     }
     if (sl_link_usable_pre(n)) return 1;
 
-    /* The user id, by Xray's rule (vless_uuid_form): a hex UUID of 32-36 characters, or a
-     * string of up to 30 characters that is hashed into a UUID. Panels use both, and
-     * "TMG_74317ba5f91" is a valid id. Unusable: an empty string, exactly 31 characters (too
-     * long to hash, too short for a UUID), longer than a UUID, or a UUID-length string with a
-     * character that is not hex. */
     switch (vless_uuid_form(n->uuid)) {
     case VLESS_UUID_EMPTY:
         snprintf(n->skip_reason, sizeof(n->skip_reason), "id is empty");
@@ -122,6 +117,9 @@ static int node_usable(struct vless_node *n) {
         return 1;
     case VLESS_UUID_NOTHEX:
         snprintf(n->skip_reason, sizeof(n->skip_reason), "UUID with an invalid character");
+        return 1;
+    case VLESS_UUID_ROUTE:
+        snprintf(n->skip_reason, sizeof(n->skip_reason), "id: the route after ':' is not four hex digits");
         return 1;
     default:
         break;
@@ -277,23 +275,6 @@ static int ci_eq(const char *a, const char *b) {
     return *a == *b;
 }
 
-/* headers of an Xray config (map[string]string) into "Name: value\n" lines.
- *
- * A bad header marks the node (bad) rather than being dropped: the headers are part of the look
- * the seller chose for the server or the CDN in front of it, and a node without them may answer
- * 403 and look dead. Bad:
- *   - a value that is not a string: Xray does not load such a config;
- *   - a name not of HTTP token characters or longer than 40, a value with a control character (a
- *     line break would turn one header into two) or longer than 250: the request is built from
- *     these strings;
- *   - for ws, Upgrade, Connection and Sec-WebSocket-Key/Version/Extensions: gorilla refuses them
- *     ("duplicate header not allowed"), so the node would not open with Xray either. httpupgrade
- *     in Xray accepts them (the key as written; the transport sets Connection and Upgrade on top
- *     with its canonical keys), and so does this parser: the request follows Xray (trupgrade.c);
- *   - Host for httpupgrade: Xray rejects the config (`"headers" can't contain "host"`). For
- *     ws, Xray moves Host from headers into host (if that is empty) and drops it from headers,
- *     and so does this parser;
- *   - more than the node's buffer holds. */
 static void xray_headers(struct sj *j, struct upg_cfg *u, int hu) {
     int f = 1;
     char key[64], val[256];
@@ -309,12 +290,7 @@ static void xray_headers(struct sj *j, struct upg_cfg *u, int hu) {
             else if (!u->host[0]) sl_set_field(u->host, sizeof(u->host), val, vn);
             continue;
         }
-        int ok = sl_hdr_valid(key, val);
-        if (!hu && (ci_eq(key, "upgrade") || ci_eq(key, "connection") ||
-                    ci_eq(key, "sec-websocket-key") || ci_eq(key, "sec-websocket-version") ||
-                    ci_eq(key, "sec-websocket-extensions")))
-            ok = 0;
-        if (!ok || o + kn + 2 + vn + 1 >= sizeof(u->headers)) { u->bad = 1; continue; }
+        if (!sl_hdr_valid(key, val) || o + kn + 2 + vn + 1 >= sizeof(u->headers)) { u->bad = 1; continue; }
         o += (size_t)snprintf(u->headers + o, sizeof(u->headers) - o, "%s: %s\n", key, val);
     }
 }
@@ -337,6 +313,7 @@ static void xray_upg(struct sj *j, struct upg_cfg *u, int hu) {
 }
 
 static int sj_bool(struct sj *j);
+static long sj_num(struct sj *j);
 
 struct xh_set { struct vless_node n; struct sl_xh a; struct upg_cfg h; struct sl_dl *dl; };
 
@@ -1222,11 +1199,12 @@ static void hx_hysteria(struct sj *j, struct hx *h) {
 static void xray_stream(struct sj *j, struct vless_node *n, struct sl_dl *d, struct hx *h) {
     int first = 1;
     char k[64];
-    struct upg_cfg ws, hu;
+    struct upg_cfg ws, hu, gr;
     struct xh_cfg *xc = NULL;
-    int xc_seen = 0;
+    int xc_seen = 0, multi = 0;
     memset(&ws, 0, sizeof(ws));
     memset(&hu, 0, sizeof(hu));
+    memset(&gr, 0, sizeof(gr));
     while (sj_obj_key(j, &first, k, sizeof(k)) == 0) {
         if (!strcmp(k, "network")) {
             sj_str(j, n->type, sizeof(n->type));
@@ -1304,6 +1282,21 @@ static void xray_stream(struct sj *j, struct vless_node *n, struct sl_dl *d, str
             char k2[64];
             while (sj_obj_key(j, &f2, k2, sizeof(k2)) == 0) {
                 if (!strcmp(k2, "serviceName")) sj_str(j, n->service, sizeof(n->service));
+                else if (!strcmp(k2, "authority")) sj_str(j, gr.host, sizeof(gr.host));
+                else if (!strcmp(k2, "multiMode")) multi = sj_bool(j);
+                else if (!strcmp(k2, "user_agent")) {
+                    char ua[256] = "";
+                    sj_str(j, ua, sizeof ua);
+                    int k3 = snprintf(gr.headers, sizeof gr.headers, "User-Agent: %s\n", ua);
+                    gr.bad = !sl_hdr_valid("User-Agent", ua) || (size_t)k3 >= sizeof gr.headers;
+                    if (!ua[0] || gr.bad) gr.headers[0] = '\0';
+                }
+                else if (!strcmp(k2, "permit_without_stream")) sl_grpc_opt(n, k2, strlen(k2), (unsigned long)sj_bool(j));
+                else if (!strcmp(k2, "idle_timeout") || !strcmp(k2, "health_check_timeout") ||
+                         !strcmp(k2, "initial_windows_size")) {
+                    long v = sj_num(j);
+                    sl_grpc_opt(n, k2, strlen(k2), v > 0 ? (unsigned long)v : 0);
+                }
                 else sj_skip(j);
             }
         } else if (!strcmp(k, "xhttpSettings") || !strcmp(k, "splithttpSettings")) {
@@ -1314,7 +1307,9 @@ static void xray_stream(struct sj *j, struct vless_node *n, struct sl_dl *d, str
     }
     xh_settings_apply(n, xc, xc_seen);
     xh_cfg_free(xc);
-    const struct upg_cfg *u = !strcmp(n->type, "ws") ? &ws : !strcmp(n->type, "httpupgrade") ? &hu : NULL;
+    int grpc = !strcmp(n->type, "grpc");
+    const struct upg_cfg *u = !strcmp(n->type, "ws") ? &ws : !strcmp(n->type, "httpupgrade") ? &hu : grpc ? &gr : NULL;
+    if (grpc) snprintf(n->mode, sizeof(n->mode), "%s", multi ? "multi" : "");
     if (u) {
         snprintf(n->path, sizeof(n->path), "%s", u->path);
         snprintf(n->http_host, sizeof(n->http_host), "%s", u->host);

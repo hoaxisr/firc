@@ -26,8 +26,10 @@
 #define XC_PEND_STREAM     (64 * 1024)
 #define XC_IDLE_MS         300000
 #define XC_ORPHAN_MS       30000
+#define XC_LINGER_MS       1000
 #define XC_PING_TIMEOUT_MS 15000
-#define XC_KEEPALIVE_MS    45000
+#define XC_SILENT_MS       10000
+#define XC_SILENCE_S       45
 #define XC_MSS             1460
 #define XC_READ_MAX        (192 * 1024)
 #define XC_ENTRIES         512
@@ -69,7 +71,7 @@ struct xc_st {
     int code;
     int status;
     uint16_t owner, h2slot;
-    uint8_t used, ended, local_end, seen, post, starved, win_wait, up_cur, up_last, reset, pend_end, withheld;
+    uint8_t used, ended, local_end, seen, post, starved, win_wait, up_cur, up_last, reset, pend_end, withheld, linger;
     int warn;
     uint32_t disc;
     uint64_t wu_at, read_ms;
@@ -83,14 +85,14 @@ struct xconn {
     struct xc_ref ref;
     void *ud;
     int state, rc, done;
-    uint8_t shared, retired;
+    uint8_t shared, retired, grpc;
     struct tr_node node;
     struct tr_link link;
     struct h2m h2;
     const struct h2m_conf *h2c;
     struct h2m_conf_own h2own;
     uint32_t goaway_code;
-    uint64_t last_rx_ms, ping_at_ms, idle_since_ms;
+    uint64_t last_rx_ms, ping_at_ms, hung_at_ms, up_ms, idle_since_ms;
     int64_t keepalive_ms, ping_wait_ms, write_ms;
     uint64_t wr_ms;
 
@@ -108,7 +110,7 @@ struct xconn {
     uint8_t in_dial, listed, oom, discard, pend_due, nown_due, paused;
     uint16_t pend_at;
     uint32_t refused;
-    uint64_t pt_q, pt_s, out_due;
+    uint64_t pt_q, pt_s, out_due, linger_at;
     unsigned char pre[128];
     size_t pre_n;
 };
@@ -127,7 +129,7 @@ unsigned xc_free_n(void);
 
 struct xconn *xconn_new(const struct tr_node *n, int64_t keepalive_s, int shared);
 struct xconn *xconn_new_conf(const struct tr_node *n, int64_t keepalive_s, int shared, const struct h2m_conf *c);
-void h2m_conf_of(const struct xh_h2 *p, struct h2m_conf_own *o);
+void h2m_conf_of(const struct xh_h2 *p, const struct h2m_conf *base, struct h2m_conf_own *o);
 void xconn_params(struct xconn *x, const struct xh_h2 *p);
 void xconn_discard(struct xconn *x);
 int  xconn_dial(struct xconn *x, int timeout_s);
@@ -138,6 +140,7 @@ int  xconn_io(struct xconn *x, uint32_t ev, uint64_t now_ms);
 int  xconn_wait_io(struct xconn *x, int wait_ms);
 int  xconn_flush(struct xconn *x);
 int  xconn_due(struct xconn *x, uint64_t now_ms);
+int  xconn_linger(struct xconn *x, uint64_t now_ms);
 int  xconn_wants_out(const struct xconn *x);
 int  xconn_wants_in(const struct xconn *x);
 int  xconn_tick(struct xconn *x, uint64_t now_ms);
@@ -162,6 +165,7 @@ int  xs_end(const struct xs *s);
 int  xs_ready(const struct xs *s);
 int  xs_failed(const struct xs *s);
 void xs_close(struct xs *s);
+void xs_finish(struct xs *s);
 int  xs_wait(const struct xs *s, int timeout_ms);
 
 int    xc_q_push(struct xc_q *q, const unsigned char *d, size_t n);

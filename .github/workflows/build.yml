@@ -389,7 +389,7 @@ jobs:
             done
             # the payload must carry the init script, the hook and the configs
             payload_list=$(tar -tzf "$data_archive")
-            licenses="LICENSE desync.NOTICE go.LICENSE wolfssl.COPYING wolfssl.LICENSING ngtcp2.COPYING brotli.LICENSE zlib.LICENSE zstd.LICENSE"
+            licenses="LICENSE desync.NOTICE wolfssl.COPYING wolfssl.LICENSING ngtcp2.COPYING brotli.LICENSE zlib.LICENSE zstd.LICENSE"
             for f in opt/etc/init.d/S99firc opt/etc/ndm/netfilter.d/100-firc opt/etc/ndm/iflayerchanged.d/100-firc \
                      opt/etc/firc/firc.conf opt/etc/firc/groups.yaml $(printf 'opt/share/licenses/firc/%s ' $licenses libatomic.NOTICE); do
               echo "$payload_list" | grep -Eq "^(\./)?$f\$" || { echo "data.tar.gz has no $f" >&2; exit 1; }
