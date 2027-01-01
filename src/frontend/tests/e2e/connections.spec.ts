@@ -484,3 +484,59 @@ test("the diagram keeps the traffic of a closed connection for five minutes", as
   await expect(mail).toHaveCount(0);
   await expect(page.locator(".diagram")).toContainText("Nothing went through in this time.");
 });
+
+test("going back to the groups drops the diagram of all connections", async ({ page }) => {
+  const daemon = await setup(page, (n, url) =>
+    url.searchParams.get("scope") === "all"
+      ? answer(
+          [
+            conn(2, {
+              name: "ya.ru",
+              group: undefined,
+              interface: undefined,
+              tunnel: undefined,
+              fake: undefined,
+              down: n * 1048576,
+            }),
+          ],
+          { firc: 0, past: 1 },
+        )
+      : answer([], { past: 1 }),
+  );
+  await page.getByRole("button", { name: "All connections" }).click();
+  await expect(rowOf(page, "ya.ru")).toBeVisible();
+  await page.clock.runFor(2000);
+  const lines = page.locator('.diagram path.hit[aria-label*="no group"]');
+  await expect(lines).toHaveCount(2);
+  const asked = daemon.polls.length;
+  await page.getByRole("button", { name: "Only in groups" }).click();
+  await expect(page.getByRole("region", { name: "Connections" })).toContainText(
+    "Nothing goes through the groups now.",
+  );
+  expect(daemon.polls[asked].searchParams.get("scope")).toBe("firc");
+  await expect(page.locator(".diagram")).toHaveCount(0);
+});
+
+test("the diagram keeps its traffic over a hidden page and skips what passed meanwhile", async ({
+  page,
+}) => {
+  const daemon = await setup(page, (n) =>
+    answer([conn(1, { down: [1, 2, 50, 51][Math.min(n, 4) - 1] * 1048576, up: 0 })]),
+  );
+  const line = page.locator('.diagram path.hit[aria-label^="TV → Video"]');
+  await expect(page.locator(".diagram")).toContainText("Collecting…");
+  await page.clock.runFor(2000);
+  await expect(line).toHaveAttribute("aria-label", /↓ 1 MB/);
+  const show = (value: string) =>
+    page.evaluate((v) => {
+      Object.defineProperty(document, "visibilityState", { value: v, configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, value);
+  await show("hidden");
+  await show("visible");
+  await expect.poll(() => daemon.polls.length).toBe(3);
+  await expect(rowOf(page, "rr1.googlevideo.com").locator(".by .dn")).toHaveText("↓ 50 MB");
+  await expect(line).toHaveAttribute("aria-label", /↓ 1 MB/);
+  await page.clock.runFor(2000);
+  await expect(line).toHaveAttribute("aria-label", /↓ 2 MB/);
+});

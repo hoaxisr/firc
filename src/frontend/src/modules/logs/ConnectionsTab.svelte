@@ -183,8 +183,9 @@
   });
 
   $effect(() => {
-    if (!live) return;
     const wanted = scope;
+    untrack(() => (traffic = pauseTraffic(traffic)));
+    if (!live) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let request: AbortController | undefined;
@@ -228,7 +229,6 @@
       request?.abort();
       if (timer) clearTimeout(timer);
       measured = null;
-      traffic = pauseTraffic(traffic);
     };
   });
 
