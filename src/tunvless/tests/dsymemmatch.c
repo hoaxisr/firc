@@ -2856,15 +2856,17 @@ static void what_is_known_of_a_name_wins_over_the_order(void) {
     users(0);
 }
 
-static void a_parent_with_proof_wins_over_the_order(void) {
+static void what_opened_a_neighbour_wins_over_the_order(void) {
     users(5);
     struct dsy_mem *m = dsymem_new(0);
     five_in_order(m);
-    for (int i = 0; i < 4; i++) feed(m, "a.example.com", 9, 1, 0, 10);
-    for (int i = 0; i < 4; i++) feed(m, "b.example.com", 9, 1, 0, 10);
-    check_rank("parent: two names are no proof", m, "d.example.com", (uint8_t[]){0, 67, 70, 68, 9, OOB}, 6, 10);
-    feed(m, "c.example.com", 3, 1, 0, 10);
-    check_rank("parent: three names and eight wins are", m, "d.example.com", (uint8_t[]){9, 0, 67, 70, 68, 3}, 6, 10);
+    feed(m, "a.example.com", 9, 1, 0, 10);
+    check_rank("neighbour, order: one win is enough", m, "d.example.com", (uint8_t[]){9, 0, 67, 70, 68, OOB}, 6, 10);
+    check_rank("neighbour, order: another domain keeps it", m, "d.example.org", (uint8_t[]){0, 67, 70, 68, 9, OOB}, 6, 10);
+    feed(m, "b.example.com", 66, 1, 0, 10);
+    check_rank("neighbour, order: one placed below stays there", m, "d.example.com", (uint8_t[]){9, 0, 67, 70, 68, OOB}, 6, 10);
+    for (int i = 0; i < 9; i++) feed(m, (const char *[]){"a.example.com", "b.example.com", "c.example.com"}[i % 3], 0, 1, 0, 11);
+    check_rank("neighbour, order: nine plain wins there do not pass it", m, "d.example.com", (uint8_t[]){9, 0, 67, 70, 68, OOB}, 6, 11);
     dsymem_free(m);
     users(0);
 }
@@ -2979,6 +2981,76 @@ static void what_opened_the_site_leads_over_what_opens_many_others(void) {
     dsymem_free(m);
 }
 
+static void what_opened_one_name_leads_on_its_neighbours(void) {
+    users(1);
+    struct dsy_mem *m = dsymem_new(0);
+    static const char next[] = "b.site.com";
+    for (int i = 0; i < 5; i++) feed(m, (const char *[]){"a.org", "b.org", "c.org", "d.org", "e.org"}[i], 7, 1, 0, 10);
+    feed(m, "a.site.com", 5, 1, 0, 10);
+    check_rank("neighbour: before the common winner and a new own one", m, next, (uint8_t[]){5, 0, 66, 7, OOB}, 5, 11);
+    check_rank("neighbour: the domain itself is one too", m, "site.com", (uint8_t[]){5, 0, 66, 7, OOB}, 5, 11);
+    feed(m, "shop.net", 5, 1, 0, 11);
+    check_rank("neighbour: what opened the domain leads on its names", m, "www.shop.net", (uint8_t[]){5, 0, 66, 7, OOB}, 5, 11);
+    check_rank("neighbour: another domain starts as before", m, "b.other.com", (uint8_t[]){0, 66, 7, 5, OOB}, 5, 11);
+    feed(m, "c.site.com", 9, 1, 0, 12);
+    feed(m, "c.site.com", 9, 1, 0, 13);
+    feed(m, "c.site.com", WARM, 1, 0, 13);
+    check_rank("neighbour: several winners, the better first", m, next, (uint8_t[]){9, 5, WARM, 0, 66, 7}, 6, 14);
+    feed(m, next, 3, 1, 0, 14);
+    check_rank("neighbour: behind the name's own winner", m, next, (uint8_t[]){3, 9, 5, WARM, 0}, 5, 14);
+    feed(m, next, 9, 0, 0, 15);
+    dsymem_froze(m, DSY_TCP, "d.site.com", WARM, 15);
+    check_rank("neighbour: not what lost here or froze nearby", m, next, (uint8_t[]){3, 5, 0, 66, 7}, 5, 16);
+    check_rank("neighbour: not after a day", m, "e.site.com", (uint8_t[]){0, 66, OOB, 1}, 4, 20 + DSYMEM_TTL_S);
+    dsymem_free(m);
+    users(0);
+}
+
+static void the_plain_hello_does_not_lead_on_neighbours(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "won.org", 7, 1, 0, 10);
+    feed(m, "won.org", 7, 1, 0, 10);
+    feed(m, "a.site.com", 0, 1, 0, 10);
+    check_rank("plain: a name next to an open one", m, "b.site.com", (uint8_t[]){7, 0, OOB}, 3, 11);
+    feed(m, VIDEO, 0, 1, 0, 11);
+    feed(m, VIDEO, 0, 1, 0, 11);
+    check_rank("plain: on video nodes it leads", m, "rr2---sn-y.googlevideo.com", (uint8_t[]){0, WARM, ZEROS, CUT}, 4, 12);
+    feed(m, VIDEO, 5, 1, 0, 12);
+    check_rank("plain: there behind any strategy", m, "rr2---sn-y.googlevideo.com", (uint8_t[]){5, WARM, 0, ZEROS}, 4, 13);
+    dsymem_free(m);
+}
+
+static void the_learner_and_quic_start_with_what_opened_a_neighbour(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    uint8_t order[DSY_MEM_MAX];
+    feed(m, "won.org", 7, 1, 0, 10);
+    feed(m, "a.site.com", 5, 1, 0, 10);
+    int n = dsymem_sweep(m, DSY_TCP, "b.site.com", DSY_MEM_MAX - 1, order, DSY_MEM_MAX, 11);
+    check("neighbour sweep: every slot", TCP_SLOTS, n);
+    check_mem("neighbour sweep: it, the plain hello, the common winner", ((uint8_t[]){5, 0, 7, OOB}), order, 4);
+    feed(m, "b.site.com", 9, 1, 0, 11);
+    dsymem_sweep(m, DSY_TCP, "b.site.com", DSY_MEM_MAX - 1, order, DSY_MEM_MAX, 11);
+    check_mem("neighbour sweep: behind the name's own winner", ((uint8_t[]){9, 5, 0, 7}), order, 4);
+    qfeed(m, "a.site.com", 4, 1, 10);
+    dsymem_rank(m, DSY_QUIC, "b.site.com", order, DSY_MEM_MAX, 11);
+    check_mem("neighbour quic: its own winners", ((uint8_t[]){4, 0, GOOGLE, 1}), order, 4);
+    dsymem_free(m);
+}
+
+static void wins_on_video_nodes_say_nothing_about_other_sites(void) {
+    struct dsy_mem *m = dsymem_new(0);
+    feed(m, "rutracker.org", 5, 1, 0, 10);
+    for (int i = 0; i < 20; i++) feed(m, VIDEO, ZEROS, 1, 0, 10);
+    check_rank("video wins: a new site starts with what opens sites", m, "static.cdninstagram.com", (uint8_t[]){5, 0, OOB, 1}, 4, 11);
+    for (int i = 0; i < 9; i++) feed(m, VIDEO, 5, 0, 0, 11);
+    check_rank("video losses: nor do they", m, "static.cdninstagram.com", (uint8_t[]){5, 0, OOB, 1}, 4, 12);
+    for (int i = 0; i < 3; i++) qfeed(m, VIDEO, 4, 1, 10);
+    uint8_t order[DSY_MEM_MAX];
+    dsymem_rank(m, DSY_QUIC, "www.youtube.com", order, DSY_MEM_MAX, 11);
+    check("video wins: quic counts them as before", 4, order[0]);
+    dsymem_free(m);
+}
+
 static void the_warm_up_that_won_on_one_node_leads_on_the_next(void) {
     struct dsy_mem *m = dsymem_new(0);
     uint8_t v[DSY_MEM_MAX];
@@ -3027,7 +3099,7 @@ static void own_strategies_keep_their_places_on_video_nodes(void) {
     struct dsy_mem *m = dsymem_new(0);
     feed(m, "rr3---sn-z.googlevideo.com", 5, 1, 0, 10);
     feed(m, VIDEO, 0, 0, 0, 10);
-    check_rank("video: an untried own one leads where the plain hello lost", m, VIDEO, (uint8_t[]){66, WARM, 5}, 3, 11);
+    check_rank("video: what opened a node goes before an untried own one", m, VIDEO, (uint8_t[]){5, WARM, 66, OOB}, 4, 11);
     uint8_t key[DSY_USER_MAX];
     memset(key, DSY_ORDER_BELOW, sizeof key);
     dsymem_set_order(m, key);
@@ -3110,7 +3182,7 @@ static void neighbours_are_warned_for_a_day(void) {
     check("within the day it is last", TCP_SLOTS - 1, place_of(v, n, 0));
     feed(m, "b.x.com", 4, 1, 30, 1000 + DSYMEM_TTL_S);
     n = dsymem_sweep(m, DSY_TCP, "c.x.com", DSY_MEM_MAX - 1, v, DSY_MEM_MAX, 1001 + DSYMEM_TTL_S);
-    check("after the day it is first", 0, place_of(v, n, 0));
+    check("after the day it follows what opened a neighbour", 1, place_of(v, n, 0));
     dsymem_free(m);
 }
 
@@ -3563,7 +3635,11 @@ int main(void) {
     an_order_puts_own_strategies_above_and_below_the_built_ins();
     a_placed_strategy_keeps_its_place_after_results_elsewhere();
     what_is_known_of_a_name_wins_over_the_order();
-    a_parent_with_proof_wins_over_the_order();
+    what_opened_a_neighbour_wins_over_the_order();
+    what_opened_one_name_leads_on_its_neighbours();
+    the_plain_hello_does_not_lead_on_neighbours();
+    the_learner_and_quic_start_with_what_opened_a_neighbour();
+    wins_on_video_nodes_say_nothing_about_other_sites();
     the_warm_up_follows_the_own_ones_above();
     the_learner_sweeps_in_the_same_order();
     own_quic_strategies_take_the_same_order();

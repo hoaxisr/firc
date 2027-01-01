@@ -193,6 +193,11 @@ struct keys {
     int n;
     char hostkey[HOSTKEY_MAX];
     bool video;
+    char apex[SNI_MAX + 1];
+};
+
+struct near {
+    const struct entry *e[2];
 };
 
 static const char *proto_prefix(enum dsy_proto p) {
@@ -212,7 +217,9 @@ static void build_keys(struct dsy_mem *m, enum dsy_proto p, const char *host, st
     ks->n = 0;
     ks->video = p == DSY_TCP && dsy_is_video(host);
     snprintf(ks->k[ks->n++], KEY_MAX, "%shost:%s|route:%s", pre, host, m->token);
-    if (firc_regdomain(host, par, sizeof par) && strcmp(par, host) != 0)
+    if (!firc_regdomain(host, par, sizeof par)) par[0] = 0;
+    snprintf(ks->apex, sizeof ks->apex, "%s", par);
+    if (par[0] && strcmp(par, host) != 0)
         snprintf(ks->k[ks->n++], KEY_MAX, "%sparent:%s|route:%s", pre, par, m->token);
     snprintf(ks->k[ks->n++], KEY_MAX, "%sglobal|route:%s", pre, m->token);
     snprintf(ks->hostkey, sizeof ks->hostkey, "host:%s", host);
@@ -386,6 +393,7 @@ static void record(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t
     build_keys(m, p, host, &ks);
     if (!success && levels > 1 && !has_win(find(m, ks.k[0], fnv(ks.k[0])), now_s, top)) levels = 1;
     if (levels < ks.n) ks.n = levels;
+    else if (ks.video) ks.n--;
     own_seen(m, id, now_s);
     if (id >= OWN_FIRST) m->unplayable[id - OWN_FIRST] = 0;
     struct entry *known = find(m, ks.k[0], fnv(ks.k[0]));
@@ -564,7 +572,7 @@ int dsymem_peek(struct dsy_mem *m, enum dsy_proto p, const char *sni, uint8_t id
     return 0;
 }
 
-enum { TIER_WON, TIER_PLAIN, TIER_UNTRIED_OWN, TIER_REST, TIER_BELOW, TIER_FROZEN, TIER_LOST };
+enum { TIER_WON, TIER_NEAR, TIER_PLAIN, TIER_UNTRIED_OWN, TIER_REST, TIER_BELOW, TIER_FROZEN, TIER_LOST };
 
 static int in_turn(int i, int last) { return i == 1 ? last : i > 1 && i <= last ? i - 1 : i; }
 
@@ -582,6 +590,34 @@ static int known_win(struct dsy_mem *m, const struct keys *ks, int id, uint64_t 
     return sl && sl->s > 0 && level < ks->n - 1;
 }
 
+static double host_score(const struct slot *sl) {
+    return ((double)sl->s + 1.0) / ((double)sl->n + 2.0) - sl->ewma / 1e7;
+}
+
+static struct near near_of(struct dsy_mem *m, enum dsy_proto p, const struct keys *ks, uint64_t now_s) {
+    struct near near = {{NULL, NULL}};
+    for (int i = 0; ks->apex[0] && i < 2; i++) {
+        char key[KEY_MAX];
+        snprintf(key, sizeof key, "%s%s:%s|route:%s", proto_prefix(p), i ? "host" : "parent", ks->apex, m->token);
+        const struct entry *e = strcmp(key, ks->k[0]) != 0 ? find(m, key, fnv(key)) : NULL;
+        if (e && !expired(e, now_s)) near.e[i] = e;
+    }
+    return near;
+}
+
+static double near_score(const struct dsy_mem *m, const struct keys *ks, const struct near *near, const struct entry *he,
+                         int id, uint64_t now_s) {
+    double best = 0;
+    if ((id == 0 && !ks->video) || below(m, id) || (he && he->slot[id].n > 0)) return 0;
+    for (int i = 0; i < 2; i++) {
+        const struct slot *sl = near->e[i] ? &near->e[i]->slot[id] : NULL;
+        if (!sl) continue;
+        if (frozen(sl, now_s)) return 0;
+        if (sl->s > 0 && host_score(sl) > best) best = host_score(sl);
+    }
+    return best;
+}
+
 static int placed_tier(int tier) { return tier == TIER_UNTRIED_OWN || tier == TIER_BELOW; }
 
 static int ranks_after(const struct dsy_mem *m, int ordered, const uint8_t *tier, const double *w, int a, int b) {
@@ -591,8 +627,8 @@ static int ranks_after(const struct dsy_mem *m, int ordered, const uint8_t *tier
 }
 
 static int ordered_tier(struct dsy_mem *m, const struct keys *ks, int id, uint64_t now_s) {
-    if (known_win(m, ks, id, now_s)) return TIER_WON;
     if (id == 0) return TIER_PLAIN;
+    if (known_win(m, ks, id, now_s)) return TIER_WON;
     if (id < OWN_FIRST) return TIER_REST;
     return below(m, id) ? TIER_BELOW : TIER_UNTRIED_OWN;
 }
@@ -605,34 +641,13 @@ static void lift(uint8_t *all, int n, int id, int to) {
     all[to] = (uint8_t)id;
 }
 
-static double host_score(const struct slot *sl) {
-    return ((double)sl->s + 1.0) / ((double)sl->n + 2.0) - sl->ewma / 1e7;
-}
-
-static int other_nodes_first(struct dsy_mem *m, const struct keys *ks, const struct entry *he, const uint8_t *tier,
-                             uint8_t *all, int n, int to, uint64_t now_s) {
-    const struct entry *e = ks->n == LEVELS ? find(m, ks->k[1], fnv(ks->k[1])) : NULL;
-    for (int best = 0; e && !expired(e, now_s) && best >= 0;) {
-        best = -1;
-        for (int i = to; i < n; i++) {
-            const struct slot *sl = &e->slot[all[i]];
-            if (sl->s == 0 || tier[all[i]] == TIER_FROZEN || tier[all[i]] == TIER_BELOW) continue;
-            if (he && he->slot[all[i]].n > 0) continue;
-            if (best < 0 || host_score(sl) > host_score(&e->slot[best])) best = all[i];
-        }
-        if (best >= 0) lift(all, n, best, to++);
-    }
-    return to;
-}
-
 static void video_first(struct dsy_mem *m, const struct keys *ks, const struct entry *he, const uint8_t *tier, int own,
                         uint8_t *all, int n, uint64_t now_s) {
     static const uint8_t early[] = {CUT_SLOT, ZEROS_SLOT};
     int won = 0, above = 1, placed = 0;
-    while (won < n && (all[won] == WARM_SLOT || known_win(m, ks, all[won], now_s))) won++;
+    while (won < n && (all[won] == WARM_SLOT || tier[all[won]] == TIER_NEAR || known_win(m, ks, all[won], now_s))) won++;
     for (int i = 0; i < n; i++)
         if (tier[all[i]] == TIER_UNTRIED_OWN) above = i + 1, placed = 1;
-    if (!placed) won = other_nodes_first(m, ks, he, tier, all, n, won, now_s);
     for (size_t i = 0; !placed && i < sizeof early; i++)
         if (tier[early[i]] != TIER_FROZEN && !(he && he->slot[early[i]].n > 0)) lift(all, n, early[i], won);
     if (tier[WARM_SLOT] != TIER_FROZEN && !(he && he->slot[WARM_SLOT].n > 0)) lift(all, n, WARM_SLOT, own ? 1 : above);
@@ -644,9 +659,11 @@ static int rank_locked(struct dsy_mem *m, enum dsy_proto p, const struct keys *k
     int own = 0, ordered = ks && m->ordered;
     if (ks) thaw(find(m, ks->k[0], fnv(ks->k[0])), now_s);
     const struct entry *he = ks ? host_entry(m, ks, now_s) : NULL;
+    const struct near near = ks ? near_of(m, p, ks, now_s) : (struct near){{NULL, NULL}};
     for (int id = 0; id <= top; id++) {
         w[id] = !ks ? 0.5 : warms_unproved(m, ks, id, now_s) ? -1 : weight(m, ks, id, now_s);
         tier[id] = TIER_REST;
+        double score;
         int won = he && he->slot[id].s > 0;
         if (ks && !won && ((he && frozen(&he->slot[id], now_s)) || frozen_nearby(m, ks, id, now_s))) {
             tier[id] = TIER_FROZEN;
@@ -654,6 +671,9 @@ static int rank_locked(struct dsy_mem *m, enum dsy_proto p, const struct keys *k
             tier[id] = TIER_LOST;
         } else if (won && strcmp(he->slot[id].reason, "ok") == 0) {
             tier[id] = TIER_WON;
+        } else if (ks && (score = near_score(m, ks, &near, he, id, now_s)) > 0) {
+            tier[id] = TIER_NEAR;
+            w[id] = id ? score : 0;
         } else if (ordered) {
             tier[id] = (uint8_t)ordered_tier(m, ks, id, now_s);
         } else if (ks && dsystrat_has(p, id) && own_untried(m, ks, id, now_s)) {
@@ -768,12 +788,13 @@ int dsymem_sweep(struct dsy_mem *m, enum dsy_proto p, const char *sni, int ncat,
     struct keys ks;
     uint8_t ranked[DSY_MEM_MAX], all[DSY_MEM_MAX];
     struct slot sl[DSY_MEM_MAX];
-    uint8_t here[DSY_MEM_MAX], near[DSY_MEM_MAX];
+    uint8_t here[DSY_MEM_MAX], near[DSY_MEM_MAX], opened[DSY_MEM_MAX];
     int lead = -1, demoted = -1, nfrozen = 0;
     pthread_mutex_lock(&m->mu);
     build_keys(m, p, host, &ks);
     int nr = rank_locked(m, p, &ks, ranked, top, now_s);
     const struct entry *e = host_entry(m, &ks, now_s);
+    const struct near around = near_of(m, p, &ks, now_s);
     if (e) {
         memcpy(sl, e->slot, sizeof sl);
         if (e->last_loser) {
@@ -789,6 +810,7 @@ int dsymem_sweep(struct dsy_mem *m, enum dsy_proto p, const char *sni, int ncat,
         here[id] = (uint8_t)frozen(&sl[id], now_s);
         nfrozen += here[id];
         near[id] = (uint8_t)frozen_nearby(m, &ks, id, now_s);
+        opened[id] = near_score(m, &ks, &around, e, id, now_s) > 0;
     }
     pthread_mutex_unlock(&m->mu);
     int won_only = nfrozen >= DSYMEM_FROZEN_MAX;
@@ -809,6 +831,11 @@ int dsymem_sweep(struct dsy_mem *m, enum dsy_proto p, const char *sni, int ncat,
         }
         all[j] = (uint8_t)id;
         placed[id] = 1;
+    }
+    for (int i = 0; i < nr; i++) {
+        if (!opened[ranked[i]]) continue;
+        all[n++] = ranked[i];
+        placed[ranked[i]] = 1;
     }
     if (!placed[0] && !near[0] && demoted != 0 && !(sl[0].n > 0 && sl[0].s == 0)) {
         all[n++] = 0;
