@@ -24,6 +24,7 @@ struct hy2c_cfg {
     struct qc_cfg qc;
     const char *auth;
     const char *obfs_password;
+    uint16_t gecko_min, gecko_max;
     uint64_t rx_bps;
     uint64_t up_bps;
     int cc;
@@ -80,7 +81,7 @@ int  hy2c_udp_send(struct hy2c *c, uint32_t session, const char *host, uint16_t 
 void hy2c_udp_end(struct hy2c *c, uint32_t session);
 
 #ifdef QC_WITH_SERVER
-struct hy2c_probe { uint64_t steps, ops, rasm_bytes, rasm_peak, drain_n, left_n; };
+struct hy2c_probe { uint64_t steps, ops, rasm_bytes, rasm_peak, drain_n, left_n, gecko_open; };
 void hy2c_probe_get(const struct hy2c *c, struct hy2c_probe *p);
 void hy2c_udp_next_set(struct hy2c *c, uint32_t id);
 size_t hy2c_tcp_unsent(const struct hy2c *c, int64_t sid);

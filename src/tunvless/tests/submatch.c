@@ -1706,7 +1706,19 @@ static void t_hy2_all(void) {
         { "hysteria2://h.example:443/?sni=s", "auth is empty" },
         { "hysteria2://@h.example:443/?sni=s", "auth is empty" },
         { "hysteria2://h.example:443/?sni=s#a@b", "auth is empty" },
-        { "hysteria2://pw@h.example:443/?sni=s&obfs=gecko&obfs-password=secret12", "obfs gecko is not supported" },
+        { "hysteria2://pw@h.example:443/?sni=s&obfs=iguana&obfs-password=secret12", "obfs iguana is not supported" },
+        { "hysteria2://pw@h.example:443/?sni=s&obfs=gecko", "obfs-password missing" },
+        { "hysteria2://pw@h.example:443/?sni=s&obfs=gecko&obfs-password=abc", "obfs-password shorter than 4 bytes" },
+        { "hysteria2://pw@h.example:443/?sni=s&obfs=gecko&obfs-password=abcd&obfs-min-packet-size=901&obfs-max-packet-size=900",
+          "gecko: invalid min/max packet size" },
+        { "hysteria2://pw@h.example:443/?sni=s&obfs=gecko&obfs-password=abcd&obfs-min-packet-size=1201",
+          "gecko: invalid min/max packet size" },
+        { "hysteria2://pw@h.example:443/?sni=s&obfs=gecko&obfs-password=abcd&obfs-max-packet-size=2049",
+          "gecko: invalid min/max packet size" },
+        { "hysteria2://pw@h.example:443/?sni=s&obfs=gecko&obfs-password=abcd&obfs-min-packet-size=-5",
+          "gecko: invalid min/max packet size" },
+        { "hysteria2://pw@h.example:443/?sni=s&obfs=gecko&obfs-password=abcd&obfs-max-packet-size=9x",
+          "gecko: invalid min/max packet size" },
         { "hysteria2://pw@h.example:443/?sni=s&obfs=salamander&obfs-password=abc",
           "obfs-password shorter than 4 bytes" },
         { "hysteria2://pw@h.example:443/?sni=s&obfs-password=abc", "obfs-password shorter than 4 bytes" },
@@ -1872,6 +1884,50 @@ static void hs_usable(const char *what, const char *text) {
     check(what, "(none)", hs_reason(&st));
 }
 
+static void every_form_of_gecko_gives_its_sizes(void) {
+    static const struct { const char *name, *text, *obfs; unsigned lo, hi; } c[] = {
+        { "a link with obfs=gecko", "hysteria2://pw@h.example:443/?sni=s&obfs=gecko&obfs-password=obfs1234#x\n", "gecko", 512, 1200 },
+        { "a link with sizes", "hysteria2://pw@h.example:443/?sni=s&obfs=gecko&obfs-password=obfs1234"
+          "&obfs-min-packet-size=100&obfs-max-packet-size=900#x\n", "gecko", 100, 900 },
+        { "a link with the least size only", "hysteria2://pw@h.example:443/?sni=s&obfs=gecko&obfs-password=obfs1234"
+          "&obfs-min-packet-size=1200#x\n", "gecko", 1200, 1200 },
+        { "a salamander link with sizes", "hysteria2://pw@h.example:443/?sni=s&obfs=salamander&obfs-password=obfs1234"
+          "&obfs-min-packet-size=100&obfs-max-packet-size=900#x\n", "salamander", 0, 0 },
+        { "a link whose fm has packetSize", "hysteria2://pw@h.example:443/?sni=s&fm=%7B%22udp%22%3A%5B%7B%22type%22%3A%22salamander%22"
+          "%2C%22settings%22%3A%7B%22password%22%3A%22obfs1234%22%2C%22packetSize%22%3A%22100-900%22%7D%7D%5D%7D#x\n", "gecko", 100, 900 },
+        { "xray packetSize 100-900", HXOK(SAL(",\"packetSize\":\"100-900\"")), "gecko", 100, 900 },
+        { "xray packetSize 900-100", HXOK(SAL(",\"packetSize\":\"900-100\"")), "gecko", 100, 900 },
+        { "xray packetSize 700", HXOK(SAL(",\"packetSize\":700")), "gecko", 700, 700 },
+        { "xray packetSize 1-2048", HXOK(SAL(",\"packetSize\":\"1-2048\"")), "gecko", 1, 2048 },
+        { "xray packetSize 0", HXOK(SAL(",\"packetSize\":0")), "salamander", 0, 0 },
+        { "xray packetSize empty", HXOK(SAL(",\"packetSize\":\"\"")), "salamander", 0, 0 },
+        { "sing-box gecko", SBO(",\"obfs\":{\"type\":\"gecko\",\"password\":\"obfs1234\"}"), "gecko", 512, 1200 },
+        { "sing-box gecko with sizes", SBO(",\"obfs\":{\"type\":\"gecko\",\"password\":\"obfs1234\",\"min_packet_size\":100,"
+          "\"max_packet_size\":900}"), "gecko", 100, 900 },
+        { "sing-box gecko with a zero", SBO(",\"obfs\":{\"type\":\"gecko\",\"password\":\"obfs1234\",\"min_packet_size\":0,"
+          "\"max_packet_size\":2048}"), "gecko", 512, 2048 },
+        { "clash gecko", CLO("    obfs: gecko\n    obfs-password: obfs1234\n"), "gecko", 512, 1200 },
+        { "clash gecko with sizes", CLO("    obfs: gecko\n    obfs-password: obfs1234\n    obfs-min-packet-size: 100\n"
+          "    obfs-max-packet-size: 900\n"), "gecko", 100, 900 },
+    };
+    vless_set_insecure(0);
+    for (size_t i = 0; i < sizeof c / sizeof *c; i++) {
+        struct vless_node nodes[4];
+        struct vless_sub_stats st;
+        char w[128];
+        snprintf(w, sizeof w, "gecko: %s: usable", c[i].name);
+        check_n(w, 1, (long)hs_parse(c[i].text, nodes, &st));
+        check(w, "(none)", hs_reason(&st));
+        snprintf(w, sizeof w, "gecko: %s: obfs", c[i].name);
+        check(w, c[i].obfs, nodes[0].obfs);
+        check(w, "obfs1234", hs_s(nodes[0].obfs_pw));
+        snprintf(w, sizeof w, "gecko: %s: least", c[i].name);
+        check_n(w, c[i].lo, nodes[0].gecko_min);
+        snprintf(w, sizeof w, "gecko: %s: most", c[i].name);
+        check_n(w, c[i].hi, nodes[0].gecko_max);
+    }
+}
+
 static void t_hy2_xray(void) {
     struct vless_node nodes[4];
     struct vless_sub_stats st;
@@ -1926,9 +1982,11 @@ static void t_hy2_xray(void) {
         { HXOK("{\"udp\":{\"type\":\"salamander\"}}"), "finalmask udp is not a list" },
         { HXOK("{\"udp\":[5]}"), "finalmask udp mask is not an object" },
         { HXOK("{\"quicParams\":\"x\"}"), "finalmask quicParams is not an object" },
-        { HXOK(SAL(",\"packetSize\":\"512-1200\"")), "salamander packetSize is not supported" },
-        { HXOK(SAL(",\"packetSize\":1200")), "salamander packetSize is not supported" },
-        { HXOK(SAL(",\"packetSize\":{}")), "salamander packetSize is not supported" },
+        { HXOK(SAL(",\"packetSize\":\"100-2049\"")), "gecko: invalid min/max packet size" },
+        { HXOK(SAL(",\"packetSize\":\"0-900\"")), "gecko: invalid min/max packet size" },
+        { HXOK(SAL(",\"packetSize\":\"-5-900\"")), "gecko: invalid min/max packet size" },
+        { HXOK(SAL(",\"packetSize\":{}")), "gecko: invalid min/max packet size" },
+        { HXOK("{\"udp\":[{\"type\":\"salamander\",\"settings\":{\"packetSize\":\"100-900\"}}]}"), "obfs-password missing" },
         { HXOK("{\"udp\":[{\"type\":\"salamander\",\"settings\":{\"password\":\"obfs1234\"}},"
                "{\"type\":\"salamander\",\"settings\":{\"password\":\"obfs5678\"}}]}"),
           "finalmask udp salamander twice is not supported" },
@@ -2161,7 +2219,11 @@ static void t_hy2_singbox(void) {
         { ",\"up_mbps\":12.5,\"down_mbps\":{}", "", 0, 0, 0, 0, NULL },
         { ",\"server_ports\":[\"x\"]", "", 0, 0, 0, 0, "server_ports: not a port list" },
         { ",\"server_ports\":[{}]", "", 0, 0, 0, 0, "server_ports: not a port list" },
-        { ",\"obfs\":{\"type\":\"gecko\",\"password\":\"obfs1234\"}", "", 0, 0, 0, 0, "obfs gecko is not supported" },
+        { ",\"obfs\":{\"type\":\"iguana\",\"password\":\"obfs1234\"}", "", 0, 0, 0, 0, "obfs iguana is not supported" },
+        { ",\"obfs\":{\"type\":\"gecko\"}", "", 0, 0, 0, 0, "obfs-password missing" },
+        { ",\"obfs\":{\"type\":\"gecko\",\"password\":\"obfs1234\",\"min_packet_size\":-1}", "", 0, 0, 0, 0, "gecko: invalid min/max packet size" },
+        { ",\"obfs\":{\"type\":\"gecko\",\"password\":\"obfs1234\",\"min_packet_size\":1201}", "", 0, 0, 0, 0, "gecko: invalid min/max packet size" },
+        { ",\"obfs\":{\"type\":\"gecko\",\"password\":\"obfs1234\",\"max_packet_size\":{}}", "", 0, 0, 0, 0, "gecko: invalid min/max packet size" },
         { ",\"obfs\":{\"type\":\"salamander\"}", "", 0, 0, 0, 0, "obfs-password missing" },
         { ",\"tls\":{\"enabled\":false,\"server_name\":\"s.example\"}", "", 0, 0, 0, 0, "hysteria2 needs tls" },
         { ",\"tls\":{\"server_name\":\"s.example\"}", "", 0, 0, 0, 0, "hysteria2 needs tls" },
@@ -2284,7 +2346,10 @@ static void t_hy2_clash(void) {
         { "    ports: x-y\n", "", 443, 0, 0, "ports: not a port list" },
         { "    ports: 0\n", "", 443, 0, 0, "ports: not a port list" },
         { "    fingerprint: chrome\n", "", 443, 0, 0, "pinSHA256: not a hex SHA-256" },
-        { "    obfs: gecko\n    obfs-password: obfs1234\n", "", 443, 0, 0, "obfs gecko is not supported" },
+        { "    obfs: iguana\n    obfs-password: obfs1234\n", "", 443, 0, 0, "obfs iguana is not supported" },
+        { "    obfs: gecko\n", "", 443, 0, 0, "obfs-password missing" },
+        { "    obfs: gecko\n    obfs-password: obfs1234\n    obfs-max-packet-size: 2049\n", "", 443, 0, 0,
+          "gecko: invalid min/max packet size" },
         { "    obfs: salamander\n", "", 443, 0, 0, "obfs-password missing" },
         { "    ech-opts:\n      enable: true\n      config: AEX+DQBBNwAgACANG785NbYxf2vAoHiUugO7PDLchnWNz2f+95epg2DJewAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA=\n",
           "", 443, 0, 0, "ech is not supported for hysteria2" },
@@ -2820,6 +2885,7 @@ static void t_legacy_udphop(void) {
 static void t_hy2_sub_all(void) {
     t_hy2_link_secret_bound();
     t_hy2_secrets_up_to_the_node_cap();
+    every_form_of_gecko_gives_its_sizes();
     t_hy2_xray();
     t_hy2_singbox();
     t_hy2_clash();

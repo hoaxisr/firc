@@ -16,6 +16,7 @@ struct opt {
     uint16_t port;
     const char *sni, *auth, *obfs, *ca;
     uint8_t pin[32];
+    unsigned long gecko_min, gecko_max;
     int has_pin, insecure, chacha, aes, no_batch, disable_gso;
     unsigned bbr_profile;
     uint32_t mark;
@@ -27,7 +28,7 @@ struct opt {
 
 static int usage(void) {
     fprintf(stderr,
-            "usage: hy2probe --server <ip>:<port> --sni <name> --auth <pw> [--obfs <pw>]\n"
+            "usage: hy2probe --server <ip>:<port> --sni <name> --auth <pw> [--obfs <pw> [--gecko <min>-<max>]]\n"
             "                [--pin <hex> | --insecure | --ca <pem>] [--chacha | --aes] [--no-batch] [-m <mark>]\n"
             "                [--disable-gso] [--bbr-profile standard|conservative|aggressive] [--deadline <seconds>] <mode>\n"
             "  --no-batch       no UDP GSO/GRO\n"
@@ -112,7 +113,13 @@ static int parse(int argc, char **argv, struct opt *o) {
         } else if (!strcmp(a, "--sni")) o->sni = v;
         else if (!strcmp(a, "--auth")) o->auth = v;
         else if (!strcmp(a, "--obfs")) o->obfs = v;
-        else if (!strcmp(a, "--ca")) { o->ca = v; verify++; }
+        else if (!strcmp(a, "--gecko")) {
+            char *e;
+            o->gecko_min = strtoul(v, &e, 10);
+            if (*e != '-' || num(e + 1, &o->gecko_max) != 0 || !o->gecko_min || o->gecko_max < o->gecko_min ||
+                o->gecko_max > 2048)
+                return -1;
+        } else if (!strcmp(a, "--ca")) { o->ca = v; verify++; }
         else if (!strcmp(a, "--pin")) {
             if (hexpin(v, o->pin) != 0) return -1;
             o->has_pin = 1;
@@ -130,7 +137,7 @@ static int parse(int argc, char **argv, struct opt *o) {
             if (num(v, &o->deadline) != 0 || !o->deadline || o->deadline > 86400) return -1;
         } else return -1;
     }
-    if (!srv || !o->sni || !o->auth || verify > 1 || (o->chacha && o->aes) || i >= argc) return -1;
+    if (!srv || !o->sni || !o->auth || verify > 1 || (o->chacha && o->aes) || (o->gecko_max && !o->obfs) || i >= argc) return -1;
     o->mode = argv[i++];
     int left = argc - i;
     if (!strcmp(o->mode, "auth")) return left == 0 ? 0 : -1;
@@ -507,6 +514,8 @@ int main(int argc, char **argv) {
     cc.qc.prepare = tr_sock_prepare;
     cc.auth = o.auth;
     cc.obfs_password = o.obfs;
+    cc.gecko_min = (uint16_t)o.gecko_min;
+    cc.gecko_max = (uint16_t)o.gecko_max;
 
     static struct app a;
     a.o = &o;

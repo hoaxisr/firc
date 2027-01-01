@@ -224,8 +224,9 @@ most 32 ranges) to hop over; without it 443. `type` and `security` are ignored.
 | `insecure`, `allowInsecure` | `1`, `true`, `yes` | off | unusable without `--insecure` |
 | `pinSHA256`, `pcs` | certificate pins | | 8 |
 | `vcn` | one name to verify the certificate by | | a list: unusable |
-| `obfs` | `salamander` | none | another value: unusable |
-| `obfs-password` | the Salamander password | | 4 to 510 bytes, else unusable (even without `obfs`); required with `obfs` |
+| `obfs` | `salamander`, `gecko` | none | another value: unusable |
+| `obfs-password` | the password of the obfuscation | | 4 to 510 bytes, else unusable (even without `obfs`); required with `obfs` |
+| `obfs-min-packet-size`, `obfs-max-packet-size` | with `obfs=gecko`: the size of a handshake datagram, bytes | 512, 1200 | 1 to 2048, the least not above the largest, else unusable; other clients may not read them |
 | `upmbps`, `downmbps` | bandwidth to announce, Mbit/s | 0 (none) | 0 to 100000 |
 | `mport` | more ports or ranges, added to PORTS | | |
 | `hop` | seconds between hops, `N` or `A-B` (reversed is swapped) | 30; `0` or empty: 30 | below 5: unusable |

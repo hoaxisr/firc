@@ -946,8 +946,14 @@ static void hx_salamander(struct sj *j, struct hx *h) {
         else sj_skip(j);
     }
     unsigned long a = 0, b = 0;
-    if (ps[0] && (!hx_range(ps, &a, &b) || a || b)) hy2_in_fail(&h->in, "salamander packetSize is not supported");
-    snprintf(h->in.obfs, sizeof h->in.obfs, "salamander");
+    int bad = ps[0] && !hx_range(ps, &a, &b);
+    if (a > b) { unsigned long t = a; a = b; b = t; }
+    if (bad || (b && !a) || b > HY2_GECKO_TOP) hy2_in_fail(&h->in, HY2_GECKO_BAD);
+    else {
+        h->in.gecko_min = (uint16_t)a;
+        h->in.gecko_max = (uint16_t)b;
+    }
+    snprintf(h->in.obfs, sizeof h->in.obfs, b ? "gecko" : "salamander");
     hy2_in_secret(&h->in, h->in.obfs_pw, pw, strlen(pw), nul);
 }
 
@@ -1617,6 +1623,11 @@ static void sb_server_ports(struct sj *j, struct hy2_in *h) {
     hy2_in_ports(h, spec, o, "server_ports");
 }
 
+static uint16_t sb_gecko(struct sj *j) {
+    char v[24];
+    return hx_tok(j, v, sizeof v) ? UINT16_MAX : hy2_gecko_size(v, strlen(v));
+}
+
 static void sb_obfs(struct sj *j, struct hy2_in *h) {
     sj_ws(j);
     if (!strncmp(j->p, "null", 4)) { j->p += 4; return; }
@@ -1629,7 +1640,9 @@ static void sb_obfs(struct sj *j, struct hy2_in *h) {
             nul = 0;
             if (hx_str(j, pw, sizeof pw, &nul)) pw[0] = '\0';
             hy2_in_secret(h, h->obfs_pw, pw, strlen(pw), nul);
-        } else sj_skip(j);
+        } else if (!strcmp(k, "min_packet_size")) h->gecko_min = sb_gecko(j);
+        else if (!strcmp(k, "max_packet_size")) h->gecko_max = sb_gecko(j);
+        else sj_skip(j);
     }
     if (!h->obfs_pw[0]) hy2_in_fail(h, "obfs-password missing");
     else if (!h->obfs[0]) hy2_in_fail(h, "obfs type is missing");
@@ -2226,6 +2239,8 @@ static int clash_hy2(const struct yflat *f, struct vless_node *n) {
     clash_secret(f, &h, h.auth, "password");
     if ((v = yf_get(f, "obfs"))) snprintf(h.obfs, sizeof h.obfs, "%s", v);
     clash_secret(f, &h, h.obfs_pw, "obfs-password");
+    if ((v = yf_get(f, "obfs-min-packet-size"))) h.gecko_min = hy2_gecko_size(v, strlen(v));
+    if ((v = yf_get(f, "obfs-max-packet-size"))) h.gecko_max = hy2_gecko_size(v, strlen(v));
     if ((v = yf_get(f, "up"))) h.up_mbps = clash_rate(v);
     if ((v = yf_get(f, "down"))) h.down_mbps = clash_rate(v);
     if ((v = yf_get(f, "ports"))) {

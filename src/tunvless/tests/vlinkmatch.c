@@ -392,6 +392,7 @@ static const char *hy2_diff(const struct vless_node *n, const struct vless_node 
     if (strcmp(n->sni, m->sni)) return "sni";
     if (strcmp(n->obfs, m->obfs)) return "obfs";
     if (!same_ptr(n->obfs_pw, m->obfs_pw)) return "obfs_pw";
+    if (n->gecko_min != m->gecko_min || n->gecko_max != m->gecko_max) return "gecko sizes";
     if (!same_ptr(n->pcs, m->pcs)) return "pcs";
     if (!same_ptr(n->vcn, m->vcn)) return "vcn";
     if (n->allow_insecure != m->allow_insecure) return "allow_insecure";
@@ -443,6 +444,8 @@ static void t_hy2_links(void) {
         "hysteria2://pw@[2001:db8::1]:8443/?sni=s",
         "hysteria2://pw@[2001:db8::1]:443,5000-6000/?sni=s",
         "hysteria2://pw@h.example/?sni=s&hop=7&upmbps=1&downmbps=2&qp=%7B%22a%22%3A%5B1%2C2%5D%7D#%D0%A3%D0%B7%D0%B5%D0%BB",
+        "hysteria2://pw@h.example/?sni=s&obfs=gecko&obfs-password=secret12",
+        "hysteria2://pw@h.example/?sni=s&obfs=gecko&obfs-password=secret12&obfs-min-packet-size=100&obfs-max-packet-size=900",
         "hysteria2://%D0%BF%D0%B0%D1%80@h.example/?sni=s&insecure=1",
     };
     for (size_t i = 0; i < sizeof v / sizeof *v; i++) {
@@ -533,6 +536,26 @@ static void hop_link_row(const char *url, unsigned want_mode, const char *want_l
     const char *why = hy2_diff(&n, &m);
     snprintf(w, sizeof w, "hop_mode_round_trips: %s: same node", url);
     check_str(w, "ok", why ? why : "ok");
+}
+
+static void a_gecko_node_writes_the_sizes_only_when_they_are_its_own(void) {
+    static const struct { const char *name, *tail, *want; } c[] = {
+        { "defaults", "", "" },
+        { "defaults spelled out", "&obfs-min-packet-size=512&obfs-max-packet-size=1200", "" },
+        { "a least size", "&obfs-min-packet-size=100", "&obfs-min-packet-size=100&obfs-max-packet-size=1200" },
+        { "a largest size", "&obfs-max-packet-size=900", "&obfs-min-packet-size=512&obfs-max-packet-size=900" },
+        { "from finalmask", "&fm=%7B%22udp%22%3A%5B%7B%22type%22%3A%22salamander%22%2C%22settings%22%3A%7B%22password%22%3A%22secret12%22"
+          "%2C%22packetSize%22%3A700%7D%7D%5D%7D", "&obfs-min-packet-size=700&obfs-max-packet-size=700" },
+    };
+    for (size_t i = 0; i < sizeof c / sizeof *c; i++) {
+        char url[512], want[512], buf[512], w[96];
+        struct vless_node n;
+        snprintf(url, sizeof url, "hysteria2://pw@h.example:443?sni=s&obfs=gecko&obfs-password=secret12%s", c[i].tail);
+        snprintf(want, sizeof want, "hysteria2://pw@h.example:443?sni=s&obfs=gecko&obfs-password=secret12%s", c[i].want);
+        snprintf(w, sizeof w, "a gecko link with %s", c[i].name);
+        check(w, 0, vless_parse_url(url, &n));
+        check_str(w, want, vless_node_link(&n, buf, sizeof buf) ? buf : "(none)");
+    }
 }
 
 static void t_hy2_fm_link(void) {
@@ -1514,6 +1537,7 @@ int main(void) {
 
     t_fm_roundtrip();
     t_hy2_links();
+    a_gecko_node_writes_the_sizes_only_when_they_are_its_own();
     t_hy2_fm_link();
     t_hop_mode_round_trips();
 

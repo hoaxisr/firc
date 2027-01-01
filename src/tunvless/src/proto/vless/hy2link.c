@@ -121,6 +121,13 @@ unsigned long hy2_digits(const char *v, size_t vlen, unsigned long max) {
     return num(&p, v + vlen, max, &x) && p == v + vlen ? x : 0;
 }
 
+uint16_t hy2_gecko_size(const char *v, size_t n) {
+    unsigned long x = 0;
+    const char *p = v;
+    if (!n) return 0;
+    return num(&p, v + n, HY2_GECKO_TOP, &x) && p == v + n ? (uint16_t)x : UINT16_MAX;
+}
+
 static void note(struct vless_node *n, const char *why) {
     if (!n->skip_reason[0]) snprintf(n->skip_reason, sizeof n->skip_reason, "%s", why);
 }
@@ -146,6 +153,8 @@ static void hy2_fm(struct vless_node *n, const char *json) {
     if (in.obfs[0]) {
         snprintf(n->obfs, sizeof n->obfs, "%s", in.obfs);
         n->obfs_pw = in.obfs_pw[0] ? sl_intern(in.obfs_pw, strlen(in.obfs_pw)) : NULL;
+        n->gecko_min = in.gecko_min;
+        n->gecko_max = in.gecko_max;
     }
     if (in.hop_mode) {
         n->hop_mode = (uint8_t)(in.hop_mode | HY2_HOP_EXPLICIT);
@@ -176,6 +185,10 @@ static int hy2_own(struct vless_node *n, const char *k, size_t klen, const char 
         if (d && strlen(d) > HY2_SECRET_MAX) note(n, HY2_LONG);
         else n->obfs_pw = d ? sl_intern(d, strlen(d)) : SL_FULL;
         free(d);
+    } else if (klen == 20 && !strncmp(k, "obfs-min-packet-size", 20)) {
+        n->gecko_min = hy2_gecko_size(v, vlen);
+    } else if (klen == 20 && !strncmp(k, "obfs-max-packet-size", 20)) {
+        n->gecko_max = hy2_gecko_size(v, vlen);
     } else if (klen == 9 && !strncmp(k, "pinSHA256", 9)) {
         char *d = sl_param_dup(v, vlen);
         if (d) sl_add_pins(n, d, 0); else n->pcs = SL_BAD_PIN;
@@ -295,7 +308,8 @@ int hy2_node_usable(struct vless_node *n) {
     if (n->auth == SL_FULL || n->obfs_pw == SL_FULL || n->qp == SL_FULL || n->hop_ips == SL_FULL)
         return reject(n, "too many distinct keys");
     if (!n->auth || !n->auth[0]) return reject(n, "auth is empty");
-    if (n->obfs[0] && strcmp(n->obfs, "salamander")) {
+    int gecko = !strcmp(n->obfs, "gecko");
+    if (n->obfs[0] && !gecko && strcmp(n->obfs, "salamander")) {
         char x[sizeof n->obfs];
         size_t i = 0;
         for (; n->obfs[i]; i++) x[i] = (unsigned char)n->obfs[i] < 0x20 || n->obfs[i] == 0x7f ? '?' : n->obfs[i];
@@ -304,7 +318,13 @@ int hy2_node_usable(struct vless_node *n) {
         return 1;
     }
     if (n->obfs_pw && strlen(n->obfs_pw) < 4) return reject(n, "obfs-password shorter than 4 bytes");
-    if (!strcmp(n->obfs, "salamander") && !n->obfs_pw) return reject(n, "obfs-password missing");
+    if (n->obfs[0] && !n->obfs_pw) return reject(n, "obfs-password missing");
+    if (!gecko) n->gecko_min = n->gecko_max = 0;
+    else {
+        if (!n->gecko_min) n->gecko_min = HY2_GECKO_LEAST;
+        if (!n->gecko_max) n->gecko_max = HY2_GECKO_MOST;
+        if (n->gecko_min > n->gecko_max || n->gecko_max > HY2_GECKO_TOP) return reject(n, HY2_GECKO_BAD);
+    }
     if (n->pcs) {
         size_t pins = 1;
         for (const char *c = n->pcs; *c; c++) pins += *c == ',';
@@ -376,6 +396,8 @@ void hy2_apply(struct vless_node *n, const struct hy2_in *h) {
     if (h->auth[0]) n->auth = sl_intern(h->auth, strlen(h->auth));
     snprintf(n->obfs, sizeof n->obfs, "%s", h->obfs);
     if (h->obfs_pw[0]) n->obfs_pw = sl_intern(h->obfs_pw, strlen(h->obfs_pw));
+    n->gecko_min = h->gecko_min;
+    n->gecko_max = h->gecko_max;
     memcpy(n->ports, h->ports, sizeof n->ports);
     n->hop_from = h->hop_from;
     n->hop_to = h->hop_to;

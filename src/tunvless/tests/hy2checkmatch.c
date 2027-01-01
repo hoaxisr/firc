@@ -38,6 +38,7 @@ static uint64_t ms_now(void) {
 static uint64_t hp_ms(void) { return ms_now(); }
 
 #include "hy2peer.h"
+#include "hy2gecko.h"
 
 static unsigned g_tx = 1;
 static uint8_t g_pat[4096];
@@ -1049,10 +1050,32 @@ static size_t sal_rx(void *u, uint8_t *dst, const uint8_t *src, size_t n) {
     return hy2_salamander_unwrap(&((struct sal *)u)->s, dst, src, n);
 }
 
+struct gk {
+    struct hy2_salamander s;
+    struct hy2_gecko g;
+    size_t least, most;
+};
+
+static size_t gk_tx(void *u, uint8_t *dst, const uint8_t *src, size_t n) { return sal_tx(u, dst, src, n); }
+
+static size_t gk_cut(void *u, const uint8_t *src, size_t n, uint8_t *dst, size_t cap, size_t lens[QC_CUT_MAX]) {
+    struct gk *k = u;
+    return hy2_gecko_cut(&k->g, &k->s, src, n, dst, cap, lens);
+}
+
+static size_t gk_rx(void *u, uint8_t *dst, const uint8_t *src, size_t n) {
+    struct gk *k = u;
+    size_t m = hy2_salamander_unwrap(&k->s, dst, src, n);
+    if (!m || !(dst[0] & 0x80)) return m;
+    if (!k->least || n < k->least) k->least = n;
+    if (n > k->most) k->most = n;
+    return hy2_gecko_accept(&k->g.rx, 1, dst, m, dst, 65536);
+}
+
 static void node_fields_reach_the_session(void) {
     static struct sal ps;
     hy2_salamander_init(&ps.s, "obfs-pass");
-    struct qc_filter pf = { sal_tx, sal_rx, &ps, 8 };
+    struct qc_filter pf = { sal_tx, sal_rx, &ps, 8, NULL };
     g_srv_filter = &pf;
     uint16_t port = srv_start(&g_srv, "127.0.0.1", 0);
     g_srv_filter = NULL;
@@ -1065,6 +1088,27 @@ static void node_fields_reach_the_session(void) {
     printf("     why: %s\n", why);
     check("salamander node: the password reaches the session", 0, rc);
     srv_free(&g_srv);
+
+    static struct gk gs;
+    gs.s = ps.s;
+    gs.g.min = 512;
+    gs.g.max = 1200;
+    struct qc_filter gf = { gk_tx, gk_rx, &gs, 8, gk_cut };
+    g_srv_filter = &gf;
+    port = srv_start(&g_srv, "127.0.0.1", 0);
+    g_srv_filter = NULL;
+    node_make(&n, "127.0.0.1", port);
+    snprintf(n.obfs, sizeof n.obfs, "gecko");
+    n.obfs_pw = "obfs-pass";
+    n.gecko_min = 1000;
+    n.gecko_max = 1010;
+    why[0] = 0;
+    rc = hy2_probe_timed(&n, 6, why, sizeof why, NULL, NULL);
+    printf("     why: %s\n", why);
+    check("gecko node: the password reaches the session", 0, rc);
+    check("gecko node: and the sizes do", 1, gs.least >= 1000 && gs.most <= 1010);
+    srv_free(&g_srv);
+    hy2_gecko_clear(&gs.g.rx);
 
     port = srv_start(&g_srv, "127.0.0.1", 0);
     node_make(&n, "127.0.0.1", port);

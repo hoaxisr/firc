@@ -231,6 +231,8 @@ int hy2_nodecfg(const struct vless_node *n, unsigned addr_i, struct hy2_nodecfg 
     q->bbr_profile = qp.bbr_profile;
     if (qp.cc == HY2_CC_RENO) q->cc = QC_CC_RENO;
     out->c.auth = n->auth;
-    out->c.obfs_password = !strcmp(n->obfs, "salamander") ? n->obfs_pw : NULL;
+    out->c.obfs_password = n->obfs[0] ? n->obfs_pw : NULL;
+    out->c.gecko_min = n->gecko_min;
+    out->c.gecko_max = n->gecko_max;
     return q->tls ? count : QC_ENOMEM;
 }

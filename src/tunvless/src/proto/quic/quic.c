@@ -867,7 +867,36 @@ static void send_batch(struct qc *q, struct iovec *iov, size_t n) {
     }
 }
 
+static void sock_df(int fd, int family, int mode) {
+    if (family == AF_INET6) (void)setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &mode, sizeof mode);
+    else (void)setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &mode, sizeof mode);
+}
+
+static int cuts(const struct qc *q, const uint8_t *p) { return q->filter.tx_cut && (p[0] & 0x80); }
+
+static void send_cut(struct qc *q, const uint8_t *p, size_t n) {
+    uint8_t *o = q->ts->obuf;
+    size_t lens[QC_CUT_MAX], big = 0, cnt = q->filter.tx_cut(q->filter.user, p, n, o, QC_OBUF, lens);
+    struct iovec iov[QC_CUT_MAX];
+    for (size_t i = 0; i < cnt; i++) {
+        iov[i].iov_base = o;
+        iov[i].iov_len = lens[i];
+        o += lens[i];
+        if (lens[i] > big) big = lens[i];
+    }
+    int gso = q->gso_ok, v6 = q->remote.ss_family == AF_INET6;
+    q->gso_ok = 0;
+    if (big > QC_PROBE_LOW) sock_df(q->fd, q->remote.ss_family, v6 ? IPV6_PMTUDISC_WANT : IP_PMTUDISC_WANT);
+    send_batch(q, iov, cnt);
+    if (big > QC_PROBE_LOW) sock_df(q->fd, q->remote.ss_family, v6 ? IPV6_PMTUDISC_PROBE : IP_PMTUDISC_PROBE);
+    q->gso_ok = gso;
+}
+
 static void send_one(struct qc *q, const uint8_t *p, size_t n) {
+    if (cuts(q, p)) {
+        send_cut(q, p, n);
+        return;
+    }
     if (q->filter.tx) {
         n = q->filter.tx(q->filter.user, q->ts->obuf, p, n);
         if (!n) return;
@@ -1072,6 +1101,14 @@ static int flush_with(struct qc *q, struct qc_txs *t) {
         for (size_t off = 0; off < (size_t)nw; off += gso) {
             size_t n = (size_t)nw - off < gso ? (size_t)nw - off : gso;
             const uint8_t *p = t->txbuf + off;
+            if (cuts(q, p)) {
+                if (cnt) send_batch(q, iov, cnt);
+                cnt = oo = 0;
+                if (q->tx_full) break;
+                send_cut(q, p, n);
+                if (q->tx_full) break;
+                continue;
+            }
             if (q->filter.tx) {
                 n = q->filter.tx(q->filter.user, t->obuf + oo, p, n);
                 if (!n) continue;
@@ -1313,9 +1350,7 @@ static int addr_parse(const char *host, uint16_t port, struct sockaddr_storage *
 }
 
 static void sock_tune(struct qc *q, int fd, int family) {
-    int df = family == AF_INET6 ? IPV6_PMTUDISC_PROBE : IP_PMTUDISC_PROBE;
-    if (family == AF_INET6) (void)setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &df, sizeof df);
-    else (void)setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &df, sizeof df);
+    sock_df(fd, family, family == AF_INET6 ? IPV6_PMTUDISC_PROBE : IP_PMTUDISC_PROBE);
     int sz = QC_RCVBUF;
     if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &sz, sizeof sz) != 0)
         (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);

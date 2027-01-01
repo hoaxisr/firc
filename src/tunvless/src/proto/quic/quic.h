@@ -27,6 +27,8 @@
 
 #define QC_FILTER_RX_MAX 65536
 
+#define QC_CUT_MAX 8
+
 #define QC_CC_BBR    0
 #define QC_CC_RENO   1
 #define QC_CC_BRUTAL 2
@@ -47,6 +49,7 @@ struct qc_filter {
     size_t (*rx)(void *u, uint8_t *dst, const uint8_t *src, size_t n);
     void *user;
     size_t overhead;
+    size_t (*tx_cut)(void *u, const uint8_t *src, size_t n, uint8_t *dst, size_t cap, size_t lens[QC_CUT_MAX]);
 };
 
 struct qc_ops {

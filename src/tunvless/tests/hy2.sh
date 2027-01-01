@@ -25,7 +25,7 @@ EOF
 
 ALL_CASES="hy2-auth hy2-badauth hy2-tcp hy2-tcp-nobatch hy2-tcp-v6 hy2-tcp-eof hy2-tcp-eof-small
            hy2-udp hy2-udp-1200 hy2-udp-frag hy2-obfs hy2-obfs-wrong hy2-obfs-plain hy2-pin hy2-chacha hy2-rx
-           hy2-loss hy2-down hy2-up"
+           hy2-gecko hy2-gecko-sizes hy2-gecko-plain hy2-loss hy2-down hy2-up"
 case "${1:-}" in -h|--help) usage; exit 0 ;; "") ;; *) usage >&2; exit 2 ;; esac
 
 PROBE="${HY2PROBE:-./out/tests/hy2probe}"
@@ -52,7 +52,7 @@ NSC="hy2c$$"; NSS="hy2s$$"
 S_IP=10.94.0.1; C_IP=10.94.0.2; S_IP6=2001:db8:94::1; C_IP6=2001:db8:94::2
 TARGET=203.0.113.9; TARGET6=2001:db8:9::9
 SNI=hy2.test; PW=hy2-secret; OBFS=obfs-secret
-P_BASE=18443; P_OBFS=18444; P_RX=18445
+P_BASE=18443; P_OBFS=18444; P_RX=18445; P_GECKO=18446; P_GBIG=18447
 W="$(mktemp -d)"
 cleanup() {
     for n in "$NSC" "$NSS"; do
@@ -176,17 +176,19 @@ inb() {
     printf '{"tag":"%s","listen":"%s","port":%s,"protocol":"hysteria","settings":{"version":2,"clients":[{"auth":"%s"}]},"streamSettings":{"network":"hysteria",%s,%s%s}}' \
         "$1" "$2" "$3" "$PW" "$TLS" "$HS" "${4:+,$4}"
 }
+gecko() { printf '"finalmask":{"udp":[{"type":"salamander","settings":{"password":"%s","packetSize":"%s"}}]}' "$OBFS" "$1"; }
 cat > "$W/xray.json" <<JSON
 {"log":{"loglevel":"debug"},
  "inbounds":[$(inb base "$S_IP" $P_BASE),$(inb base6 "$S_IP6" $P_BASE),
    $(inb obfs "$S_IP" $P_OBFS "\"finalmask\":{\"udp\":[{\"type\":\"salamander\",\"settings\":{\"password\":\"$OBFS\"}}]}"),
+   $(inb gecko "$S_IP" $P_GECKO "$(gecko 512-1200)"),$(inb gbig "$S_IP" $P_GBIG "$(gecko 1300-2048)"),
    $(inb rx "$S_IP" $P_RX "\"finalmask\":{\"quicParams\":{\"brutalDown\":\"100 mbps\"}}")],
  "outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow","ip":["$TARGET/32","$TARGET6/128"]}]}}]}
 JSON
 "$XRAY" run -test -c "$W/xray.json" > "$W/xray-test.log" 2>&1 || { echo "hy2: Xray refuses the server config:"; tail -5 "$W/xray-test.log"; exit 1; }
 bg_in "$NSS" "$W/xray.log" "$XRAY" run -c "$W/xray.json"
 XPID=$!
-for l in "$S_IP:$P_BASE " "[$S_IP6]:$P_BASE " "$S_IP:$P_OBFS " "$S_IP:$P_RX "; do
+for l in "$S_IP:$P_BASE " "[$S_IP6]:$P_BASE " "$S_IP:$P_OBFS " "$S_IP:$P_RX " "$S_IP:$P_GECKO " "$S_IP:$P_GBIG "; do
     wait_ss "$NSS" -lun "$l" || { echo "hy2: Xray did not start ($l):"; tail -5 "$W/xray.log"; exit 1; }
 done
 
@@ -269,6 +271,12 @@ load() {
     echo "    $dir note: hy2probe discards or generates the data in-process; the Xray client relays it through a loopback TCP socket to a python process."
 }
 
+gecko_io() {
+    pr 30 --server "$S_IP:$1" $CA --obfs "$OBFS" --gecko "$2" tcp "$TARGET:7000" 1048576; ok0 "^echoed 1048576 ok$" || return 1
+    pr 90 --server "$S_IP:$1" $CA --obfs "$OBFS" --gecko "$2" udp "$TARGET:7000" 100 50; ok0 "^echoed 50 of 50 " || return 1
+    pr 60 --server "$S_IP:$1" $CA --obfs "$OBFS" --gecko "$2" udp "$TARGET:7000" 3000 20; ok0 "^echoed 20 of 20 "
+}
+
 run_case() {
     case "$MODE" in
     hy2-auth) base 15 auth; ok0 "^ready rx 0 " && first " udp 1$" ;;
@@ -294,6 +302,11 @@ run_case() {
     hy2-obfs-plain)
         pr 30 --server "$S_IP:$P_OBFS" $CA auth; fail1 && within 15 && has "closed handshake" || return 1
         pr 30 --server "$S_IP:$P_BASE" $CA --obfs "$OBFS" auth; fail1 && within 15 && has "closed handshake" ;;
+    hy2-gecko) gecko_io $P_GECKO 512-1200 ;;
+    hy2-gecko-sizes) gecko_io $P_GECKO 100-900 && gecko_io $P_GBIG 1300-2048 ;;
+    hy2-gecko-plain)
+        pr 30 --server "$S_IP:$P_GECKO" $CA --obfs "$OBFS" auth; fail1 && within 15 && has "closed handshake" || return 1
+        pr 30 --server "$S_IP:$P_OBFS" $CA --obfs "$OBFS" --gecko 512-1200 auth; fail1 && within 15 && has "closed handshake" ;;
     hy2-pin)
         pr 30 --server "$S_IP:$P_BASE" --sni "$SNI" --auth "$PW" --pin "$PIN" tcp "$TARGET:7000" 65536
         ok0 "^echoed 65536 ok$" || return 1

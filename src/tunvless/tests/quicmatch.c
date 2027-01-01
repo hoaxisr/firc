@@ -154,11 +154,29 @@ static unsigned sendmmsg_taken(struct mmsghdr *mm, unsigned n) {
     return k;
 }
 
+static int g_cut_df = -1;
+static unsigned g_cut_seg;
+
+static void cut_note(int fd, const struct mmsghdr *mm, unsigned n) {
+    for (unsigned i = 0; i < n; i++) {
+        const struct msghdr *mh = &mm[i].msg_hdr;
+        if (mh_len(mh) != 1400 || *(const uint8_t *)mh->msg_iov[0].iov_base != 0xF1) continue;
+        socklen_t l = sizeof g_cut_df;
+        if (__real_getsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &g_cut_df, &l) != 0) g_cut_df = -1;
+    }
+}
+
+static void cut_seg_note(const struct msghdr *mh) {
+    if (mh->msg_iovlen && *(const uint8_t *)mh->msg_iov[0].iov_base == 0xF1) g_cut_seg++;
+}
+
 ssize_t __wrap_sendmsg(int fd, const struct msghdr *mh, int flags) {
+    cut_seg_note(mh);
     return sendmsg_refused(mh) ? -1 : __real_sendmsg(fd, mh, flags);
 }
 
 int __wrap_sendmmsg(int fd, struct mmsghdr *mm, unsigned n, int flags) {
+    cut_note(fd, mm, n);
     unsigned k = sendmmsg_taken(mm, n);
     return k == 0 && n > 0 ? -1 : __real_sendmmsg(fd, mm, k, flags);
 }
@@ -183,10 +201,12 @@ int __wrap___getsockopt64(int fd, int level, int name, void *val, socklen_t *len
 }
 
 ssize_t __wrap___sendmsg64(int fd, const struct msghdr *mh, int flags) {
+    cut_seg_note(mh);
     return sendmsg_refused(mh) ? -1 : __real___sendmsg64(fd, mh, flags);
 }
 
 int __wrap___sendmmsg64(int fd, struct mmsghdr *mm, unsigned n, int flags) {
+    cut_note(fd, mm, n);
     unsigned k = sendmmsg_taken(mm, n);
     return k == 0 && n > 0 ? -1 : __real___sendmmsg64(fd, mm, k, flags);
 }
@@ -270,6 +290,10 @@ struct pair {
 struct fstate {
     unsigned tx_n, bad;
     size_t largest;
+    unsigned cuts, held, first_long;
+    uint8_t part[2048];
+    size_t part_n;
+    unsigned part_at;
 };
 
 static struct strm *strm_find(struct end *e, int64_t sid) {
@@ -951,7 +975,7 @@ static void a_refused_port_is_fatal_only_before_the_handshake(void) {
 
 static void an_oversized_filter_overhead_is_refused(void) {
     struct fstate f;
-    struct qc_filter fl = { NULL, NULL, &f, 65 };
+    struct qc_filter fl = { NULL, NULL, &f, 65, NULL };
     struct qc_cfg cc;
     struct qc_srv_cfg sc;
     struct qc *q = NULL;
@@ -1045,6 +1069,102 @@ static size_t f_id_rx(void *u, uint8_t *dst, const uint8_t *src, size_t n) {
     return n;
 }
 
+static size_t f_cut(void *u, const uint8_t *src, size_t n, uint8_t *dst, size_t cap, size_t lens[QC_CUT_MAX]) {
+    struct fstate *f = u;
+    size_t each = n / 3, at = 0;
+    if (cap < 1400 + 2 * (n + 5)) return 0;
+    if (!(src[0] & 0x80)) f->bad++;
+    for (unsigned i = 0; i < 3; i++) {
+        size_t c = i < 2 ? each : n - 2 * each;
+        size_t len = i ? c + 5 : 1400;
+        memset(dst, 0, len);
+        dst[0] = 0xF1;
+        dst[1] = (uint8_t)i;
+        dst[3] = (uint8_t)(c >> 8);
+        dst[4] = (uint8_t)c;
+        memcpy(dst + 5, src + at, c);
+        at += c;
+        dst += len;
+        lens[i] = len;
+    }
+    f->cuts++;
+    return 3;
+}
+
+static size_t f_join(void *u, uint8_t *dst, const uint8_t *src, size_t n) {
+    struct fstate *f = u;
+    if (n >= 8 && src[0] == 0xA5) {
+        n = f_rx(u, dst, src, n);
+        if (n && (dst[0] & 0x80)) f->first_long++;
+        return n;
+    }
+    size_t c = n >= 5 ? (size_t)src[3] << 8 | src[4] : 0;
+    if (n < 5 || src[0] != 0xF1 || c + 5 > n || src[1] != f->part_at || f->part_n + c > sizeof f->part) { f->bad++; return 0; }
+    memcpy(f->part + f->part_n, src + 5, c);
+    f->part_n += c;
+    if (++f->part_at < 3) { f->held++; return 0; }
+    n = f->part_n;
+    memcpy(dst, f->part, n);
+    f->part_n = 0;
+    f->part_at = 0;
+    return n;
+}
+
+static void a_cut_packet_leaves_in_parts_and_the_rest_keeps_its_batches(void) {
+    struct pair p;
+    struct qc_cfg cc;
+    struct qc_srv_cfg sc;
+    char nm[128];
+    int64_t sid = -1;
+    struct fstate fc, fs;
+    memset(&fc, 0, sizeof fc);
+    memset(&fs, 0, sizeof fs);
+    struct qc_filter flc = { f_tx, f_join, &fc, 8, f_cut }, fls = { f_tx, f_join, &fs, 8, f_cut };
+    cli_cfg(&cc, "h3");
+    srv_cfg(&sc, "h3");
+    cc.filter = &flc;
+    sc.filter = &fls;
+    g_seg_cmsgs = g_cut_seg = 0;
+    g_cut_df = -1;
+    name(nm, sizeof nm, "cut: pair opens");
+    check(nm, 0, pair_open(&p, &cc, &sc));
+    p.s.echo = 1;
+    p.s.consume_in_cb = 1;
+    p.c.consume_in_cb = 1;
+    name(nm, sizeof nm, "cut: handshake");
+    check(nm, 1, pump_until(&p, c_both_hs, NULL, 10000));
+    open_stream(&p, &sid);
+    out_static(&p.c, sid, g_pat, MIB, 1);
+    struct want w = { &p.c, sid, 0 };
+    pump_until(&p, c_closed_st, &w, 10000);
+    struct strm *s = strm_get(&p.c, sid);
+    name(nm, sizeof nm, "cut: 1 MiB echo back intact");
+    check(nm, 1, s->got == MIB && s->bad == 0 && s->fin);
+    name(nm, sizeof nm, "cut: both sides cut their long packets");
+    check(nm, 1, fc.cuts > 0 && fs.cuts > 0);
+    name(nm, sizeof nm, "cut: no long packet left whole and no part was lost");
+    check(nm, 0, (long)(fc.first_long + fs.first_long + fc.bad + fs.bad));
+    name(nm, sizeof nm, "cut: two held parts for each whole packet");
+    check(nm, (long)fc.cuts * 2, (long)fs.held);
+    struct qc_stats st;
+    qc_stats_get(p.c.q, &st);
+    name(nm, sizeof nm, "cut: dg_tx counts every part");
+    check(nm, (long)(fc.tx_n + 3 * fc.cuts), (long)st.dg_tx);
+    name(nm, sizeof nm, "cut: no part goes out as a segment");
+    check(nm, 0, (long)g_cut_seg);
+    if (!g_nb) {
+        name(nm, sizeof nm, "cut: short packets still go out in segments");
+        check(nm, kernel_takes_segment(), g_seg_cmsgs > 0 && st.gso);
+    }
+    name(nm, sizeof nm, "cut: a part above 1280 may be fragmented");
+    check(nm, IP_PMTUDISC_WANT, g_cut_df);
+    int v = -1;
+    socklen_t l = sizeof v;
+    name(nm, sizeof nm, "cut: and the socket goes back to the probe mode");
+    check(nm, IP_PMTUDISC_PROBE, __real_getsockopt(qc_fd(p.c.q), IPPROTO_IP, IP_MTU_DISCOVER, &v, &l) == 0 ? v : -1);
+    pair_free(&p);
+}
+
 static size_t echo_largest(int no_pmtud, int overhead) {
     struct pair p;
     struct qc_cfg cc;
@@ -1052,7 +1172,7 @@ static size_t echo_largest(int no_pmtud, int overhead) {
     struct fstate fc, fs;
     memset(&fc, 0, sizeof fc);
     memset(&fs, 0, sizeof fs);
-    struct qc_filter fid = { f_id_tx, f_id_rx, &fc, 0 }, flc = { f_tx, f_rx, &fc, 8 }, fls = { f_tx, f_rx, &fs, 8 };
+    struct qc_filter fid = { f_id_tx, f_id_rx, &fc, 0, NULL }, flc = { f_tx, f_rx, &fc, 8, NULL }, fls = { f_tx, f_rx, &fs, 8, NULL };
     cli_cfg(&cc, "h3");
     srv_cfg(&sc, "h3");
     cc.no_pmtud = no_pmtud;
@@ -1094,7 +1214,7 @@ static void a_filter_wraps_every_datagram_on_the_wire(void) {
     struct fstate fc, fs;
     memset(&fc, 0, sizeof fc);
     memset(&fs, 0, sizeof fs);
-    struct qc_filter flc = { f_tx, f_rx, &fc, 8 }, fls = { f_tx, f_rx, &fs, 8 };
+    struct qc_filter flc = { f_tx, f_rx, &fc, 8, NULL }, fls = { f_tx, f_rx, &fs, 8, NULL };
     cli_cfg(&cc, "h3");
     srv_cfg(&sc, "h3");
     cc.filter = &flc;
@@ -1544,7 +1664,7 @@ static void a_callback_may_drive_another_connection(void) {
     struct qc_srv_cfg sc;
     int64_t sa = -1, sb = -1;
     struct tagf ta = { { 0xA1, 0xA2, 0xA3, 0xA4 }, 0 }, tb = { { 0xB1, 0xB2, 0xB3, 0xB4 }, 0 };
-    struct qc_filter fa = { tag_tx, tag_rx, &ta, 4 }, fb = { tag_tx, tag_rx, &tb, 4 };
+    struct qc_filter fa = { tag_tx, tag_rx, &ta, 4, NULL }, fb = { tag_tx, tag_rx, &tb, 4, NULL };
     unsigned long n0, n1;
     size_t max0, max1;
     qc_nested_stats(&n0, &max0);
@@ -2684,7 +2804,7 @@ static void loss_never_lowers_the_bbr_model(void) {
     struct qc_stats st;
     struct qc_bbr_view v;
     struct dropf df = { 0, 0, 0, 0 };
-    struct qc_filter fd = { drop_tx, f_id_rx, &df, 0 };
+    struct qc_filter fd = { drop_tx, f_id_rx, &df, 0, NULL };
     struct upseen u = { { NULL, 0, 0 }, 0, 0 };
     int intact = 0;
     cli_cfg(&cc, "h3");
@@ -2779,7 +2899,7 @@ static void a_lost_probe_sample_is_hidden_from_bbr(void) {
     struct qc_bbr_view v;
     struct qc_stats st;
     struct dropf df = { 0, 0, 0, 0 };
-    struct qc_filter fd = { drop_tx, f_id_rx, &df, 0 };
+    struct qc_filter fd = { drop_tx, f_id_rx, &df, 0, NULL };
     int64_t sid = -1;
     cli_cfg(&cc, "h3");
     srv_cfg(&sc, "h3");
@@ -2827,7 +2947,7 @@ static void tracked_upload_round(const char *tag, int algo) {
     struct qc_srv_cfg sc;
     struct qc_stats a, b;
     struct bigdrop df = { 0, 0, 0 };
-    struct qc_filter fd = { drop_big_tx, f_id_rx, &df, 0 };
+    struct qc_filter fd = { drop_big_tx, f_id_rx, &df, 0, NULL };
     int64_t sid = -1;
     char nm[120];
     cli_cfg(&cc, "h3");
@@ -2979,7 +3099,7 @@ static void losses_never_shrink_the_brutal_window(void) {
     struct qc_srv_cfg sc;
     struct qc_stats st;
     struct dropf df = { 0, 0, 0, 0 };
-    struct qc_filter fd = { drop_tx, f_id_rx, &df, 0 };
+    struct qc_filter fd = { drop_tx, f_id_rx, &df, 0, NULL };
     unsigned after = 0;
     cli_cfg(&cc, "h3");
     srv_cfg(&sc, "h3");
@@ -3100,7 +3220,7 @@ static void a_loss_found_by_the_timer_keeps_the_window(void) {
     struct qc_srv_cfg sc;
     struct qc_stats st;
     struct dropf df = { 0, 0, 0, 0 };
-    struct qc_filter fd = { drop_tx, f_id_rx, &df, 0 };
+    struct qc_filter fd = { drop_tx, f_id_rx, &df, 0, NULL };
     int64_t warm = -1, sid = -1;
     cli_cfg(&cc, "h3");
     srv_cfg(&sc, "h3");
@@ -4491,7 +4611,7 @@ static void a_full_send_buffer_is_counted_as_budget(void) {
     struct qc_srv_cfg sc;
     int64_t sid = -1;
     int shut = 0;
-    struct qc_filter gate = { NULL, rx_gate, &shut, 0 };
+    struct qc_filter gate = { NULL, rx_gate, &shut, 0, NULL };
     cli_cfg(&cc, "h3");
     srv_cfg(&sc, "h3");
     cc.send_buf = 16384;
@@ -4657,6 +4777,7 @@ int main(void) {
         a_megabyte_on_a_stream_arrives_intact_both_ways();
         a_datagram_arrives_intact_and_an_oversized_one_is_refused();
         a_filter_wraps_every_datagram_on_the_wire();
+        a_cut_packet_leaves_in_parts_and_the_rest_keeps_its_batches();
         no_pmtud_holds_1250_byte_packets();
         an_oversized_datagram_is_lost_not_fatal();
         deferred_sends_leave_together();

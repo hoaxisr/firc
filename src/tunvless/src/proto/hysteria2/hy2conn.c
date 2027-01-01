@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include "hy2conn.h"
+#include "hy2gecko.h"
 #include "hy2link.h"
 #include "hy2wire.h"
 #include "qcbrutal.h"
@@ -54,6 +55,8 @@ struct hy2u {
     struct hy2_rasm ras;
 };
 
+_Static_assert(HY2_GECKO_PARTS == QC_CUT_MAX, "the filter's lengths hold every part");
+
 struct slot {
     uint64_t key;
     void *v;
@@ -68,6 +71,7 @@ struct obfs {
     struct hy2_salamander s;
     uint8_t pool[SALT_POOL];
     size_t off;
+    struct hy2_gecko *gk;
 };
 
 struct hy2c {
@@ -302,7 +306,7 @@ static void u_free(struct hy2c *c, struct hy2u *x) {
 }
 
 static size_t ob_tx(void *u, uint8_t *dst, const uint8_t *src, size_t n) {
-    struct obfs *o = u;
+    struct obfs *o = ((struct hy2c *)u)->ob;
     if (o->off + 8 > SALT_POOL) {
         if (os_rand_seed(o->pool, SALT_POOL) != 0) return 0;
         o->off = 0;
@@ -313,7 +317,22 @@ static size_t ob_tx(void *u, uint8_t *dst, const uint8_t *src, size_t n) {
 }
 
 static size_t ob_rx(void *u, uint8_t *dst, const uint8_t *src, size_t n) {
-    return hy2_salamander_unwrap(&((struct obfs *)u)->s, dst, src, n);
+    return hy2_salamander_unwrap(&((struct hy2c *)u)->ob->s, dst, src, n);
+}
+
+static size_t gk_cut(void *u, const uint8_t *src, size_t n, uint8_t *dst, size_t cap, size_t lens[QC_CUT_MAX]) {
+    struct obfs *o = ((struct hy2c *)u)->ob;
+    return hy2_gecko_cut(o->gk, &o->s, src, n, dst, cap, lens);
+}
+
+static size_t gk_rx(void *u, uint8_t *dst, const uint8_t *src, size_t n) {
+    struct hy2c *c = u;
+    struct hy2_gecko_rx *r = &c->ob->gk->rx;
+    n = hy2_salamander_unwrap(&c->ob->s, dst, src, n);
+    if (!n) return 0;
+    if (dst[0] & 0x80) return hy2_gecko_accept(r, clk(c) / 1000000u, dst, n, dst, QC_FILTER_RX_MAX);
+    if (r->open) hy2_gecko_expire(r, clk(c) / 1000000u);
+    return n;
 }
 
 static void auth_fail(struct hy2c *c, int code, int arg, const char *why) {
@@ -705,8 +724,17 @@ int hy2c_open(const struct hy2c_cfg *cfg, const struct hy2c_ops *ops, void *user
         c->ob->off = SALT_POOL;
         c->flt.tx = ob_tx;
         c->flt.rx = ob_rx;
-        c->flt.user = c->ob;
+        c->flt.user = c;
         c->flt.overhead = 8;
+        if (cfg->gecko_max) {
+            rc = QC_ENOMEM;
+            c->ob->gk = calloc(1, sizeof *c->ob->gk);
+            if (!c->ob->gk) goto fail;
+            c->ob->gk->min = cfg->gecko_min;
+            c->ob->gk->max = cfg->gecko_max;
+            c->flt.rx = gk_rx;
+            c->flt.tx_cut = gk_cut;
+        }
         q.filter = &c->flt;
     }
     rc = qc_open(&q, &g_ops, c, &c->q);
@@ -737,6 +765,8 @@ void hy2c_free(struct hy2c *c) {
     free(c->udps.s);
     free(c->abuf);
     free(c->auth);
+    if (c->ob && c->ob->gk) hy2_gecko_clear(&c->ob->gk->rx);
+    if (c->ob) free(c->ob->gk);
     free(c->ob);
     free(c);
 }
@@ -1066,6 +1096,7 @@ void hy2c_probe_get(const struct hy2c *c, struct hy2c_probe *p) {
     p->rasm_peak = c->rasm_peak;
     p->drain_n = c->drain.n;
     p->left_n = c->left.n;
+    p->gecko_open = c->ob && c->ob->gk ? c->ob->gk->rx.open : 0;
 }
 #endif
 

@@ -11,6 +11,11 @@ extern const char HY2_BAD_QP[];
 #define HY2_SECRET_MAX 510
 #define HY2_LONG "auth, obfs or obfs-password longer than 510 bytes"
 
+#define HY2_GECKO_LEAST 512
+#define HY2_GECKO_MOST 1200
+#define HY2_GECKO_TOP 2048
+#define HY2_GECKO_BAD "gecko: invalid min/max packet size"
+
 #define HY2_CC_AUTO  0
 #define HY2_CC_BBR   1
 #define HY2_CC_RENO  2
@@ -43,6 +48,7 @@ struct hy2_in {
     char auth[HY2_SECRET_MAX + 2];
     char obfs[16];
     char obfs_pw[HY2_SECRET_MAX + 2];
+    uint16_t gecko_min, gecko_max;
     char ports[HY2_PORTS_CAP];
     char why[96];
     uint16_t first, hop_from, hop_to;
@@ -55,6 +61,7 @@ struct hy2_in {
 };
 
 unsigned long hy2_digits(const char *v, size_t vlen, unsigned long max);
+uint16_t hy2_gecko_size(const char *v, size_t n);
 uint32_t hy2_mbps(uint64_t bytes_per_s);
 const char *hy2_qp_intern(const char *json, size_t n);
 void hy2_in_fail(struct hy2_in *h, const char *why);

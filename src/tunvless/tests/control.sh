@@ -171,10 +171,10 @@ check "a Hysteria2 first node, then a VLESS node: the tunnel stays up" 124 "$?"
 printf 'hy2://pw@192.0.2.1:443?sni=a#S\n\n' | HX "$BIN" --list - > "$W/hy2s.list" 2> /dev/null
 # catches: the short hy2:// scheme not read as Hysteria2
 check "list: an hy2:// link is a Hysteria2 node" "0${TAB}S${TAB}192.0.2.1:443${TAB}hysteria2/tls" "$(cat "$W/hy2s.list")"
-printf 'hysteria2://pw@192.0.2.1:443?sni=a&obfs=gecko&obfs-password=secret12#G\n\n' | HX "$BIN" --list - > "$W/hy2g.list" 2> "$W/hy2g.err"
-# catches: an obfuscation other than salamander taken as none
-check "list: an unknown obfuscation is refused with its name" "0 1" \
-    "$(wc -l < "$W/hy2g.list") $(grep -c 'line 1: link cannot be used: obfs gecko is not supported' "$W/hy2g.err")"
+printf 'hysteria2://pw@192.0.2.1:443?sni=a&obfs=gecko&obfs-password=secret12#G\nhysteria2://pw@192.0.2.1:443?sni=a&obfs=iguana&obfs-password=secret12#I\n\n' | HX "$BIN" --list - > "$W/hy2g.list" 2> "$W/hy2g.err"
+check "list: a Gecko node names its obfuscation" "0${TAB}G${TAB}192.0.2.1:443${TAB}hysteria2/tls gecko" "$(cat "$W/hy2g.list")"
+check "list: an unknown obfuscation is refused with its name" 1 \
+    "$(grep -c 'line 2: link cannot be used: obfs iguana is not supported' "$W/hy2g.err")"
 tv_pid() {
     for d in /proc/[0-9]*; do
         [ "$(cat "$d/comm" 2>/dev/null)" = tunvless ] && [ "$(readlink "$d/fd/0" 2>/dev/null)" = "$W/nodes" ] && { echo "${d#/proc/}"; return; }

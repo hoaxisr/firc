@@ -91,6 +91,7 @@ struct vless_node {
     const char *auth;
     char obfs[16];
     const char *obfs_pw;
+    uint16_t gecko_min, gecko_max;
     uint32_t up_mbps, down_mbps;
     char ports[HY2_PORTS_CAP];
     uint16_t hop_from, hop_to;

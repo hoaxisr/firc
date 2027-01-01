@@ -116,7 +116,7 @@ $(O)/scrypto.o: $(CRYPTO_SRC) src/lib/scrypto.h src/lib/blake3.h $(WOLFSSL_LIB)
 
 QUIC_FLAGS = -Isrc/proto/quic $(shell cat $(NGTCP2_LIB).cflags 2>/dev/null)
 
-HY2_OBJS := $(O)/quic.o $(O)/qcssl.o $(O)/qcbrutal.o $(O)/hy2wire.o $(O)/hy2conn.o $(O)/hy2node.o $(O)/hy2run.o $(O)/hy2check.o $(O)/hy2dial.o $(O)/hy2loss.o
+HY2_OBJS := $(O)/quic.o $(O)/qcssl.o $(O)/qcbrutal.o $(O)/hy2wire.o $(O)/hy2gecko.o $(O)/hy2conn.o $(O)/hy2node.o $(O)/hy2run.o $(O)/hy2check.o $(O)/hy2dial.o $(O)/hy2loss.o
 
 $(O)/quic.o: src/proto/quic/quic.c src/proto/quic/quic.h src/proto/hopip.h src/proto/quic/qcssl.h src/proto/quic/ngcc.h src/proto/quic/qcbrutal.h src/lib/osrand.h src/lib/tscratch.h src/lib/portpick.h src/lib/tlsalert.h $(NGTCP2_LIB)
 	@mkdir -p $(O)
@@ -134,7 +134,11 @@ $(O)/hy2wire.o: src/proto/hysteria2/hy2wire.c src/proto/hysteria2/hy2wire.h src/
 	@mkdir -p $(O)
 	$(CC) $(ALL_CFLAGS) -Isrc/proto/hysteria2 -c $< -o $@
 
-$(O)/hy2conn.o: src/proto/hysteria2/hy2conn.c src/proto/hysteria2/hy2conn.h src/proto/hysteria2/hy2wire.h src/proto/quic/quic.h src/proto/hopip.h src/proto/tls/reality.h src/lib/osrand.h
+$(O)/hy2gecko.o: src/proto/hysteria2/hy2gecko.c src/proto/hysteria2/hy2gecko.h src/proto/hysteria2/hy2wire.h src/lib/osrand.h
+	@mkdir -p $(O)
+	$(CC) $(ALL_CFLAGS) -Isrc/proto/hysteria2 -c $< -o $@
+
+$(O)/hy2conn.o: src/proto/hysteria2/hy2conn.c src/proto/hysteria2/hy2conn.h src/proto/hysteria2/hy2wire.h src/proto/hysteria2/hy2gecko.h src/proto/quic/quic.h src/proto/hopip.h src/proto/tls/reality.h src/lib/osrand.h
 	@mkdir -p $(O)
 	$(CC) $(ALL_CFLAGS) -Isrc/proto/quic -Isrc/proto/hysteria2 -c $< -o $@
 
@@ -202,7 +206,7 @@ FMLINK_SRC := src/proto/transport/fmlink.c src/proto/transport/fmask.c src/proto
               src/proto/transport/fmts.c
 
 UNIT := uamatch h2match h2muxmatch h1muxmatch hpackmatch xhupmatch wsmatch pqfallbackmatch b3match visionmatch submatch subpq vlinkmatch tungromatch tunnamematch tunnelmatch rtxmatch oooqmatch rawrelaymatch grpcmatch ctlmatch nodesmatch ctlnodesmatch ctlnopinsmatch ctlmapmatch ctlinbmatch ibhsmatch dialmatch ratelogmatch xhoptsmatch xmuxmatch tun6match vreqmatch addr6match fmaskmatch fmlinkmatch tstackmatch tscratchmatch brutalmatch portpickmatch hy2lossmatch ttlinkmatch dsyhellomatch dsyblobmatch dsygoldenmatch dsyusermatch dsydescmatch dsystratmatch dsypinmatch dsyplanmatch dsyframematch dsyudpmatch dsyvoicematch dsyhsmatch dsyttlmatch dsyflowmatch dsyconfmatch regdommatch dsymemmatch dsycatmatch dsydsmmatch svcurlmatch urlcheckmatch optsmatch bwmemmatch
-CRYPTO_TESTS := scryptomatch vencmatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch probematch ckmatch probetgtmatch xconnmatch fmtsmatch quicmatch hy2wirematch hy2connmatch hy2checkmatch hy2dialmatch qinitmatch dsyqplaymatch dsylearnmatch dsycheckmatch dsyfindmatch tlsiomatch svciomatch svcsharedmatch bwtestmatch
+CRYPTO_TESTS := scryptomatch vencmatch hellofreeze echmatch vlessmatch takematch certzipmatch xudpmatch probematch ckmatch probetgtmatch xconnmatch fmtsmatch quicmatch hy2wirematch hy2geckomatch hy2connmatch hy2checkmatch hy2dialmatch qinitmatch dsyqplaymatch dsylearnmatch dsycheckmatch dsyfindmatch tlsiomatch svciomatch svcsharedmatch bwtestmatch
 
 test: unit-test crypto-test $(O)/tunvless
 	sh tests/tlssize.sh $(O)/tunvless
@@ -577,12 +581,15 @@ $(T)/fmtsmatch: tests/fmtsmatch.c src/proto/transport/fmts.c src/proto/transport
 $(T)/hy2wirematch: tests/hy2wirematch.c tests/hy2-frozen.h tests/unit.h src/proto/hysteria2/hy2wire.c src/proto/tls/hpack.c $(T)/scrypto.o $(HDR)
 	$(CC) $(T_CFLAGS) -Isrc/proto/hysteria2 -o $@ tests/hy2wirematch.c src/proto/hysteria2/hy2wire.c src/proto/tls/hpack.c $(T_CRYPTO)
 
-HY2C_SRC := src/lib/portpick.c src/proto/hysteria2/hy2conn.c src/proto/hysteria2/hy2wire.c src/proto/tls/hpack.c src/proto/tls/reality.c
+$(T)/hy2geckomatch: tests/hy2geckomatch.c tests/gecko-vec.h tests/unit.h src/proto/hysteria2/hy2gecko.c src/proto/hysteria2/hy2wire.c src/proto/tls/hpack.c $(T)/scrypto.o $(HDR)
+	$(CC) $(T_CFLAGS) -Isrc/proto/hysteria2 -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=os_rand_seed -o $@ tests/hy2geckomatch.c src/proto/hysteria2/hy2gecko.c src/proto/hysteria2/hy2wire.c src/proto/tls/hpack.c $(T_CRYPTO)
+
+HY2C_SRC := src/lib/portpick.c src/proto/hysteria2/hy2conn.c src/proto/hysteria2/hy2gecko.c src/proto/hysteria2/hy2wire.c src/proto/tls/hpack.c src/proto/tls/reality.c
 $(T)/hy2connmatch: tests/hy2connmatch.c tests/hy2peer.h tests/hy2-frozen.h tests/certgen.h tests/unit.h $(HY2C_SRC) $(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o $(T)/scrypto.o $(HDR)
 	$(CC) $(T_CFLAGS) $(QC_TFLAGS) -Isrc/proto/hysteria2 -Wl,--wrap=qc_datagram_slots -o $@ tests/hy2connmatch.c $(HY2C_SRC) $(T)/quic.o $(T)/qcssl.o $(T)/qcbrutal.o $(T)/certgen.o $(SCRATCH_SRC) $(TN_LIB) $(T_CRYPTO)
 
 HY2CHK_SRC := src/lib/portpick.c src/proto/hysteria2/hy2node.c src/proto/hysteria2/hy2run.c src/proto/hysteria2/hy2check.c \
-              src/proto/hysteria2/hy2conn.c src/proto/hysteria2/hy2wire.c src/proto/transport/sockmark.c src/proto/tls/roots.c \
+              src/proto/hysteria2/hy2conn.c src/proto/hysteria2/hy2gecko.c src/proto/hysteria2/hy2wire.c src/proto/transport/sockmark.c src/proto/tls/roots.c \
               $(CLIENT_SRC)
 HY2CHK_WRAP := -Wl,--wrap=tr_sock_prepare -Wl,--wrap=connect -Wl,--wrap=timerfd_settime -Wl,--wrap=__timerfd_settime64 \
                -Wl,--wrap=timerfd_create \
@@ -715,10 +722,10 @@ $(T)/h2tap: tests/h2tap.c tests/hpackread.h $(T)/scrypto.o
 	$(CC) $(T_CFLAGS) -o $@ tests/h2tap.c $(T_CRYPTO)
 
 HY2P_SRC := src/lib/portpick.c src/proto/tls/hpack.c src/proto/tls/reality.c src/lib/osrand.c src/proto/transport/sockmark.c $(SCRATCH_SRC)
-$(T)/hy2probe: tests/hy2probe.c $(O)/quic.o $(O)/qcssl.o $(O)/qcbrutal.o $(O)/hy2wire.o $(O)/hy2conn.o $(O)/hy2run.o $(O)/scrypto.o $(HY2P_SRC) $(HDR)
+$(T)/hy2probe: tests/hy2probe.c $(O)/quic.o $(O)/qcssl.o $(O)/qcbrutal.o $(O)/hy2wire.o $(O)/hy2gecko.o $(O)/hy2conn.o $(O)/hy2run.o $(O)/scrypto.o $(HY2P_SRC) $(HDR)
 	@mkdir -p $(T)
 	$(CC) $(T_CFLAGS) -Isrc/proto/quic -Isrc/proto/hysteria2 -o $@ tests/hy2probe.c $(O)/quic.o $(O)/qcssl.o $(O)/qcbrutal.o \
-		$(O)/hy2wire.o $(O)/hy2conn.o $(O)/hy2run.o $(HY2P_SRC) $(O)/scrypto.o $(NGTCP2_LIB) $(WOLFSSL_LIB) $(LDFLAGS) -lpthread
+		$(O)/hy2wire.o $(O)/hy2gecko.o $(O)/hy2conn.o $(O)/hy2run.o $(HY2P_SRC) $(O)/scrypto.o $(NGTCP2_LIB) $(WOLFSSL_LIB) $(LDFLAGS) -lpthread
 
 interop: $(T)/vencprobe $(T)/xudpprobe $(T)/h2tap $(T)/hy2probe $(T)/ttlinkmatch $(O)/tunvless
 	BUILD=$(T) sh tests/venc.sh

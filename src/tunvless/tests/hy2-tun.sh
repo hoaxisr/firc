@@ -9,7 +9,8 @@ usage: sh tests/hy2-tun.sh [-h] [case...]
 Runs the real tunvless with Hysteria2 nodes against Xray-core's own Hysteria2 inbound in network
 namespaces: the TUN device, redirected sockets, inbounds, failover and the pool.
 
-  XRAY=<binary>     Xray-core 26.10.21 or later (default: xray in PATH)
+  XRAY=<binary>     Xray-core 26.12.22 or later (default: xray in PATH)
+  HYSTERIA=<binary> the original Hysteria with Gecko, for hy2-tun-gecko-orig (default: none)
   TUNVLESS=<path>   the binary (default ./out/tunvless)
   CASES="..."       the cases to run, or as arguments (default: all)
   KEEP=<dir>        copy the work directory (configs, logs) there at the end
@@ -29,7 +30,7 @@ ALL_CASES="hy2-tun-probe hy2-tun-tcp hy2-tun-ktcp hy2-tun-udp hy2-tun-socks hy2-
            hy2-tun-node-death hy2-tun-mixed hy2-tun-obfs-wrong hy2-tun-rss hy2-tun-many hy2-tun-streams
            hy2-tun-slow hy2-tun-threads hy2-tun-silent hy2-tun-halfclose hy2-tun-concurrent hy2-tun-first16k hy2-tun-slowdial
            hy2-tun-hop hy2-tun-hop-delay hy2-tun-hop-remote hy2-tun-hop-local hy2-tun-hop-dead hy2-tun-hop-newport hy2-tun-hop-nofd
-           hy2-tun-hop-cost hy2-tun-checkurl"
+           hy2-tun-hop-cost hy2-tun-checkurl hy2-tun-gecko hy2-tun-gecko-orig hy2-tun-hop-gecko"
 case "${1:-}" in -h|--help) usage; exit 0 ;; esac
 CASES="${*:-${CASES:-$ALL_CASES}}"
 
@@ -45,8 +46,8 @@ command -v python3 >/dev/null 2>&1 || { echo "hy2-tun: SKIPPED — needs python3
 command -v openssl >/dev/null 2>&1 || { echo "hy2-tun: SKIPPED — needs openssl. Not a failure."; exit 0; }
 [ -n "$XRAY" ] && [ -x "$XRAY" ] || { echo "hy2-tun: SKIPPED — no Xray-core (XRAY=/path/to/xray). Not a failure."; exit 0; }
 XV=$("$XRAY" version 2>/dev/null | awk 'NR == 1 { print $2 }')
-printf '%s\n' "$XV" | awk -F. '{ v = $1 * 10000 + $2 * 100 + $3; exit !(NF >= 3 && v >= 261021) }' ||
-    { echo "hy2-tun: SKIPPED — Xray $XV is older than 26.10.21. Not a failure."; exit 0; }
+printf '%s\n' "$XV" | awk -F. '{ v = $1 * 10000 + $2 * 100 + $3; exit !(NF >= 3 && v >= 261222) }' ||
+    { echo "hy2-tun: SKIPPED — Xray $XV is older than 26.12.22. Not a failure."; exit 0; }
 [ -x "$BIN" ] || { echo "hy2-tun: no binary $BIN (make)"; exit 2; }
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 XRAY="$(cd "$(dirname "$XRAY")" && pwd)/$(basename "$XRAY")"
@@ -60,7 +61,7 @@ NSC="h2tc$$"; NSS="h2ts$$"
 S_IP=10.95.0.1; C_IP=10.95.0.2; TARGET=203.0.113.9
 rnd() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
 SNI=hy2.test; PW="pw-$(rnd 8)"; OBFS="ob-$(rnd 8)"
-P_BASE=18443; P_OBFS=18444; P_D1=18446; P_D2=18447; P_STR=18448; P_SIL=18449; P_V=18450; P_VV=18451
+P_BASE=18443; P_OBFS=18444; P_D1=18446; P_D2=18447; P_STR=18448; P_SIL=18449; P_V=18450; P_VV=18451; P_GECKO=18452; P_ORIG=18453
 UUID=$(cat /proc/sys/kernel/random/uuid); SID=$(rnd 8); MASK=mask.hy2.test
 W="$(mktemp -d)"
 TPID=""
@@ -675,13 +676,14 @@ inb() {
         "$1" "$S_IP" "$2" "$PW" "$TLS" "$HS" "${3:+,$3}"
 }
 FRULES='"finalRules":[{"action":"allow","ip":["203.0.113.0/24","1.1.1.1/32","8.8.8.8/32","127.0.0.1/32","::1/128"]}]'
-OUTB='"dns":{"hosts":{"check.test":"203.0.113.9"}},"routing":{"rules":[{"domain":["full:check.test"],"outboundTag":"chk"},{"inboundTag":["b","o","s","v","vv"],"outboundTag":"direct"}]},"outbounds":[{"tag":"direct","protocol":"freedom","settings":{'"$FRULES"'}},{"tag":"chk","protocol":"freedom","settings":{"domainStrategy":"UseIPv4",'"$FRULES"'}}]'
+OUTB='"dns":{"hosts":{"check.test":"203.0.113.9"}},"routing":{"rules":[{"domain":["full:check.test"],"outboundTag":"chk"},{"inboundTag":["b","o","g","s","v","vv"],"outboundTag":"direct"}]},"outbounds":[{"tag":"direct","protocol":"freedom","settings":{'"$FRULES"'}},{"tag":"chk","protocol":"freedom","settings":{"domainStrategy":"UseIPv4",'"$FRULES"'}}]'
 VIN="{\"tag\":\"v\",\"listen\":\"$S_IP\",\"port\":$P_V,\"protocol\":\"vless\",\"settings\":{\"clients\":[{\"id\":\"$UUID\"}],\"decryption\":\"none\"},\"streamSettings\":{\"network\":\"tcp\",\"security\":\"reality\",\"realitySettings\":{\"show\":false,\"dest\":\"$S_IP:8443\",\"xver\":0,\"serverNames\":[\"$MASK\"],\"privateKey\":\"$PRIV\",\"shortIds\":[\"$SID\"]}}}"
 VVIN="{\"tag\":\"vv\",\"listen\":\"$S_IP\",\"port\":$P_VV,\"protocol\":\"vless\",\"settings\":{\"clients\":[{\"id\":\"$UUID\",\"flow\":\"xtls-rprx-vision\"}],\"decryption\":\"none\"},\"streamSettings\":{\"network\":\"tcp\",\"security\":\"reality\",\"realitySettings\":{\"show\":false,\"dest\":\"$S_IP:8443\",\"xver\":0,\"serverNames\":[\"$MASK\"],\"privateKey\":\"$PRIV\",\"shortIds\":[\"$SID\"]}}}"
 cat > "$W/xray.json" <<JSON
 {"log":{"loglevel":"warning","access":"$W/access.log"},
  "inbounds":[$(inb b $P_BASE),
    $(inb o $P_OBFS "\"finalmask\":{\"udp\":[{\"type\":\"salamander\",\"settings\":{\"password\":\"$OBFS\"}}]}"),
+   $(inb g $P_GECKO "\"finalmask\":{\"udp\":[{\"type\":\"salamander\",\"settings\":{\"password\":\"$OBFS\",\"packetSize\":\"512-1200\"}}]}"),
    $(inb s $P_STR "\"finalmask\":{\"quicParams\":{\"maxIncomingStreams\":8}}"),$VIN,$VVIN],
  $OUTB}
 JSON
@@ -694,7 +696,7 @@ for f in xray xray-d1 xray-d2; do
 done
 bg_in "$NSS" "$W/xray.log" "$XRAY" run -c "$W/xray.json"
 XPID=$!
-for l in "$S_IP:$P_BASE " "$S_IP:$P_OBFS " "$S_IP:$P_STR "; do
+for l in "$S_IP:$P_BASE " "$S_IP:$P_OBFS " "$S_IP:$P_GECKO " "$S_IP:$P_STR "; do
     wait_ss "$NSS" -lun "$l" || { echo "hy2-tun: Xray did not start ($l):"; tail -5 "$W/xray.log"; exit 1; }
 done
 wait_ss "$NSS" -ltn "$S_IP:$P_V " && wait_ss "$NSS" -ltn "$S_IP:$P_VV " ||
@@ -711,6 +713,7 @@ d_kill() { eval p=\$DPID$1; [ -z "$p" ] || { kill -9 "$p" 2>/dev/null || true; w
 hy() { printf 'hysteria2://%s@%s:%s?sni=%s%s#%s' "$PW" "$S_IP" "$1" "$SNI" "${3:-}" "$2"; }
 L_BASE=$(hy $P_BASE B)
 L_OBFS=$(hy $P_OBFS O "&obfs=salamander&obfs-password=$OBFS")
+L_GECKO=$(hy $P_GECKO G "&obfs=gecko&obfs-password=$OBFS")
 L_BAD=$(hy $P_OBFS X "&obfs=salamander&obfs-password=not-$OBFS")
 L_V="vless://$UUID@$S_IP:$P_V?encryption=none&type=tcp&security=reality&sni=$MASK&pbk=$PUB&sid=$SID&fp=chrome#V"
 L_VV="vless://$UUID@$S_IP:$P_VV?encryption=none&type=tcp&flow=xtls-rprx-vision&security=reality&sni=$MASK&pbk=$PUB&sid=$SID&fp=chrome#VV"
@@ -845,8 +848,26 @@ tcp_body() {
     return $r
 }
 
+udp_body() {
+    u=0
+    o=$(cli 60 udp 7000 100 50) || u=1; echo "    $o"
+    o=$(cli 60 udp 7000 3000 20) || u=1; echo "    $o"
+    o=$(cli 10 udpempty 7000) || u=1; echo "    $o"
+    return $u
+}
+
+gecko_body() {
+    tun_up "$1" || return 1
+    r=0
+    o=$(cli 60 echo 7000 4194304 1) || r=1; echo "    $o"
+    udp_body || r=1
+    clean_log || r=1
+    return $r
+}
+
 HOP_PORTS=$(seq 20000 20009)
 L_HOP=$(hy 20000-20009 H "&hop=5-5")
+L_HOPG=$(hy 20000-20009 HG "&hop=5-5&obfs=gecko&obfs-password=$OBFS")
 L_ONE=$(hy 20000 P)
 TCK=$(getconf CLK_TCK 2>/dev/null || echo 100)
 cat > "$W/pb.py" <<'PY'
@@ -863,10 +884,11 @@ while m < n and under(m + 1) < Fraction(1, 10 ** 6):
     m += 1
 print(m, "%.3g" % float(under(m)), "%.3g" % float(under(m + 1)) if m < n else "-")
 PY
-hop_pre() { for p in $HOP_PORTS; do echo "add rule ip hop pre udp dport $p counter redirect to :$P_BASE"; done | ip netns exec "$NSS" nft -f -; }
+hop_pre() { for p in $HOP_PORTS; do echo "add rule ip hop pre udp dport $p counter redirect to :$HOP_TO"; done | ip netns exec "$NSS" nft -f -; }
 hop_nft() {
+    HOP_TO=$P_BASE; [ "$MODE" != hy2-tun-hop-gecko ] || HOP_TO=$P_GECKO
     { echo "table ip hop {"; echo "chain cnt { type filter hook prerouting priority -300;"
-      for p in $HOP_PORTS $P_BASE; do echo "udp dport $p counter"; done
+      for p in $HOP_PORTS $HOP_TO; do echo "udp dport $p counter"; done
       echo "}"; echo "chain pre { type nat hook prerouting priority -100; }"; echo "}"; } | ip netns exec "$NSS" nft -f -
     hop_pre
     ip netns exec "$NSC" nft -f - <<NFT
@@ -1014,7 +1036,7 @@ cpu_of() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{ print $12 + $13 }
 watch_end() { awk -v td="$2" '{ printf "%.1f", $4 - td }' "$1"; }
 
 hop_run() {
-    tun_up "$L_HOP" || return 1
+    tun_up "$1" || return 1
     r=0; hop_m; FDB=$(fdn "$TPID")
     icmp_ctl || r=1
     hop_flush
@@ -1064,13 +1086,18 @@ NFT
         ip netns exec "$NSC" nft delete table ip h2redir
         clean_log || r=1
         return $r ;;
-    hy2-tun-udp)
-        tun_up "$L_BASE" || return 1
-        r=0
-        o=$(cli 60 udp 7000 100 50) || r=1; echo "    $o"
-        o=$(cli 60 udp 7000 3000 20) || r=1; echo "    $o"
-        o=$(cli 10 udpempty 7000) || r=1; echo "    $o"
-        return $r ;;
+    hy2-tun-gecko) gecko_body "$L_GECKO" ;;
+    hy2-tun-gecko-orig)
+        cat > "$W/orig.yaml" <<YAML
+listen: $S_IP:$P_ORIG
+tls: {cert: $W/leaf.pem, key: $W/leaf.key}
+auth: {type: password, password: $PW}
+obfs: {type: gecko, gecko: {password: $OBFS, minPacketSize: 300, maxPacketSize: 1100}}
+YAML
+        bg_in "$NSS" "$W/orig.log" "$HYSTERIA" server --disable-update-check -c "$W/orig.yaml"
+        wait_ss "$NSS" -lun "$S_IP:$P_ORIG " || { echo "    Hysteria did not start:"; tail -5 "$W/orig.log"; return 1; }
+        gecko_body "$(hy $P_ORIG GO "&obfs=gecko&obfs-password=$OBFS")" ;;
+    hy2-tun-udp) tun_up "$L_BASE" && udp_body ;;
     hy2-tun-socks)
         tun_up "$L_BASE" || return 1
         printf 'inbounds\n%s:1081 - - %s\n\n' "$C_IP" "$L_BASE" >&7
@@ -1269,13 +1296,14 @@ NFT
         g=$(printf '%s\n' "$o" | sed -n 's/^silent: failed after \([0-9.]*\) s.*/\1/p')
         [ -n "$g" ] && awk -v g="$g" 'BEGIN { exit !(g >= 7 && g <= 10) }' ;;
     # catches a link that never hops or a hop that cuts or stalls a flow, leaks a descriptor or repeats the ready line
-    hy2-tun-hop) hop_run ;;
+    hy2-tun-hop) hop_run "$L_HOP" ;;
+    hy2-tun-hop-gecko) hop_run "$L_HOPG" ;;
     # catches a hop that closes the old port at once: on a 20 ms line the server's packets in flight meet a closed port
     hy2-tun-hop-delay)
         ip netns exec "$NSC" tc qdisc replace dev htc0 root netem delay 20ms limit 1000
         ip netns exec "$NSS" tc qdisc replace dev hts0 root netem delay 20ms limit 1000
         echo "    line: 20 ms each way"
-        r=0; hop_run || r=1
+        r=0; hop_run "$L_HOP" || r=1
         ip netns exec "$NSC" tc qdisc del dev htc0 root 2>/dev/null || true
         ip netns exec "$NSS" tc qdisc del dev hts0 root 2>/dev/null || true
         return $r ;;
@@ -1450,6 +1478,9 @@ for MODE in $CASES; do
     echo "hy2-tun: case $MODE"
     case "$MODE" in hy2-tun-ktcp|hy2-tun-silent|hy2-tun-hop*)
         [ -n "$NFT" ] || { echo "hy2-tun: case $MODE — SKIPPED (no nft; not passed)"; SKIPPED="$SKIPPED $MODE"; continue; } ;;
+    esac
+    case "$MODE" in hy2-tun-gecko-orig)
+        [ -x "${HYSTERIA:-}" ] || { echo "hy2-tun: case $MODE — SKIPPED (no HYSTERIA=/path/to/hysteria; not passed)"; SKIPPED="$SKIPPED $MODE"; continue; } ;;
     esac
     case "$MODE" in hy2-tun-hop-nofd)
         [ -n "$PRL" ] || { echo "hy2-tun: case $MODE — SKIPPED (no prlimit; not passed)"; SKIPPED="$SKIPPED $MODE"; continue; } ;;

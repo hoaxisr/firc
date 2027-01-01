@@ -84,7 +84,7 @@ static void usage(FILE *f) {
 "\n"
 "Creates a TUN device and carries its TCP and UDP traffic to VLESS servers\n"
 "(Reality, TLS or none; tcp, grpc, xhttp, ws or httpupgrade; Vision; VLESS encryption)\n"
-"or to Hysteria2 servers (QUIC; Salamander).\n"
+"or to Hysteria2 servers (QUIC; Salamander, Gecko).\n"
 "\n"
 "The nodes (every source adds its nodes, numbered from 0 in order, as --list shows):\n"
 "  vless://...            a VLESS link; hysteria2://... or hy2://... a Hysteria2 link; tt://... a TrustTunnel link\n"
@@ -642,11 +642,11 @@ static int cmd_list(void) {
         const struct vless_node *n = vnode(i);
         char nm[sizeof n->name], h[sizeof n->host], t[sizeof n->type], sc[sizeof n->security];
         int hy2 = n->proto == VLESS_PROTO_HY2;
-        printf("%d\t%s\t%s:%u\t%s/%s%s%s%s\n", i, field(n->name, nm, sizeof nm), field(n->host, h, sizeof h), n->port,
+        printf("%d\t%s\t%s:%u\t%s/%s%s%s%s%s\n", i, field(n->name, nm, sizeof nm), field(n->host, h, sizeof h), n->port,
                hy2 ? "hysteria2" : n->proto == VLESS_PROTO_TT ? "trusttunnel" : field(n->type, t, sizeof t),
                field(n->security, sc, sizeof sc),
                n->flow[0] ? " vision" : "", n->encryption ? " encryption" : "",
-               hy2 && !strcmp(n->obfs, "salamander") ? " salamander" : "");
+               hy2 && n->obfs[0] ? " " : "", hy2 ? n->obfs : "");
     }
     return 0;
 }

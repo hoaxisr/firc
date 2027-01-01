@@ -265,6 +265,12 @@ static int hy2_link_build(const struct vless_node *n, struct wbuf *w0) {
     param(&w, "sni", n->sni);
     param(&w, "obfs", n->obfs);
     param_long(&w, "obfs-password", n->obfs_pw);
+    if (n->gecko_max && (n->gecko_min != HY2_GECKO_LEAST || n->gecko_max != HY2_GECKO_MOST)) {
+        snprintf(num, sizeof num, "%u", n->gecko_min);
+        param(&w, "obfs-min-packet-size", num);
+        snprintf(num, sizeof num, "%u", n->gecko_max);
+        param(&w, "obfs-max-packet-size", num);
+    }
     param_long(&w, "pinSHA256", n->pcs);
     param_long(&w, "vcn", n->vcn);
     if (n->allow_insecure) param(&w, "insecure", "1");

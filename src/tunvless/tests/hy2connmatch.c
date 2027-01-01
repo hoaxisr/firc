@@ -24,6 +24,7 @@ static uint64_t ms_now(void) {
 static uint64_t hp_ms(void) { return ms_now(); }
 
 #include "hy2peer.h"
+#include "hy2gecko.h"
 
 #define MIB 1048576
 #define CMAXST 1024
@@ -522,7 +523,7 @@ static void early_payload_round(const char *tag, const char *cpass, const char *
     struct hy2c_cfg cc;
     struct qc_srv_cfg sc;
     struct sal ps;
-    struct qc_filter pf = { sal_tx, sal_rx, &ps, 8 };
+    struct qc_filter pf = { sal_tx, sal_rx, &ps, 8, NULL };
     char b[128];
     pair_init(&x, &cc, &sc);
     if (ppass) {
@@ -764,7 +765,7 @@ static void salamander_on_both_sides_works_and_a_mismatch_fails_the_handshake(vo
     struct hy2c_cfg cc;
     struct qc_srv_cfg sc;
     struct sal ps;
-    struct qc_filter pf = { sal_tx, sal_rx, &ps, 8 };
+    struct qc_filter pf = { sal_tx, sal_rx, &ps, 8, NULL };
     pair_init(&x, &cc, &sc);
     hy2_salamander_init(&ps.s, "other-pass");
     sc.filter = &pf;
@@ -776,6 +777,103 @@ static void salamander_on_both_sides_works_and_a_mismatch_fails_the_handshake(vo
     check("salamander mismatch: never ready", 0, x.c.ready);
     check("salamander mismatch: peer never shook hands", 0, x.p.hs);
     pair_free(&x);
+}
+
+struct gk {
+    struct hy2_salamander s;
+    struct hy2_gecko g;
+    unsigned frames, whole, shorts, lose;
+    size_t least, most;
+};
+
+static size_t gk_tx(void *u, uint8_t *dst, const uint8_t *src, size_t n) { return sal_tx(u, dst, src, n); }
+
+static size_t gk_cut(void *u, const uint8_t *src, size_t n, uint8_t *dst, size_t cap, size_t lens[QC_CUT_MAX]) {
+    struct gk *k = u;
+    size_t cnt = hy2_gecko_cut(&k->g, &k->s, src, n, dst, cap, lens);
+    if (!k->lose || !cnt) return cnt;
+    k->lose--;
+    return cnt - 1;
+}
+
+static size_t gk_rx(void *u, uint8_t *dst, const uint8_t *src, size_t n) {
+    struct gk *k = u;
+    size_t m = hy2_salamander_unwrap(&k->s, dst, src, n);
+    if (!m) return 0;
+    if (!(dst[0] & 0x80)) { k->shorts++; return m; }
+    if (dst[0] != 0x80) { k->whole++; return m; }
+    k->frames++;
+    if (!k->least || n < k->least) k->least = n;
+    if (n > k->most) k->most = n;
+    return hy2_gecko_accept(&k->g.rx, 1, dst, m, dst, 65536);
+}
+
+static void gecko_pair(struct pair *x, struct gk *k, const char *pass, unsigned lose) {
+    static struct qc_filter pf;
+    struct hy2c_cfg cc;
+    struct qc_srv_cfg sc;
+    pair_init(x, &cc, &sc);
+    memset(k, 0, sizeof *k);
+    hy2_salamander_init(&k->s, pass);
+    k->g.min = 512;
+    k->g.max = 1200;
+    k->lose = lose;
+    pf = (struct qc_filter){ gk_tx, gk_rx, k, 8, gk_cut };
+    sc.filter = &pf;
+    cc.obfs_password = "obfs-pass";
+    cc.gecko_min = 300;
+    cc.gecko_max = 900;
+    if (strcmp(pass, "obfs-pass") != 0) cc.qc.handshake_ms = 500;
+    check("gecko: pair opens", 0, pair_start(x, &cc, &sc));
+}
+
+static void gecko_on_both_sides_works_and_a_mismatch_fails_the_handshake(void) {
+    static struct pair x;
+    static struct gk k;
+    gecko_pair(&x, &k, "obfs-pass", 0);
+    check("gecko: ready", 1, PUMP_UNTIL(&x, x.c.ready));
+    int64_t sid = -1;
+    check("gecko: stream opens", 0, open_tcp(&x, &sid));
+    check("gecko: 102400 bytes taken at once", 102400, (long)hy2c_tcp_send(x.c.c, sid, g_pat, 102400));
+    struct cst *s = cst_get(&x.c, sid);
+    x.c.consume = 1;
+    check("gecko: echo arrives", 1, PUMP_UNTIL(&x, s->got >= 102400));
+    check("gecko: echo intact", 0, (long)s->bad);
+    check("gecko: the peer got parts", 1, k.frames >= 2);
+    check("gecko: no long packet came whole", 0, (long)k.whole);
+    check("gecko: the parts are within 300 and 900", 1, k.least >= 300 && k.most <= 900);
+    check("gecko: short packets are not cut", 1, k.shorts > 70);
+    struct hy2c_probe pr;
+    hy2c_probe_get(x.c.c, &pr);
+    check("gecko: nothing is held after the handshake", 0, (long)pr.gecko_open);
+    pair_free(&x);
+    hy2_gecko_clear(&k.g.rx);
+
+    gecko_pair(&x, &k, "other-pass", 0);
+    check("gecko mismatch: on_closed", 1, PUMP_UNTIL(&x, x.c.closed));
+    check("gecko mismatch: handshake reason", QC_CLOSE_HANDSHAKE, x.c.reason);
+    pair_free(&x);
+    hy2_gecko_clear(&k.g.rx);
+}
+
+static void a_lost_gecko_part_costs_a_retransmit_and_is_let_go_after_8_s(void) {
+    static struct pair x;
+    static struct gk k;
+    struct hy2c_probe pr;
+    gecko_pair(&x, &k, "obfs-pass", 1);
+    check("gecko part lost: ready all the same", 1, PUMP_UNTIL(&x, x.c.ready));
+    hy2c_probe_get(x.c.c, &pr);
+    check("gecko part lost: its message is still held", 1, (long)pr.gecko_open);
+    hy2c_clock_set(x.c.c, hp_ms() * 1000000ull + 8000000000ull);
+    int64_t sid = -1;
+    check("gecko part lost: stream opens", 0, open_tcp(&x, &sid));
+    check("gecko part lost: 1000 bytes taken", 1000, (long)hy2c_tcp_send(x.c.c, sid, g_pat, 1000));
+    struct cst *s = cst_get(&x.c, sid);
+    check("gecko part lost: echo arrives", 1, PUMP_UNTIL(&x, s->got >= 1000));
+    hy2c_probe_get(x.c.c, &pr);
+    check("gecko part lost: 8 s later a short packet lets it go", 0, (long)pr.gecko_open);
+    pair_free(&x);
+    hy2_gecko_clear(&k.g.rx);
 }
 
 static void a_dead_connection_ends_every_stream_first(void) {
@@ -1275,7 +1373,7 @@ static void a_reset_over_a_gap_gets_no_stop(void) {
     static struct pair x;
     struct hy2c_cfg cc;
     struct qc_srv_cfg sc;
-    struct qc_filter tf = { tf_tx, tf_rx, NULL, 0 };
+    struct qc_filter tf = { tf_tx, tf_rx, NULL, 0, NULL };
     pair_init(&x, &cc, &sc);
     cc.qc.filter = &tf;
     x.p.echo = 0;
@@ -2637,6 +2735,8 @@ int main(void) {
     udp_echoes_whole_and_fragmented();
     a_datagram_for_an_unknown_session_is_dropped();
     salamander_on_both_sides_works_and_a_mismatch_fails_the_handshake();
+    gecko_on_both_sides_works_and_a_mismatch_fails_the_handshake();
+    a_lost_gecko_part_costs_a_retransmit_and_is_let_go_after_8_s();
     a_dead_connection_ends_every_stream_first();
     room_is_announced_to_the_consumer();
     close_reasons_reach_the_consumer();
