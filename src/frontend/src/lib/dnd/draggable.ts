@@ -101,6 +101,21 @@ function liveNeighbour(el: Element, dir: "previousElementSibling" | "nextElement
   return n;
 }
 
+function besideOrigin(node: Element, dir: "previousElementSibling" | "nextElementSibling") {
+  let lifted = document.querySelectorAll(".dnd-origin").length;
+  for (let n = liveNeighbour(node, dir); n && lifted > 0; n = liveNeighbour(n, dir)) {
+    if (!visibleRect(n)) continue;
+    if (!n.matches(".dnd-origin") && !n.querySelector(".dnd-origin")) return false;
+    lifted--;
+  }
+  return lifted === 0;
+}
+
+function pastNeighbour(node: Element, edge: Edge): Edge {
+  if (edge === "before") return besideOrigin(node, "previousElementSibling") ? "after" : edge;
+  return besideOrigin(node, "nextElementSibling") ? "before" : edge;
+}
+
 function openSlot(d: Drag, target: DropTarget, edge: Edge) {
   if (d.slot) {
     const settled =
@@ -166,7 +181,8 @@ function hitTest(d: Drag) {
       setTarget(d, null, "before");
       return;
     }
-    const edge = target.options.edge ?? (d.y > r.top + r.height / 2 ? "after" : "before");
+    const half = d.y > r.top + r.height / 2 ? "after" : "before";
+    const edge = target.options.edge ?? pastNeighbour(target.node, half);
     setTarget(d, target, edge);
     return;
   }

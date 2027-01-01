@@ -106,6 +106,29 @@ test.describe("Drag and drop", () => {
       .toEqual(["a2.example", "a0.example", "a1.example"]);
   });
 
+  for (const [moved, over, half, order] of [
+    ["a0.example", "a1.example", "before", ["a1.example", "a0.example", "a2.example"]],
+    ["a2.example", "a1.example", "after", ["a0.example", "a2.example", "a1.example"]],
+  ] as const) {
+    test(`${moved} over the near half of ${over} trades places with it`, async ({ page }) => {
+      await setup(page);
+      await dragTo(page, handleOf(page, moved), rowOf(page, over), half);
+      await expect.poll(() => patterns(page, "Alpha")).toEqual(order);
+    });
+  }
+
+  for (const [moved, over, half, order] of [
+    ["Alpha", "Beta", "before", ["Beta", "Alpha", "Gamma"]],
+    ["Gamma", "Beta", "after", ["Alpha", "Gamma", "Beta"]],
+  ] as const) {
+    test(`group ${moved} over the near half of ${over} trades places with it`, async ({ page }) => {
+      await setup(page, SEEDS, []);
+      const wrapper = page.locator(".group-wrapper", { has: groupById(page, over) });
+      await dragTo(page, groupById(page, moved).locator(".group-grip"), wrapper, half);
+      await expect.poll(() => groupNames(page)).toEqual(order);
+    });
+  }
+
   // Catches a cross-group drop that copies the rule, or inserts it in its old group.
   test("a rule dropped among another group's rules moves into that group", async ({ page }) => {
     await setup(page);

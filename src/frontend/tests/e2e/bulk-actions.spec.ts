@@ -1034,6 +1034,42 @@ test.describe("Group bulk actions", () => {
     await expect(page.locator(".group.selected")).toHaveCount(2);
   });
 
+  for (const grabbed of [0, 1]) {
+    test(`a selected pair held by card ${grabbed} passes the next group over its near half`, async ({
+      page,
+    }) => {
+      await setup(page);
+      await numberOf(page, "Speedtest").click();
+      await numberOf(page, "Unavailable").click();
+      await dragTo(
+        page,
+        card(page, grabbed).locator(".group-grip"),
+        page.locator(".group-wrapper").nth(2),
+        "before",
+      );
+      await expect
+        .poll(() => cardNames(page))
+        .toEqual(["Insta", "Speedtest", "Unavailable", "Telegram", "Work"]);
+    });
+  }
+
+  test("selected groups that stand apart still meet before the group between them", async ({
+    page,
+  }) => {
+    await setup(page);
+    await numberOf(page, "Speedtest").click();
+    await numberOf(page, "Insta").click();
+    await dragTo(
+      page,
+      card(page, 2).locator(".group-grip"),
+      page.locator(".group-wrapper").nth(1),
+      "before",
+    );
+    await expect
+      .poll(() => cardNames(page))
+      .toEqual(["Speedtest", "Insta", "Unavailable", "Telegram", "Work"]);
+  });
+
   // Catches only the grabbed card looking lifted while a selected drag moves several groups.
   test("every group in a selected drag looks lifted until the drop", async ({ page }) => {
     await setup(page);
