@@ -23,7 +23,12 @@ import { fetcher, HttpError } from "../../utils/fetcher";
 import { inboundRefusal } from "./inbounds";
 import { switchedOrder, switchRefusal } from "./node-card";
 import { lacksTestFile } from "./speed-choice";
-import { deviceProblem, fetchViaRefusal, restartingDevices } from "./tunnel-editor";
+import {
+  deviceProblem,
+  fetchViaRefusal,
+  opkgHealthDelayProblem,
+  restartingDevices,
+} from "./tunnel-editor";
 import {
   defaultDesyncTunnel,
   defaultTunnel,
@@ -52,6 +57,7 @@ export class TunnelsStore {
   saving = $state(false);
   switching = $state(0);
   fieldError = $state<TunnelFieldError | null>(null);
+  readonly validHealthDelays = new WeakMap<Tunnel, number>();
   states = $state<TunnelState[]>([]);
   statesAt = $state(0);
   statesSeq = $state(0);
@@ -120,7 +126,7 @@ export class TunnelsStore {
 
   #adopt(tunnels: Tunnel[]) {
     const normalized = tunnels.map(normalizeTunnel);
-    this.#baseline = JSON.stringify(normalized);
+    this.#baseline = JSON.stringify(plain(normalized));
     const keys = new Map(this.data.map((tn) => [tn.id, tn.key]));
     this.data = normalized.map((tn) => {
       const key = keys.get(tn.id);
@@ -313,6 +319,12 @@ export class TunnelsStore {
     this.saving = true;
     this.fieldError = null;
     for (const tn of this.data) {
+      const delayError = opkgHealthDelayProblem(tn, t);
+      if (delayError) {
+        this.fieldError = { tunnel: tn.id, field: "opkgHealthDelay", error: delayError };
+        this.saving = false;
+        return;
+      }
       if (lacksTestFile(tn)) {
         const error = t("Enter the address of a test file: without it speed cannot be measured");
         this.fieldError = { tunnel: tn.id, field: "bandwidth.url", error };

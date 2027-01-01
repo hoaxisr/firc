@@ -1006,10 +1006,61 @@ TEST router_policies_default_off_and_round_trip(void) {
     PASS();
 }
 
+TEST opkg_health_round_trips_when_inactive(void) {
+    static const char doc[] =
+        "tunnels:\n  - id: a\n    device: opkgtun3\n    opkgHealth: true\n    opkgHealthDelay: 0s\n    sources:\n" LINK
+        "  - id: b\n    device: opkgtun4\n    desync: true\n    routerPolicies: true\n    opkgHealth: true\n    opkgHealthDelay: 1h\n";
+    firc_tunnels_t t = {0};
+    char file[4096];
+    ASSERT(save_and_reload(doc, &t, file, sizeof file));
+    ASSERT_EQ(2u, t.n);
+    ASSERT(t.t[0].opkg_health && t.t[1].opkg_health);
+    ASSERT_EQ(0, t.t[0].opkg_health_delay_s);
+    ASSERT_EQ(3600, t.t[1].opkg_health_delay_s);
+    ASSERT(strstr(file, "\n  opkgHealth: true\n") != NULL);
+    ASSERT(strstr(file, "\n  opkgHealthDelay: 0s\n") != NULL);
+    ASSERT(strstr(file, "\n  opkgHealthDelay: 3600s\n") != NULL);
+    firc_tunnels_free(&t);
+    PASS();
+}
+
+TEST opkg_health_needs_a_boolean_and_an_opkg_device(void) {
+    ASSERT(refused("tunnels: [{id: a, device: opkgtun3, enable: false, opkgHealth: 'true'}]",
+                   "tunnels[0].opkgHealth", "true or false"));
+    ASSERT(with_extra("    opkgHealth: null\n", "tunnels[0].opkgHealth", "true or false"));
+    ASSERT(with_extra("    opkgHealth: yes\n", "tunnels[0].opkgHealth", "true or false"));
+    ASSERT(with_extra("    opkgHealth: false\n", "tunnels[0].opkgHealth", "needs an opkgtun"));
+    ASSERT(with_extra("    opkgHealthDelay: 30s\n", "tunnels[0].opkgHealthDelay", "needs an opkgtun"));
+    PASS();
+}
+
+TEST opkg_health_delay_requires_whole_seconds_in_range(void) {
+    static const char *const bad[] = {"-1s", "3601s", "1.5s", "30", "null", "false", "[]"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        char doc[256];
+        snprintf(doc, sizeof doc, "tunnels: [{id: a, device: opkgtun3, enable: false, opkgHealthDelay: %s}]", bad[i]);
+        ASSERTm(bad[i], refused(doc, "tunnels[0].opkgHealthDelay", "whole seconds"));
+    }
+    PASS();
+}
+
+TEST opkg_health_defaults_off_for_existing_files(void) {
+    static const char legacy[] = "tunnels:\n  - id: a1\n    device: opkgtun3\n    sources:\n" LINK;
+    firc_tunnels_t t = {0};
+    char file[4096];
+    ASSERT(save_and_reload(legacy, &t, file, sizeof file));
+    ASSERT_FALSE(t.t[0].opkg_health);
+    ASSERT_EQ(30, t.t[0].opkg_health_delay_s);
+    ASSERT_EQ(NULL, strstr(file, "opkgHealth"));
+    firc_tunnels_free(&t);
+    PASS();
+}
+
 /* catches: a flip of the switch read as an argv change, which would restart the child */
 TEST router_policies_do_not_change_the_argv(void) {
     static const char base[] = "tunnels:\n  - id: x1\n    device: opkgtun3\n    active: 1\n    sources:\n" LINK;
     ASSERT_EQ(3, same_after_in(base, "active: 1", "active: 1\n    routerPolicies: true"));
+    ASSERT_EQ(3, same_after_in(base, "active: 1", "active: 1\n    opkgHealth: true\n    opkgHealthDelay: 2m"));
     PASS();
 }
 
@@ -2410,6 +2461,10 @@ int main(int argc, char **argv) {
     RUN_TEST(inbounds_change_nothing_sent_and_no_restart);
     RUN_TEST(router_policies_need_an_opkg_device);
     RUN_TEST(router_policies_default_off_and_round_trip);
+    RUN_TEST(opkg_health_round_trips_when_inactive);
+    RUN_TEST(opkg_health_needs_a_boolean_and_an_opkg_device);
+    RUN_TEST(opkg_health_delay_requires_whole_seconds_in_range);
+    RUN_TEST(opkg_health_defaults_off_for_existing_files);
     RUN_TEST(router_policies_do_not_change_the_argv);
     RUN_TEST(node_selection_defaults_and_round_trip);
     RUN_TEST(node_selection_validation_and_desync_refusals);

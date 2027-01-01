@@ -1483,6 +1483,7 @@ TEST a_node_that_leaves_the_list_forgets_its_down(void)
 }
 
 #define CHK_A_OK "{\"type\":\"check\",\"node\":\"A\",\"index\":0,\"ok\":true,\"handshake_ms\":12,\"first_byte_ms\":34}"
+#define CHK_B_OK "{\"type\":\"check\",\"node\":\"B\",\"index\":1,\"ok\":true,\"handshake_ms\":12,\"first_byte_ms\":34}"
 #define CHK_B_FAIL \
     "{\"type\":\"check\",\"node\":\"B\",\"index\":1,\"ok\":false,\"handshake_ms\":-1,\"first_byte_ms\":-1,\"why\":\"refused\","  \
     "\"code\":\"check_url\",\"arg\":\"403\"}"
@@ -9175,7 +9176,7 @@ static void papply(fx_t *f, bool policies, bool enable)
     firc_tunnels_free(&t);
 }
 
-static bool pol_up(fx_t *f, unsigned flags)
+static bool pol_prepare(fx_t *f, unsigned flags)
 {
     if (!fx_up(f, flags)) {
         return false;
@@ -9186,6 +9187,14 @@ static bool pol_up(fx_t *f, unsigned flags)
     (void)firc_tunrun_set_watch_for_test(f->run, watch_now, 3600000);
     fr_attach(f, FR_READY);
     g_fr.pol = true;
+    return true;
+}
+
+static bool pol_up(fx_t *f, unsigned flags)
+{
+    if (!pol_prepare(f, flags)) {
+        return false;
+    }
     papply(f, true, true);
     if (run_until_status(f, "t1", FIRC_TUN_ST_UP, 3000) != FIRC_TUN_ST_UP) {
         return false;
@@ -9221,6 +9230,362 @@ static firc_opkgtun_seen_t router_of_t1(fx_t *f)
     memset(&r, 0, sizeof r);
     (void)firc_tunrun_router_of(f->run, "t1", &r);
     return r;
+}
+
+static void health_apply(fx_t *f, bool enabled, int delay)
+{
+    char doc[768];
+    snprintf(doc, sizeof doc,
+             "tunnels:\n  - id: t1\n    device: opkgtun3\n    routerPolicies: true\n"
+             "    opkgHealth: %s\n    opkgHealthDelay: %ds\n    sources:\n"
+             "      - id: 0000000a\n        link: \"vless://" U "@a.example:443?security=none#A\"\n"
+             "      - id: 0000000b\n        link: \"vless://" U "@b.example:443?security=none#B\"\n",
+             enabled ? "true" : "false", delay);
+    apply_yaml(f, doc);
+}
+
+static bool release_node(fx_t *f, const char *name, firc_tun_status_t status)
+{
+    char path[sizeof f->dir + 16];
+    snprintf(path, sizeof path, "%s/%s", f->dir, name);
+    FILE *fp = fopen(path, "w");
+    return fp != NULL && fclose(fp) == 0 && run_until_status(f, "t1", status, 3000) == status;
+}
+
+static bool health_begin(fx_t *f, int delay, bool defer_read)
+{
+    if (!pol_prepare(f, IFF_UP | IFF_LOWER_UP)) {
+        return false;
+    }
+    g_fr.no_read = defer_read;
+    char script[768];
+    snprintf(script, sizeof script,
+             "{\"type\":\"ready\",\"dev\":\"opkgtun3\"}\n" CHK_A_OK "\n"
+             "{\"type\":\"active\",\"nodes\":[\"A\"],\"index\":[0]}\nhold %s/loss\n"
+             "{\"type\":\"active\",\"nodes\":[],\"index\":[]}\nhold %s/next\n" CHK_B_OK "\n"
+             "{\"type\":\"active\",\"nodes\":[\"B\"],\"index\":[1]}\nhold %s/loss2\n"
+             "{\"type\":\"active\",\"nodes\":[],\"index\":[]}",
+             f->dir, f->dir, f->dir);
+    setenv("FAKE_MODE", "runs", 1);
+    setenv("FAKE_DEV_opkgtun3", script, 1);
+    main_default(f, WAN_IF);
+    health_apply(f, true, delay);
+    return run_until_status(f, "t1", FIRC_TUN_ST_UP, 3000) == FIRC_TUN_ST_UP;
+}
+
+static bool health_start(fx_t *f, int delay)
+{
+    if (!health_begin(f, delay, false)) {
+        return false;
+    }
+    tick(f, LIVE_FROM);
+    tick(f, 1000);
+    return route_wanted() && g_fr.route_line;
+}
+
+static bool health_loss(fx_t *f, int delay)
+{
+    if (!health_start(f, delay)) {
+        return false;
+    }
+    tick(f, 2000);
+    tick(f, 7000);
+    return route_wanted() && g_fr.route_line && checked() == g_fr.adds &&
+           release_node(f, "loss", FIRC_TUN_ST_NO_NODE);
+}
+
+TEST opkg_health_does_not_hold_an_unchecked_route_without_carrier(void)
+{
+    static fx_t f;
+    ASSERT(health_start(&f, 3600));
+    ASSERT(checked() != g_fr.adds);
+    ASSERT(release_node(&f, "loss", FIRC_TUN_ST_NO_NODE));
+    tick(&f, 2000);
+    ASSERT(g_fr.route_line);
+    carrier(&f, 3000, false);
+    ASSERT_FALSE(g_fr.route_line);
+    ASSERT_FALSE(fr_last("OpkgTun3")->temporary_route);
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_health_restarts_the_recovery_timer_for_a_new_process(void)
+{
+    static fx_t f;
+    ASSERT(health_loss(&f, 0));
+    ASSERT(release_node(&f, "next", FIRC_TUN_ST_UP));
+    tick(&f, 8000);
+    tick(&f, 12000);
+    ASSERT_FALSE(g_fr.route_line);
+    setenv("FAKE_DEV_opkgtun3",
+           "{\"type\":\"ready\",\"dev\":\"opkgtun3\"}\n" CHK_A_OK
+           "\n{\"type\":\"active\",\"nodes\":[\"A\"],\"index\":[0]}",
+           1);
+    ASSERT_EQ(FIRC_OK, firc_tunrun_restart(f.run, "t1"));
+    ASSERT_EQ(2, run_until_starts(&f, "opkgtun3", 2, 3000));
+    ASSERT_EQ(FIRC_TUN_ST_UP, run_until_status(&f, "t1", FIRC_TUN_ST_UP, 3000));
+    tick(&f, 13000);
+    ASSERT_FALSE(g_fr.route_line);
+    tick(&f, 18000);
+    ASSERT(g_fr.route_line);
+    fx_down(&f);
+    PASS();
+}
+
+static bool health_unproven(fx_t *f, const char *check)
+{
+    char script[768];
+    snprintf(script, sizeof script,
+             "{\"type\":\"ready\",\"dev\":\"opkgtun3\"}\n"
+             "{\"type\":\"active\",\"nodes\":[\"A\"],\"index\":[0]}\nhold %s/check\n%s",
+             f->dir, check);
+    setenv("FAKE_MODE", "runs", 1);
+    setenv("FAKE_DEV_opkgtun3", script, 1);
+    int had = starts_of(f, "opkgtun3");
+    if (had == 0) {
+        health_apply(f, true, 30);
+    } else if (firc_tunrun_restart(f->run, "t1") != FIRC_OK) {
+        return false;
+    }
+    return run_until_starts(f, "opkgtun3", had + 1, 3000) == had + 1 &&
+           run_until_status(f, "t1", FIRC_TUN_ST_UP, 3000) == FIRC_TUN_ST_UP;
+}
+
+TEST opkg_health_brings_the_route_back_only_after_a_good_check(void)
+{
+    static fx_t f;
+    ASSERT(health_loss(&f, 0));
+    ASSERT_FALSE(g_fr.route_line);
+    ASSERT(health_unproven(&f, CHK_A_OK));
+    tick(&f, 8000);
+    tick(&f, 20000);
+    ASSERT_FALSE(g_fr.route_line);
+    ASSERT(release_node(&f, "check", FIRC_TUN_ST_UP));
+    run_ms(&f, 60);
+    tick(&f, 21000);
+    ASSERT_FALSE(g_fr.route_line);
+    tick(&f, 26000);
+    ASSERT(g_fr.route_line);
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_health_does_not_take_a_hand_check_for_a_proof(void)
+{
+    static fx_t f;
+    ASSERT(health_loss(&f, 0));
+    ASSERT(health_unproven(&f, "{\"type\":\"check\",\"node\":\"A\",\"index\":0,\"ok\":true,\"handshake_ms\":12,"
+                               "\"first_byte_ms\":34,\"hand\":true}"));
+    ASSERT(release_node(&f, "check", FIRC_TUN_ST_UP));
+    run_ms(&f, 60);
+    tick(&f, 8000);
+    tick(&f, 20000);
+    ASSERT_FALSE(g_fr.route_line);
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_health_counts_an_unproven_node_as_an_outage_going_on(void)
+{
+    static fx_t f;
+    ASSERT(health_loss(&f, 30));
+    ASSERT(health_unproven(&f, CHK_A_OK));
+    tick(&f, 36000);
+    ASSERT(g_fr.route_line);
+    tick(&f, 37000);
+    ASSERT_FALSE(g_fr.route_line);
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_health_adds_no_route_before_the_first_good_check(void)
+{
+    static fx_t f;
+    ASSERT(pol_prepare(&f, IFF_UP | IFF_LOWER_UP));
+    main_default(&f, WAN_IF);
+    ASSERT(health_unproven(&f, CHK_A_OK));
+    tick(&f, LIVE_FROM);
+    tick(&f, LIVE_FROM + 20000);
+    ASSERT_FALSE(g_fr.route_line);
+    ASSERT_EQ(0u, g_fr.adds);
+    ASSERT(release_node(&f, "check", FIRC_TUN_ST_UP));
+    run_ms(&f, 60);
+    tick(&f, LIVE_FROM + 21000);
+    tick(&f, LIVE_FROM + 26000);
+    ASSERT(g_fr.route_line);
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_health_says_when_the_route_leaves_and_returns(void)
+{
+    static fx_t f;
+    ASSERT(health_loss(&f, 0));
+    ASSERT_EQ(1, journal_count("opkgtun3", "router policies: no node works, the default route through OpkgTun3 is withdrawn"));
+    ASSERT(release_node(&f, "next", FIRC_TUN_ST_UP));
+    tick(&f, 8000);
+    ASSERT_EQ(0, journal_count("opkgtun3", "router policies: a node works again, the default route through OpkgTun3 is back"));
+    tick(&f, 13000);
+    ASSERT_EQ(1, journal_count("opkgtun3", "router policies: a node works again, the default route through OpkgTun3 is back"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_health_keeps_the_route_during_a_node_change(void)
+{
+    static fx_t f;
+    ASSERT(health_loss(&f, 30));
+    ASSERT(g_fr.route_line);
+    tick(&f, 9000);
+    ASSERT(g_fr.route_line);
+    ASSERT(release_node(&f, "next", FIRC_TUN_ST_UP));
+    tick(&f, 40000);
+    ASSERT(g_fr.route_line);
+    ASSERT_EQ(1u, g_fr.adds);
+    ASSERT_EQ(1, starts_of(&f, "opkgtun3"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_health_keeps_the_next_delay_after_a_late_first_route_read(void)
+{
+    static fx_t f;
+    ASSERT(health_begin(&f, 30, true));
+    tick(&f, 0);
+    ASSERT(release_node(&f, "loss", FIRC_TUN_ST_NO_NODE));
+    tick(&f, 30000);
+    ASSERT(fr_last("OpkgTun3")->temporary_route);
+    ASSERT(release_node(&f, "next", FIRC_TUN_ST_UP));
+    tick(&f, 31000);
+    ASSERT_EQ(0u, router_of_t1(&f).route_reads);
+    g_watch_now = 36000;
+    g_fr.no_read = false;
+    fr_route_read(false);
+    run_ms(&f, 60);
+    tick(&f, 37000);
+    tick(&f, 42000);
+    ASSERT(g_fr.route_line);
+    ASSERT_EQ(g_fr.adds, checked());
+    ASSERT(release_node(&f, "loss2", FIRC_TUN_ST_NO_NODE));
+    tick(&f, 43000);
+    ASSERT(g_fr.route_line);
+    tick(&f, 72000);
+    ASSERT_FALSE(g_fr.route_line);
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_health_delays_only_the_route_and_waits_for_recovery(void)
+{
+    static fx_t f;
+    ASSERT(health_loss(&f, 7));
+    uint32_t turn = fr_last("OpkgTun3")->turn;
+    tick(&f, 13999);
+    ASSERT(g_fr.route_line);
+    g_fr.stuck = true;
+    tick(&f, 14000);
+    ASSERT_FALSE(route_wanted());
+    ASSERT(fr_last("OpkgTun3")->temporary_route);
+    ASSERT(fr_last("OpkgTun3")->up);
+    ASSERT(release_node(&f, "next", FIRC_TUN_ST_UP));
+    tick(&f, 15000);
+    ASSERT_FALSE(route_wanted());
+    g_fr.stuck = false;
+    fr_route_read(false);
+    tick(&f, 19999);
+    ASSERT_FALSE(g_fr.route_line);
+    tick(&f, 20000);
+    ASSERT(g_fr.route_line);
+    ASSERT_EQ(turn, fr_last("OpkgTun3")->turn);
+    ASSERT_EQ(0, trips());
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_health_zero_withdraws_immediately(void)
+{
+    static fx_t f;
+    ASSERT(health_loss(&f, 0));
+    ASSERT_FALSE(g_fr.route_line);
+    ASSERT(fr_last("OpkgTun3")->up);
+    ASSERT(fr_last("OpkgTun3")->temporary_route);
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_health_can_change_during_an_outage(void)
+{
+    static fx_t f;
+    ASSERT(health_loss(&f, 30));
+    health_apply(&f, false, 30);
+    tick(&f, 40000);
+    ASSERT(g_fr.route_line);
+    health_apply(&f, true, 0);
+    ASSERT_FALSE(g_fr.route_line);
+    ASSERT_EQ(1, starts_of(&f, "opkgtun3"));
+    papply(&f, false, true);
+    ASSERT_FALSE(fr_last("OpkgTun3")->temporary_route);
+    ASSERT(fr_last("OpkgTun3")->up);
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_health_does_not_delay_the_main_default_guard(void)
+{
+    static fx_t f;
+    ASSERT(health_loss(&f, 3600));
+    main_default(&f, TUN_IF);
+    tick(&f, 8000);
+    ASSERT_EQ(1, trips());
+    ASSERT_FALSE(g_fr.route_line);
+    ASSERT_FALSE(fr_last("OpkgTun3")->temporary_route);
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_health_waits_for_nodes_without_a_child(void)
+{
+    static fx_t f;
+    ASSERT(pol_prepare(&f, IFF_UP | IFF_LOWER_UP));
+    g_fr.route_line = true;
+    main_default(&f, WAN_IF);
+    apply_yaml(&f, "tunnels:\n  - id: t1\n    device: opkgtun3\n    routerPolicies: true\n    opkgHealth: true\n"
+                   "    sources:\n      - id: 0000000a\n"
+                   "        subscription: { name: P, url: \"http://sub.test/list\" }\n");
+    ASSERT_EQ(FIRC_TUN_ST_WAITING, state_of(&f, "t1").status);
+    tick(&f, LIVE_FROM + 29000);
+    ASSERT(g_fr.route_line);
+    tick(&f, LIVE_FROM + 30000);
+    ASSERT_FALSE(g_fr.route_line);
+    ASSERT(fr_last("OpkgTun3")->up);
+    ASSERT_EQ(0, starts_of(&f, "opkgtun3"));
+    fx_down(&f);
+    PASS();
+}
+
+TEST opkg_health_respects_a_manual_switch_during_an_outage(void)
+{
+    static fx_t f;
+    ASSERT(pol_prepare(&f, IFF_UP | IFF_LOWER_UP));
+    char path[128];
+    snprintf(path, sizeof path, "%s/tunnels.yaml", f.dir);
+    firc_tunrun_set_path(f.run, path);
+    g_fr.route_line = true;
+    setenv("FAKE_MODE", "nodes", 1);
+    setenv("FAKE_EVENTS", "{\"type\":\"no_node\",\"retry\":60}", 1);
+    apply_file(&f, path, "tunnels:\n  - id: t1\n    device: opkgtun3\n    routerPolicies: true\n"
+                         "    opkgHealth: true\n    opkgHealthDelay: 0\n    sources:\n"
+                         "      - id: 0000000a\n        link: \"vless://" U "@a.example:443?security=none#A\"\n");
+    ASSERT_EQ(FIRC_TUN_ST_NO_NODE, run_until_status(&f, "t1", FIRC_TUN_ST_NO_NODE, 3000));
+    ASSERT_FALSE(g_fr.route_line);
+    ASSERT(fr_last("OpkgTun3")->up);
+    fr_toggle(false, fr_last("OpkgTun3")->turn);
+    ASSERT_EQ(FIRC_TUN_ST_OFF, run_until_status(&f, "t1", FIRC_TUN_ST_OFF, 3000));
+    ASSERT_FALSE(fr_last("OpkgTun3")->up);
+    ASSERT_FALSE(fr_last("OpkgTun3")->temporary_route);
+    ASSERT_FALSE(firc_tunrun_config(f.run)->t[0].enable);
+    fx_down(&f);
+    PASS();
 }
 
 /* catches: the guard off, a trip that does not remove the route, or a trip said nowhere */
@@ -9904,6 +10269,21 @@ SUITE(opkg)
     RUN_TEST(a_failed_load_sweeps_nothing);
     RUN_TEST(a_failed_apply_sweeps_nothing);
     RUN_TEST(an_absent_file_loads_empty);
+    RUN_TEST(opkg_health_does_not_hold_an_unchecked_route_without_carrier);
+    RUN_TEST(opkg_health_restarts_the_recovery_timer_for_a_new_process);
+    RUN_TEST(opkg_health_brings_the_route_back_only_after_a_good_check);
+    RUN_TEST(opkg_health_does_not_take_a_hand_check_for_a_proof);
+    RUN_TEST(opkg_health_counts_an_unproven_node_as_an_outage_going_on);
+    RUN_TEST(opkg_health_adds_no_route_before_the_first_good_check);
+    RUN_TEST(opkg_health_says_when_the_route_leaves_and_returns);
+    RUN_TEST(opkg_health_keeps_the_route_during_a_node_change);
+    RUN_TEST(opkg_health_keeps_the_next_delay_after_a_late_first_route_read);
+    RUN_TEST(opkg_health_delays_only_the_route_and_waits_for_recovery);
+    RUN_TEST(opkg_health_zero_withdraws_immediately);
+    RUN_TEST(opkg_health_can_change_during_an_outage);
+    RUN_TEST(opkg_health_does_not_delay_the_main_default_guard);
+    RUN_TEST(opkg_health_waits_for_nodes_without_a_child);
+    RUN_TEST(opkg_health_respects_a_manual_switch_during_an_outage);
     RUN_TEST(the_main_default_guard_removes_the_route);
     RUN_TEST(the_guard_runs_on_its_own_one_second_timer);
     RUN_TEST(the_guard_stops_the_child_when_the_route_stays);

@@ -73,6 +73,8 @@ typedef struct {
     char description[FIRC_TUN_DESCRIPTION_MAX + 1];
     bool enable;
     bool router_policies;
+    bool opkg_health;
+    int opkg_health_delay_s;
     firc_uplink_kind_t uplink;
     char uplink_ref[16];
     firc_tun_src_t *src;

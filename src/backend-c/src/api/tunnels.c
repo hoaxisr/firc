@@ -14,6 +14,7 @@
 #include "firc/paths.h"
 #include "firc/ruleset.h"
 #include "firc/settings.h"
+#include "firc/tunvless_name.h"
 #include "firc/utf8.h"
 #include "groups_internal.h"
 
@@ -172,6 +173,10 @@ static cJSON *tunnel_json(const firc_tunnel_t *t)
          cJSON_AddStringToObject(o, "description", t->description) != NULL &&
          cJSON_AddBoolToObject(o, "enable", t->enable) != NULL &&
          cJSON_AddBoolToObject(o, "routerPolicies", t->router_policies) != NULL;
+    if (ok && firc_tundev_is_opkg(t->device)) {
+        ok = cJSON_AddBoolToObject(o, "opkgHealth", t->opkg_health) != NULL &&
+             cJSON_AddNumberToObject(o, "opkgHealthDelay", t->opkg_health_delay_s) != NULL;
+    }
     if (ok) {
         ok = put_item(o, "uplink", up);
         up = NULL;
@@ -464,7 +469,7 @@ static cJSON *shape_tunnel(const cJSON *v)
             x = shape_uplink(it);
         } else if (strcmp(k, "sources") == 0) {
             x = shape_sources(it);
-        } else if (strcmp(k, "interval") == 0 || strcmp(k, "silence") == 0 ||
+        } else if (strcmp(k, "interval") == 0 || strcmp(k, "silence") == 0 || strcmp(k, "opkgHealthDelay") == 0 ||
                    strcmp(k, "selectedCheckInterval") == 0 || strcmp(k, "idleTimeout") == 0) {
             x = secs_value(it);
         } else if (strcmp(k, "bandwidth") == 0) {
@@ -634,6 +639,17 @@ static bool tunnel_typed(const cJSON *t, load_err_t *le)
         le->has_tunnel = true;
         snprintf(le->tunnel, sizeof le->tunnel, "%.63s", id->valuestring);
     }
+    const cJSON *field;
+    cJSON_ArrayForEach(field, t)
+    {
+        uint64_t seconds;
+        if (strcmp(field->string, "opkgHealth") == 0 && !cJSON_IsBool(field)) {
+            return refuse_type(le, type_why(T_BOOL), "opkgHealth");
+        }
+        if (strcmp(field->string, "opkgHealthDelay") == 0 && !firc_json_whole(field, 3600.0, &seconds)) {
+            return refuse_type(le, "whole seconds, 0..3600", "opkgHealthDelay");
+        }
+    }
     if (!keys_typed(t, TUNNEL_KEYS, sizeof TUNNEL_KEYS / sizeof TUNNEL_KEYS[0], "", le)) {
         return false;
     }
@@ -785,15 +801,24 @@ static const firc_tunnel_t *saved_tunnel(firc_tunnels_ctx_t *ctx, const char *id
     return NULL;
 }
 
-static void prune_held(firc_tunnels_ctx_t *ctx, firc_tunnels_t *set)
+static void prepare_tunnels(firc_tunnels_ctx_t *ctx, const cJSON *arr, firc_tunnels_t *set)
 {
     for (size_t i = 0; i < set->n; i++) {
         firc_tunnel_t *t = &set->t[i];
+        const firc_tunnel_t *saved = saved_tunnel(ctx, t->id);
+        if (saved != NULL && firc_tundev_is_opkg(saved->device) && firc_tundev_is_opkg(t->device)) {
+            const cJSON *item = cJSON_GetArrayItem(arr, (int)i);
+            if (cJSON_GetObjectItemCaseSensitive(item, "opkgHealth") == NULL) {
+                t->opkg_health = saved->opkg_health;
+            }
+            if (cJSON_GetObjectItemCaseSensitive(item, "opkgHealthDelay") == NULL) {
+                t->opkg_health_delay_s = saved->opkg_health_delay_s;
+            }
+        }
         firc_tun_body_t *b = calloc(t->n_src + 1, sizeof *b);
         if (b == NULL) {
             continue;
         }
-        const firc_tunnel_t *saved = saved_tunnel(ctx, t->id);
         size_t nb = firc_tunsubs_held(ctx->subs, saved != NULL ? saved : t, t, b, t->n_src);
         size_t dropped = 0;
         (void)firc_tun_nodes_prune(t, 0, b, nb, &dropped);
@@ -857,7 +882,7 @@ static bool commit_tunnels(firc_tunnels_ctx_t *ctx, const cJSON *arr, firc_http_
         write_tun_error(res, 400, dropped, "tunnels", NULL);
         return false;
     }
-    prune_held(ctx, &set);
+    prepare_tunnels(ctx, arr, &set);
     err = firc_tunnels_save_file(&set, ctx->path);
     if (err != FIRC_OK) {
         firc_tunnels_free(&set);

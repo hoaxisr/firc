@@ -40,6 +40,8 @@
 #define OPKG_N (FIRC_OPKGTUN_MAX + 1)
 #define TRIP_TEXT "router policies: the router made %s its main default; its default route is removed"
 #define LATCH_TEXT "the router keeps making %s its main default; router policies are off for it until the next edit"
+#define WITHDRAWN_TEXT "router policies: no node works, the default route through %s is withdrawn"
+#define RETURNED_TEXT "router policies: a node works again, the default route through %s is back"
 #define BOUND_TEXT "router policies: the default route could not be removed; the tunnel is stopped"
 
 typedef struct {
@@ -55,6 +57,10 @@ typedef struct {
     char wait_id[16];
     uint32_t wait_gen;
     bool route_ok;
+    bool proved;
+    bool no_nodes;
+    int64_t empty_since;
+    bool withdrawn;
     bool live;
     int64_t live_since;
     uint32_t checked;
@@ -1396,6 +1402,29 @@ static void settled(void *ud)
 
 static void svc_event(firc_tunrun_t *t, const firc_tun_state_t *st, const firc_tev_t *ev);
 
+static void note_nodes(firc_tunrun_t *t, const firc_tunnel_t *tun, bool empty);
+
+static int opkg_n(const char *device)
+{
+    int n = firc_tundev_is_opkg(device) ? firc_tundev_name_index(device) : -1;
+    return n >= 0 && n < OPKG_N ? n : -1;
+}
+
+static bool note_proof(firc_tunrun_t *t, const firc_tun_state_t *st, const firc_tev_t *ev)
+{
+    int n = opkg_n(st->device);
+    if (n < 0) {
+        return false;
+    }
+    orec_t *o = &t->orec[n];
+    if (ev == NULL || ev->kind == FIRC_TEV_NO_NODE || (ev->kind == FIRC_TEV_ACTIVE && ev->n_active == 0)) {
+        o->proved = false;
+    } else if (ev->kind == FIRC_TEV_CHECK && ev->check_ok && !ev->check_hand) {
+        o->proved = true;
+    }
+    return o->proved;
+}
+
 static void on_event(const firc_tun_state_t *st, const firc_tev_t *ev, void *ud)
 {
     firc_tunrun_t *t = ud;
@@ -1406,6 +1435,14 @@ static void on_event(const firc_tun_state_t *st, const firc_tev_t *ev, void *ud)
     track_nodes(t, st, ev);
     ktcp_event(t, st, ev);
     ssize_t at = find(&t->cur, st->id);
+    bool empty = st->status == FIRC_TUN_ST_NO_NODE || st->status == FIRC_TUN_ST_BACKOFF ||
+                 st->status == FIRC_TUN_ST_BAD_CONFIG;
+    if (at >= 0 && strcmp(t->cur.t[at].device, st->device) == 0) {
+        bool proved = note_proof(t, st, ev);
+        if (empty || (proved && st->status == FIRC_TUN_ST_UP && st->n_active > 0)) {
+            note_nodes(t, &t->cur.t[at], empty);
+        }
+    }
     firc_logrep_t *no_node = at >= 0 && t->ext != NULL ? &t->ext[at].no_node : NULL;
     char line[FIRC_EVENT_TEXT];
     firc_log_level_t level = FIRC_LOG_INFO;
@@ -1929,12 +1966,6 @@ static void via_apply(firc_tunrun_t *t)
     say_fetch_routes(t);
 }
 
-static int opkg_n(const char *device)
-{
-    int n = firc_tundev_is_opkg(device) ? firc_tundev_name_index(device) : -1;
-    return n >= 0 && n < OPKG_N ? n : -1;
-}
-
 static void send_wants(firc_tunrun_t *t)
 {
     if (!t->has_router) {
@@ -1947,7 +1978,8 @@ static void send_wants(firc_tunrun_t *t)
         if (o->named) {
             w[k] = o->w;
             w[k].route = o->route_ok;
-            w[k].keep = !(o->have_seen && o->seen.route_reads > 0) && o->w.policies;
+            w[k].temporary_route = o->withdrawn && !o->tripped && !o->latched;
+            w[k].keep = !(o->have_seen && o->seen.route_reads > 0) && o->w.policies && !o->withdrawn;
             w[k].checked = o->checked;
             k++;
         } else if (o->removing && firc_tunsup_holds_device(t->sup, o->w.device)) {
@@ -1961,6 +1993,41 @@ static void send_wants(firc_tunrun_t *t)
         }
     }
     t->router.want(w, k, t->router.ud);
+}
+
+static bool withdraw_due(orec_t *o, const firc_tunnel_t *tun, int64_t now)
+{
+    if (!o->no_nodes || o->withdrawn || !o->w.policies || tun == NULL || !tun->opkg_health ||
+        now - o->empty_since < (int64_t)tun->opkg_health_delay_s * 1000) {
+        return false;
+    }
+    o->withdrawn = true;
+    o->route_ok = false;
+    o->live = false;
+    firc_log_from(FIRC_LOG_INFO, o->w.device, WITHDRAWN_TEXT, o->w.name);
+    return true;
+}
+
+static void note_nodes(firc_tunrun_t *t, const firc_tunnel_t *tun, bool empty)
+{
+    int n = opkg_n(tun->device);
+    if (n < 0 || !t->orec[n].named || !tun->enable || tun->desync) {
+        return;
+    }
+    orec_t *o = &t->orec[n];
+    if (o->no_nodes == empty) {
+        return;
+    }
+    o->no_nodes = empty;
+    if (empty) {
+        o->empty_since = t->now();
+        if (o->withdrawn) {
+            o->live = false;
+        }
+        if (withdraw_due(o, tun, o->empty_since)) {
+            send_wants(t);
+        }
+    }
 }
 
 static void on_reap(const char *id, const char *device, pid_t pid, void *ud)
@@ -2003,6 +2070,10 @@ static firc_tun_gate_t gate(const char *id, const char *device, int n, uint32_t 
     }
     if (!firc_tundev_is_opkg(device) || !o->named) {
         return FIRC_TUN_GATE_GO;
+    }
+    if (o->withdrawn) {
+        o->no_nodes = true;
+        o->live = false;
     }
     o->w.recheck = ++o->recheck;
     hold(o, id, gen);
@@ -2058,7 +2129,27 @@ static bool route_wanted(const firc_tunrun_t *t, const orec_t *o, int64_t now)
     bool settled = o->live && now - o->live_since >= GUARD_CLEAN_MS;
     bool unchecked = o->have_seen && o->seen.route && o->seen.route_adds != o->checked;
     bool kept = o->route_ok || (o->have_seen && o->seen.route);
+    if (o->withdrawn) {
+        return may && settled;
+    }
+    if (may && tun->opkg_health && o->no_nodes) {
+        return kept && (settled || !unchecked);
+    }
     return may && (settled || (kept && !unchecked));
+}
+
+static bool update_route(const firc_tunrun_t *t, orec_t *o, int64_t now)
+{
+    bool want = route_wanted(t, o, now);
+    if (want == o->route_ok) {
+        return false;
+    }
+    if (want && o->withdrawn) {
+        o->withdrawn = false;
+        firc_log_from(FIRC_LOG_INFO, o->w.device, RETURNED_TEXT, o->w.name);
+    }
+    o->route_ok = want;
+    return true;
 }
 
 static const char *take_switch(firc_tunrun_t *t, const char *device, bool up)
@@ -2133,7 +2224,7 @@ static void on_router(firc_loop_t *loop, int fd, uint32_t events, void *ud)
         o->seen = v[i];
         o->have_seen = true;
         if (first_read && o->named && o->w.policies && !v[i].removing) {
-            o->route_ok = route_wanted(t, o, t->now());
+            (void)update_route(t, o, t->now());
             resend = true;
         }
         if (v[i].removing) {
@@ -2233,7 +2324,8 @@ static bool guard_one(firc_tunrun_t *t, orec_t *o, const int *oifs, size_t n_oif
     firc_link_info_t li;
     bool found = false;
     bool carrier = firc_rtnl_link_by_name(t->r, o->w.device, &li, &found) == FIRC_OK && found && li.carrier;
-    bool live = tun != NULL && tun->enable && carrier && firc_tunsup_ready(t->sup, tun->id);
+    bool empty = tun != NULL && tun->opkg_health && !tun->desync && !o->proved;
+    bool live = tun != NULL && tun->enable && carrier && firc_tunsup_ready(t->sup, tun->id) && (!empty || o->route_ok);
     if (live && !o->live) {
         o->live_since = now;
     }
@@ -2295,11 +2387,8 @@ static bool guard_one(firc_tunrun_t *t, orec_t *o, const int *oifs, size_t n_oif
     } else {
         o->clean = false;
     }
-    bool want = route_wanted(t, o, now);
-    if (want != o->route_ok) {
-        o->route_ok = want;
-        changed = true;
-    }
+    changed = withdraw_due(o, tun, now) || changed;
+    changed = update_route(t, o, now) || changed;
     return changed && !sent;
 }
 
@@ -2647,10 +2736,11 @@ static firc_err_t push(firc_tunrun_t *t, bool want)
     const firc_tun_body_t *bodies = firc_tunsubs_bodies(t->subs, &n_bodies);
     size_t k = 0;
     for (size_t i = 0; i < n; i++) {
+        const firc_tunnel_t *tun = &t->cur.t[i];
         if (!t->ok[i]) {
+            note_nodes(t, tun, true);
             continue;
         }
-        const firc_tunnel_t *tun = &t->cur.t[i];
         uint32_t mark = t->up[i].mark;
         sent_t fresh = {0};
         firc_err_t err = sendable(tun, mark, bodies, n_bodies, t->list_max, &fresh);
@@ -2665,6 +2755,7 @@ static firc_err_t push(firc_tunrun_t *t, bool want)
             prune(&t->ext[i].v6s, &t->sent[i]);
         }
         if (tun->enable && !tun->desync && t->sent[i].n == 0) {
+            note_nodes(t, tun, true);
             if (!t->waiting[i]) {
                 firc_log_from(FIRC_LOG_INFO, tun->device, "no nodes to use yet");
                 t->waiting[i] = true;
@@ -2825,12 +2916,21 @@ static void record_wants(firc_tunrun_t *t, const firc_opkgtun_want_t w[OPKG_N], 
             if (!o->named || o->w.up != w[n].up) {
                 o->turn++;
             }
+            if (!o->named || strcmp(o->w.mark, w[n].mark) != 0 || tun == NULL || !tun->enable || tun->desync) {
+                o->no_nodes = false;
+                o->withdrawn = false;
+            }
             o->w = w[n];
             o->w.recheck = o->recheck;
             o->w.turn = o->turn;
             o->named = true;
             o->removing = false;
             o->route_ok = o->route_ok && w[n].policies && tun != NULL && tun->enable;
+            if (!w[n].policies || tun == NULL || !tun->opkg_health) {
+                o->withdrawn = false;
+            } else {
+                (void)withdraw_due(o, tun, t->now());
+            }
             if (edited[n]) {
                 o->latched = false;
                 o->n_flaps = 0;

@@ -1090,3 +1090,45 @@ describe("TunnelsStore subscription headers", () => {
     assert.strictEqual(puts, 1);
   });
 });
+
+describe("TunnelsStore OpkgTun node health", () => {
+  it("loads older tunnels with health off and no pending changes", async () => {
+    stub({ "/tunnels": { tunnels: [tunnel("a", { device: "opkgtun2" }), tunnel("b")] } });
+    const store = new TunnelsStore();
+    await store.load();
+    const a = store.data[0];
+    assert.strictEqual(a.opkgHealth, false);
+    assert.strictEqual(a.opkgHealthDelay, 30);
+    assert.strictEqual(store.dirty, false);
+    a.opkgHealthDelay = 45;
+    assert.strictEqual(store.dirty, true);
+    a.opkgHealthDelay = 30;
+    assert.strictEqual(store.dirty, false);
+  });
+
+  it("only sends delays from 0 to 3600 in whole seconds", async () => {
+    const a = tunnel("a", { device: "opkgtun2", routerPolicies: true, opkgHealth: true });
+    const { requests } = stub({
+      "/tunnels": (body: unknown) => body ?? { tunnels: [a] },
+      "/tunnels/state": { tunnels: [] },
+      "/system/interfaces": { interfaces: [] },
+    });
+    const store = new TunnelsStore();
+    await store.load();
+    const delays = () =>
+      requests.filter((r) => r.method === "PUT").map((r) => r.body.tunnels[0].opkgHealthDelay);
+    for (const delay of [-1, 3601, 1.5, undefined]) {
+      store.data[0].opkgHealthDelay = delay;
+      await store.saveChanges();
+      assert.deepStrictEqual(delays(), []);
+      assert.strictEqual(store.refusalFor("a")?.field, "opkgHealthDelay");
+    }
+    for (const delay of [0, 1, 3600]) {
+      store.data[0].opkgHealthDelay = delay;
+      await store.saveChanges();
+      assert.strictEqual(store.dirty, false);
+      assert.strictEqual(store.refusalFor("a"), null);
+    }
+    assert.deepStrictEqual(delays(), [0, 1, 3600]);
+  });
+});

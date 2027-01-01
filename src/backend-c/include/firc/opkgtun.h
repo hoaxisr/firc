@@ -45,6 +45,7 @@ typedef struct {
     bool policies;
     bool route;
     bool keep;
+    bool temporary_route;
     uint32_t checked;
 } firc_opkgtun_want_t;
 

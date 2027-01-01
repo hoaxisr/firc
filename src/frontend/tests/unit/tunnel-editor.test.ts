@@ -1440,3 +1440,17 @@ describe("nodeSpeedView", () => {
     }
   });
 });
+
+describe("OpkgTun node health", () => {
+  it("keeps the draft across prefix changes but sends both fields only for OpkgTun", () => {
+    const tunnel = normalizeTunnel({ device: "opkgtun2", opkgHealth: false, opkgHealthDelay: 0 });
+    tunnel.device = "tunvless2";
+    const other = plain([tunnel])[0];
+    assert(!("opkgHealth" in other));
+    assert(!("opkgHealthDelay" in other));
+    tunnel.device = "opkgtun2";
+    const opkg = plain([tunnel])[0];
+    assert.strictEqual(opkg.opkgHealth, false);
+    assert.strictEqual(opkg.opkgHealthDelay, 0);
+  });
+});
